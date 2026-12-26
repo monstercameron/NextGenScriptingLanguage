@@ -257,15 +257,30 @@ run text.trim_final_lf with text text as trimmed
 ## Results and typed bindings
 
 ```text
-take        = "take" ( TYPE | "unsigned" "integer" | "usize" ) "at" TEXT "from" NAME "as" NAME
+take        = "take" TAKE_TYPE "at" ( TEXT | NAME ) "from" value "as" NAME
+TAKE_TYPE   = "text" | "integer" | "unsigned" "integer" | "usize" | "boolean" | "json"
+            | "list" "of" ( "text" | "integer" | "unsigned" "integer" | "usize" | "json" )
 ```
 
 `as NAME` binds a result to a name. `take` reads one typed value out of a JSON result
-at a JSON pointer.
+at a JSON pointer (either a quoted RFC 6901 literal or a text binding name).
+
+- Scalar types: `text` (NUL-free string), `integer` (signed 64-bit integer),
+  `unsigned integer` (nonnegative 64-bit integer), `usize` (nonnegative platform
+  size), `boolean`, and `json` (any literal JSON value).
+- List types: `list of text`, `list of integer`, `list of unsigned integer`,
+  `list of usize`, and `list of json`.
+- `path`, `file`, `directory`, and `bytes` are rejected by `take` because `take`
+  validates JSON values in memory and cannot bind raw bytes or check filesystem
+  existence. Use `take text` for string values.
+- Floating-point `number` and validated text formats (`date`, `datetime`,
+  `basename`, `email`, `uuid`, `ipv4`, `url`) are not yet implemented as `take`
+  types (issue #394).
 
 ```program
 run "printf" with arguments ["{\"ok\": true}"] as reply
 take boolean at "/ok" from reply as ok
+take list of integer at "/counts" from {"counts": [1, 2]} as counts
 ```
 
 `then capture bytes as NAME` stores pipeline bytes without decoding them as text;

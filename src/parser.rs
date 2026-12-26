@@ -632,6 +632,10 @@ pub(crate) fn take_type_forms() -> &'static [&'static str] {
         "boolean",
         "json",
         "list of text",
+        "list of integer",
+        "list of unsigned integer",
+        "list of usize",
+        "list of json",
     ]
 }
 
@@ -2740,19 +2744,64 @@ fn parse_take_json(tokens: &[Token<'_>]) -> Result<StepKind> {
     let (kind, mut cursor) = match tokens.get(1) {
         Some(Token::Word("text")) => (InputType::Text, 2),
         Some(Token::Word("integer")) => (InputType::Integer, 2),
-        Some(Token::Word("unsigned")) if word_is(tokens.get(2), "integer") => {
-            (InputType::UnsignedInteger, 3)
-        }
+        Some(Token::Word("unsigned")) => match tokens.get(2) {
+            Some(Token::Word("integer")) => (InputType::UnsignedInteger, 3),
+            Some(Token::Word(other)) => {
+                bail!("expected `integer` after `unsigned` in `take`, got `{other}`")
+            }
+            _ => {
+                bail!("expected `integer` after `unsigned` in `take` (use `take unsigned integer`)")
+            }
+        },
         Some(Token::Word("usize")) => (InputType::Usize, 2),
         Some(Token::Word("boolean")) => (InputType::Boolean, 2),
         Some(Token::Word("json")) => (InputType::Json, 2),
-        Some(Token::Word("list"))
-            if word_is(tokens.get(2), "of") && word_is(tokens.get(3), "text") =>
-        {
-            (InputType::TextList, 4)
+        Some(Token::Word("list")) => {
+            if !word_is(tokens.get(2), "of") {
+                bail!(
+                    "expected `of` after `list` in `take` (use `list of text`, `list of integer`, `list of unsigned integer`, `list of usize`, or `list of json`)"
+                );
+            }
+            match tokens.get(3) {
+                Some(Token::Word("text")) => (InputType::TextList, 4),
+                Some(Token::Word("integer")) => (InputType::IntegerList, 4),
+                Some(Token::Word("unsigned")) => match tokens.get(4) {
+                    Some(Token::Word("integer")) => (InputType::UnsignedIntegerList, 5),
+                    Some(Token::Word(other)) => {
+                        bail!(
+                            "expected `integer` after `list of unsigned` in `take`, got `{other}`"
+                        )
+                    }
+                    _ => bail!(
+                        "expected `integer` after `list of unsigned` in `take` (use `take list of unsigned integer`)"
+                    ),
+                },
+                Some(Token::Word("usize")) => (InputType::UsizeList, 4),
+                Some(Token::Word("json")) => (InputType::JsonList, 4),
+                Some(Token::Word(other)) => bail!(
+                    "unsupported list element type `{other}` in `take`; expected `text`, `integer`, `unsigned integer`, `usize`, or `json`"
+                ),
+                _ => bail!(
+                    "expected list element type (`text`, `integer`, `unsigned integer`, `usize`, or `json`) after `list of` in `take`"
+                ),
+            }
+        }
+        Some(Token::Word("number" | "float")) => bail!(
+            "`take number` is not yet supported for floating-point JSON numbers (issue #394); supported numeric types are `integer`, `unsigned integer`, and `usize` (or `take json` and compare with `number.compare`)"
+        ),
+        Some(Token::Word(
+            fmt @ ("date" | "datetime" | "basename" | "email" | "uuid" | "ipv4" | "url"),
+        )) => bail!(
+            "`take {fmt}` validated text format is not yet supported (issue #394); use `take text` and validate explicitly"
+        ),
+        Some(Token::Word(kind @ ("path" | "file" | "directory"))) => bail!(
+            "`take {kind}` is not supported because `take` validates JSON values in memory and cannot bind or verify filesystem path inputs; use `take text`"
+        ),
+        Some(Token::Word("bytes")) => {
+            bail!("`take bytes` is not supported because JSON values cannot carry raw bytes")
         }
         _ => bail!(
-            "expected `take <text|integer|unsigned integer|usize|boolean|list of text|json> at <quoted pointer> from <value> as <name>`"
+            "expected `take <text|integer|unsigned integer|usize|boolean|list of text|list of integer|list of unsigned integer|list of usize|list of json|json> at <quoted pointer> from <value> as <name>`"
         ),
     };
     if !word_is(tokens.get(cursor), "at") {

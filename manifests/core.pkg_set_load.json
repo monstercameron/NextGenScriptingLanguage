@@ -1,0 +1,126 @@
+{
+  "name": "pkg.set_load",
+  "description": "Loads a .packages set file from path or inline text, ignoring comments and blank lines, and returns validated Arch package names in file order.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "string",
+      "description": "Path to a .packages file (relative to cwd or absolute); mutually exclusive with text."
+    },
+    "text": {
+      "type": "string",
+      "description": "Inline .packages file contents to parse instead of reading from disk; mutually exclusive with path."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "pkg.set_load"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "packages": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "count": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "text",
+          "nullable": true
+        }
+      },
+      "required": [
+        "packages",
+        "count",
+        "path"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "text": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "packages": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "count": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "text",
+                "nullable": true
+              }
+            },
+            "required": [
+              "packages",
+              "count",
+              "path"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "pkg set load",
+    "load package set file"
+  ],
+  "examples": [
+    {
+      "program": "run pkg.set_load with text \"# base\\nbase\\n\\nlinux\\ngit\" as result",
+      "expected_output": {
+        "packages": [
+          "base",
+          "linux",
+          "git"
+        ],
+        "count": 3,
+        "path": null
+      }
+    }
+  ]
+}

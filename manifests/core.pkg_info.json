@@ -1,0 +1,361 @@
+{
+  "name": "pkg.info",
+  "description": "Reads structured Arch package metadata from var/lib/pacman/local/*/desc under a fixture root or parses raw pacman -Qi or -Si key-value output.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "name": {
+      "type": "string",
+      "description": "Validated Arch package name to look up; required when querying root."
+    },
+    "root": {
+      "type": "string",
+      "description": "Absolute path to a fixture root whose var/lib/pacman/local database is read; mutually exclusive with raw."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Raw pacman -Qi or pacman -Si output stanza to parse; mutually exclusive with root."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "pkg.info"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "found": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "text",
+          "nullable": true
+        },
+        "version": {
+          "type": "text",
+          "nullable": true
+        },
+        "description": {
+          "type": "text",
+          "nullable": true
+        },
+        "install_reason": {
+          "type": "text",
+          "nullable": true
+        },
+        "repository": {
+          "type": "text",
+          "nullable": true
+        },
+        "architecture": {
+          "type": "text",
+          "nullable": true
+        },
+        "url": {
+          "type": "text",
+          "nullable": true
+        },
+        "depends": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "required_by": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "optional_for": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "provides": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "conflicts": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "replaces": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "groups": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "licenses": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "packager": {
+          "type": "text",
+          "nullable": true
+        },
+        "install_date": {
+          "type": "text",
+          "nullable": true
+        },
+        "validated_by": {
+          "type": "text",
+          "nullable": true
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          },
+          "nullable": true
+        }
+      },
+      "required": [
+        "found",
+        "name",
+        "version",
+        "description",
+        "install_reason",
+        "repository",
+        "architecture",
+        "url",
+        "depends",
+        "required_by",
+        "optional_for",
+        "provides",
+        "conflicts",
+        "replaces",
+        "groups",
+        "licenses",
+        "packager",
+        "install_date",
+        "validated_by",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "name": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "root": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "found": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "text",
+                "nullable": true
+              },
+              "version": {
+                "type": "text",
+                "nullable": true
+              },
+              "description": {
+                "type": "text",
+                "nullable": true
+              },
+              "install_reason": {
+                "type": "text",
+                "nullable": true
+              },
+              "repository": {
+                "type": "text",
+                "nullable": true
+              },
+              "architecture": {
+                "type": "text",
+                "nullable": true
+              },
+              "url": {
+                "type": "text",
+                "nullable": true
+              },
+              "depends": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "required_by": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "optional_for": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "provides": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "conflicts": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "replaces": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "groups": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "licenses": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "packager": {
+                "type": "text",
+                "nullable": true
+              },
+              "install_date": {
+                "type": "text",
+                "nullable": true
+              },
+              "validated_by": {
+                "type": "text",
+                "nullable": true
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                },
+                "nullable": true
+              }
+            },
+            "required": [
+              "found",
+              "name",
+              "version",
+              "description",
+              "install_reason",
+              "repository",
+              "architecture",
+              "url",
+              "depends",
+              "required_by",
+              "optional_for",
+              "provides",
+              "conflicts",
+              "replaces",
+              "groups",
+              "licenses",
+              "packager",
+              "install_date",
+              "validated_by",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "pkg info",
+    "arch package info"
+  ],
+  "examples": [
+    {
+      "program": "run pkg.info with name \"curl\" and raw \"Name            : curl\\nVersion         : 8.5.0-1\\nRepository      : core\\nInstall Reason  : Explicitly installed\\nDepends On      : glibc  zlib\\n\" as result",
+      "expected_output": {
+        "found": true,
+        "name": "curl",
+        "version": "8.5.0-1",
+        "description": null,
+        "install_reason": "Explicitly installed",
+        "repository": "core",
+        "architecture": null,
+        "url": null,
+        "depends": [
+          "glibc",
+          "zlib"
+        ],
+        "required_by": [],
+        "optional_for": [],
+        "provides": [],
+        "conflicts": [],
+        "replaces": [],
+        "groups": [],
+        "licenses": [],
+        "packager": null,
+        "install_date": null,
+        "validated_by": null,
+        "argv": [
+          "pacman",
+          "-Qi",
+          "--",
+          "curl"
+        ]
+      }
+    }
+  ]
+}

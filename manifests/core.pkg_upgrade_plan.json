@@ -1,0 +1,245 @@
+{
+  "name": "pkg.upgrade_plan",
+  "description": "Parses checkupdates or pacman -Qu output, or compares installed and available package versions using Arch vercmp ordering, returning typed upgrades and the pacman -Syu or -Syyuu argv.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "raw": {
+      "type": "string",
+      "description": "Raw checkupdates or pacman -Qu stdout; mutually exclusive with installed and available."
+    },
+    "installed": {
+      "type": "list",
+      "items": "string",
+      "description": "Currently installed \"name version\" entries; must be paired with available."
+    },
+    "available": {
+      "type": "list",
+      "items": "string",
+      "description": "Candidate \"name version\" entries from synced repositories; must be paired with installed."
+    },
+    "ignored": {
+      "type": "list",
+      "items": "string",
+      "description": "Package names to mark as ignored in the returned upgrade list."
+    },
+    "overwrite": {
+      "type": "list",
+      "items": "string",
+      "description": "Optional --overwrite globs to attach to the generated pacman upgrade argv."
+    },
+    "downgrade": {
+      "type": "boolean",
+      "description": "Emit -Syyuu instead of -Syu in the generated pacman upgrade argv; defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "pkg.upgrade_plan"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "upgrades": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "name": {
+                "type": "text"
+              },
+              "from": {
+                "type": "text"
+              },
+              "to": {
+                "type": "text"
+              },
+              "ignored": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name",
+              "from",
+              "to",
+              "ignored"
+            ]
+          }
+        },
+        "count": {
+          "type": "integer"
+        },
+        "ignored_count": {
+          "type": "integer"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "upgrades",
+        "count",
+        "ignored_count",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "package.query"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "installed": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "available": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "ignored": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "overwrite": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "downgrade": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "upgrades": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "name": {
+                      "type": "text"
+                    },
+                    "from": {
+                      "type": "text"
+                    },
+                    "to": {
+                      "type": "text"
+                    },
+                    "ignored": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "from",
+                    "to",
+                    "ignored"
+                  ]
+                }
+              },
+              "count": {
+                "type": "integer"
+              },
+              "ignored_count": {
+                "type": "integer"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "upgrades",
+              "count",
+              "ignored_count",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "pkg upgrade plan",
+    "arch upgrade plan"
+  ],
+  "examples": [
+    {
+      "program": "run pkg.upgrade_plan with raw \"linux-zen 6.8.1-1 -> 6.8.2-1\\nopenssh 9.6p1-1 -> 9.7p1-1 [ignored]\" as result",
+      "expected_output": {
+        "upgrades": [
+          {
+            "name": "linux-zen",
+            "from": "6.8.1-1",
+            "to": "6.8.2-1",
+            "ignored": false
+          },
+          {
+            "name": "openssh",
+            "from": "9.6p1-1",
+            "to": "9.7p1-1",
+            "ignored": true
+          }
+        ],
+        "count": 2,
+        "ignored_count": 1,
+        "argv": [
+          "pacman",
+          "-Syu"
+        ]
+      }
+    }
+  ]
+}

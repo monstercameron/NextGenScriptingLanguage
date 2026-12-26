@@ -27,6 +27,7 @@ mod jsonc;
 mod list;
 mod lock;
 mod lua_config;
+mod packages;
 mod path;
 mod redact;
 mod shared;
@@ -427,6 +428,13 @@ pub fn execute_with_context(
         "lock.acquire" => lock::acquire(args, context),
         "lock.held" => lock::held(args, context),
         "lock.release" => lock::release(args, context),
+        "pkg.ensure" => packages::pkg_ensure(args, cwd, context),
+        "pkg.list" => packages::pkg_list(args, cwd, context),
+        "pkg.owner" => packages::pkg_owner(args, cwd, context),
+        "pkg.info" => packages::pkg_info(args, cwd, context),
+        "pkg.upgrade_plan" => packages::pkg_upgrade_plan(args, cwd, context),
+        "pkg.set_load" => packages::pkg_set_load(args, cwd, context),
+        "pkg.sync_set" => packages::pkg_sync_set(args, cwd, context),
         "sudo.authorize" => sudo_authorize(args),
         "sudo.revoke" => sudo_revoke(),
         "sudo.withhold" => sudo_withhold(),

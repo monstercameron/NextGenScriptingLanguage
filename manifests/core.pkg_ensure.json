@@ -1,0 +1,401 @@
+{
+  "name": "pkg.ensure",
+  "description": "Computes exact Arch pacman install and removal plans for desired present and absent packages, optionally waits on db.lck, and verifies post-operation state against pacman -Q results.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "present": {
+      "type": "list",
+      "items": "string",
+      "description": "Arch package names that must be installed."
+    },
+    "absent": {
+      "type": "list",
+      "items": "string",
+      "description": "Arch package names that must be removed using exact-name matching."
+    },
+    "installed": {
+      "type": "list",
+      "items": "string",
+      "description": "Pre-fetched installed package names from pacman -Qq; mutually exclusive with root."
+    },
+    "post_installed": {
+      "type": "list",
+      "items": "string",
+      "description": "Package names reported by a post-operation pacman -Qq check for verification."
+    },
+    "root": {
+      "type": "string",
+      "description": "Absolute path to a fixture root whose var/lib/pacman/local database is read; mutually exclusive with installed."
+    },
+    "remove_mode": {
+      "type": "string",
+      "enum": [
+        "plain",
+        "cascade",
+        "cascade_no_save",
+        "nodeps"
+      ],
+      "description": "Removal flag mode for pacman (-R, -Rs, -Rns, or -Rdd); defaults to plain."
+    },
+    "needed": {
+      "type": "boolean",
+      "description": "Include --needed on pacman -S invocations; defaults to true."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Return the computed plan and argv without running live package mutations; defaults to true."
+    },
+    "lock_path": {
+      "type": "string",
+      "description": "Optional absolute path to a pacman db.lck file to wait on before planning."
+    },
+    "lock_timeout_ms": {
+      "type": "integer",
+      "description": "Maximum milliseconds to wait for lock_path to clear, up to 900000; defaults to 0."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "pkg.ensure"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "planned",
+            "partial",
+            "lock_timeout"
+          ]
+        },
+        "installed": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "removed": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "already": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "failed": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "to_install": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "to_remove": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "install_argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          },
+          "nullable": true
+        },
+        "remove_argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          },
+          "nullable": true
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "lock_path": {
+          "type": "text",
+          "nullable": true
+        },
+        "waited_ms": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "outcome",
+        "installed",
+        "removed",
+        "already",
+        "failed",
+        "to_install",
+        "to_remove",
+        "install_argv",
+        "remove_argv",
+        "changed",
+        "dry_run",
+        "verified",
+        "lock_path",
+        "waited_ms"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "package.install"
+    ],
+    "effects": [
+      "filesystem.read",
+      "package.install"
+    ],
+    "ports": {
+      "inputs": {
+        "present": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "absent": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "installed": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "post_installed": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "root": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "remove_mode": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "plain",
+              "cascade",
+              "cascade_no_save",
+              "nodeps"
+            ]
+          },
+          "delivery": "single"
+        },
+        "needed": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "lock_path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "lock_timeout_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "planned",
+                  "partial",
+                  "lock_timeout"
+                ]
+              },
+              "installed": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "removed": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "already": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "failed": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "to_install": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "to_remove": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "install_argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                },
+                "nullable": true
+              },
+              "remove_argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                },
+                "nullable": true
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "verified": {
+                "type": "boolean"
+              },
+              "lock_path": {
+                "type": "text",
+                "nullable": true
+              },
+              "waited_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "outcome",
+              "installed",
+              "removed",
+              "already",
+              "failed",
+              "to_install",
+              "to_remove",
+              "install_argv",
+              "remove_argv",
+              "changed",
+              "dry_run",
+              "verified",
+              "lock_path",
+              "waited_ms"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "pkg ensure",
+    "ensure arch packages"
+  ],
+  "examples": [
+    {
+      "program": "run pkg.ensure with present [\"git\", \"curl\"] and absent [\"nano\"] and installed [\"git\"] as result",
+      "expected_output": {
+        "outcome": "planned",
+        "installed": [],
+        "removed": [],
+        "already": [
+          "git",
+          "nano"
+        ],
+        "failed": [],
+        "to_install": [
+          "curl"
+        ],
+        "to_remove": [],
+        "install_argv": [
+          "pacman",
+          "-S",
+          "--needed",
+          "--noconfirm",
+          "--",
+          "curl"
+        ],
+        "remove_argv": null,
+        "changed": true,
+        "dry_run": true,
+        "verified": false,
+        "lock_path": null,
+        "waited_ms": 0
+      }
+    }
+  ]
+}

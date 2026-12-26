@@ -1,0 +1,203 @@
+{
+  "name": "pkg.list",
+  "description": "Lists installed, explicitly installed, or orphan Arch packages by reading var/lib/pacman/local under a fixture root or parsing raw pacman -Q, -Qe, or -Qtdq output.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "explicit": {
+      "type": "boolean",
+      "description": "Return only explicitly installed packages (pacman -Qe); mutually exclusive with orphans."
+    },
+    "orphans": {
+      "type": "boolean",
+      "description": "Return only unrequired dependency packages (pacman -Qtdq); mutually exclusive with explicit."
+    },
+    "root": {
+      "type": "string",
+      "description": "Absolute path to a fixture root whose var/lib/pacman/local database is read; mutually exclusive with raw."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Raw pacman -Q, -Qe, or -Qtdq stdout to parse instead of reading disk; mutually exclusive with root."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "pkg.list"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "scope": {
+          "type": "text",
+          "enum": [
+            "all",
+            "explicit",
+            "orphans"
+          ]
+        },
+        "packages": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "name": {
+                "type": "text"
+              },
+              "version": {
+                "type": "text",
+                "nullable": true
+              }
+            },
+            "required": [
+              "name",
+              "version"
+            ]
+          }
+        },
+        "count": {
+          "type": "integer"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "scope",
+        "packages",
+        "count",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "explicit": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "orphans": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "root": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "scope": {
+                "type": "text",
+                "enum": [
+                  "all",
+                  "explicit",
+                  "orphans"
+                ]
+              },
+              "packages": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "name": {
+                      "type": "text"
+                    },
+                    "version": {
+                      "type": "text",
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "version"
+                  ]
+                }
+              },
+              "count": {
+                "type": "integer"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "scope",
+              "packages",
+              "count",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "pkg list",
+    "list arch packages"
+  ],
+  "examples": [
+    {
+      "program": "run pkg.list with raw \"curl 8.5.0-1\\ngit 2.43.0-1\" as result",
+      "expected_output": {
+        "scope": "all",
+        "packages": [
+          {
+            "name": "curl",
+            "version": "8.5.0-1"
+          },
+          {
+            "name": "git",
+            "version": "2.43.0-1"
+          }
+        ],
+        "count": 2,
+        "argv": [
+          "pacman",
+          "-Q"
+        ]
+      }
+    }
+  ]
+}

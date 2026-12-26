@@ -1,0 +1,156 @@
+{
+  "name": "pkg.owner",
+  "description": "Reports which Arch package owns an absolute file path by scanning var/lib/pacman/local/*/files under a fixture root or parsing raw pacman -Qo output.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "string",
+      "description": "Absolute filesystem path to query; required when searching root."
+    },
+    "root": {
+      "type": "string",
+      "description": "Absolute path to a fixture root whose var/lib/pacman/local/*/files entries are scanned; mutually exclusive with raw."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Raw pacman -Qo stdout to parse instead of reading disk; mutually exclusive with root."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "pkg.owner"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "owned": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "text",
+          "nullable": true
+        },
+        "name": {
+          "type": "text",
+          "nullable": true
+        },
+        "version": {
+          "type": "text",
+          "nullable": true
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          },
+          "nullable": true
+        }
+      },
+      "required": [
+        "owned",
+        "path",
+        "name",
+        "version",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "root": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "owned": {
+                "type": "boolean"
+              },
+              "path": {
+                "type": "text",
+                "nullable": true
+              },
+              "name": {
+                "type": "text",
+                "nullable": true
+              },
+              "version": {
+                "type": "text",
+                "nullable": true
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                },
+                "nullable": true
+              }
+            },
+            "required": [
+              "owned",
+              "path",
+              "name",
+              "version",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "pkg owner",
+    "arch package file owner"
+  ],
+  "examples": [
+    {
+      "program": "run pkg.owner with raw \"/usr/bin/ls is owned by coreutils 9.4-1\" as result",
+      "expected_output": {
+        "owned": true,
+        "path": "/usr/bin/ls",
+        "name": "coreutils",
+        "version": "9.4-1",
+        "argv": null
+      }
+    }
+  ]
+}

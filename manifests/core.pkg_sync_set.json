@@ -1,0 +1,344 @@
+{
+  "name": "pkg.sync_set",
+  "description": "Computes install and extra-package removal deltas between a desired package set (.packages file, inline text, or list) and installed packages or a fixture root local DB, with optional db.lck wait.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "string",
+      "description": "Path to a desired .packages file; mutually exclusive with text and packages."
+    },
+    "text": {
+      "type": "string",
+      "description": "Inline desired .packages text; mutually exclusive with path and packages."
+    },
+    "packages": {
+      "type": "list",
+      "items": "string",
+      "description": "Explicit list of desired Arch package names; mutually exclusive with path and text."
+    },
+    "installed": {
+      "type": "list",
+      "items": "string",
+      "description": "Currently installed package names; mutually exclusive with root."
+    },
+    "root": {
+      "type": "string",
+      "description": "Absolute path to a fixture root whose var/lib/pacman/local database is read; mutually exclusive with installed."
+    },
+    "explicit_only": {
+      "type": "boolean",
+      "description": "When reading root, compare only against explicitly installed packages; defaults to false."
+    },
+    "remove_extra": {
+      "type": "boolean",
+      "description": "Populate remove and remove_argv with installed packages absent from the desired set; defaults to false."
+    },
+    "remove_mode": {
+      "type": "string",
+      "enum": [
+        "plain",
+        "cascade",
+        "cascade_no_save",
+        "nodeps"
+      ],
+      "description": "Removal flag mode for generated pacman argv (-R, -Rs, -Rns, or -Rdd); defaults to plain."
+    },
+    "lock_path": {
+      "type": "string",
+      "description": "Optional absolute path to a pacman db.lck file to wait on before computing the delta."
+    },
+    "lock_timeout_ms": {
+      "type": "integer",
+      "description": "Maximum milliseconds to wait for lock_path to clear, up to 900000; defaults to 0."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "pkg.sync_set"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "in_sync",
+            "changes_needed",
+            "lock_timeout"
+          ]
+        },
+        "desired": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "install": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "extra": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "remove": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "install_argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          },
+          "nullable": true
+        },
+        "remove_argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          },
+          "nullable": true
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "lock_path": {
+          "type": "text",
+          "nullable": true
+        },
+        "waited_ms": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "outcome",
+        "desired",
+        "install",
+        "extra",
+        "remove",
+        "install_argv",
+        "remove_argv",
+        "changed",
+        "lock_path",
+        "waited_ms"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "text": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "packages": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "installed": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "root": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "explicit_only": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "remove_extra": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "remove_mode": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "plain",
+              "cascade",
+              "cascade_no_save",
+              "nodeps"
+            ]
+          },
+          "delivery": "single"
+        },
+        "lock_path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "lock_timeout_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "in_sync",
+                  "changes_needed",
+                  "lock_timeout"
+                ]
+              },
+              "desired": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "install": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "extra": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "remove": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "install_argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                },
+                "nullable": true
+              },
+              "remove_argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                },
+                "nullable": true
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "lock_path": {
+                "type": "text",
+                "nullable": true
+              },
+              "waited_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "outcome",
+              "desired",
+              "install",
+              "extra",
+              "remove",
+              "install_argv",
+              "remove_argv",
+              "changed",
+              "lock_path",
+              "waited_ms"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "pkg sync set",
+    "sync package set delta"
+  ],
+  "examples": [
+    {
+      "program": "run pkg.sync_set with text \"base\\nlinux\\ngit\" and installed [\"base\", \"bash\", \"git\"] as result",
+      "expected_output": {
+        "outcome": "changes_needed",
+        "desired": [
+          "base",
+          "linux",
+          "git"
+        ],
+        "install": [
+          "linux"
+        ],
+        "extra": [
+          "bash"
+        ],
+        "remove": [],
+        "install_argv": [
+          "pacman",
+          "-S",
+          "--needed",
+          "--noconfirm",
+          "--",
+          "linux"
+        ],
+        "remove_argv": null,
+        "changed": true,
+        "lock_path": null,
+        "waited_ms": 0
+      }
+    }
+  ]
+}

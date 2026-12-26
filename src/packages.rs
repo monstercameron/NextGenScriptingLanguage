@@ -86,6 +86,20 @@ pub enum PackagesError {
     MalformedUpgradeLine {
         line: String,
     },
+    MalformedInfoLine {
+        line: String,
+    },
+    MalformedDescLine {
+        line: String,
+    },
+    InvalidOverwriteGlob {
+        input: String,
+        reason: &'static str,
+    },
+    DbIo {
+        path: String,
+        message: String,
+    },
 }
 
 /// Typed meaning of an `E:` line from apt-get.
@@ -160,6 +174,18 @@ impl fmt::Display for PackagesError {
             }
             Self::MalformedUpgradeLine { line } => {
                 write!(f, "unreadable pacman -Qu line {line:?}")
+            }
+            Self::MalformedInfoLine { line } => {
+                write!(f, "unreadable pacman info line {line:?}")
+            }
+            Self::MalformedDescLine { line } => {
+                write!(f, "unreadable pacman local desc line {line:?}")
+            }
+            Self::InvalidOverwriteGlob { input, reason } => {
+                write!(f, "invalid overwrite glob {reason} in {input:?}")
+            }
+            Self::DbIo { path, message } => {
+                write!(f, "reading pacman database {path:?}: {message}")
             }
         }
     }
@@ -287,6 +313,16 @@ pub struct Invocation {
     pub program: &'static str,
     pub args: Vec<String>,
     pub env: &'static [(&'static str, &'static str)],
+}
+
+impl Invocation {
+    /// Full argv vector with the program name at index 0.
+    pub fn to_argv(&self) -> Vec<String> {
+        let mut argv = Vec::with_capacity(self.args.len() + 1);
+        argv.push(self.program.to_string());
+        argv.extend(self.args.iter().cloned());
+        argv
+    }
 }
 
 /// What a conffile prompt resolves to. There is no default: the caller must choose.
@@ -750,9 +786,25 @@ pub fn approve_plan(plan: &Plan, allow_removals: bool) -> Result<(), PackagesErr
 /// manifests (`package.install`, `package.install_aur`), and `package.query` wraps `pacman -Qi`.
 pub mod arch {
     use super::{owned, Invocation, PackagesError};
+    use std::cmp::Ordering;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::io::{ErrorKind, Read};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     /// Environment for every pacman call here. The parsers expect C-locale, English output.
     pub const ARCH_ENV: &[(&str, &str)] = &[("LC_ALL", "C")];
+
+    /// Default pacman database lock path on Arch Linux.
+    pub const DEFAULT_LOCK_PATH: &str = "/var/lib/pacman/db.lck";
+
+    /// Relative path to pacman's local installed-package database under a filesystem root.
+    pub const PACMAN_LOCAL_DB: &str = "var/lib/pacman/local";
+
+    const DESC_MAX_BYTES: u64 = 256 * 1024;
+    const FILES_MAX_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_LOCAL_DIRS: usize = 16_384;
 
     /// A validated Arch package name: lowercase letters and digits, and `@ . _ + -`. A name
     /// cannot start with `-` or `.`, so it can never be read as an option.
@@ -837,6 +889,65 @@ pub mod arch {
                 Self::NoDependencyChecks => "-Rdd",
             }
         }
+
+        pub fn parse(mode: &str) -> Option<Self> {
+            match mode {
+                "plain" => Some(Self::Plain),
+                "cascade" => Some(Self::Cascade),
+                "cascade_no_save" => Some(Self::CascadeNoSave),
+                "nodeps" => Some(Self::NoDependencyChecks),
+                _ => None,
+            }
+        }
+    }
+
+    /// `pacman -S [--needed] --noconfirm -- names...`.
+    pub fn install(names: &[PackageSpec], needed: bool) -> Result<Invocation, PackagesError> {
+        require_names(names)?;
+        let mut args = vec!["-S".to_string()];
+        if needed {
+            args.push("--needed".to_string());
+        }
+        args.push("--noconfirm".to_string());
+        args.push("--".to_string());
+        args.extend(names.iter().map(|spec| spec.name.clone()));
+        Ok(pacman(args))
+    }
+
+    /// `pacman -Q -- names...`: exact-name installed verification after install/remove.
+    pub fn query_exact(names: &[PackageSpec]) -> Result<Invocation, PackagesError> {
+        require_names(names)?;
+        let mut args = owned(&["-Q", "--"]);
+        args.extend(names.iter().map(|spec| spec.name.clone()));
+        Ok(pacman(args))
+    }
+
+    /// `pacman -Qi -- name`: detailed metadata for one installed package.
+    pub fn info(name: &PackageSpec) -> Invocation {
+        pacman(vec!["-Qi".to_string(), "--".to_string(), name.name.clone()])
+    }
+
+    /// `pacman -Syu` (or `-Syyuu` when `downgrade` is true), with optional `--overwrite` globs.
+    pub fn upgrade(overwrite: &[&str], downgrade: bool) -> Result<Invocation, PackagesError> {
+        let mut args = vec![if downgrade { "-Syyuu" } else { "-Syu" }.to_string()];
+        for glob in overwrite {
+            let refuse = |reason: &'static str| PackagesError::InvalidOverwriteGlob {
+                input: (*glob).to_string(),
+                reason,
+            };
+            if glob.is_empty() {
+                return Err(refuse("cannot be empty"));
+            }
+            if glob.contains('\0') {
+                return Err(refuse("contains NUL"));
+            }
+            if glob.contains(['\n', '\r']) {
+                return Err(refuse("contains a line break"));
+            }
+            args.push("--overwrite".to_string());
+            args.push((*glob).to_string());
+        }
+        Ok(pacman(args))
     }
 
     /// `pacman -R<mode> --noconfirm -- names...`. Names only: a version is not a removal target.
@@ -1025,6 +1136,827 @@ pub mod arch {
             to: to.to_string(),
             ignored,
         })
+    }
+
+    /// Package metadata from `pacman -Qi`, `pacman -Si`, or `/var/lib/pacman/local/*/desc`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct PackageInfo {
+        pub name: String,
+        pub version: String,
+        pub description: Option<String>,
+        pub url: Option<String>,
+        pub architecture: Option<String>,
+        pub repository: Option<String>,
+        pub install_reason: Option<String>,
+        pub depends: Vec<String>,
+        pub required_by: Vec<String>,
+        pub optional_for: Vec<String>,
+        pub provides: Vec<String>,
+        pub conflicts: Vec<String>,
+        pub replaces: Vec<String>,
+        pub groups: Vec<String>,
+        pub licenses: Vec<String>,
+        pub packager: Option<String>,
+        pub install_date: Option<String>,
+        pub validated_by: Option<String>,
+    }
+
+    fn split_info_list(value: &str) -> Vec<String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed == "None" {
+            return Vec::new();
+        }
+        trimmed.split_whitespace().map(str::to_string).collect()
+    }
+
+    fn optional_info_value(value: &str) -> Option<String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed == "None" {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    fn parse_info_stanza(stanza: &str) -> Result<PackageInfo, PackagesError> {
+        let mut info = PackageInfo::default();
+        let mut current_list_key: Option<&'static str> = None;
+        let mut saw_field = false;
+        for line in stanza.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if line.starts_with(|c: char| c.is_ascii_whitespace()) {
+                // Continuation line for a wrapped multi-value field (e.g. Depends On / Optional Deps).
+                match current_list_key {
+                    Some("depends") => info.depends.extend(split_info_list(line)),
+                    Some("required_by") => info.required_by.extend(split_info_list(line)),
+                    Some("optional_for") => info.optional_for.extend(split_info_list(line)),
+                    Some("provides") => info.provides.extend(split_info_list(line)),
+                    Some("conflicts") => info.conflicts.extend(split_info_list(line)),
+                    Some("replaces") => info.replaces.extend(split_info_list(line)),
+                    Some("groups") => info.groups.extend(split_info_list(line)),
+                    Some("licenses") => info.licenses.extend(split_info_list(line)),
+                    _ => {}
+                }
+                continue;
+            }
+            let Some((raw_key, raw_value)) = line.split_once(':') else {
+                return Err(PackagesError::MalformedInfoLine {
+                    line: line.to_string(),
+                });
+            };
+            saw_field = true;
+            let key = raw_key.trim();
+            let value = raw_value.trim();
+            current_list_key = None;
+            match key {
+                "Name" => info.name = value.to_string(),
+                "Version" => info.version = value.to_string(),
+                "Description" => info.description = optional_info_value(value),
+                "URL" => info.url = optional_info_value(value),
+                "Architecture" => info.architecture = optional_info_value(value),
+                "Repository" => info.repository = optional_info_value(value),
+                "Install Reason" => info.install_reason = optional_info_value(value),
+                "Packager" => info.packager = optional_info_value(value),
+                "Install Date" => info.install_date = optional_info_value(value),
+                "Validated By" => info.validated_by = optional_info_value(value),
+                "Depends On" => {
+                    info.depends = split_info_list(value);
+                    current_list_key = Some("depends");
+                }
+                "Required By" => {
+                    info.required_by = split_info_list(value);
+                    current_list_key = Some("required_by");
+                }
+                "Optional For" => {
+                    info.optional_for = split_info_list(value);
+                    current_list_key = Some("optional_for");
+                }
+                "Provides" => {
+                    info.provides = split_info_list(value);
+                    current_list_key = Some("provides");
+                }
+                "Conflicts With" => {
+                    info.conflicts = split_info_list(value);
+                    current_list_key = Some("conflicts");
+                }
+                "Replaces" => {
+                    info.replaces = split_info_list(value);
+                    current_list_key = Some("replaces");
+                }
+                "Groups" => {
+                    info.groups = split_info_list(value);
+                    current_list_key = Some("groups");
+                }
+                "Licenses" => {
+                    info.licenses = split_info_list(value);
+                    current_list_key = Some("licenses");
+                }
+                _ => {
+                    // Other valid pacman keys (Build Date, Installed Size, Download Size,
+                    // Optional Deps, Install Script, MD5 Sum, etc.) are accepted cleanly.
+                }
+            }
+        }
+        if !saw_field || !is_package_name(&info.name) || !is_version(&info.version) {
+            return Err(PackagesError::MalformedInfoLine {
+                line: stanza.lines().next().unwrap_or("").to_string(),
+            });
+        }
+        Ok(info)
+    }
+
+    /// Parses one or more blank-line-separated `pacman -Qi` or `pacman -Si` stanzas.
+    pub fn parse_info_stanzas(output: &str) -> Result<Vec<PackageInfo>, PackagesError> {
+        let mut stanzas = Vec::new();
+        let mut current = String::new();
+        for line in output.lines() {
+            if line.trim().is_empty() {
+                if !current.is_empty() {
+                    stanzas.push(parse_info_stanza(&current)?);
+                    current.clear();
+                }
+            } else {
+                current.push_str(line);
+                current.push('\n');
+            }
+        }
+        if !current.is_empty() {
+            stanzas.push(parse_info_stanza(&current)?);
+        }
+        Ok(stanzas)
+    }
+
+    /// Parses a single `pacman -Qi` or `pacman -Si` stanza.
+    pub fn parse_info(output: &str) -> Result<PackageInfo, PackagesError> {
+        let stanzas = parse_info_stanzas(output)?;
+        match stanzas.as_slice() {
+            [single] => Ok(single.clone()),
+            [] => Err(PackagesError::MalformedInfoLine {
+                line: String::new(),
+            }),
+            [_, extra, ..] => Err(PackagesError::MalformedInfoLine {
+                line: format!("unexpected additional stanza for {}", extra.name),
+            }),
+        }
+    }
+
+    /// Compare two Arch package versions (`[epoch:]pkgver[-pkgrel]`).
+    /// Matches pacman's `alpm_pkg_vercmp` rules for epochs, numeric segments, and suffixes.
+    pub fn vercmp(a: &str, b: &str) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        let (epoch_a, rest_a) = split_epoch(a);
+        let (epoch_b, rest_b) = split_epoch(b);
+        match epoch_a.cmp(&epoch_b) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
+        let (ver_a, rel_a) = split_pkgrel(rest_a);
+        let (ver_b, rel_b) = split_pkgrel(rest_b);
+        match rpmvercmp(ver_a, ver_b) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
+        match (rel_a, rel_b) {
+            (Some(ra), Some(rb)) => rpmvercmp(ra, rb),
+            _ => Ordering::Equal,
+        }
+    }
+
+    fn split_epoch(v: &str) -> (u64, &str) {
+        match v.split_once(':') {
+            Some((ep, rest)) if !ep.is_empty() && ep.bytes().all(|b| b.is_ascii_digit()) => {
+                (ep.parse::<u64>().unwrap_or(0), rest)
+            }
+            _ => (0, v),
+        }
+    }
+
+    fn split_pkgrel(v: &str) -> (&str, Option<&str>) {
+        match v.rsplit_once('-') {
+            Some((ver, rel)) => (ver, Some(rel)),
+            None => (v, None),
+        }
+    }
+
+    fn rpmvercmp(a: &str, b: &str) -> Ordering {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < ab.len() && j < bb.len() {
+            while i < ab.len() && !ab[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            while j < bb.len() && !bb[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if i == ab.len() || j == bb.len() {
+                break;
+            }
+            let a_is_digit = ab[i].is_ascii_digit();
+            let b_is_digit = bb[j].is_ascii_digit();
+            if a_is_digit != b_is_digit {
+                // Numeric segments are newer than alphabetic segments in alpm_pkg_vercmp.
+                return if a_is_digit {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                };
+            }
+            let a_start = i;
+            let b_start = j;
+            if a_is_digit {
+                while i < ab.len() && ab[i].is_ascii_digit() {
+                    i += 1;
+                }
+                while j < bb.len() && bb[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let sa = trim_leading_zeros(&ab[a_start..i]);
+                let sb = trim_leading_zeros(&bb[b_start..j]);
+                match sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb)) {
+                    Ordering::Equal => {}
+                    ord => return ord,
+                }
+            } else {
+                while i < ab.len() && ab[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                while j < bb.len() && bb[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                match ab[a_start..i].cmp(&bb[b_start..j]) {
+                    Ordering::Equal => {}
+                    ord => return ord,
+                }
+            }
+        }
+        if i == ab.len() && j == bb.len() {
+            Ordering::Equal
+        } else if i == ab.len() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    }
+
+    fn trim_leading_zeros(bytes: &[u8]) -> &[u8] {
+        let first_nonzero = bytes.iter().position(|b| *b != b'0').unwrap_or(bytes.len());
+        &bytes[first_nonzero..]
+    }
+
+    /// Computes pending upgrades from `installed` and `available` package lists, marking names
+    /// in `ignored` with `ignored: true`. Results are sorted by package name.
+    pub fn compute_upgrade_plan(
+        installed: &[InstalledPackage],
+        available: &[InstalledPackage],
+        ignored: &[&str],
+    ) -> Vec<Upgrade> {
+        let installed_map: BTreeMap<&str, &str> = installed
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str()))
+            .collect();
+        let ignored_set: BTreeSet<&str> = ignored.iter().copied().collect();
+        let mut upgrades: BTreeMap<String, Upgrade> = BTreeMap::new();
+        for candidate in available {
+            let Some(&current_version) = installed_map.get(candidate.name.as_str()) else {
+                continue;
+            };
+            if vercmp(&candidate.version, current_version) == Ordering::Greater {
+                upgrades.insert(
+                    candidate.name.clone(),
+                    Upgrade {
+                        name: candidate.name.clone(),
+                        from: current_version.to_string(),
+                        to: candidate.version.clone(),
+                        ignored: ignored_set.contains(candidate.name.as_str()),
+                    },
+                );
+            }
+        }
+        upgrades.into_values().collect()
+    }
+
+    /// Outcome of waiting for pacman's database lock file (`/var/lib/pacman/db.lck`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum LockWaitOutcome {
+        /// The lock file was absent or cleared before `timeout_ms` elapsed.
+        Acquired { path: String, waited_ms: u64 },
+        /// The lock file persisted past `timeout_ms`.
+        LockTimeout { path: String, waited_ms: u64 },
+    }
+
+    /// Failure while polling pacman's database lock file.
+    #[derive(Debug)]
+    pub enum LockWaitError<E> {
+        Checkpoint(E),
+        Io(std::io::Error),
+    }
+
+    /// Waits for `lock_path` (typically `/var/lib/pacman/db.lck`) to be absent, calling
+    /// `checkpoint` before each check so cancellation and runtime budgets interrupt the wait.
+    pub fn wait_for_db_lock<E>(
+        lock_path: &Path,
+        timeout_ms: u64,
+        poll_interval: Duration,
+        mut checkpoint: impl FnMut() -> Result<(), E>,
+    ) -> Result<LockWaitOutcome, LockWaitError<E>> {
+        let start = Instant::now();
+        let deadline = Duration::from_millis(timeout_ms);
+        let path_str = lock_path.display().to_string();
+        loop {
+            checkpoint().map_err(LockWaitError::Checkpoint)?;
+            match fs::symlink_metadata(lock_path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    let waited_ms = start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    return Ok(LockWaitOutcome::Acquired {
+                        path: path_str,
+                        waited_ms,
+                    });
+                }
+                Err(error) => return Err(LockWaitError::Io(error)),
+                Ok(_) => {
+                    let elapsed = start.elapsed();
+                    if elapsed >= deadline {
+                        let waited_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+                        return Ok(LockWaitOutcome::LockTimeout {
+                            path: path_str,
+                            waited_ms,
+                        });
+                    }
+                    let remaining = deadline.saturating_sub(elapsed);
+                    let sleep_for = poll_interval.min(remaining);
+                    if !sleep_for.is_zero() {
+                        std::thread::sleep(sleep_for);
+                    }
+                }
+            }
+        }
+    }
+
+    /// One package entry read from `/var/lib/pacman/local/<pkg>/desc`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct LocalDbEntry {
+        pub info: PackageInfo,
+        pub explicit: bool,
+    }
+
+    /// Filter for listing packages from a local pacman database.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ListFilter {
+        All,
+        Explicit,
+        Dependency,
+        Orphans,
+    }
+
+    /// Returns `<root>/var/lib/pacman/local`.
+    pub fn local_db_dir(root: &Path) -> PathBuf {
+        root.join(PACMAN_LOCAL_DB)
+    }
+
+    fn read_bounded(path: &Path, max_bytes: u64) -> Result<String, PackagesError> {
+        let file = fs::File::open(path).map_err(|error| PackagesError::DbIo {
+            path: path.display().to_string(),
+            message: error.to_string(),
+        })?;
+        let mut bytes = Vec::new();
+        file.take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| PackagesError::DbIo {
+                path: path.display().to_string(),
+                message: error.to_string(),
+            })?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(PackagesError::DbIo {
+                path: path.display().to_string(),
+                message: format!("file exceeds {max_bytes}-byte limit"),
+            });
+        }
+        String::from_utf8(bytes).map_err(|error| PackagesError::DbIo {
+            path: path.display().to_string(),
+            message: format!("invalid UTF-8: {error}"),
+        })
+    }
+
+    /// Parses a pacman local database `desc` file (`%SECTION%` blocks).
+    pub fn parse_local_desc(desc: &str) -> Result<LocalDbEntry, PackagesError> {
+        let mut info = PackageInfo::default();
+        let mut explicit = true;
+        let mut saw_reason = false;
+        let mut section: Option<&str> = None;
+        for raw_line in desc.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                section = None;
+                continue;
+            }
+            if line.starts_with('%') && line.ends_with('%') && line.len() >= 3 {
+                section = Some(line);
+                continue;
+            }
+            match section {
+                Some("%NAME%") if info.name.is_empty() => info.name = line.to_string(),
+                Some("%VERSION%") if info.version.is_empty() => info.version = line.to_string(),
+                Some("%DESC%") if info.description.is_none() => {
+                    info.description = Some(line.to_string())
+                }
+                Some("%URL%") if info.url.is_none() => info.url = Some(line.to_string()),
+                Some("%ARCH%") if info.architecture.is_none() => {
+                    info.architecture = Some(line.to_string())
+                }
+                Some("%REPOSITORY%") if info.repository.is_none() => {
+                    info.repository = Some(line.to_string())
+                }
+                Some("%PACKAGER%") if info.packager.is_none() => {
+                    info.packager = Some(line.to_string())
+                }
+                Some("%INSTALLDATE%") if info.install_date.is_none() => {
+                    info.install_date = Some(line.to_string())
+                }
+                Some("%VALIDATION%") => {
+                    if let Some(existing) = &mut info.validated_by {
+                        existing.push(' ');
+                        existing.push_str(line);
+                    } else {
+                        info.validated_by = Some(line.to_string());
+                    }
+                }
+                Some("%REASON%") if !saw_reason => {
+                    saw_reason = true;
+                    explicit = line != "1";
+                }
+                Some("%DEPENDS%") => info.depends.push(line.to_string()),
+                Some("%PROVIDES%") => info.provides.push(line.to_string()),
+                Some("%CONFLICTS%") => info.conflicts.push(line.to_string()),
+                Some("%REPLACES%") => info.replaces.push(line.to_string()),
+                Some("%GROUPS%") => info.groups.push(line.to_string()),
+                Some("%LICENSE%") => info.licenses.push(line.to_string()),
+                _ => {}
+            }
+        }
+        if !is_package_name(&info.name) || !is_version(&info.version) {
+            return Err(PackagesError::MalformedDescLine {
+                line: desc.lines().next().unwrap_or("").to_string(),
+            });
+        }
+        info.install_reason = Some(if explicit { "explicit" } else { "dependency" }.to_string());
+        Ok(LocalDbEntry { info, explicit })
+    }
+
+    /// Parses the `%FILES%` section of a pacman local database `files` file, returning paths
+    /// without a leading slash.
+    pub fn parse_local_files(files: &str) -> Vec<String> {
+        let mut entries = Vec::new();
+        let mut in_files = false;
+        for raw_line in files.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line == "%FILES%" {
+                in_files = true;
+                continue;
+            }
+            if line.starts_with('%') && line.ends_with('%') {
+                in_files = false;
+                continue;
+            }
+            if in_files {
+                entries.push(line.trim_start_matches('/').to_string());
+            }
+        }
+        entries
+    }
+
+    /// Strip version constraints (`>=`, `<=`, `=`, `<`, `>`) from a dependency or provides entry.
+    fn strip_dep_constraint(entry: &str) -> &str {
+        entry.split(['<', '>', '=']).next().unwrap_or(entry).trim()
+    }
+
+    /// Reads all package entries from `<root>/var/lib/pacman/local/*/desc`.
+    /// Returns an empty list if the local database directory does not exist.
+    pub fn read_local_db_entries(root: &Path) -> Result<Vec<LocalDbEntry>, PackagesError> {
+        let db_dir = local_db_dir(root);
+        let dir_iter = match fs::read_dir(&db_dir) {
+            Ok(iter) => iter,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(PackagesError::DbIo {
+                    path: db_dir.display().to_string(),
+                    message: error.to_string(),
+                });
+            }
+        };
+        let mut dir_paths = Vec::new();
+        for entry in dir_iter.take(MAX_LOCAL_DIRS) {
+            let entry = entry.map_err(|error| PackagesError::DbIo {
+                path: db_dir.display().to_string(),
+                message: error.to_string(),
+            })?;
+            let desc_path = entry.path().join("desc");
+            if desc_path.is_file() {
+                dir_paths.push(desc_path);
+            }
+        }
+        dir_paths.sort();
+        let mut entries = Vec::with_capacity(dir_paths.len());
+        for desc_path in dir_paths {
+            let text = read_bounded(&desc_path, DESC_MAX_BYTES)?;
+            entries.push(parse_local_desc(&text)?);
+        }
+        entries.sort_by(|a, b| a.info.name.cmp(&b.info.name));
+        Ok(entries)
+    }
+
+    /// Lists packages matching `filter` from parsed local DB entries, sorted by name.
+    pub fn list_from_entries(
+        entries: &[LocalDbEntry],
+        filter: ListFilter,
+    ) -> Vec<InstalledPackage> {
+        let mut result: Vec<InstalledPackage> = match filter {
+            ListFilter::All => entries
+                .iter()
+                .map(|e| InstalledPackage {
+                    name: e.info.name.clone(),
+                    version: e.info.version.clone(),
+                })
+                .collect(),
+            ListFilter::Explicit => entries
+                .iter()
+                .filter(|e| e.explicit)
+                .map(|e| InstalledPackage {
+                    name: e.info.name.clone(),
+                    version: e.info.version.clone(),
+                })
+                .collect(),
+            ListFilter::Dependency => entries
+                .iter()
+                .filter(|e| !e.explicit)
+                .map(|e| InstalledPackage {
+                    name: e.info.name.clone(),
+                    version: e.info.version.clone(),
+                })
+                .collect(),
+            ListFilter::Orphans => {
+                // Collect every base dependency name required by any installed package.
+                let mut required_names: BTreeSet<&str> = BTreeSet::new();
+                for entry in entries {
+                    for dep in &entry.info.depends {
+                        required_names.insert(strip_dep_constraint(dep));
+                    }
+                }
+                entries
+                    .iter()
+                    .filter(|e| {
+                        if e.explicit {
+                            return false;
+                        }
+                        if required_names.contains(e.info.name.as_str()) {
+                            return false;
+                        }
+                        !e.info
+                            .provides
+                            .iter()
+                            .any(|prov| required_names.contains(strip_dep_constraint(prov)))
+                    })
+                    .map(|e| InstalledPackage {
+                        name: e.info.name.clone(),
+                        version: e.info.version.clone(),
+                    })
+                    .collect()
+            }
+        };
+        result.sort_by(|a, b| a.name.cmp(&b.name));
+        result
+    }
+
+    /// Finds the package owning `query_path` by reading `<root>/var/lib/pacman/local/*/files`.
+    pub fn owner_in_root(root: &Path, query_path: &str) -> Result<Ownership, PackagesError> {
+        // Validate path syntax using the same checks as `owner()`.
+        let _ = owner(query_path)?;
+        let target = query_path.trim_start_matches('/').trim_end_matches('/');
+        if target.is_empty() {
+            return Ok(Ownership::NotOwned);
+        }
+        let target_dir = format!("{target}/");
+        let db_dir = local_db_dir(root);
+        let dir_iter = match fs::read_dir(&db_dir) {
+            Ok(iter) => iter,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Ownership::NotOwned),
+            Err(error) => {
+                return Err(PackagesError::DbIo {
+                    path: db_dir.display().to_string(),
+                    message: error.to_string(),
+                });
+            }
+        };
+        let mut pkg_dirs = Vec::new();
+        for entry in dir_iter.take(MAX_LOCAL_DIRS) {
+            let entry = entry.map_err(|error| PackagesError::DbIo {
+                path: db_dir.display().to_string(),
+                message: error.to_string(),
+            })?;
+            pkg_dirs.push(entry.path());
+        }
+        pkg_dirs.sort();
+        for pkg_dir in pkg_dirs {
+            let files_path = pkg_dir.join("files");
+            if !files_path.is_file() {
+                continue;
+            }
+            let files_text = read_bounded(&files_path, FILES_MAX_BYTES)?;
+            let matched = parse_local_files(&files_text)
+                .into_iter()
+                .any(|entry| entry == target || entry == target_dir);
+            if matched {
+                let desc_path = pkg_dir.join("desc");
+                let desc_text = read_bounded(&desc_path, DESC_MAX_BYTES)?;
+                let entry = parse_local_desc(&desc_text)?;
+                return Ok(Ownership::Owned(Owner {
+                    path: query_path.to_string(),
+                    name: entry.info.name,
+                    version: entry.info.version,
+                }));
+            }
+        }
+        Ok(Ownership::NotOwned)
+    }
+
+    /// Reads package metadata for `pkg` from `<root>/var/lib/pacman/local`.
+    /// Matches either `<name>-<ver>-<rel>/desc` (standard pacman layout) or `<name>/desc`.
+    pub fn info_in_root(
+        root: &Path,
+        pkg: &PackageSpec,
+    ) -> Result<Option<PackageInfo>, PackagesError> {
+        let db_dir = local_db_dir(root);
+        let direct_desc = db_dir.join(pkg.name()).join("desc");
+        if direct_desc.is_file() {
+            let text = read_bounded(&direct_desc, DESC_MAX_BYTES)?;
+            let entry = parse_local_desc(&text)?;
+            if entry.info.name == pkg.name() {
+                return Ok(Some(entry.info));
+            }
+        }
+        let dir_iter = match fs::read_dir(&db_dir) {
+            Ok(iter) => iter,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(PackagesError::DbIo {
+                    path: db_dir.display().to_string(),
+                    message: error.to_string(),
+                });
+            }
+        };
+        let prefix = format!("{}-", pkg.name());
+        let mut candidates = Vec::new();
+        for entry in dir_iter.take(MAX_LOCAL_DIRS) {
+            let entry = entry.map_err(|error| PackagesError::DbIo {
+                path: db_dir.display().to_string(),
+                message: error.to_string(),
+            })?;
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with(&prefix) {
+                let desc_path = entry.path().join("desc");
+                if desc_path.is_file() {
+                    candidates.push(desc_path);
+                }
+            }
+        }
+        candidates.sort();
+        for desc_path in candidates {
+            let text = read_bounded(&desc_path, DESC_MAX_BYTES)?;
+            let entry = parse_local_desc(&text)?;
+            if entry.info.name == pkg.name() {
+                return Ok(Some(entry.info));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Pure plan for `pkg.ensure`: exact install/remove sets and pacman invocations.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct EnsurePlan {
+        pub to_install: Vec<String>,
+        pub to_remove: Vec<String>,
+        pub already_present: Vec<String>,
+        pub already_absent: Vec<String>,
+        pub install_argv: Option<Invocation>,
+        pub remove_argv: Option<Invocation>,
+        pub changed: bool,
+    }
+
+    /// Evaluates what `pkg.ensure` needs to install and remove against `installed`.
+    /// Refuses requests where the same package appears in both `present` and `absent`.
+    pub fn plan_ensure(
+        present: &[PackageSpec],
+        absent: &[PackageSpec],
+        installed: &[&str],
+        remove_mode: RemoveMode,
+        needed: bool,
+    ) -> Result<EnsurePlan, PackagesError> {
+        let absent_names: BTreeSet<&str> = absent.iter().map(PackageSpec::name).collect();
+        if let Some(conflict) = present.iter().find(|p| absent_names.contains(p.name())) {
+            return Err(PackagesError::PlanInconsistent {
+                detail: format!(
+                    "package {} cannot be in both present and absent",
+                    conflict.name()
+                ),
+            });
+        }
+        let installed_set: BTreeSet<&str> = installed.iter().copied().collect();
+        let mut seen_present = BTreeSet::new();
+        let mut to_install_specs = Vec::new();
+        let mut already_present = Vec::new();
+        for spec in present {
+            if !seen_present.insert(spec.name()) {
+                continue;
+            }
+            if installed_set.contains(spec.name()) {
+                already_present.push(spec.name().to_string());
+            } else {
+                to_install_specs.push(spec.clone());
+            }
+        }
+        let mut seen_absent = BTreeSet::new();
+        let mut to_remove_specs = Vec::new();
+        let mut already_absent = Vec::new();
+        for spec in absent {
+            if !seen_absent.insert(spec.name()) {
+                continue;
+            }
+            if installed_set.contains(spec.name()) {
+                to_remove_specs.push(spec.clone());
+            } else {
+                already_absent.push(spec.name().to_string());
+            }
+        }
+        let install_argv = if to_install_specs.is_empty() {
+            None
+        } else {
+            Some(install(&to_install_specs, needed)?)
+        };
+        let remove_argv = if to_remove_specs.is_empty() {
+            None
+        } else {
+            Some(remove(&to_remove_specs, remove_mode)?)
+        };
+        let to_install: Vec<String> = to_install_specs.into_iter().map(|s| s.name).collect();
+        let to_remove: Vec<String> = to_remove_specs.into_iter().map(|s| s.name).collect();
+        let changed = !to_install.is_empty() || !to_remove.is_empty();
+        Ok(EnsurePlan {
+            to_install,
+            to_remove,
+            already_present,
+            already_absent,
+            install_argv,
+            remove_argv,
+            changed,
+        })
+    }
+
+    /// Result of verifying an [`EnsurePlan`] against post-operation `pacman -Q` names.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct EnsureVerification {
+        pub installed: Vec<String>,
+        pub removed: Vec<String>,
+        pub failed: Vec<String>,
+        pub changed: bool,
+    }
+
+    /// Checks each planned install and removal against `post_installed`.
+    pub fn verify_ensure(plan: &EnsurePlan, post_installed: &[&str]) -> EnsureVerification {
+        let post: BTreeSet<&str> = post_installed.iter().copied().collect();
+        let mut installed = Vec::new();
+        let mut removed = Vec::new();
+        let mut failed = Vec::new();
+        for name in &plan.to_install {
+            if post.contains(name.as_str()) {
+                installed.push(name.clone());
+            } else {
+                failed.push(name.clone());
+            }
+        }
+        for name in &plan.to_remove {
+            if post.contains(name.as_str()) {
+                failed.push(name.clone());
+            } else {
+                removed.push(name.clone());
+            }
+        }
+        let changed = !installed.is_empty() || !removed.is_empty();
+        EnsureVerification {
+            installed,
+            removed,
+            failed,
+            changed,
+        }
     }
 
     #[cfg(test)]
@@ -1295,6 +2227,235 @@ pub mod arch {
                     "{bad:?} should be refused"
                 );
             }
+        }
+
+        #[test]
+        fn install_query_exact_info_and_upgrade_argv() {
+            assert_eq!(
+                install(&[spec("curl"), spec("git")], true)
+                    .expect("valid")
+                    .to_argv(),
+                vec![
+                    "pacman",
+                    "-S",
+                    "--needed",
+                    "--noconfirm",
+                    "--",
+                    "curl",
+                    "git"
+                ]
+            );
+            assert_eq!(
+                install(&[spec("curl")], false).expect("valid").to_argv(),
+                vec!["pacman", "-S", "--noconfirm", "--", "curl"]
+            );
+            assert_eq!(
+                query_exact(&[spec("curl")]).expect("valid").to_argv(),
+                vec!["pacman", "-Q", "--", "curl"]
+            );
+            assert_eq!(
+                info(&spec("curl")).to_argv(),
+                vec!["pacman", "-Qi", "--", "curl"]
+            );
+            assert_eq!(
+                upgrade(&["/usr/share/omarchy/*"], false)
+                    .expect("valid")
+                    .to_argv(),
+                vec!["pacman", "-Syu", "--overwrite", "/usr/share/omarchy/*"]
+            );
+            assert_eq!(
+                upgrade(&[], true).expect("valid").to_argv(),
+                vec!["pacman", "-Syyuu"]
+            );
+            assert!(upgrade(&[""], false).is_err());
+            assert!(upgrade(&["/bad\nglob"], false).is_err());
+        }
+
+        #[test]
+        fn vercmp_handles_epochs_numeric_segments_and_pkgrel() {
+            assert_eq!(vercmp("1.0-1", "1.0-1"), Ordering::Equal);
+            assert_eq!(vercmp("6.8.10-1", "6.8.2-1"), Ordering::Greater);
+            assert_eq!(vercmp("1:1.0-1", "9.9.9-1"), Ordering::Greater);
+            assert_eq!(vercmp("1.0-2", "1.0-1"), Ordering::Greater);
+            assert_eq!(vercmp("1.0a-1", "1.0-1"), Ordering::Greater);
+            assert_eq!(vercmp("1.0rc1-1", "1.0.0-1"), Ordering::Less);
+            assert_eq!(vercmp("2.0-1", "1.0-1"), Ordering::Greater);
+        }
+
+        #[test]
+        fn parse_info_parses_qi_and_si_stanzas() {
+            let qi = concat!(
+                "Name            : curl\n",
+                "Version         : 8.5.0-1\n",
+                "Description     : command line tool and library for transferring data with URLs\n",
+                "Architecture    : x86_64\n",
+                "URL             : https://curl.se/\n",
+                "Licenses        : MIT\n",
+                "Groups          : None\n",
+                "Provides        : libcurl.so=4-64\n",
+                "Depends On      : ca-certificates  brotli\n",
+                "                  libidn2  zlib\n",
+                "Optional Deps   : None\n",
+                "Required By     : git  pacman\n",
+                "Optional For    : None\n",
+                "Conflicts With  : None\n",
+                "Replaces        : None\n",
+                "Install Reason  : Explicitly installed\n",
+                "Validated By    : Signature\n",
+            );
+            let parsed = parse_info(qi).expect("qi parses");
+            assert_eq!(parsed.name, "curl");
+            assert_eq!(parsed.version, "8.5.0-1");
+            assert_eq!(parsed.url.as_deref(), Some("https://curl.se/"));
+            assert_eq!(parsed.repository, None);
+            assert_eq!(
+                parsed.install_reason.as_deref(),
+                Some("Explicitly installed")
+            );
+            assert_eq!(
+                parsed.depends,
+                vec!["ca-certificates", "brotli", "libidn2", "zlib"]
+            );
+            assert_eq!(parsed.required_by, vec!["git", "pacman"]);
+            assert!(parsed.groups.is_empty());
+            assert!(parsed.conflicts.is_empty());
+            assert_eq!(parsed.provides, vec!["libcurl.so=4-64"]);
+
+            let si = "Repository      : core\nName            : base\nVersion         : 3-2\n";
+            let parsed_si = parse_info(si).expect("si parses");
+            assert_eq!(parsed_si.repository.as_deref(), Some("core"));
+            assert_eq!(parsed_si.name, "base");
+
+            assert!(parse_info("").is_err());
+            assert!(parse_info("not a valid line\n").is_err());
+        }
+
+        #[test]
+        fn parse_local_desc_and_orphan_detection() {
+            let app = parse_local_desc(
+                "%NAME%\napp\n\n%VERSION%\n1.0-1\n\n%DEPENDS%\nlibfoo>=1.2\nlibprov\n\n",
+            )
+            .expect("app");
+            let libfoo = parse_local_desc("%NAME%\nlibfoo\n\n%VERSION%\n1.2-1\n\n%REASON%\n1\n\n")
+                .expect("libfoo");
+            let provider = parse_local_desc(
+                "%NAME%\nlibreal\n\n%VERSION%\n2.0-1\n\n%REASON%\n1\n\n%PROVIDES%\nlibprov=2.0\n\n",
+            )
+            .expect("libreal");
+            let orphan = parse_local_desc("%NAME%\nunused\n\n%VERSION%\n0.1-1\n\n%REASON%\n1\n\n")
+                .expect("unused");
+            let entries = [app, libfoo, provider, orphan];
+            let explicit_list = list_from_entries(&entries, ListFilter::Explicit);
+            assert_eq!(
+                explicit_list
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["app"]
+            );
+            let orphan_list = list_from_entries(&entries, ListFilter::Orphans);
+            assert_eq!(
+                orphan_list
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["unused"]
+            );
+        }
+
+        #[test]
+        fn compute_upgrade_plan_respects_vercmp_and_ignored() {
+            let installed = vec![
+                InstalledPackage {
+                    name: "linux-zen".to_string(),
+                    version: "6.8.2-1".to_string(),
+                },
+                InstalledPackage {
+                    name: "curl".to_string(),
+                    version: "8.5.0-1".to_string(),
+                },
+                InstalledPackage {
+                    name: "openssh".to_string(),
+                    version: "9.6p1-1".to_string(),
+                },
+            ];
+            let available = vec![
+                InstalledPackage {
+                    name: "linux-zen".to_string(),
+                    version: "6.8.10-1".to_string(),
+                },
+                InstalledPackage {
+                    name: "curl".to_string(),
+                    version: "8.5.0-1".to_string(),
+                },
+                InstalledPackage {
+                    name: "openssh".to_string(),
+                    version: "9.7p1-1".to_string(),
+                },
+                InstalledPackage {
+                    name: "not-installed".to_string(),
+                    version: "1.0-1".to_string(),
+                },
+            ];
+            let plan = compute_upgrade_plan(&installed, &available, &["openssh"]);
+            assert_eq!(
+                plan,
+                vec![
+                    Upgrade {
+                        name: "linux-zen".to_string(),
+                        from: "6.8.2-1".to_string(),
+                        to: "6.8.10-1".to_string(),
+                        ignored: false,
+                    },
+                    Upgrade {
+                        name: "openssh".to_string(),
+                        from: "9.6p1-1".to_string(),
+                        to: "9.7p1-1".to_string(),
+                        ignored: true,
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn plan_and_verify_ensure() {
+            let plan = plan_ensure(
+                &[spec("git"), spec("curl"), spec("curl")],
+                &[spec("nano"), spec("vim")],
+                &["git", "nano"],
+                RemoveMode::CascadeNoSave,
+                true,
+            )
+            .expect("plan");
+            assert_eq!(plan.to_install, vec!["curl"]);
+            assert_eq!(plan.to_remove, vec!["nano"]);
+            assert_eq!(plan.already_present, vec!["git"]);
+            assert_eq!(plan.already_absent, vec!["vim"]);
+            assert!(plan.changed);
+            assert_eq!(
+                plan.install_argv.as_ref().unwrap().to_argv(),
+                vec!["pacman", "-S", "--needed", "--noconfirm", "--", "curl"]
+            );
+            assert_eq!(
+                plan.remove_argv.as_ref().unwrap().to_argv(),
+                vec!["pacman", "-Rns", "--noconfirm", "--", "nano"]
+            );
+
+            let verified = verify_ensure(&plan, &["git", "curl"]);
+            assert_eq!(verified.installed, vec!["curl"]);
+            assert_eq!(verified.removed, vec!["nano"]);
+            assert!(verified.failed.is_empty());
+            assert!(verified.changed);
+
+            let partial = verify_ensure(&plan, &["git", "nano"]);
+            assert!(partial.installed.is_empty());
+            assert!(partial.removed.is_empty());
+            assert_eq!(partial.failed, vec!["curl", "nano"]);
+            assert!(!partial.changed);
+
+            assert!(
+                plan_ensure(&[spec("git")], &[spec("git")], &[], RemoveMode::Plain, true).is_err()
+            );
         }
     }
 }

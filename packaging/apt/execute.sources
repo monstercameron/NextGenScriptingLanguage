@@ -1,0 +1,13 @@
+# Execute APT repository (DEB822 format).
+# Change Suites from "stable" to "prerelease" to track release candidates.
+# Install the archive keyring first (using Signed-By pinning):
+#   curl -fsSL https://monstercameron.github.io/NextGenScriptingLanguage/apt/execute-archive-keyring.asc \
+#     | sudo gpg --dearmor -o /usr/share/keyrings/execute-archive-keyring.gpg
+# Then install this file at /etc/apt/sources.list.d/execute.sources and run:
+#   sudo apt update && sudo apt install execute
+Types: deb
+URIs: https://monstercameron.github.io/NextGenScriptingLanguage/apt
+Suites: stable
+Components: main
+Architectures: amd64 arm64
+Signed-By: /usr/share/keyrings/execute-archive-keyring.gpg

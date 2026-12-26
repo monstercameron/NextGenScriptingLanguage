@@ -972,6 +972,16 @@ fn execute_group_from(
         if terminal_foreground.is_none() {
             command.process_group(0);
         }
+        // Every caller of `execute_group_from` (direct runs, background jobs, and
+        // `parallel for each` workers) waits synchronously on this thread until all
+        // children in `children` are reaped (or killed and reaped on Drop), so this
+        // thread always outlives the spawned stage. That makes `PR_SET_PDEATHSIG(SIGTERM)`
+        // safe against thread-exit false kills while ensuring a SIGKILLed or aborted
+        // interpreter does not leave stages orphaned (issue #523). Note that `pre_exec`
+        // falls back from `posix_spawn` to `fork+exec` on Linux (#573) until a
+        // reaper-helper or cgroup backend replaces it.
+        #[cfg(unix)]
+        super::bind_parent_death_signal_with(&mut command, libc::SIGTERM);
         let mut bytes = None;
         let mut prefilled_input = None;
         let stdin = if index != 0 {

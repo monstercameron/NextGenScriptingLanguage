@@ -1,21 +1,32 @@
 /// Ask the kernel to SIGKILL a long-lived child when this interpreter dies, so a SIGKILLed
 /// or aborted `execute` cannot leave a listener producer running (issue #523). Linux only;
-/// other Unix targets keep the Drop-time group kill.
+/// other Unix targets keep the Drop-time group kill (see the macOS `kqueue` and pipe-EOF
+/// helpers below).
 ///
 /// This needs a `pre_exec` hook, which makes the standard library fork instead of using
-/// posix_spawn, so it is used only for children spawned once per service, never on the
-/// per-stage hot path (issue #573). PR_SET_PDEATHSIG fires when the spawning thread exits,
-/// so the caller must spawn from a thread that outlives the child. Only the direct child is
-/// covered; a grandchild that leaves its group or session is not.
-#[cfg(target_os = "linux")]
+/// posix_spawn, so callers must weigh the per-spawn cost (#573). PR_SET_PDEATHSIG fires when
+/// the spawning thread exits, so the caller must spawn from a thread that outlives the child.
+/// Only the direct child is covered; a grandchild that leaves its group or session is not.
 fn bind_parent_death_signal(command: &mut std::process::Command) {
+    bind_parent_death_signal_with(command, libc::SIGKILL);
+}
+
+/// Like [`bind_parent_death_signal`], but delivers `signal` instead of `SIGKILL` when the
+/// spawning thread dies (for example `SIGTERM` for native stages so cooperative commands can
+/// clean up before exit). Linux only; no-op on other Unix targets.
+///
+/// Because `PR_SET_PDEATHSIG` tracks the *spawning OS thread* (not the whole process), callers
+/// must ensure the spawning thread outlives the child — either by waiting synchronously on the
+/// same thread (as `execute_group_from` does) or by spawning from a process-lifetime owner
+/// thread (as `worker_backend` does).
+#[cfg(target_os = "linux")]
+fn bind_parent_death_signal_with(command: &mut std::process::Command, signal: libc::c_int) {
     use std::os::unix::process::CommandExt;
     let parent = std::process::id() as libc::pid_t;
-    // SAFETY: the hook runs in the forked child before exec and calls only prctl and getppid,
-    // both async-signal-safe. Errors are built from errno without allocation.
+    // SAFETY: runs in the forked child before exec; calls only async-signal-safe prctl/getppid.
     unsafe {
         command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) == -1 {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, signal as libc::c_ulong) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             // The parent may have died between fork and prctl. In that case the signal was
@@ -29,7 +40,177 @@ fn bind_parent_death_signal(command: &mut std::process::Command) {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn bind_parent_death_signal(_command: &mut std::process::Command) {}
+fn bind_parent_death_signal_with(_command: &mut std::process::Command, _signal: libc::c_int) {}
+
+/// Mark this process as a Linux child subreaper so orphaned descendants are reparented here
+/// instead of escaping directly to PID 1 (issue #523).
+///
+/// Returns `Ok(true)` when enabled, `Ok(false)` when unsupported (non-Linux or kernels older
+/// than 3.4 returning `EINVAL`), or the underlying OS error otherwise.
+///
+/// Only enable this in dedicated supervisor processes (such as `run --init`) that reap
+/// arbitrary orphaned children with `waitpid(-1)`. Enabling it inside an embedding host or
+/// normal runtime without a global reaper loop would leave exited reparented grandchildren
+/// as zombies until the host exits.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+fn enable_child_subreaper() -> std::io::Result<bool> {
+    // SAFETY: prctl with PR_SET_CHILD_SUBREAPER takes integer flags and no pointers.
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EINVAL) {
+        return Ok(false);
+    }
+    Err(error)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[allow(dead_code)]
+fn enable_child_subreaper() -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// Query whether this process is currently marked as a Linux child subreaper.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+fn is_child_subreaper() -> std::io::Result<bool> {
+    let mut flag: libc::c_int = 0;
+    // SAFETY: PR_GET_CHILD_SUBREAPER writes a single c_int into `flag`, a live local.
+    let status = unsafe {
+        libc::prctl(
+            libc::PR_GET_CHILD_SUBREAPER,
+            std::ptr::addr_of_mut!(flag),
+            0,
+            0,
+            0,
+        )
+    };
+    if status == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(flag != 0)
+}
+
+/// Create a close-on-exec pipe for macOS parent-death containment watchdogs (issue #523).
+/// The parent keeps the write end; a child or watchdog reading the read end observes EOF
+/// immediately when the parent exits or is `SIGKILL`ed.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+fn create_parent_death_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: pipe writes two new descriptors into `fds`, a live two-element local array.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fds[0]` was just returned by pipe and has no other owner.
+    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `fds[1]` was just returned by pipe and has no other owner.
+    let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    crate::platform::unix_ffi::set_close_on_exec(read.as_raw_fd())?;
+    crate::platform::unix_ffi::set_close_on_exec(write.as_raw_fd())?;
+    Ok((read, write))
+}
+
+/// Block until `death_read` hits EOF (or a non-`EINTR` error), signalling that the parent
+/// holding the sole write end has exited or been killed.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+fn wait_for_parent_death_pipe_eof(death_read: OwnedFd) {
+    let mut byte = 0u8;
+    loop {
+        // SAFETY: `byte` is a valid one-byte writable buffer and `death_read` is uniquely owned.
+        let count = unsafe {
+            libc::read(
+                death_read.as_raw_fd(),
+                std::ptr::addr_of_mut!(byte).cast(),
+                1,
+            )
+        };
+        if count == 0 {
+            break;
+        }
+        if count < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            break;
+        }
+    }
+    drop(death_read);
+}
+
+/// Block until `parent_pid` exits using Darwin's `kqueue` `EVFILT_PROC`/`NOTE_EXIT` filter
+/// (issue #523). Checks `getppid()` first so a parent that exited before registration returns
+/// immediately instead of blocking forever.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+fn wait_for_parent_exit_kqueue(parent_pid: libc::pid_t) -> std::io::Result<()> {
+    // SAFETY: getppid takes no arguments and cannot fail.
+    if unsafe { libc::getppid() } != parent_pid {
+        return Ok(());
+    }
+    // SAFETY: kqueue takes no arguments and no pointers; -1 is checked immediately below.
+    let fd = unsafe { libc::kqueue() };
+    if fd == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh kqueue descriptor checked against -1 just above.
+    let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+    let change = libc::kevent {
+        ident: parent_pid as _,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let no_wait = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `change` and `no_wait` are live locals; `queue` is the open kqueue descriptor.
+    let registered = unsafe {
+        libc::kevent(
+            queue.as_raw_fd(),
+            &change,
+            1,
+            std::ptr::null_mut(),
+            0,
+            &no_wait,
+        )
+    };
+    if registered == -1 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    // SAFETY: kevent is a plain C struct of integers and pointers; zero is a valid value.
+    let mut events: [libc::kevent; 1] = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: no changes; `events` holds 1 writable slot, `queue` is open, null timeout waits.
+        let ready = unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                events.len() as _,
+                std::ptr::null(),
+            )
+        };
+        if ready == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if ready > 0 {
+            return Ok(());
+        }
+    }
+}
 
 /// Own all children from spawn until wait. Errors kill and reap the whole group.
 struct ManagedChild {
@@ -766,14 +947,9 @@ mod pidfd_observer_tests {
 /// returns the worker's status: its exit code, or 128 plus the signal number.
 pub fn supervise_init(worker_arguments: &[String]) -> Result<i32> {
     let executable = std::env::current_exe().context("locating the running interpreter")?;
-    #[cfg(target_os = "linux")]
-    {
-        // Orphans of the worker re-parent to this process even when it is not
-        // PID 1. Kernels older than 3.4 refuse the request; orphans then go to
-        // PID 1 as usual.
-        // SAFETY: prctl with these arguments only sets this process's flag.
-        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
-    }
+    // Orphans of the worker re-parent to this process even when it is not PID 1.
+    // Kernels older than 3.4 refuse the request (Ok(false)); orphans then go to PID 1.
+    let _ = enable_child_subreaper();
     // Flags record delivery; the wake-up pipe interrupts the wait loop. Both are
     // needed because the pipe carries no signal number.
     let forwarded = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
@@ -881,6 +1057,105 @@ mod supervisor_tests {
         // Status words for exit 5 and for death by SIGTERM (15).
         assert_eq!(supervised_exit_code(5 << 8), 5);
         assert_eq!(supervised_exit_code(15), 128 + 15);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod parent_death_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const SPAWNER_ENV: &str = "EXECUTE_ISSUE_523_SPAWNER";
+    const SUBREAPER_ENV: &str = "EXECUTE_ISSUE_523_SUBREAPER";
+
+    #[test]
+    fn parent_death_spawner_child() {
+        let Some(pid_file) = std::env::var_os(SPAWNER_ENV) else {
+            return;
+        };
+        let mut command = std::process::Command::new("sleep");
+        command.arg("300");
+        bind_parent_death_signal_with(&mut command, libc::SIGTERM);
+        let child = command.spawn().expect("spawning sleep stage");
+        std::fs::write(&pid_file, child.id().to_string()).expect("recording stage pid");
+        std::thread::sleep(Duration::from_secs(300));
+    }
+
+    #[test]
+    fn enable_child_subreaper_helper() {
+        if std::env::var_os(SUBREAPER_ENV).is_none() {
+            return;
+        }
+        let enabled = enable_child_subreaper().expect("enabling child subreaper");
+        if enabled {
+            assert!(is_child_subreaper().expect("querying child subreaper"));
+        }
+    }
+
+    fn process_is_gone(pid: libc::pid_t) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit(')')
+                .next()
+                .and_then(|rest| rest.trim_start().chars().next())
+                .is_none_or(|state| state == 'Z' || state == 'X'),
+        }
+    }
+
+    #[test]
+    fn sigterm_bound_child_dies_when_spawner_is_sigkilled() {
+        let dir = tempfile::tempdir().expect("creating temp dir");
+        let pid_file = dir.path().join("stage.pid");
+        let exe = std::env::current_exe().expect("locating test binary");
+        let mut spawner = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "runtime::parent_death_tests::parent_death_spawner_child",
+                "--nocapture",
+            ])
+            .env(SPAWNER_ENV, &pid_file)
+            .spawn()
+            .expect("starting spawner");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let stage = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "spawner never started its stage");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // SAFETY: kill(2) takes no pointers; `spawner` is an unreaped child owned by this test.
+        unsafe { libc::kill(spawner.id() as libc::pid_t, libc::SIGKILL) };
+        spawner.wait().expect("reaping spawner");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !process_is_gone(stage) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let gone = process_is_gone(stage);
+        if !gone {
+            // SAFETY: kill(2) takes no pointers; cleanup for a failed run on our sleep child.
+            unsafe { libc::kill(stage, libc::SIGKILL) };
+        }
+        assert!(gone, "stage {stage} outlived its SIGKILLed spawner");
+    }
+
+    #[test]
+    fn enable_child_subreaper_sets_flag_in_isolated_child() {
+        let exe = std::env::current_exe().expect("locating test binary");
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "runtime::parent_death_tests::enable_child_subreaper_helper",
+                "--nocapture",
+            ])
+            .env(SUBREAPER_ENV, "1")
+            .status()
+            .expect("running isolated subreaper helper");
+        assert!(status.success(), "subreaper helper failed: {status}");
     }
 }
 

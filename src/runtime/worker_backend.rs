@@ -1099,7 +1099,7 @@ impl WorkerProcess {
         let (mut child, ()) = {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
-            let child = command.spawn().with_context(|| {
+            let child = spawn_bound_worker(command).with_context(|| {
                 format!("launching worker executable {}", launch.binary.display())
             })?;
             (child, ())
@@ -1697,6 +1697,82 @@ fn exchange_failure(error: anyhow::Error, transmitted: bool) -> ExchangeFailure 
         message: format!("{error:#}"),
         transmitted,
     }
+}
+
+/// Spawn a persistent worker bound to the lifetime of this interpreter process
+/// (issue #523).
+///
+/// On Linux, `PR_SET_PDEATHSIG(SIGTERM)` fires when the *spawning OS thread* exits,
+/// not when the whole process exits. Because pooled workers outlive the request,
+/// background job, or `parallel for each` thread that first launched them, spawning
+/// directly on the calling thread would falsely kill idle pooled workers when that
+/// thread returns. Instead, every worker is spawned from one lazily-started
+/// process-lifetime thread (`worker-spawner`), which stays alive until the
+/// interpreter itself exits or is killed.
+#[cfg(target_os = "linux")]
+fn spawn_bound_worker(mut command: std::process::Command) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    use std::sync::mpsc;
+
+    struct SpawnRequest {
+        command: std::process::Command,
+        reply: mpsc::SyncSender<std::io::Result<std::process::Child>>,
+    }
+
+    static SPAWNER: Mutex<Option<mpsc::Sender<SpawnRequest>>> = Mutex::new(None);
+
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: runs in the forked child before exec; calls only async-signal-safe prctl/getppid.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The parent may have died between fork and prctl. In that case the signal
+            // was never armed, so refuse to start the worker.
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+
+    let sender = {
+        let mut guard = SPAWNER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.as_ref() {
+            existing.clone()
+        } else {
+            let (sender, receiver) = mpsc::channel::<SpawnRequest>();
+            std::thread::Builder::new()
+                .name("worker-spawner".to_owned())
+                .spawn(move || {
+                    while let Ok(mut request) = receiver.recv() {
+                        let result = request.command.spawn();
+                        let _ = request.reply.send(result);
+                    }
+                })?;
+            *guard = Some(sender.clone());
+            sender
+        }
+    };
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    sender
+        .send(SpawnRequest {
+            command,
+            reply: reply_tx,
+        })
+        .map_err(|_| std::io::Error::other("worker spawner thread stopped"))?;
+    reply_rx
+        .recv()
+        .map_err(|_| std::io::Error::other("worker spawner thread dropped reply"))?
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn spawn_bound_worker(mut command: std::process::Command) -> std::io::Result<std::process::Child> {
+    command.spawn()
 }
 
 /// A worker's direct child before it is reaped. While the child is unreaped, its pid names
@@ -2338,5 +2414,34 @@ mod tests {
         assert!(!idle, "an exited direct worker must not be reused");
         assert!(worker.reaped, "the exited worker is signalled and reaped");
         assert!(probe_started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bound_worker_survives_request_thread_exit() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let mut child = std::thread::spawn(|| {
+            let mut command = Command::new("sleep");
+            command
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            spawn_bound_worker(command).expect("spawn bound worker on short-lived thread")
+        })
+        .join()
+        .expect("short-lived thread panicked");
+
+        // Give the kernel time to deliver PR_SET_PDEATHSIG if it had wrongly been bound to the
+        // exited request thread instead of the process-lifetime worker-spawner thread.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            child.try_wait().expect("checking worker status").is_none(),
+            "bound worker must survive exit of the thread that requested its spawn"
+        );
+        let _ = UnreapedWorker { child: &mut child }.kill_group_and_reap();
     }
 }

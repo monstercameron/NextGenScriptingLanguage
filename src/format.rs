@@ -862,6 +862,205 @@ fn clear_steps(steps: &mut [Step]) {
     }
 }
 
+/// Canonical calling convention for an operation or native tool (#498).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallingConvention {
+    /// A built-in `.program` language statement such as `read` or `use folder`.
+    LanguageForm,
+    /// A bundled in-process applet such as `text.upper` or `text.concat`.
+    InProcessApplet,
+    /// A shipped command manifest such as `sort`, `jq`, or `count.lines`.
+    NamedManifest,
+    /// A direct quoted executable call for a tool with no shipped manifest.
+    DirectQuoted,
+}
+
+/// Whether a [`CanonicalAppletRule`] applies unconditionally or only as the
+/// default when the caller does not need the alternative's extra capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EquivalenceKind {
+    /// The canonical form always supersedes the alternative name.
+    Unconditional,
+    /// Prefer the canonical form by default; keep the alternative when its
+    /// extra flags, metadata, or result envelope are needed.
+    DefaultForm,
+}
+
+/// One canonical naming or calling-convention rule aligned with
+/// `docs/applet-contracts.md` (`## Canonical forms`, #498).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanonicalAppletRule {
+    pub operation: &'static str,
+    pub alias: &'static str,
+    pub canonical: &'static str,
+    pub convention: CallingConvention,
+    pub equivalence: EquivalenceKind,
+    pub rationale: &'static str,
+}
+
+/// Canonical applet-name and calling-convention rules documented in
+/// `docs/applet-contracts.md`.
+pub const CANONICAL_APPLET_RULES: &[CanonicalAppletRule] = &[
+    CanonicalAppletRule {
+        operation: "uppercase text",
+        alias: "upper",
+        canonical: "text.upper",
+        convention: CallingConvention::InProcessApplet,
+        equivalence: EquivalenceKind::Unconditional,
+        rationale: "text.upper runs in process with Unicode uppercase mappings instead of launching tr.",
+    },
+    CanonicalAppletRule {
+        operation: "join text parts",
+        alias: "text.join",
+        canonical: "text.concat",
+        convention: CallingConvention::InProcessApplet,
+        equivalence: EquivalenceKind::Unconditional,
+        rationale: "text.concat is the established in-process form with the same parts and separator parameters.",
+    },
+    CanonicalAppletRule {
+        operation: "count lines of stdin",
+        alias: "wc",
+        canonical: "count.lines",
+        convention: CallingConvention::NamedManifest,
+        equivalence: EquivalenceKind::DefaultForm,
+        rationale: "count.lines wraps wc -l with no free flags; keep wc when non-line flags are needed.",
+    },
+    CanonicalAppletRule {
+        operation: "read a file",
+        alias: "fs.read",
+        canonical: "read",
+        convention: CallingConvention::LanguageForm,
+        equivalence: EquivalenceKind::DefaultForm,
+        rationale: "read avoids spawning a helper; keep fs.read when hash, snapshot, symlink, or mode metadata is needed.",
+    },
+    CanonicalAppletRule {
+        operation: "change working directory",
+        alias: "cd",
+        canonical: "use folder",
+        convention: CallingConvention::LanguageForm,
+        equivalence: EquivalenceKind::DefaultForm,
+        rationale: "use folder scopes working-directory changes to following statements instead of calling the legacy cd manifest.",
+    },
+    CanonicalAppletRule {
+        operation: "remove a suffix from a path",
+        alias: "text.strip_suffix",
+        canonical: "path.remove_suffix",
+        convention: CallingConvention::InProcessApplet,
+        equivalence: EquivalenceKind::DefaultForm,
+        rationale: "path.remove_suffix names path strings explicitly and requires a nonempty suffix; keep text.strip_suffix for general text or stdin.",
+    },
+    CanonicalAppletRule {
+        operation: "parse a color",
+        alias: "color.parse_rgb.result",
+        canonical: "color.parse_rgb",
+        convention: CallingConvention::InProcessApplet,
+        equivalence: EquivalenceKind::DefaultForm,
+        rationale: "color.parse_rgb returns the fallback directly; use .result only when branching on a failure envelope.",
+    },
+    CanonicalAppletRule {
+        operation: "parse an integer",
+        alias: "number.parse_integer.result",
+        canonical: "number.parse_integer",
+        convention: CallingConvention::InProcessApplet,
+        equivalence: EquivalenceKind::DefaultForm,
+        rationale: "number.parse_integer returns the value directly; use .result only when branching on a failure envelope.",
+    },
+];
+
+/// Looks up the canonical-form rule for an alternative applet name.
+pub fn canonical_applet_rule(name: &str) -> Option<&'static CanonicalAppletRule> {
+    CANONICAL_APPLET_RULES
+        .iter()
+        .find(|rule| rule.alias == name)
+}
+
+/// Returns the canonical applet name for an unconditional alias, or `name`
+/// unchanged when it is already canonical or only has a contextual default.
+pub fn canonical_applet_name(name: &str) -> &str {
+    match canonical_applet_rule(name) {
+        Some(rule) if rule.equivalence == EquivalenceKind::Unconditional => rule.canonical,
+        _ => name,
+    }
+}
+
+/// Selects the canonical calling convention for invoking a tool or operation.
+pub fn preferred_calling_convention(has_manifest: bool, is_in_process: bool) -> CallingConvention {
+    if is_in_process {
+        CallingConvention::InProcessApplet
+    } else if has_manifest {
+        CallingConvention::NamedManifest
+    } else {
+        CallingConvention::DirectQuoted
+    }
+}
+
+/// Formats a canonical `run` invocation for flag-list manifest wrappers
+/// (`run name with flags [...]`) or direct quoted calls (`run "tool" with arguments [...]`).
+///
+/// Unconditional aliases are normalized with [`canonical_applet_name`] when
+/// `has_manifest` is `true`. Typed manifests with custom parameter names should
+/// be formatted using their own schema rather than this flag-list helper.
+pub fn format_canonical_invocation(callee: &str, arguments: &[&str], has_manifest: bool) -> String {
+    let mut out = String::from("run ");
+    if has_manifest {
+        out.push_str(canonical_applet_name(callee));
+        if !arguments.is_empty() {
+            out.push_str(" with flags ");
+            push_quoted_list(&mut out, arguments);
+        }
+    } else {
+        push_quoted_literal(&mut out, callee);
+        if !arguments.is_empty() {
+            out.push_str(" with arguments ");
+            push_quoted_list(&mut out, arguments);
+        }
+    }
+    out
+}
+
+/// Formats a one-line calling-convention hint for an alternative applet name,
+/// or `None` when `name` has no registered canonical replacement rule.
+pub fn format_calling_convention_hint(name: &str) -> Option<String> {
+    let rule = canonical_applet_rule(name)?;
+    let qualifier = match rule.equivalence {
+        EquivalenceKind::Unconditional => "",
+        EquivalenceKind::DefaultForm => " by default",
+    };
+    Some(format!(
+        "prefer `{}`{qualifier} instead of `{}`: {}",
+        rule.canonical, rule.alias, rule.rationale
+    ))
+}
+
+fn push_quoted_list(out: &mut String, items: &[&str]) {
+    out.push('[');
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        push_quoted_literal(out, item);
+    }
+    out.push(']');
+}
+
+fn push_quoted_literal(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = fmt::Write::write_fmt(out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1070,5 +1269,96 @@ mod tests {
             full_document_text_edit("run \"printf\" with values [\"a\"\n"),
             Err(FormatError::Input(_))
         ));
+    }
+
+    #[test]
+    fn canonical_applet_name_rewrites_only_unconditional_aliases() {
+        assert_eq!(canonical_applet_name("upper"), "text.upper");
+        assert_eq!(canonical_applet_name("text.join"), "text.concat");
+        // Contextual defaults keep their name because callers may require extra
+        // flags, metadata, or result envelopes.
+        assert_eq!(canonical_applet_name("wc"), "wc");
+        assert_eq!(canonical_applet_name("fs.read"), "fs.read");
+        assert_eq!(canonical_applet_name("cd"), "cd");
+        assert_eq!(
+            canonical_applet_name("text.strip_suffix"),
+            "text.strip_suffix"
+        );
+        assert_eq!(
+            canonical_applet_name("color.parse_rgb.result"),
+            "color.parse_rgb.result"
+        );
+        assert_eq!(
+            canonical_applet_name("number.parse_integer.result"),
+            "number.parse_integer.result"
+        );
+        assert_eq!(canonical_applet_name("jq.ps"), "jq.ps");
+        assert_eq!(canonical_applet_name("list.count"), "list.count");
+        assert_eq!(
+            canonical_applet_name("text.count_lines_by"),
+            "text.count_lines_by"
+        );
+    }
+
+    #[test]
+    fn preferred_calling_convention_selects_manifest_over_direct_quote() {
+        assert_eq!(
+            preferred_calling_convention(true, true),
+            CallingConvention::InProcessApplet
+        );
+        assert_eq!(
+            preferred_calling_convention(true, false),
+            CallingConvention::NamedManifest
+        );
+        assert_eq!(
+            preferred_calling_convention(false, false),
+            CallingConvention::DirectQuoted
+        );
+        assert_eq!(
+            preferred_calling_convention(false, true),
+            CallingConvention::InProcessApplet
+        );
+    }
+
+    #[test]
+    fn format_canonical_invocation_handles_manifests_aliases_and_direct_calls() {
+        assert_eq!(
+            format_canonical_invocation("sort", &["-u"], true),
+            "run sort with flags [\"-u\"]"
+        );
+        assert_eq!(
+            format_canonical_invocation("upper", &[], true),
+            "run text.upper"
+        );
+        assert_eq!(
+            format_canonical_invocation("count.lines", &[], true),
+            "run count.lines"
+        );
+        assert_eq!(
+            format_canonical_invocation("curl", &["-fsSL", "https://example.com"], false),
+            "run \"curl\" with arguments [\"-fsSL\", \"https://example.com\"]"
+        );
+        assert_eq!(
+            format_canonical_invocation("echo", &["a\"b\\c\n"], false),
+            "run \"echo\" with arguments [\"a\\\"b\\\\c\\n\"]"
+        );
+        assert_eq!(
+            format_canonical_invocation("true", &[], false),
+            "run \"true\""
+        );
+    }
+
+    #[test]
+    fn format_calling_convention_hint_distinguishes_aliases_and_defaults() {
+        let upper_hint = format_calling_convention_hint("upper").expect("upper hint");
+        assert!(upper_hint.contains("prefer `text.upper`"), "{upper_hint}");
+        let result_hint = format_calling_convention_hint("number.parse_integer.result")
+            .expect("number.parse_integer.result hint");
+        assert!(
+            result_hint.contains("prefer `number.parse_integer` by default"),
+            "{result_hint}"
+        );
+        assert!(format_calling_convention_hint("sort").is_none());
+        assert!(format_calling_convention_hint("jq.ps").is_none());
     }
 }

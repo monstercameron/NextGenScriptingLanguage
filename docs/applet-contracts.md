@@ -1326,18 +1326,74 @@ Where two spellings do the same job, this table names the one to write. Nothing
 here is removed: the alternative still checks, and `check` does not yet warn
 about it. Each reason was verified against the shipped manifests in `manifests/`
 and the bundled index. The test `tests/issue_498_canonical_forms.rs` reads this
-table and fails if a `run NAME` applet named in it is not in the bundled index.
+table and fails if a `run NAME` applet named in it is not in the bundled index,
+and `tests/issue_498_calling_conventions.rs` cross-checks the same rules against
+`src/format.rs` and `manifests/*.json`.
 
 | Operation | Canonical | Alternative | Reason |
 | --- | --- | --- | --- |
 | Uppercase text | `run text.upper with text X` | `run upper` | `text.upper` runs in process with Unicode uppercase mappings; `upper` (`manifests/upper.json`) launches `tr [:lower:] [:upper:]`. |
-| Count lines of stdin | `run count.lines` | `run wc with flags ["-l"]`, or the phrase `count lines` | `count.lines` (`manifests/count.lines.json`) is the fixed wrapper of `wc -l` and takes no flags to get wrong; `wc` takes free flags. |
+| Join text parts | `run text.concat with parts P` | `run text.join with parts P` | Both are identical in-process `text.transform` applets taking `parts` and optional `separator` (`manifests/core.text_concat.json`, `manifests/core.text_join.json`); `text.concat` is the established form in docs and examples. |
+| Count lines of stdin | `run count.lines` | `run wc with flags ["-l"]`, or the phrase `count lines` | `count.lines` (`manifests/count.lines.json`) is the fixed wrapper of `wc -l` and takes no flags to get wrong; `wc` (`manifests/wc.json`) takes free flags and declares `filesystem.read`. |
+| Count list items or group lines by field | `run list.count with items L` (items) or `run text.count_lines_by with delimiter D` (grouped lines) | `run count.lines` | These are distinct operations, not aliases: `list.count` (`manifests/core.list_count.json`) counts top-level list elements (or stdin lines when omitted) and returns an integer; `text.count_lines_by` (`manifests/core.text_count_lines_by.json`) groups lines by a zero-based field into `{key, count}` records. |
 | Read a file | `read "path"` statement | `run fs.read with path P` | The statement reads without starting a process (`docs/language.md`). `fs.read` (`manifests/core.fs_read.json`) also returns a hash, snapshot, symlink target and mode, so use it only for those. |
-| Change working directory | `use folder "path"` | `run cd with path "path"` | `use folder` scopes the change to the statements that follow (`docs/language.md`); `run "cd"` would try an external executable. |
-| Remove a suffix from a path | `run path.remove_suffix with path P and suffix S` | `run text.strip_suffix with text P and suffix S` | Both remove one exact suffix (`manifests/core.path_remove_suffix.json`, `manifests/core.text_strip_suffix.json`); the path form names path strings. |
-| Run a native tool that has a shipped manifest | `run sort with flags ["-u"]` | `run "sort" with arguments ["-u"]` | The named manifest types its parameters and declares effects (`manifests/sort.json`: filesystem read and write). Some manifests, such as `jq`, also insert `--`. Quoted direct calls are for tools without a manifest, such as `test` or `curl`. |
-| Parse a color | `run color.parse_rgb with default_hex H and text T` | `run color.parse_rgb.result with default_hex H and text T` | The base form returns the fallback and is the one to write when a default is acceptable. Use `.result`, which returns a structured failure record, only when the program must branch on a failed parse. |
-| Parse an integer | `run number.parse_integer with text T` | `run number.parse_integer.result with text T` | The base form returns the value and is the one to write by default. Use `.result`, which returns a typed success or failure record, only when the program must branch on a failed parse. |
+| Change working directory | `use folder "path"` | `run cd with path "path"` | `use folder` scopes the change to the statements that follow (`docs/language.md`); `manifests/cd.json` is a legacy `"builtin": "cd"` manifest, while `run "cd"` would try an external executable. |
+| Remove a suffix from a path | `run path.remove_suffix with path P and suffix S` | `run text.strip_suffix with text P and suffix S` | Both remove one exact suffix (`manifests/core.path_remove_suffix.json`, `manifests/core.text_strip_suffix.json`); the path form names path strings and requires a nonempty suffix, while `text.strip_suffix` handles general text or stdin. |
+| Run a native tool that has a shipped manifest | `run sort with flags ["-u"]` | `run "sort" with arguments ["-u"]` | The named manifest types its parameters and declares effects (`manifests/sort.json`: filesystem read and write). Some manifests, such as `jq`, `grep`, `tr`, `cat`, and `tail`, also insert `--`. Quoted direct calls are for tools without a manifest, such as `test` or `curl`. |
+| Transform JSON vs parse process lists with jq | `run jq with filter F` (general JSON) or `run jq.ps with limit N` (`ps` rows) | Treating `jq.ps` as an alias for `jq` | `jq` (`manifests/jq.json`) runs an arbitrary filter with `--` insertion and declares `filesystem.read`; `jq.ps` (`manifests/jq.ps.json`) embeds a fixed `ps`-row parser bounded to `0..=256` rows with no declared effects. |
+| Parse a color | `run color.parse_rgb with default_hex H and text T` | `run color.parse_rgb.result with default_hex H and text T` | The base form returns the fallback and is the one to write when a default is acceptable. Use `.result` (`manifests/core.color_parse_rgb_result.json`), which sets `result_envelope: true` and returns a structured failure record, only when the program must branch on a failed parse. |
+| Parse an integer | `run number.parse_integer with text T` | `run number.parse_integer.result with text T` | The base form returns the value and is the one to write by default. Use `.result` (`manifests/core.number_parse_integer_result.json`), which sets `result_envelope: true` and returns a typed success or failure record, only when the program must branch on a failed parse. |
+
+### Calling convention rules
+
+Choose one calling style per target so generated and human-authored `.program`
+files stay consistent (`flow::format::preferred_calling_convention`):
+
+- **Language statement:** Prefer `read "path"` over `run fs.read` when only
+  file contents are needed, and prefer `use folder "path"` over `run cd`.
+- **In-process applet:** Prefer pure `in_process` catalog applets (for example
+  `text.upper`, `text.concat`, `path.remove_suffix`) over command wrappers
+  such as `upper` that spawn an external binary for the same transform.
+- **Named manifest:** Prefer the named manifest form (`run <name> ...`) whenever
+  a native tool has a shipped manifest (`sort`, `jq`, `grep`, `tr`, `uniq`,
+  `cat`, `wc`, `head`, `tail`, `printf`, `count.lines`). Named manifests enforce
+  parameter types, preserve declared `capabilities` and `effects`, and insert
+  `--` option terminators where declared.
+- **Quoted direct call:** Use `run "tool" with arguments [...]` only for
+  external executables that do not have a shipped manifest (for example `curl`
+  or `test`).
+
+`src/format.rs` exposes the machine-readable table (`CANONICAL_APPLET_RULES`),
+lookup helpers (`canonical_applet_rule`, `canonical_applet_name`), and
+invocation formatters (`format_canonical_invocation`,
+`format_calling_convention_hint`) matching these rules. Only unconditional
+aliases are rewritten by `canonical_applet_name`; contextual defaults such as
+`wc`, `fs.read`, `cd`, `text.strip_suffix`, and `*.result` variants are left
+unchanged so callers never lose required flags, metadata, or result envelopes.
+
+### Applet naming disambiguation
+
+- **Dotted namespace vs bare name:** Bare names (`awk`, `cat`, `grep`, `head`,
+  `jq`, `ls`, `mkdir`, `paste`, `printf`, `ps`, `pwd`, `sed`, `sort`, `tail`,
+  `tr`, `uniq`, `wc`) wrap standard Unix tools. Dotted names belong to typed
+  domain operations (`text.*`, `path.*`, `fs.*`, `json.*`, `number.*`,
+  `color.*`, `state.*`, `systemd.*`, `hypr.*`). When both a bare wrapper and an
+  in-process dotted applet perform the same transform (such as `upper` vs
+  `text.upper`), prefer the dotted in-process applet.
+- **Specialized dotted sub-wrappers:** A dotted suffix on a tool name does not
+  imply an alias. For example, `jq.ps` parses `ps` rows into sorted JSON with a
+  fixed filter rather than exposing `jq`'s general filter interface, and
+  `tail.follow` fixes `-n 0 -F --` for stream following rather than replacing
+  `tail`.
+- **`.result` outcome-envelope variants:** A `<name>.result` manifest mirrors
+  its base `<name>` manifest's backend and parameters while enabling
+  `result_envelope: true` and an explicit `outcomes` table so callers can
+  capture and branch on parse failures. Write the base name unless the program
+  explicitly inspects `/outcome` or `/value`.
+- **Catalog phrases:** Manifest `phrases` (such as `"count lines"` for
+  `count.lines` or `"uppercase"` for `upper`) exist for discovery and natural
+  reading. In written `.program` source, use the canonical applet name rather
+  than a phrase.
 
 ## Authoring an applet: a worked example
 

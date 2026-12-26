@@ -109,8 +109,10 @@ pub(super) fn get(
         };
         return finish_while_parsing(walk, segments, args.get("default"), context);
     }
-    let document = document_ref(args, input, context)?;
-    let selected = get_from_pointers(document.as_ref(), args)?;
+    let selected = match document_ref(args, input, context)? {
+        Cow::Owned(mut owned) => get_from_pointers_owned(&mut owned, args)?,
+        Cow::Borrowed(borrowed) => get_from_pointers(borrowed, args)?,
+    };
     match selected {
         Some(Value::Null) => Ok(checked_default(args, context)?.unwrap_or(Value::Null)),
         Some(value) => Ok(value),
@@ -247,6 +249,23 @@ fn get_from_pointers(
                 continue;
             }
             return Ok(Some(value.clone()));
+        }
+    }
+    Ok(saw_null.then_some(Value::Null))
+}
+
+fn get_from_pointers_owned(
+    document: &mut Value,
+    args: &Map<String, Value>,
+) -> Result<Option<Value>, AppletError> {
+    let mut saw_null = false;
+    for pointer in get_pointers(args)? {
+        if let Some(value) = lookup_mut_checked(document, &pointer)? {
+            if value.is_null() {
+                saw_null = true;
+                continue;
+            }
+            return Ok(Some(std::mem::take(value)));
         }
     }
     Ok(saw_null.then_some(Value::Null))
@@ -439,6 +458,38 @@ pub(super) fn map(
     Ok(result)
 }
 
+/// Owned-document fast path for `json.map`: consumes `document` and moves selected
+/// subtrees out via [`take_pointer_checked`] with zero deep clones. The caller must
+/// have already verified `document` against `check_size_and_depth`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn map_owned(
+    args: &Map<String, Value>,
+    mut document: Value,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    let array_pointer = parse_pointer(optional_pointer(args, "pointer")?)?;
+    let selection_pointer = parse_pointer(required_string(args, "select")?)?;
+    let array = match take_pointer_checked(&mut document, &array_pointer)? {
+        Some(Value::Array(array)) => array,
+        _ => return Err(invalid("the selected JSON value must be an array")),
+    };
+    let mut mapped = Vec::new();
+    let mut output_bytes = 2usize;
+    for (index, mut item) in array.into_iter().enumerate() {
+        checkpoint_work(context, index)?;
+        let value = match take_pointer_checked(&mut item, &selection_pointer)? {
+            Some(Value::Null) => mapped_default(args),
+            Some(value) => value,
+            None => mapped_absent(args, index)?,
+        };
+        output_bytes = add_output_item_size(output_bytes, &value)?;
+        mapped.push(value);
+    }
+    let result = Value::Array(mapped);
+    check_size_and_depth(&result, context)?;
+    Ok(result)
+}
+
 /// Streams `json.map` over raw stdin or `args.text` JSON bytes without building the full
 /// document tree or materializing discarded sibling fields inside each array item.
 fn map_streaming(
@@ -618,6 +669,45 @@ pub(super) fn filter(
         if matches {
             output_bytes = add_output_item_size(output_bytes, item)?;
             selected.push(item.clone());
+        }
+    }
+    let result = Value::Array(selected);
+    check_size_and_depth(&result, context)?;
+    Ok(result)
+}
+
+/// Owned-document fast path for `json.filter`: consumes `document`, evaluates
+/// predicates by reference, and moves matching items out with zero deep clones.
+/// The caller must have already verified `document` against `check_size_and_depth`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn filter_owned(
+    args: &Map<String, Value>,
+    mut document: Value,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    let array_pointer = parse_pointer(optional_pointer(args, "pointer")?)?;
+    let Some(Value::Array(array)) = take_pointer_checked(&mut document, &array_pointer)? else {
+        return Err(invalid("the selected JSON value must be an array"));
+    };
+    let predicates = parse_where(args, context)?;
+    let mut selected = Vec::new();
+    let mut output_bytes = 2usize;
+    let mut work = 0usize;
+    for item in array {
+        checkpoint_work(context, work)?;
+        work += 1;
+        let mut matches = true;
+        for predicate in &predicates {
+            checkpoint_work(context, work)?;
+            work += 1;
+            if !predicate.matches(&item, context, &mut work)? {
+                matches = false;
+                break;
+            }
+        }
+        if matches {
+            output_bytes = add_output_item_size(output_bytes, &item)?;
+            selected.push(item);
         }
     }
     let result = Value::Array(selected);
@@ -955,6 +1045,53 @@ fn lookup_mut<'a>(
     Ok(Some(current))
 }
 
+fn lookup_mut_checked<'a>(
+    root: &'a mut Value,
+    pointer: &[String],
+) -> Result<Option<&'a mut Value>, AppletError> {
+    let mut current = root;
+    for segment in pointer {
+        current = match current {
+            Value::Object(fields) => match fields.get_mut(segment) {
+                Some(value) => value,
+                None => return Ok(None),
+            },
+            // Mirrors `lookup`: a name on an array is absent; a malformed number (`01`) is an error.
+            Value::Array(items) => match parse_array_index(segment) {
+                Err(error)
+                    if !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()) =>
+                {
+                    return Err(error)
+                }
+                Err(_) => return Ok(None),
+                Ok(Some(index)) => match items.get_mut(index) {
+                    Some(value) => value,
+                    None => return Ok(None),
+                },
+                Ok(None) => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+    }
+    Ok(Some(current))
+}
+
+/// Moves the value identified by `pointer` out of `value`, leaving `Value::Null`
+/// in its place without deep-cloning. Returns `None` when the pointer does not
+/// identify a value or encounters a malformed array index.
+#[cfg_attr(not(test), allow(dead_code))]
+fn take_pointer(value: &mut Value, pointer: &[String]) -> Option<Value> {
+    take_pointer_checked(value, pointer).ok().flatten()
+}
+
+/// Like [`take_pointer`], but preserves malformed array-index errors to match [`lookup`].
+fn take_pointer_checked(
+    value: &mut Value,
+    pointer: &[String],
+) -> Result<Option<Value>, AppletError> {
+    Ok(lookup_mut_checked(value, pointer)?.map(std::mem::take))
+}
+
 pub(super) fn merge(
     args: &Map<String, Value>,
     context: &ExecutionContext<'_>,
@@ -1002,7 +1139,44 @@ pub(super) fn pick(
     input: &[u8],
     context: &ExecutionContext<'_>,
 ) -> Result<Value, AppletError> {
-    let document = document(args, input, context)?;
+    match document_ref(args, input, context)? {
+        Cow::Owned(document) => pick_owned(args, document, context),
+        Cow::Borrowed(document) => pick_borrowed(args, document, context),
+    }
+}
+
+fn pick_owned(
+    args: &Map<String, Value>,
+    mut document: Value,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    let object = document
+        .as_object_mut()
+        .ok_or_else(|| invalid("document must be an object"))?;
+    let names = args
+        .get("keys")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("args.keys must be an array of strings"))?;
+    let mut selected = Map::new();
+    for (index, name) in names.iter().enumerate() {
+        checkpoint_work(context, index)?;
+        let key = name
+            .as_str()
+            .ok_or_else(|| invalid("args.keys entries must be strings"))?;
+        if let Some((owned_key, value)) = object.remove_entry(key) {
+            selected.insert(owned_key, value);
+        }
+    }
+    let result = Value::Object(selected);
+    check_size_and_depth(&result, context)?;
+    Ok(result)
+}
+
+fn pick_borrowed(
+    args: &Map<String, Value>,
+    document: &Value,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
     let object = document
         .as_object()
         .ok_or_else(|| invalid("document must be an object"))?;
@@ -1017,7 +1191,9 @@ pub(super) fn pick(
             .as_str()
             .ok_or_else(|| invalid("args.keys entries must be strings"))?;
         if let Some(value) = object.get(key) {
-            selected.insert(key.to_owned(), value.clone());
+            if !selected.contains_key(key) {
+                selected.insert(key.to_owned(), value.clone());
+            }
         }
     }
     let result = Value::Object(selected);
@@ -1055,7 +1231,40 @@ pub(super) fn omit(
     input: &[u8],
     context: &ExecutionContext<'_>,
 ) -> Result<Value, AppletError> {
-    let document = document(args, input, context)?;
+    match document_ref(args, input, context)? {
+        Cow::Owned(document) => omit_owned(args, document, context),
+        Cow::Borrowed(document) => omit_borrowed(args, document, context),
+    }
+}
+
+fn omit_owned(
+    args: &Map<String, Value>,
+    mut document: Value,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    let object = document
+        .as_object_mut()
+        .ok_or_else(|| invalid("document must be an object"))?;
+    let names = args
+        .get("keys")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("args.keys must be an array of strings"))?;
+    for (index, name) in names.iter().enumerate() {
+        checkpoint_work(context, index)?;
+        let key = name
+            .as_str()
+            .ok_or_else(|| invalid("args.keys entries must be strings"))?;
+        object.remove(key);
+    }
+    check_size_and_depth(&document, context)?;
+    Ok(document)
+}
+
+fn omit_borrowed(
+    args: &Map<String, Value>,
+    document: &Value,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
     let object = document
         .as_object()
         .ok_or_else(|| invalid("document must be an object"))?;
@@ -1164,7 +1373,56 @@ pub(super) fn group_by(
     input: &[u8],
     context: &ExecutionContext<'_>,
 ) -> Result<Value, AppletError> {
-    let document = document(args, input, context)?;
+    match document_ref(args, input, context)? {
+        Cow::Owned(document) => group_by_owned(args, document, context),
+        Cow::Borrowed(document) => group_by_borrowed(args, document, context),
+    }
+}
+
+fn group_by_owned(
+    args: &Map<String, Value>,
+    document: Value,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    let Value::Array(array) = document else {
+        return Err(invalid("document must be an array"));
+    };
+    if array.len() > MAX_JSON_ITEMS {
+        return Err(invalid(format!(
+            "JSON array exceeds the {MAX_JSON_ITEMS} item limit"
+        )));
+    }
+    let pointer = parse_pointer(optional_pointer(args, "pointer")?)?;
+    // Keep the existing serialized-key group order using the first representative.
+    let mut groups: std::collections::HashMap<Vec<u8>, (String, Vec<Value>)> =
+        std::collections::HashMap::new();
+    for (index, item) in array.into_iter().enumerate() {
+        checkpoint_work(context, index)?;
+        let key = lookup(&item, &pointer)?
+            .ok_or_else(|| absence("not_found", "group_by pointer is absent from an item"))?;
+        let encoded = super::shared::equality_key(key, context)?;
+        let order = if groups.contains_key(&encoded) {
+            None
+        } else {
+            Some(
+                serde_json::to_string(key)
+                    .map_err(|e| invalid(format!("group key cannot be serialized: {e}")))?,
+            )
+        };
+        if let Some(order) = order {
+            groups.insert(encoded, (order, vec![item]));
+        } else if let Some((_, items)) = groups.get_mut(&encoded) {
+            items.push(item);
+        }
+    }
+    finish_groups(groups, context)
+}
+
+fn group_by_borrowed(
+    args: &Map<String, Value>,
+    document: &Value,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
     let array = document
         .as_array()
         .ok_or_else(|| invalid("document must be an array"))?;
@@ -1190,6 +1448,13 @@ pub(super) fn group_by(
             groups.insert(encoded, (order, vec![item.clone()]));
         }
     }
+    finish_groups(groups, context)
+}
+
+fn finish_groups(
+    groups: std::collections::HashMap<Vec<u8>, (String, Vec<Value>)>,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
     let mut groups: Vec<_> = groups.into_values().collect();
     let mut comparisons = 0usize;
     let mut failure = None;
@@ -1220,7 +1485,48 @@ pub(super) fn unique_by(
     input: &[u8],
     context: &ExecutionContext<'_>,
 ) -> Result<Value, AppletError> {
-    let document = document(args, input, context)?;
+    match document_ref(args, input, context)? {
+        Cow::Owned(document) => unique_by_owned(args, document, context),
+        Cow::Borrowed(document) => unique_by_borrowed(args, document, context),
+    }
+}
+
+fn unique_by_owned(
+    args: &Map<String, Value>,
+    document: Value,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    let Value::Array(array) = document else {
+        return Err(invalid("document must be an array"));
+    };
+    if array.len() > MAX_JSON_ITEMS {
+        return Err(invalid(format!(
+            "JSON array exceeds the {MAX_JSON_ITEMS} item limit"
+        )));
+    }
+    let pointer = parse_pointer(optional_pointer(args, "pointer")?)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut output = Vec::new();
+    for (index, item) in array.into_iter().enumerate() {
+        checkpoint_work(context, index)?;
+        let is_new = {
+            let key = lookup(&item, &pointer)?
+                .ok_or_else(|| absence("not_found", "unique_by pointer is absent from an item"))?;
+            let encoded = super::shared::equality_key(key, context)?;
+            seen.insert(encoded)
+        };
+        if is_new {
+            output.push(item);
+        }
+    }
+    Ok(Value::Array(output))
+}
+
+fn unique_by_borrowed(
+    args: &Map<String, Value>,
+    document: &Value,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
     let array = document
         .as_array()
         .ok_or_else(|| invalid("document must be an array"))?;
@@ -1263,7 +1569,37 @@ pub(super) fn sort_by(
     input: &[u8],
     context: &ExecutionContext<'_>,
 ) -> Result<Value, AppletError> {
-    let document = document(args, input, context)?;
+    match document_ref(args, input, context)? {
+        Cow::Owned(document) => sort_by_owned(args, document, context),
+        Cow::Borrowed(document) => sort_by_borrowed(args, document, context),
+    }
+}
+
+fn sort_by_owned(
+    args: &Map<String, Value>,
+    document: Value,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    let Value::Array(mut items) = document else {
+        return Err(invalid("document must be an array"));
+    };
+    if items.len() > MAX_JSON_ITEMS {
+        return Err(invalid(format!(
+            "JSON array exceeds the {MAX_JSON_ITEMS} item limit"
+        )));
+    }
+    let pointer = parse_pointer(optional_pointer(args, "pointer")?)?;
+    let numeric = optional_bool(args, "numeric", false)?;
+    validate_sort_keys(&items, &pointer, numeric, context)?;
+    sort_validated_items(&mut items, &pointer, numeric, context)?;
+    Ok(Value::Array(items))
+}
+
+fn sort_by_borrowed(
+    args: &Map<String, Value>,
+    document: &Value,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
     let array = document
         .as_array()
         .ok_or_else(|| invalid("document must be an array"))?;
@@ -1274,10 +1610,21 @@ pub(super) fn sort_by(
     }
     let pointer = parse_pointer(optional_pointer(args, "pointer")?)?;
     let numeric = optional_bool(args, "numeric", false)?;
+    validate_sort_keys(array, &pointer, numeric, context)?;
     let mut items = array.clone();
+    sort_validated_items(&mut items, &pointer, numeric, context)?;
+    Ok(Value::Array(items))
+}
+
+fn validate_sort_keys(
+    items: &[Value],
+    pointer: &[String],
+    numeric: bool,
+    context: &ExecutionContext<'_>,
+) -> Result<(), AppletError> {
     for (index, item) in items.iter().enumerate() {
         checkpoint_work(context, index)?;
-        let key = lookup(item, &pointer)?
+        let key = lookup(item, pointer)?
             .ok_or_else(|| absence("not_found", "sort_by pointer is absent from an item"))?;
         if (numeric && !key.is_number()) || (!numeric && !key.is_string()) {
             return Err(invalid(
@@ -1285,6 +1632,15 @@ pub(super) fn sort_by(
             ));
         }
     }
+    Ok(())
+}
+
+fn sort_validated_items(
+    items: &mut [Value],
+    pointer: &[String],
+    numeric: bool,
+    context: &ExecutionContext<'_>,
+) -> Result<(), AppletError> {
     let comparisons = std::cell::Cell::new(0usize);
     let failure = std::cell::RefCell::new(None);
     items.sort_by(|a, b| {
@@ -1295,8 +1651,8 @@ pub(super) fn sort_by(
                 *failure.borrow_mut() = Some(error);
             }
         }
-        let av = lookup(a, &pointer).ok().flatten();
-        let bv = lookup(b, &pointer).ok().flatten();
+        let av = lookup(a, pointer).ok().flatten();
+        let bv = lookup(b, pointer).ok().flatten();
         match (av, bv, numeric) {
             (Some(Value::Number(a)), Some(Value::Number(b)), true) => {
                 super::shared::numeric_order(a, b).unwrap_or(std::cmp::Ordering::Equal)
@@ -1309,7 +1665,7 @@ pub(super) fn sort_by(
         return Err(error);
     }
     context.checkpoint()?;
-    Ok(Value::Array(items))
+    Ok(())
 }
 
 fn add_output_item_size(current: usize, value: &Value) -> Result<usize, AppletError> {
@@ -2842,5 +3198,228 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn take_pointer_moves_subtrees_without_cloning_and_leaves_null() {
+        let payload = "x".repeat(64 * 1024);
+        let mut document = serde_json::json!({
+            "nested": {"items": [1, {"big": payload}]},
+            "keep": true
+        });
+        let payload_ptr = document["nested"]["items"][1]["big"]
+            .as_str()
+            .unwrap()
+            .as_ptr();
+        let moved = take_pointer(
+            &mut document,
+            &[
+                "nested".to_owned(),
+                "items".to_owned(),
+                "1".to_owned(),
+                "big".to_owned(),
+            ],
+        )
+        .expect("pointer resolves");
+        let Value::String(moved_str) = moved else {
+            panic!("expected string payload");
+        };
+        assert_eq!(moved_str.as_ptr(), payload_ptr);
+        assert_eq!(document["nested"]["items"][1]["big"], Value::Null);
+        assert_eq!(document["keep"], Value::Bool(true));
+
+        assert_eq!(take_pointer(&mut document, &["missing".to_owned()]), None);
+        assert_eq!(
+            take_pointer(
+                &mut document,
+                &["nested".to_owned(), "items".to_owned(), "name".to_owned()]
+            ),
+            None
+        );
+        assert_eq!(
+            take_pointer(
+                &mut document,
+                &["nested".to_owned(), "items".to_owned(), "-".to_owned()]
+            ),
+            None
+        );
+        assert_eq!(
+            take_pointer(
+                &mut document,
+                &["nested".to_owned(), "items".to_owned(), "01".to_owned()]
+            ),
+            None
+        );
+        assert_eq!(
+            take_pointer(
+                &mut document,
+                &["nested".to_owned(), "items".to_owned(), "9".to_owned()]
+            ),
+            None
+        );
+
+        let root = take_pointer(&mut document, &[]).expect("root pointer resolves");
+        assert_eq!(document, Value::Null);
+        assert_eq!(root["keep"], Value::Bool(true));
+    }
+
+    #[test]
+    fn owned_fast_paths_move_large_string_buffers_in_place() {
+        let context = ExecutionContext::new(&|| Ok(()));
+
+        // get_from_pointers_owned
+        let s = "g".repeat(32 * 1024);
+        let mut doc = serde_json::json!({"n": null, "target": s});
+        let ptr = doc["target"].as_str().unwrap().as_ptr();
+        let args = Map::from_iter([(
+            "pointers".to_owned(),
+            serde_json::json!(["/missing", "/n", "/target", "/target"]),
+        )]);
+        let Some(Value::String(got)) = get_from_pointers_owned(&mut doc, &args).unwrap() else {
+            panic!("expected string");
+        };
+        assert_eq!(got.as_ptr(), ptr);
+
+        // map_owned
+        let s = "m".repeat(32 * 1024);
+        let doc = serde_json::json!({"items": [{"v": s}, {"v": null}]});
+        let ptr = doc["items"][0]["v"].as_str().unwrap().as_ptr();
+        let args = Map::from_iter([
+            ("pointer".to_owned(), Value::String("/items".to_owned())),
+            ("select".to_owned(), Value::String("/v".to_owned())),
+            ("default".to_owned(), Value::String("fallback".to_owned())),
+        ]);
+        let mapped = map_owned(&args, doc, &context).unwrap();
+        let Value::String(first) = &mapped[0] else {
+            panic!("expected string");
+        };
+        assert_eq!(first.as_ptr(), ptr);
+        assert_eq!(mapped[1], Value::String("fallback".to_owned()));
+
+        // filter_owned
+        let s = "f".repeat(32 * 1024);
+        let doc =
+            serde_json::json!({"items": [{"keep": true, "v": s}, {"keep": false, "v": "drop"}]});
+        let ptr = doc["items"][0]["v"].as_str().unwrap().as_ptr();
+        let args = Map::from_iter([
+            ("pointer".to_owned(), Value::String("/items".to_owned())),
+            (
+                "where".to_owned(),
+                serde_json::json!([{"pointer": "/keep", "equals": true}]),
+            ),
+        ]);
+        let filtered = filter_owned(&args, doc, &context).unwrap();
+        let Value::String(kept) = &filtered[0]["v"] else {
+            panic!("expected string");
+        };
+        assert_eq!(kept.as_ptr(), ptr);
+
+        // pick_owned
+        let s = "p".repeat(32 * 1024);
+        let doc = serde_json::json!({"a": s, "b": "drop"});
+        let ptr = doc["a"].as_str().unwrap().as_ptr();
+        let args = Map::from_iter([("keys".to_owned(), serde_json::json!(["a", "a", "missing"]))]);
+        let picked = pick_owned(&args, doc, &context).unwrap();
+        let Value::String(picked_s) = &picked["a"] else {
+            panic!("expected string");
+        };
+        assert_eq!(picked_s.as_ptr(), ptr);
+
+        // omit_owned
+        let s = "o".repeat(32 * 1024);
+        let doc = serde_json::json!({"a": s, "b": "drop"});
+        let ptr = doc["a"].as_str().unwrap().as_ptr();
+        let args = Map::from_iter([("keys".to_owned(), serde_json::json!(["b", "b", "missing"]))]);
+        let omitted = omit_owned(&args, doc, &context).unwrap();
+        let Value::String(omitted_s) = &omitted["a"] else {
+            panic!("expected string");
+        };
+        assert_eq!(omitted_s.as_ptr(), ptr);
+
+        // unique_by_owned
+        let s = "u".repeat(32 * 1024);
+        let doc = serde_json::json!([{"k": 1, "v": s}, {"k": 1.0, "v": "dup"}]);
+        let ptr = doc[0]["v"].as_str().unwrap().as_ptr();
+        let args = Map::from_iter([("pointer".to_owned(), Value::String("/k".to_owned()))]);
+        let unique = unique_by_owned(&args, doc, &context).unwrap();
+        assert_eq!(unique.as_array().map(Vec::len), Some(1));
+        let Value::String(unique_s) = &unique[0]["v"] else {
+            panic!("expected string");
+        };
+        assert_eq!(unique_s.as_ptr(), ptr);
+
+        // group_by_owned
+        let s = "r".repeat(32 * 1024);
+        let doc = serde_json::json!([{"k": "a", "v": s}, {"k": "b", "v": "other"}]);
+        let ptr = doc[0]["v"].as_str().unwrap().as_ptr();
+        let args = Map::from_iter([("pointer".to_owned(), Value::String("/k".to_owned()))]);
+        let grouped = group_by_owned(&args, doc, &context).unwrap();
+        let Value::String(grouped_s) = &grouped[0][0]["v"] else {
+            panic!("expected string");
+        };
+        assert_eq!(grouped_s.as_ptr(), ptr);
+
+        // sort_by_owned
+        let s = "s".repeat(32 * 1024);
+        let doc = serde_json::json!([{"k": 2, "v": "second"}, {"k": 1, "v": s}]);
+        let ptr = doc[1]["v"].as_str().unwrap().as_ptr();
+        let args = Map::from_iter([
+            ("pointer".to_owned(), Value::String("/k".to_owned())),
+            ("numeric".to_owned(), Value::Bool(true)),
+        ]);
+        let sorted = sort_by_owned(&args, doc, &context).unwrap();
+        let Value::String(sorted_s) = &sorted[0]["v"] else {
+            panic!("expected string");
+        };
+        assert_eq!(sorted_s.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn owned_map_and_filter_match_borrowed_errors_and_output_limits() {
+        let context = ExecutionContext::new(&|| Ok(()));
+
+        // map_owned malformed index error
+        let doc = serde_json::json!({"items": [[1], [2]]});
+        let args = Map::from_iter([
+            ("pointer".to_owned(), Value::String("/items".to_owned())),
+            ("select".to_owned(), Value::String("/01".to_owned())),
+        ]);
+        let mut borrowed_args = args.clone();
+        borrowed_args.insert("document".to_owned(), doc.clone());
+        assert_eq!(
+            map_owned(&args, doc, &context).unwrap_err().to_string(),
+            map(&borrowed_args, &[], &context).unwrap_err().to_string()
+        );
+
+        // map_owned output size limit
+        let doc = serde_json::json!([{}]);
+        let args = Map::from_iter([
+            ("select".to_owned(), Value::String("/missing".to_owned())),
+            (
+                "default".to_owned(),
+                Value::String("x".repeat(MAX_JSON_BYTES)),
+            ),
+        ]);
+        let mut borrowed_args = args.clone();
+        borrowed_args.insert("document".to_owned(), doc.clone());
+        assert_eq!(
+            map_owned(&args, doc, &context).unwrap_err().to_string(),
+            map(&borrowed_args, &[], &context).unwrap_err().to_string()
+        );
+
+        // filter_owned predicate error
+        let doc = serde_json::json!([[1], [2]]);
+        let args = Map::from_iter([(
+            "where".to_owned(),
+            serde_json::json!([{"pointer": "/01", "exists": true}]),
+        )]);
+        let mut borrowed_args = args.clone();
+        borrowed_args.insert("document".to_owned(), doc.clone());
+        assert_eq!(
+            filter_owned(&args, doc, &context).unwrap_err().to_string(),
+            filter(&borrowed_args, &[], &context)
+                .unwrap_err()
+                .to_string()
+        );
     }
 }

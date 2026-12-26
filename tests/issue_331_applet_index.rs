@@ -1,11 +1,15 @@
 use flow::modules::{
-    generate_program_module_manifest, install_applet_package, parse_applet_index,
-    remove_applet_package, review_applet_package, search_applet_index, verify_applet_package_dir,
-    AppletIndexFile, AppletIndexPackage, AppletInstallLock, AppletInstallOutcome, AppletReview,
-    APPLET_PACKAGE_MANIFEST_FILE,
+    generate_program_module_manifest, install_applet_package, install_from_index,
+    package_provenance_report, parse_applet_index, remove_applet_package, remove_installed,
+    review_applet_package, search_applet_index, search_index, sign_applet_package,
+    validate_package_capabilities, verify_applet_package_dir, verify_applet_package_signature,
+    AppletIndex, AppletIndexFile, AppletIndexPackage, AppletInstallLock, AppletInstallOutcome,
+    AppletPackageSignature, AppletReview, APPLET_INDEX_FORMAT, APPLET_PACKAGE_MANIFEST_FILE,
+    APPLET_SIGNATURE_ALGORITHM_HMAC_SHA256,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
@@ -61,6 +65,7 @@ fn package_entry(dir: &Path, name: &str) -> AppletIndexPackage {
         description: Some("Notes helpers".into()),
         source: SOURCE_URL.into(),
         files,
+        signature: None,
     }
 }
 
@@ -175,6 +180,7 @@ fn hostile_listed_paths_are_refused_before_the_filesystem() {
                 sha256: zero_digest(),
                 size: 1,
             }],
+            signature: None,
         };
         let error = format!(
             "{:#}",
@@ -456,4 +462,425 @@ fn remove_refuses_a_missing_listed_file_and_unsafe_names() {
 
     assert!(remove_applet_package("../notes", &user).is_err());
     assert!(remove_applet_package("notes/x", &user).is_err());
+}
+
+fn grants(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|item| (*item).to_owned()).collect()
+}
+
+fn trusted_keys(entries: &[(&str, &[u8])]) -> BTreeMap<String, Vec<u8>> {
+    entries
+        .iter()
+        .map(|(id, key)| ((*id).to_owned(), (*key).to_vec()))
+        .collect()
+}
+
+fn local_package_entry(dir: &Path, name: &str, source: String) -> AppletIndexPackage {
+    let mut entry = package_entry(dir, name);
+    entry.source = source;
+    entry
+}
+
+#[test]
+fn search_index_matches_deterministically_by_name_and_description() {
+    let text = index_json(json!([
+        index_entry("zeta.tools", Some("Calendar helpers")),
+        index_entry("alpha", Some("Notes indexing")),
+        index_entry("middle", None),
+    ]));
+    let index = parse_applet_index(text.as_bytes()).unwrap();
+    let names = |query: &str| {
+        search_index(&index, query)
+            .iter()
+            .map(|package| package.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(""), ["alpha", "middle", "zeta.tools"]);
+    assert_eq!(names("MID"), ["middle"]);
+    assert_eq!(names("calendar"), ["zeta.tools"]);
+    assert_eq!(names("notes"), ["alpha"]);
+    assert!(names("nonexistent").is_empty());
+}
+
+#[test]
+fn install_from_index_verifies_signature_and_records_provenance() {
+    let temp = tempdir().unwrap();
+    let archive = temp.path().join("archive");
+    let user = temp.path().join("user");
+    fs::create_dir(&user).unwrap();
+    let mut package = write_package(
+        &archive,
+        "notes",
+        &["filesystem.read"],
+        &["filesystem.read"],
+    );
+    let canonical_archive = fs::canonicalize(&archive).unwrap();
+    package.source = canonical_archive.to_string_lossy().into_owned();
+    let key = b"super-secret-signing-key-32bytes".to_vec();
+    package.signature = Some(sign_applet_package(&package, "release-2026", &key).unwrap());
+
+    let index = AppletIndex {
+        format_version: APPLET_INDEX_FORMAT,
+        packages: vec![package.clone()],
+    };
+    let parsed = parse_applet_index(&serde_json::to_vec(&index).unwrap()).unwrap();
+    let keys = trusted_keys(&[("release-2026", &key)]);
+    verify_applet_package_signature(&parsed.packages[0], &keys).unwrap();
+
+    let installed = install_from_index(&parsed, "notes", &user, &keys).unwrap();
+    assert_eq!(installed.outcome, AppletInstallOutcome::Installed);
+    assert_eq!(
+        fs::read(installed.directory.join(LIBRARY)).unwrap(),
+        SOURCE.as_bytes()
+    );
+
+    let lock: AppletInstallLock =
+        serde_json::from_slice(&fs::read(&installed.lock_path).unwrap()).unwrap();
+    let report = package_provenance_report(&lock).unwrap();
+    assert_eq!(report.package, "notes");
+    assert_eq!(report.version, "1.0.0");
+    assert_eq!(report.interface_version, 1);
+    assert_eq!(report.source, package.source);
+    assert_eq!(report.lock_version, 1);
+    assert!(report.signature_verified);
+    assert_eq!(report.signature_key_id.as_deref(), Some("release-2026"));
+    assert_eq!(
+        report.signature_algorithm.as_deref(),
+        Some(APPLET_SIGNATURE_ALGORITHM_HMAC_SHA256)
+    );
+    assert!(report.payload_sha256.is_some());
+    assert_eq!(report.file_count, 2);
+    assert_eq!(
+        report.total_bytes,
+        report.files.iter().map(|file| file.size).sum::<u64>()
+    );
+    assert_eq!(report.packages.len(), 1);
+    assert_eq!(report.packages[0].name, "notes");
+
+    // Structured report round-trips cleanly through JSON for explain / applets list.
+    let encoded = serde_json::to_value(&report).unwrap();
+    assert_eq!(encoded["package"], "notes");
+    assert_eq!(encoded["signature_verified"], true);
+    assert_eq!(encoded["signature_key_id"], "release-2026");
+    let decoded: flow::modules::AppletProvenanceReport = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, report);
+
+    // Reinstalling the identical verified package is a no-op.
+    let second = install_from_index(&parsed, "notes", &user, &keys).unwrap();
+    assert_eq!(second.outcome, AppletInstallOutcome::Unchanged);
+}
+
+#[test]
+fn install_from_index_accepts_unsigned_only_without_trusted_keys() {
+    let temp = tempdir().unwrap();
+    let archive = temp.path().join("archive");
+    let user = temp.path().join("user");
+    fs::create_dir(&user).unwrap();
+    let _ = write_package(
+        &archive,
+        "notes",
+        &["filesystem.read"],
+        &["filesystem.read"],
+    );
+    let canonical_archive = fs::canonicalize(&archive).unwrap();
+    let file_url = format!(
+        "file://{}",
+        canonical_archive.to_string_lossy().replace('\\', "/")
+    );
+    let package = local_package_entry(&canonical_archive, "notes", file_url);
+    let index = AppletIndex {
+        format_version: APPLET_INDEX_FORMAT,
+        packages: vec![package],
+    };
+
+    let keys = trusted_keys(&[("k1", b"key-bytes")]);
+    let error = format!(
+        "{:#}",
+        install_from_index(&index, "notes", &user, &keys).unwrap_err()
+    );
+    assert!(error.contains("unsigned"), "{error}");
+    assert!(!user.join("notes").exists());
+
+    let installed = install_from_index(&index, "notes", &user, &BTreeMap::new()).unwrap();
+    assert_eq!(installed.outcome, AppletInstallOutcome::Installed);
+    let lock: AppletInstallLock =
+        serde_json::from_slice(&fs::read(&installed.lock_path).unwrap()).unwrap();
+    let report = package_provenance_report(&lock).unwrap();
+    assert!(!report.signature_verified);
+    assert_eq!(report.signature_key_id, None);
+    assert!(report.payload_sha256.is_some());
+}
+
+#[test]
+fn install_from_index_refuses_tampered_digest_bad_signature_and_remote_sources() {
+    let temp = tempdir().unwrap();
+    let archive = temp.path().join("archive");
+    let user = temp.path().join("user");
+    fs::create_dir(&user).unwrap();
+    let mut package = write_package(
+        &archive,
+        "notes",
+        &["filesystem.read"],
+        &["filesystem.read"],
+    );
+    let canonical_archive = fs::canonicalize(&archive).unwrap();
+    package.source = canonical_archive.to_string_lossy().into_owned();
+    let key = b"trusted-signing-key-value".to_vec();
+    package.signature = Some(sign_applet_package(&package, "main", &key).unwrap());
+    let keys = trusted_keys(&[("main", &key)]);
+
+    // Untrusted key id.
+    let error = format!(
+        "{:#}",
+        install_from_index(
+            &AppletIndex {
+                format_version: APPLET_INDEX_FORMAT,
+                packages: vec![package.clone()],
+            },
+            "notes",
+            &user,
+            &trusted_keys(&[("other", &key)]),
+        )
+        .unwrap_err()
+    );
+    assert!(error.contains("untrusted key"), "{error}");
+    assert!(!user.join("notes").exists());
+
+    // Wrong signature value.
+    let mut forged = package.clone();
+    forged.signature = Some(AppletPackageSignature {
+        key_id: "main".into(),
+        algorithm: APPLET_SIGNATURE_ALGORITHM_HMAC_SHA256.into(),
+        value: "f".repeat(64),
+    });
+    let error = format!(
+        "{:#}",
+        install_from_index(
+            &AppletIndex {
+                format_version: APPLET_INDEX_FORMAT,
+                packages: vec![forged],
+            },
+            "notes",
+            &user,
+            &keys,
+        )
+        .unwrap_err()
+    );
+    assert!(error.contains("signature verification failed"), "{error}");
+    assert!(!user.join("notes").exists());
+
+    // Unsupported signature algorithm rejected at parse time.
+    let mut bad_alg = json!({
+        "name": "notes",
+        "version": "1.0.0",
+        "source": package.source,
+        "files": [{"path": APPLET_PACKAGE_MANIFEST_FILE, "sha256": zero_digest(), "size": 1}],
+        "signature": {"key_id": "main", "algorithm": "none", "value": zero_digest()},
+    });
+    assert!(
+        refusal(&index_json(json!([bad_alg.clone()]))).contains("unsupported signature algorithm")
+    );
+    bad_alg["signature"]["algorithm"] = json!(APPLET_SIGNATURE_ALGORITHM_HMAC_SHA256);
+    bad_alg["signature"]["key_id"] = json!("../bad");
+    assert!(refusal(&index_json(json!([bad_alg]))).contains("invalid applet signing key id"));
+
+    // Remote URL and relative path are refused offline.
+    let mut remote = package.clone();
+    remote.source = SOURCE_URL.into();
+    remote.signature = Some(sign_applet_package(&remote, "main", &key).unwrap());
+    let error = format!(
+        "{:#}",
+        install_from_index(
+            &AppletIndex {
+                format_version: APPLET_INDEX_FORMAT,
+                packages: vec![remote],
+            },
+            "notes",
+            &user,
+            &keys,
+        )
+        .unwrap_err()
+    );
+    assert!(error.contains("remote URL"), "{error}");
+
+    let mut relative = package.clone();
+    relative.source = "relative/archive".into();
+    relative.signature = Some(sign_applet_package(&relative, "main", &key).unwrap());
+    let error = format!(
+        "{:#}",
+        install_from_index(
+            &AppletIndex {
+                format_version: APPLET_INDEX_FORMAT,
+                packages: vec![relative],
+            },
+            "notes",
+            &user,
+            &keys,
+        )
+        .unwrap_err()
+    );
+    assert!(error.contains("absolute local directory path"), "{error}");
+
+    // Tampered file content on disk fails SHA-256 verification even when signature is valid.
+    let edited = SOURCE.replacen("describe", "Describe", 1);
+    fs::write(archive.join(LIBRARY), edited).unwrap();
+    let error = format!(
+        "{:#}",
+        install_from_index(
+            &AppletIndex {
+                format_version: APPLET_INDEX_FORMAT,
+                packages: vec![package],
+            },
+            "notes",
+            &user,
+            &keys,
+        )
+        .unwrap_err()
+    );
+    assert!(error.contains("SHA-256 mismatch"), "{error}");
+    assert!(!user.join("notes").exists());
+    assert!(!user.join("notes.lock").exists());
+}
+
+#[test]
+fn validate_package_capabilities_denies_unapproved_and_undeclared_grants() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path().join("pkg");
+    let package = write_package(
+        &dir,
+        "notes",
+        &["filesystem.read", "network.http"],
+        &["filesystem.read"],
+    );
+    let review = review_applet_package(&package, &dir).unwrap();
+
+    validate_package_capabilities(&review, &grants(&["filesystem.read", "network.http"])).unwrap();
+
+    let error = format!(
+        "{:#}",
+        validate_package_capabilities(&review, &grants(&["filesystem.read"])).unwrap_err()
+    );
+    assert!(error.contains("unapproved capabilities/effects"), "{error}");
+    assert!(error.contains("network.http"), "{error}");
+
+    let error = format!(
+        "{:#}",
+        validate_package_capabilities(&review, &BTreeSet::new()).unwrap_err()
+    );
+    assert!(error.contains("filesystem.read"), "{error}");
+    assert!(error.contains("network.http"), "{error}");
+
+    // Effect not listed in declared capabilities is rejected even if in allowed_grants.
+    let mut forged_review = review.clone();
+    forged_review.exports[0]
+        .capabilities
+        .retain(|cap| cap != "filesystem.read");
+    let error = format!(
+        "{:#}",
+        validate_package_capabilities(
+            &forged_review,
+            &grants(&["filesystem.read", "network.http"])
+        )
+        .unwrap_err()
+    );
+    assert!(
+        error.contains("without declaring it as a capability"),
+        "{error}"
+    );
+
+    // Review carrying refusals is rejected regardless of grants.
+    let bad_dir = temp.path().join("bad");
+    let bad_pkg = write_package(&bad_dir, "bad", &[], &["process.exec"]);
+    let bad_review = review_applet_package(&bad_pkg, &bad_dir).unwrap();
+    let error = format!(
+        "{:#}",
+        validate_package_capabilities(&bad_review, &grants(&["process.exec"])).unwrap_err()
+    );
+    assert!(error.contains("is refused"), "{error}");
+}
+
+#[test]
+fn remove_installed_cleans_lockfile_and_files_atomically() {
+    let temp = tempdir().unwrap();
+    let archive = temp.path().join("archive");
+    let user = temp.path().join("user");
+    fs::create_dir(&user).unwrap();
+    let mut package = write_package(
+        &archive,
+        "notes",
+        &["filesystem.read"],
+        &["filesystem.read"],
+    );
+    package.source = fs::canonicalize(&archive)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let key = b"atomic-remove-test-key".to_vec();
+    package.signature = Some(sign_applet_package(&package, "k", &key).unwrap());
+    let index = AppletIndex {
+        format_version: APPLET_INDEX_FORMAT,
+        packages: vec![package],
+    };
+    let installed =
+        install_from_index(&index, "notes", &user, &trusted_keys(&[("k", &key)])).unwrap();
+
+    // Tampered file refuses removal without deleting anything.
+    fs::write(installed.directory.join(LIBRARY), "modified\n").unwrap();
+    let error = format!("{:#}", remove_installed(&user, "notes").unwrap_err());
+    assert!(error.contains("nothing was deleted"), "{error}");
+    assert!(installed.lock_path.is_file());
+    assert!(installed
+        .directory
+        .join(APPLET_PACKAGE_MANIFEST_FILE)
+        .is_file());
+
+    // Restoring the verified file allows clean atomic removal with no staging leftovers.
+    fs::write(installed.directory.join(LIBRARY), SOURCE).unwrap();
+    let removal = remove_installed(&user, "notes").unwrap();
+    assert!(removal.directory_removed);
+    assert_eq!(
+        removal.removed_files,
+        [APPLET_PACKAGE_MANIFEST_FILE, LIBRARY]
+    );
+    assert!(!installed.directory.exists());
+    assert!(!installed.lock_path.exists());
+    let leftovers = fs::read_dir(&user)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn provenance_report_rejects_bad_lock_version_and_missing_root() {
+    let temp = tempdir().unwrap();
+    let archive = temp.path().join("archive");
+    let user = temp.path().join("user");
+    fs::create_dir(&user).unwrap();
+    let package = write_package(&archive, "notes", &[], &[]);
+    let shown = review_applet_package(&package, &archive).unwrap();
+    let installed = install_applet_package(&package, &archive, &user, &shown).unwrap();
+    let lock: AppletInstallLock =
+        serde_json::from_slice(&fs::read(&installed.lock_path).unwrap()).unwrap();
+
+    let report = package_provenance_report(&lock).unwrap();
+    assert!(!report.signature_verified);
+    assert_eq!(report.payload_sha256, None);
+    assert_eq!(report.file_count, 2);
+
+    let mut wrong_version = lock.clone();
+    wrong_version.lock_version = 99;
+    assert!(format!(
+        "{:#}",
+        package_provenance_report(&wrong_version).unwrap_err()
+    )
+    .contains("unsupported applet install lock version"));
+
+    let mut missing_root = lock;
+    missing_root.packages.clear();
+    assert!(format!(
+        "{:#}",
+        package_provenance_report(&missing_root).unwrap_err()
+    )
+    .contains("missing root package entry"));
 }

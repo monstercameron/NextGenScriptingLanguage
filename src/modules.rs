@@ -2958,12 +2958,15 @@ pub const APPLET_INDEX_FORMAT: u32 = 1;
 /// program module package manifest that `load_program_module_package` parses,
 /// so the capability review reuses that loader's export validation.
 pub const APPLET_PACKAGE_MANIFEST_FILE: &str = "program.modules.json";
+/// Supported detached signature algorithm for offline applet index packages.
+pub const APPLET_SIGNATURE_ALGORITHM_HMAC_SHA256: &str = "hmac-sha256";
 const MAX_APPLET_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_APPLET_INDEX_PACKAGES: usize = 100_000;
 const MAX_APPLET_PACKAGE_FILES: usize = 10_000;
 const MAX_APPLET_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_APPLET_SOURCE_BYTES: usize = 4096;
 const MAX_APPLET_DESCRIPTION_BYTES: usize = 64 * 1024;
+const MAX_APPLET_KEY_ID_BYTES: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2983,6 +2986,23 @@ pub struct AppletIndexPackage {
     /// module fetches it, and the install lock keeps it as provenance.
     pub source: String,
     pub files: Vec<AppletIndexFile>,
+    /// Optional detached signature covering the package's canonical metadata
+    /// and sorted file digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<AppletPackageSignature>,
+}
+
+/// Detached authentication metadata over an index package entry's canonical
+/// payload (`name`, `version`, `source`, and sorted `files`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppletPackageSignature {
+    /// Identifier selecting the trusted key in the caller's key map.
+    pub key_id: String,
+    /// Signature algorithm identifier (`"hmac-sha256"`).
+    pub algorithm: String,
+    /// 64-character hex-encoded signature tag.
+    pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3003,6 +3023,24 @@ pub struct AppletLockedFile {
     pub size: u64,
 }
 
+/// Provenance and signature verification metadata captured when an applet
+/// package is installed from an index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppletInstallProvenance {
+    /// Canonical SHA-256 digest of the index package payload (`name`,
+    /// `version`, `source`, and sorted `files`).
+    pub payload_sha256: String,
+    /// Trusted key id that verified the signature, when signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    /// Signature algorithm that verified the package, when signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<String>,
+    /// Whether a signature was cryptographically verified against a trusted key.
+    pub signature_verified: bool,
+}
+
 /// The install lock written next to an installed package. It keeps the
 /// program module lock fields (`lock_version`, `root`, and `packages`, whose
 /// entries come from `lock_snapshot`) and adds `source`, the index URL as
@@ -3016,6 +3054,33 @@ pub struct AppletInstallLock {
     pub source: String,
     pub packages: BTreeMap<String, LockedProgramModule>,
     pub files: BTreeMap<String, AppletLockedFile>,
+    /// Optional provenance and signature verification record from install time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<AppletInstallProvenance>,
+}
+
+/// Structured provenance summary derived from an `AppletInstallLock`, ready
+/// for `explain` and `applets list` integration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppletProvenanceReport {
+    pub package: String,
+    pub version: String,
+    pub interface_version: u32,
+    pub source: String,
+    pub lock_version: u32,
+    pub manifest_sha256: String,
+    pub source_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_algorithm: Option<String>,
+    pub signature_verified: bool,
+    pub packages: Vec<ModuleFingerprint>,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub files: Vec<AppletIndexFile>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3118,6 +3183,219 @@ pub fn search_applet_index<'a>(index: &'a AppletIndex, query: &str) -> Vec<&'a A
     matches
 }
 
+/// Search an applet package index by name or description (case-insensitive),
+/// returning deterministic name-sorted matches.
+pub fn search_index<'a>(index: &'a AppletIndex, query: &str) -> Vec<&'a AppletIndexPackage> {
+    search_applet_index(index, query)
+}
+
+/// Canonical SHA-256 digest of a package's immutable metadata and sorted file
+/// list, used as the message for provenance signing and verification.
+pub fn applet_package_payload_sha256(package: &AppletIndexPackage) -> Result<String> {
+    validate_applet_package(package)?;
+    let mut files = package.files.iter().collect::<Vec<_>>();
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    let canonical_files = files
+        .into_iter()
+        .map(|file| {
+            serde_json::json!({
+                "path": file.path,
+                "sha256": file.sha256.to_ascii_lowercase(),
+                "size": file.size,
+            })
+        })
+        .collect::<Vec<_>>();
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "domain": "execute-applet-package-v1",
+        "name": package.name,
+        "version": package.version,
+        "source": package.source,
+        "files": canonical_files,
+    }))?;
+    Ok(sha256_hex(&payload))
+}
+
+/// Produce an HMAC-SHA256 detached signature over `package`'s canonical payload.
+pub fn sign_applet_package(
+    package: &AppletIndexPackage,
+    key_id: &str,
+    key: &[u8],
+) -> Result<AppletPackageSignature> {
+    validate_key_id(key_id)?;
+    if key.is_empty() {
+        bail!("signing key must not be empty");
+    }
+    let payload_sha256 = applet_package_payload_sha256(package)?;
+    let mac = crate::agent::what_if_key::hmac_sha256(key, payload_sha256.as_bytes());
+    Ok(AppletPackageSignature {
+        key_id: key_id.to_owned(),
+        algorithm: APPLET_SIGNATURE_ALGORITHM_HMAC_SHA256.to_owned(),
+        value: hex_lower(&mac),
+    })
+}
+
+/// Verify `package.signature` against `trusted_keys` using constant-time tag
+/// comparison. Rejects unsigned packages, unknown algorithms, untrusted key
+/// ids, empty keys, and mismatched tags.
+pub fn verify_applet_package_signature(
+    package: &AppletIndexPackage,
+    trusted_keys: &BTreeMap<String, Vec<u8>>,
+) -> Result<AppletInstallProvenance> {
+    let payload_sha256 = applet_package_payload_sha256(package)?;
+    let Some(signature) = &package.signature else {
+        bail!(
+            "applet package {:?} is unsigned; trusted-key verification requires a signature",
+            package.name
+        );
+    };
+    validate_package_signature(signature, &package.name)?;
+    let Some(key) = trusted_keys.get(&signature.key_id) else {
+        bail!(
+            "applet package {:?} is signed by untrusted key {:?}",
+            package.name,
+            signature.key_id
+        );
+    };
+    if key.is_empty() {
+        bail!("trusted key {:?} must not be empty", signature.key_id);
+    }
+    let expected = crate::agent::what_if_key::hmac_sha256(key, payload_sha256.as_bytes());
+    let provided = decode_hex_32(&signature.value).ok_or_else(|| {
+        anyhow!(
+            "applet package {:?} signature value must be a 64-character hex digest",
+            package.name
+        )
+    })?;
+    if !constant_time_eq_32(&expected, &provided) {
+        bail!(
+            "applet package {:?} signature verification failed for key {:?}",
+            package.name,
+            signature.key_id
+        );
+    }
+    Ok(AppletInstallProvenance {
+        payload_sha256,
+        key_id: Some(signature.key_id.clone()),
+        algorithm: Some(signature.algorithm.clone()),
+        signature_verified: true,
+    })
+}
+
+fn validate_key_id(key_id: &str) -> Result<()> {
+    if key_id.is_empty() || key_id.len() > MAX_APPLET_KEY_ID_BYTES || !valid_package_name(key_id) {
+        bail!("invalid applet signing key id {key_id:?}");
+    }
+    Ok(())
+}
+
+fn validate_package_signature(
+    signature: &AppletPackageSignature,
+    package_name: &str,
+) -> Result<()> {
+    validate_key_id(&signature.key_id)
+        .with_context(|| format!("applet package {package_name:?} signature"))?;
+    if signature.algorithm != APPLET_SIGNATURE_ALGORITHM_HMAC_SHA256 {
+        bail!(
+            "applet package {package_name:?} uses unsupported signature algorithm {:?}; supported algorithm is {APPLET_SIGNATURE_ALGORITHM_HMAC_SHA256:?}",
+            signature.algorithm
+        );
+    }
+    validate_sha256(&signature.value, "applet package signature value")?;
+    Ok(())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push_str(&format!("{byte:02x}"));
+    }
+    output
+}
+
+fn decode_hex_32(value: &str) -> Option<[u8; 32]> {
+    if value.len() != 64 {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut out = [0u8; 32];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let high = decode_hex_nibble(bytes[index * 2])?;
+        let low = decode_hex_nibble(bytes[index * 2 + 1])?;
+        *slot = (high << 4) | low;
+    }
+    Some(out)
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn constant_time_eq_32(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for index in 0..32 {
+        diff |= left[index] ^ right[index];
+    }
+    diff == 0
+}
+
+fn resolve_local_package_source(package: &AppletIndexPackage) -> Result<PathBuf> {
+    let source = package.source.as_str();
+    let candidate = if let Some(rest) = source.strip_prefix("file://") {
+        if !rest.starts_with('/') {
+            bail!(
+                "applet package {:?} file URL source {source:?} must use an absolute local path with no host",
+                package.name
+            );
+        }
+        #[cfg(windows)]
+        let local = {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 4
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+                && bytes[3] == b'/'
+            {
+                &rest[1..]
+            } else {
+                rest
+            }
+        };
+        #[cfg(not(windows))]
+        let local = rest;
+        PathBuf::from(local)
+    } else if source.contains("://") {
+        bail!(
+            "applet package {:?} source {source:?} is a remote URL; offline install only accepts local directory paths or file:// URLs",
+            package.name
+        );
+    } else {
+        let path = PathBuf::from(source);
+        if !path.is_absolute() {
+            bail!(
+                "applet package {:?} source {source:?} must be an absolute local directory path or file:// URL",
+                package.name
+            );
+        }
+        path
+    };
+    if candidate
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        bail!(
+            "applet package {:?} source {source:?} must not contain parent-directory (`..`) segments",
+            package.name
+        );
+    }
+    canonical_directory(&candidate, "applet package source directory")
+}
+
 fn validate_applet_package(package: &AppletIndexPackage) -> Result<()> {
     let name = &package.name;
     if !valid_package_name(name) {
@@ -3176,6 +3454,9 @@ fn validate_applet_package(package: &AppletIndexPackage) -> Result<()> {
     }
     if total > MAX_APPLET_PACKAGE_BYTES {
         bail!("applet package {name:?} lists {total} bytes, more than {MAX_APPLET_PACKAGE_BYTES}");
+    }
+    if let Some(signature) = &package.signature {
+        validate_package_signature(signature, name)?;
     }
     Ok(())
 }
@@ -3363,6 +3644,124 @@ pub fn review_applet_package(package: &AppletIndexPackage, dir: &Path) -> Result
     Ok(review)
 }
 
+/// Validate that every capability and effect declared by a reviewed applet
+/// package is explicitly approved in `allowed_grants`. Also rejects reviews
+/// with refusals, invalid capability identifiers, or effects missing from the
+/// export's own declared capabilities.
+pub fn validate_package_capabilities(
+    pkg: &AppletReview,
+    allowed_grants: &BTreeSet<String>,
+) -> Result<()> {
+    if !pkg.refusals.is_empty() {
+        bail!(
+            "applet package {:?} is refused: {}",
+            pkg.package,
+            pkg.refusals.join("; ")
+        );
+    }
+    let mut denied = Vec::new();
+    for export in &pkg.exports {
+        let mut unapproved = BTreeSet::new();
+        let mut declared = BTreeSet::new();
+        for capability in &export.capabilities {
+            if !valid_capability_id(capability) {
+                bail!(
+                    "applet package {:?} export {:?} declares invalid capability {capability:?}",
+                    pkg.package,
+                    export.name
+                );
+            }
+            declared.insert(capability.as_str());
+            if !allowed_grants.contains(capability) {
+                unapproved.insert(capability.clone());
+            }
+        }
+        for effect in &export.effects {
+            if !valid_capability_id(&effect.effect) {
+                bail!(
+                    "applet package {:?} export {:?} declares invalid effect {:?}",
+                    pkg.package,
+                    export.name,
+                    effect.effect
+                );
+            }
+            if !declared.contains(effect.effect.as_str()) {
+                bail!(
+                    "applet package {:?} export {:?} declares effect {:?} without declaring it as a capability",
+                    pkg.package,
+                    export.name,
+                    effect.effect
+                );
+            }
+            if !allowed_grants.contains(&effect.effect) {
+                unapproved.insert(effect.effect.clone());
+            }
+        }
+        if !unapproved.is_empty() {
+            denied.push(format!(
+                "export {:?} requires {}",
+                export.name,
+                unapproved.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    if !denied.is_empty() {
+        bail!(
+            "applet package {:?} declares unapproved capabilities/effects: {}",
+            pkg.package,
+            denied.join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// Look up `name` in `index`, verify its provenance/signature against
+/// `trusted_keys`, verify SHA-256 digests and capability declarations against
+/// its local or cached package directory, and install into `target_dir/<name>`
+/// with its lock at `target_dir/<name>.lock`.
+///
+/// - When `trusted_keys` is non-empty, the package MUST carry a valid
+///   signature from one of those keys.
+/// - When a package carries a signature, it is always verified against
+///   `trusted_keys` (even if `trusted_keys` is empty).
+/// - Unsigned packages are accepted only when `trusted_keys` is empty, and
+///   recorded with `signature_verified: false`.
+pub fn install_from_index(
+    index: &AppletIndex,
+    name: &str,
+    target_dir: &Path,
+    trusted_keys: &BTreeMap<String, Vec<u8>>,
+) -> Result<AppletInstall> {
+    if !valid_package_name(name) {
+        bail!("invalid applet package name {name:?}");
+    }
+    let package = index
+        .packages
+        .iter()
+        .find(|package| package.name == name)
+        .ok_or_else(|| anyhow!("applet package {name:?} not found in index"))?;
+    validate_applet_package(package)?;
+    let provenance = if package.signature.is_some() || !trusted_keys.is_empty() {
+        verify_applet_package_signature(package, trusted_keys)?
+    } else {
+        AppletInstallProvenance {
+            payload_sha256: applet_package_payload_sha256(package)?,
+            key_id: None,
+            algorithm: None,
+            signature_verified: false,
+        }
+    };
+    let source_dir = resolve_local_package_source(package)?;
+    let review = review_applet_package(package, &source_dir)?;
+    install_applet_package_with_provenance(
+        package,
+        &source_dir,
+        target_dir,
+        &review,
+        Some(provenance),
+    )
+}
+
 /// Verify, re-review and install a package into `user_dir/<name>`, with its
 /// lock at `user_dir/<name>.lock`. `shown` must equal the review computed now,
 /// so the approval covers exactly what was displayed. Staging happens in
@@ -3373,6 +3772,16 @@ pub fn install_applet_package(
     source_dir: &Path,
     user_dir: &Path,
     shown: &AppletReview,
+) -> Result<AppletInstall> {
+    install_applet_package_with_provenance(package, source_dir, user_dir, shown, None)
+}
+
+fn install_applet_package_with_provenance(
+    package: &AppletIndexPackage,
+    source_dir: &Path,
+    user_dir: &Path,
+    shown: &AppletReview,
+    provenance: Option<AppletInstallProvenance>,
 ) -> Result<AppletInstall> {
     validate_applet_package(package)?;
     let review = review_applet_package(package, source_dir)?;
@@ -3434,7 +3843,9 @@ pub fn install_applet_package(
     let stamp = applet_staging_stamp();
     let staging = user_dir.join(format!(".{}.staging-{stamp}", package.name));
     let staging_lock = user_dir.join(format!(".{}.lock.staging-{stamp}", package.name));
-    if let Err(error) = stage_applet_package(package, &source_dir, &staging, &staging_lock) {
+    if let Err(error) =
+        stage_applet_package(package, &source_dir, &staging, &staging_lock, provenance)
+    {
         remove_applet_staging(&staging, &staging_lock);
         return Err(error);
     }
@@ -3459,6 +3870,7 @@ fn stage_applet_package(
     source_dir: &Path,
     staging: &Path,
     staging_lock: &Path,
+    provenance: Option<AppletInstallProvenance>,
 ) -> Result<()> {
     fs::create_dir(staging)
         .with_context(|| format!("creating staging directory {}", staging.display()))?;
@@ -3503,6 +3915,7 @@ fn stage_applet_package(
                 )
             })
             .collect(),
+        provenance,
     };
     let mut text = serde_json::to_string_pretty(&lock)?;
     text.push('\n');
@@ -3537,10 +3950,19 @@ fn applet_staging_stamp() -> String {
 /// are deleted. Unlisted files a user added stay, and the directory stays with
 /// them.
 pub fn remove_applet_package(name: &str, user_dir: &Path) -> Result<AppletRemoval> {
+    remove_installed(user_dir, name)
+}
+
+/// Atomically remove an installed applet package and its lockfile from
+/// `target_dir`. Verifies every locked file still matches its installed digest
+/// first, moves the lockfile and listed files aside with rollback on failure,
+/// preserves any user-added files, and only deletes staged artifacts after the
+/// removal has committed.
+pub fn remove_installed(target_dir: &Path, name: &str) -> Result<AppletRemoval> {
     if !valid_package_name(name) {
         bail!("invalid applet package name {name:?}");
     }
-    let user_dir = canonical_directory(user_dir, "user applet directory")?;
+    let user_dir = canonical_directory(target_dir, "user applet directory")?;
     let lock_path = user_dir.join(format!("{name}.lock"));
     let (lock, _) = read_json_file::<AppletInstallLock>(
         &lock_path,
@@ -3569,11 +3991,13 @@ pub fn remove_applet_package(name: &str, user_dir: &Path) -> Result<AppletRemova
     for (path, locked) in &lock.files {
         let full = join_portable(&directory, path);
         let found = match fs::symlink_metadata(&full) {
-            Ok(metadata) if metadata.is_file() => Some(read_limited(
-                &full,
-                applet_read_limit(MAX_APPLET_PACKAGE_BYTES),
-                "installed applet file",
-            )?),
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                Some(read_limited(
+                    &full,
+                    applet_read_limit(MAX_APPLET_PACKAGE_BYTES),
+                    "installed applet file",
+                )?)
+            }
             _ => None,
         };
         match found {
@@ -3596,10 +4020,41 @@ pub fn remove_applet_package(name: &str, user_dir: &Path) -> Result<AppletRemova
             changed.join("; ")
         );
     }
-    for path in lock.files.keys() {
-        fs::remove_file(join_portable(&directory, path))
-            .with_context(|| format!("removing applet file {path:?}"))?;
+
+    let stamp = applet_staging_stamp();
+    let trash_dir = user_dir.join(format!(".{name}.removing-{stamp}"));
+    let lock_backup = user_dir.join(format!(".{name}.lock.removing-{stamp}"));
+    fs::rename(&lock_path, &lock_backup)
+        .with_context(|| format!("staging removal of {}", lock_path.display()))?;
+    if let Err(error) = fs::create_dir(&trash_dir) {
+        let _ = fs::rename(&lock_backup, &lock_path);
+        return Err(error)
+            .with_context(|| format!("creating removal staging dir {}", trash_dir.display()));
     }
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(lock.files.len());
+    for path in lock.files.keys() {
+        let original = join_portable(&directory, path);
+        let trashed = join_portable(&trash_dir, path);
+        let result = (|| -> Result<()> {
+            if let Some(parent) = trashed.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            fs::rename(&original, &trashed)
+                .with_context(|| format!("staging removal of applet file {path:?}"))
+        })();
+        if let Err(error) = result {
+            for (orig, trash) in moved.into_iter().rev() {
+                let _ = fs::rename(trash, orig);
+            }
+            let _ = fs::rename(&lock_backup, &lock_path);
+            let _ = fs::remove_dir_all(&trash_dir);
+            return Err(error);
+        }
+        moved.push((original, trashed));
+    }
+
+    // Commit point: lockfile and all verified package files have moved aside.
     let mut parents = lock
         .files
         .keys()
@@ -3618,10 +4073,77 @@ pub fn remove_applet_package(name: &str, user_dir: &Path) -> Result<AppletRemova
     }
     let _ = fs::remove_dir(&directory);
     let directory_removed = fs::symlink_metadata(&directory).is_err();
-    fs::remove_file(&lock_path).with_context(|| format!("removing {}", lock_path.display()))?;
+    remove_applet_staging(&trash_dir, &lock_backup);
     Ok(AppletRemoval {
         removed_files: lock.files.keys().cloned().collect(),
         directory_removed,
+    })
+}
+
+/// Build a structured provenance summary from an `AppletInstallLock` for
+/// `explain` and `applets list` integration.
+pub fn package_provenance_report(lock: &AppletInstallLock) -> Result<AppletProvenanceReport> {
+    if lock.lock_version != PROGRAM_MODULE_LOCK_FORMAT {
+        bail!(
+            "unsupported applet install lock version {}; supported version is {PROGRAM_MODULE_LOCK_FORMAT}",
+            lock.lock_version
+        );
+    }
+    let root_entry = lock.packages.get(&lock.root).ok_or_else(|| {
+        anyhow!(
+            "applet install lock is missing root package entry {:?}",
+            lock.root
+        )
+    })?;
+    let mut total_bytes: u64 = 0;
+    let mut files = Vec::with_capacity(lock.files.len());
+    for (path, file) in &lock.files {
+        total_bytes = total_bytes
+            .checked_add(file.size)
+            .ok_or_else(|| anyhow!("applet install lock file sizes overflow"))?;
+        files.push(AppletIndexFile {
+            path: path.clone(),
+            sha256: file.sha256.clone(),
+            size: file.size,
+        });
+    }
+    let packages = lock
+        .packages
+        .iter()
+        .map(|(name, entry)| ModuleFingerprint {
+            name: name.clone(),
+            version: entry.version.clone(),
+            interface_version: entry.interface_version,
+            manifest_sha256: entry.manifest_sha256.clone(),
+            source_sha256: entry.source_sha256.clone(),
+        })
+        .collect::<Vec<_>>();
+    let (payload_sha256, signature_key_id, signature_algorithm, signature_verified) =
+        match &lock.provenance {
+            Some(provenance) => (
+                Some(provenance.payload_sha256.clone()),
+                provenance.key_id.clone(),
+                provenance.algorithm.clone(),
+                provenance.signature_verified,
+            ),
+            None => (None, None, None, false),
+        };
+    Ok(AppletProvenanceReport {
+        package: lock.root.clone(),
+        version: root_entry.version.clone(),
+        interface_version: root_entry.interface_version,
+        source: lock.source.clone(),
+        lock_version: lock.lock_version,
+        manifest_sha256: root_entry.manifest_sha256.clone(),
+        source_sha256: root_entry.source_sha256.clone(),
+        payload_sha256,
+        signature_key_id,
+        signature_algorithm,
+        signature_verified,
+        packages,
+        file_count: files.len(),
+        total_bytes,
+        files,
     })
 }
 

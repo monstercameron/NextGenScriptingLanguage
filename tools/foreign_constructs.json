@@ -1,0 +1,281 @@
+{
+  "schema": "execute.foreign_constructs.v1",
+  "issue": 471,
+  "constructs": [
+    {
+      "id": "pipe",
+      "code": "parse.foreign.pipe",
+      "pattern": "|",
+      "execute_form": "pipe to",
+      "message_contains": "`pipe to",
+      "example": "run \"ls\" | \"wc\"\n",
+      "fixable": true,
+      "expected_fix": "run \"ls\"\npipe to \"wc\"\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "discard_stderr",
+      "code": "parse.foreign.discard_stderr",
+      "pattern": "2>/dev/null",
+      "execute_form": "and discard stderr",
+      "message_contains": "and discard stderr",
+      "example": "run \"ls\" 2>/dev/null\n",
+      "fixable": true,
+      "expected_fix": "run \"ls\" and discard stderr\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "redirect_stdout_save",
+      "code": "parse.foreign.redirect_stdout",
+      "pattern": "> FILE",
+      "execute_form": "then save to",
+      "message_contains": "then save to",
+      "example": "run \"ls\" with arguments [\"-l\"] > \"out.txt\"\n",
+      "fixable": true,
+      "expected_fix": "run \"ls\" with arguments [\"-l\"]\nthen save to \"out.txt\"\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "redirect_stdout_append",
+      "code": "parse.foreign.redirect_stdout",
+      "pattern": ">> FILE",
+      "execute_form": "then append to",
+      "message_contains": "then append to",
+      "example": "run \"ls\" >> \"log.txt\"\n",
+      "fixable": true,
+      "expected_fix": "run \"ls\"\nthen append to \"log.txt\"\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "redirect_stderr_file",
+      "code": "parse.foreign.redirect_stderr",
+      "pattern": "2>FILE",
+      "execute_form": "and stderr to",
+      "message_contains": "and stderr to",
+      "example": "run \"ls\" 2>\"err.txt\"\n",
+      "fixable": true,
+      "expected_fix": "run \"ls\" and stderr to \"err.txt\"\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "else",
+      "code": "parse.foreign.else",
+      "pattern": "else",
+      "execute_form": "otherwise",
+      "message_contains": "`otherwise`",
+      "example": "if true is true\n  run \"true\"\nelse\n  run \"false\"\n",
+      "fixable": true,
+      "expected_fix": "if true is true\n  run \"true\"\notherwise\n  run \"false\"\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "elif",
+      "code": "parse.foreign.elif",
+      "pattern": "elif",
+      "execute_form": "otherwise if",
+      "message_contains": "`otherwise if`",
+      "example": "if true is true\n  run \"true\"\nelif false is true\n  run \"false\"\n",
+      "fixable": true,
+      "expected_fix": "if true is true\n  run \"true\"\notherwise if false is true\n  run \"false\"\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "for_in",
+      "code": "parse.foreign.for_in",
+      "pattern": "for X in",
+      "execute_form": "for each X in",
+      "message_contains": "`for each X in`",
+      "example": "for item in [\"a\", \"b\"]\n  run \"true\"\n",
+      "fixable": true,
+      "expected_fix": "for each item in [\"a\", \"b\"]\n  run \"true\"\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "arguments_ref_args",
+      "code": "parse.foreign.arguments",
+      "pattern": "args",
+      "execute_form": "from arguments",
+      "message_contains": "from arguments",
+      "example": "run \"printf\" with arguments args\n",
+      "fixable": true,
+      "expected_fix": "accept args as list of text from arguments\nrun \"printf\" with arguments args\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "arguments_ref_argv",
+      "code": "parse.foreign.arguments",
+      "pattern": "argv",
+      "execute_form": "from arguments",
+      "message_contains": "from arguments",
+      "example": "run \"printf\" with arguments argv\n",
+      "fixable": true,
+      "expected_fix": "accept argv as list of text from arguments\nrun \"printf\" with arguments argv\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "param_args",
+      "code": "check.parameter.direct",
+      "pattern": "with args [...]",
+      "execute_form": "arguments",
+      "message_contains": "`arguments`",
+      "example": "run \"grep\" with args [\"needle\"]\n",
+      "fixable": true,
+      "expected_fix": "run \"grep\" with arguments [\"needle\"]\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "param_argv",
+      "code": "check.parameter.direct",
+      "pattern": "with argv [...]",
+      "execute_form": "arguments",
+      "message_contains": "`arguments`",
+      "example": "run \"grep\" with argv [\"needle\"]\n",
+      "fixable": true,
+      "expected_fix": "run \"grep\" with arguments [\"needle\"]\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "type_alias_string",
+      "code": "parse.foreign.type_alias",
+      "pattern": "string",
+      "execute_form": "text",
+      "message_contains": "`text`",
+      "example": "accept name as string\n",
+      "fixable": true,
+      "expected_fix": "accept name as text\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "type_alias_str",
+      "code": "parse.foreign.type_alias",
+      "pattern": "str",
+      "execute_form": "text",
+      "message_contains": "`text`",
+      "example": "accept name as str\n",
+      "fixable": true,
+      "expected_fix": "accept name as text\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "type_alias_int",
+      "code": "parse.foreign.type_alias",
+      "pattern": "int",
+      "execute_form": "integer",
+      "message_contains": "`integer`",
+      "example": "accept count as int\n",
+      "fixable": true,
+      "expected_fix": "accept count as integer\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "type_alias_number",
+      "code": "parse.foreign.type_alias",
+      "pattern": "number",
+      "execute_form": "integer",
+      "message_contains": "not an input type",
+      "example": "accept count as number\n",
+      "fixable": true,
+      "expected_fix": "accept count as integer\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "compound_condition_symbols",
+      "code": "parse.foreign.compound_condition",
+      "pattern": "&&",
+      "execute_form": "nested if",
+      "message_contains": "nest a second `if`",
+      "example": "if a is 1 && b is 2\n  run \"true\"\n",
+      "fixable": false,
+      "expected_fix": null,
+      "checks_after_fix": false
+    },
+    {
+      "id": "compound_condition_and",
+      "code": "parse.foreign.compound_condition",
+      "pattern": "and",
+      "execute_form": "nested if",
+      "message_contains": "nest a second `if`",
+      "example": "if n is 1 and n is 2\n  run \"true\"\n",
+      "fixable": false,
+      "expected_fix": null,
+      "checks_after_fix": false
+    },
+    {
+      "id": "comparison_gt",
+      "code": "parse.foreign.comparison",
+      "pattern": ">",
+      "execute_form": "number.compare",
+      "message_contains": "number.compare",
+      "example": "if count > 3\n  run \"true\"\n",
+      "fixable": false,
+      "expected_fix": null,
+      "checks_after_fix": false
+    },
+    {
+      "id": "comparison_lt",
+      "code": "parse.foreign.comparison",
+      "pattern": "<",
+      "execute_form": "number.compare",
+      "message_contains": "number.compare",
+      "example": "if count < 3\n  run \"true\"\n",
+      "fixable": false,
+      "expected_fix": null,
+      "checks_after_fix": false
+    },
+    {
+      "id": "comparison_gte",
+      "code": "parse.foreign.comparison",
+      "pattern": ">=",
+      "execute_form": "number.compare",
+      "message_contains": "number.compare",
+      "example": "if count >= 3\n  run \"true\"\n",
+      "fixable": false,
+      "expected_fix": null,
+      "checks_after_fix": false
+    },
+    {
+      "id": "comparison_lte",
+      "code": "parse.foreign.comparison",
+      "pattern": "<=",
+      "execute_form": "number.compare",
+      "message_contains": "number.compare",
+      "example": "if count <= 3\n  run \"true\"\n",
+      "fixable": false,
+      "expected_fix": null,
+      "checks_after_fix": false
+    },
+    {
+      "id": "save_missing_to",
+      "code": "parse.foreign.save_missing_to",
+      "pattern": "then save \"file\"",
+      "execute_form": "then save to",
+      "message_contains": "then save to",
+      "example": "run \"ls\"\nthen save \"out.txt\"\n",
+      "fixable": true,
+      "expected_fix": "run \"ls\"\nthen save to \"out.txt\"\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "assignment_set_to",
+      "code": "parse.foreign.assignment",
+      "pattern": "set x to 5",
+      "execute_form": "use value 5 as x",
+      "message_contains": "use value 5 as x",
+      "example": "set x to 5\n",
+      "fixable": true,
+      "expected_fix": "use value 5 as x\n",
+      "checks_after_fix": true
+    },
+    {
+      "id": "assignment_let_eq",
+      "code": "parse.foreign.assignment",
+      "pattern": "let x = 5",
+      "execute_form": "use value 5 as x",
+      "message_contains": "use value 5 as x",
+      "example": "let x = 5\n",
+      "fixable": true,
+      "expected_fix": "use value 5 as x\n",
+      "checks_after_fix": true
+    }
+  ]
+}

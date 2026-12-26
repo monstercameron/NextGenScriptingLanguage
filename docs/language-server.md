@@ -108,6 +108,15 @@ meaning gets a new code. The family names the stage that finds the problem.
 | `parse.foreign.discard_stderr` | parse | a shell stderr redirect to `/dev/null`, which Execute spells as `and discard stderr` |
 | `parse.foreign.else` | parse | an `else` block, which Execute spells as `otherwise` under the `if` it follows |
 | `parse.foreign.for_in` | parse | a `for X in` loop, which Execute spells as `for each X in` |
+| `parse.foreign.redirect_stdout` | parse | a shell stdout redirect `>` or `>>`, which Execute spells as `then save to` or `then append to` |
+| `parse.foreign.redirect_stderr` | parse | a shell stderr redirect `2>FILE` or `2>>FILE`, which Execute spells as `and stderr to` or `and stderr appended to` |
+| `parse.foreign.elif` | parse | an `elif` branch, which Execute spells as `otherwise if` under the `if` it follows |
+| `parse.foreign.arguments` | parse | a shell or script reference to `args` or `argv`, which Execute declares with `from arguments` |
+| `parse.foreign.type_alias` | parse | a foreign type name (`string`, `str`, `int`, or `number`) in an input or output declaration |
+| `parse.foreign.compound_condition` | parse | a compound `&&` or `and` condition, which Execute expresses with nested `if` blocks |
+| `parse.foreign.comparison` | parse | a numeric comparison operator (`>`, `<`, `>=`, or `<=`) in a condition, which Execute computes with `number.compare` |
+| `parse.foreign.save_missing_to` | parse | a `then save` or `then append` statement omitting `to`, which Execute spells as `then save to` or `then append to` |
+| `parse.foreign.assignment` | parse | a `set` or `let` variable assignment, which Execute spells as `use value V as X` |
 | `parse.indentation` | parse | a line is indented with tabs, or its indentation does not nest |
 | `parse.control` | parse | a control construct is unsupported or nested beyond the supported depth |
 | `source.invisible_format` | validate | source contains a Unicode format control that can change how it is displayed |

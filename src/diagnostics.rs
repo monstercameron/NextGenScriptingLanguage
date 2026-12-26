@@ -192,6 +192,78 @@ pub const CODES: &[CodeInfo] = &[
         severity: DiagnosticSeverity::Error,
     },
     CodeInfo {
+        code: "parse.foreign.redirect_stdout",
+        family: "parse",
+        meaning: "a shell stdout redirect `>` or `>>`, which Execute spells as `then save to` or `then append to`",
+        example: "run \"ls\" > \"out.txt\"",
+        typical_fix: "Write the redirect on the next line as `then save to \"FILE\"` (for `>`) or `then append to \"FILE\"` (for `>>`).",
+        severity: DiagnosticSeverity::Error,
+    },
+    CodeInfo {
+        code: "parse.foreign.redirect_stderr",
+        family: "parse",
+        meaning: "a shell stderr redirect `2>FILE` or `2>>FILE`, which Execute spells as `and stderr to` or `and stderr appended to`",
+        example: "run \"ls\" 2> \"err.txt\"",
+        typical_fix: "Replace the redirect with `and stderr to \"FILE\"` (or `and stderr appended to \"FILE\"` for `2>>`).",
+        severity: DiagnosticSeverity::Error,
+    },
+    CodeInfo {
+        code: "parse.foreign.elif",
+        family: "parse",
+        meaning: "an `elif` branch, which Execute spells as `otherwise if` under the `if` it follows",
+        example: "elif true is true\n  run \"true\"",
+        typical_fix: "Replace `elif` with `otherwise if` at the same indentation as the `if` line.",
+        severity: DiagnosticSeverity::Error,
+    },
+    CodeInfo {
+        code: "parse.foreign.arguments",
+        family: "parse",
+        meaning: "a shell or script reference to `args` or `argv`, which Execute declares with `from arguments`",
+        example: "run \"printf\" with arguments args",
+        typical_fix: "Declare `accept args as list of text from arguments` at the top of the program (or use `from arguments`).",
+        severity: DiagnosticSeverity::Error,
+    },
+    CodeInfo {
+        code: "parse.foreign.type_alias",
+        family: "parse",
+        meaning: "a foreign type name (`string`, `str`, `int`, or `number`) in an input or output declaration",
+        example: "accept name as string",
+        typical_fix: "Use `text` for `string`/`str`, or `integer` for `int`/`number` (`number` is not an input type; use `json` for decimals).",
+        severity: DiagnosticSeverity::Error,
+    },
+    CodeInfo {
+        code: "parse.foreign.compound_condition",
+        family: "parse",
+        meaning: "a compound `&&` or `and` condition, which Execute expresses with nested `if` blocks",
+        example: "if a is 1 && b is 2\n  run \"true\"",
+        typical_fix: "Nest a second `if` inside the first `if` body, or compute a boolean with an applet first.",
+        severity: DiagnosticSeverity::Error,
+    },
+    CodeInfo {
+        code: "parse.foreign.comparison",
+        family: "parse",
+        meaning: "a numeric comparison operator (`>`, `<`, `>=`, or `<=`) in a condition, which Execute computes with `number.compare`",
+        example: "if count > 3\n  run \"true\"",
+        typical_fix: "Call `run number.compare with left A and right B as cmp` and test `cmp is 1`, `cmp is -1`, `cmp is not -1`, or `cmp is not 1`.",
+        severity: DiagnosticSeverity::Error,
+    },
+    CodeInfo {
+        code: "parse.foreign.save_missing_to",
+        family: "parse",
+        meaning: "a `then save` or `then append` statement omitting `to`, which Execute spells as `then save to` or `then append to`",
+        example: "then save \"out.txt\"",
+        typical_fix: "Insert `to` before the destination path: `then save to \"FILE\"`.",
+        severity: DiagnosticSeverity::Error,
+    },
+    CodeInfo {
+        code: "parse.foreign.assignment",
+        family: "parse",
+        meaning: "a `set` or `let` variable assignment, which Execute spells as `use value V as X`",
+        example: "set x to 5",
+        typical_fix: "Replace the assignment with `use value V as X`.",
+        severity: DiagnosticSeverity::Error,
+    },
+    CodeInfo {
         code: "parse.suffix_order",
         family: "parse",
         meaning: "invocation suffixes are out of canonical order",
@@ -608,6 +680,7 @@ fn analyze_source_impl(
     const MAX_DIAGNOSTICS: usize = 10_000;
     let mut diagnostics = Vec::new();
     let mut local_error_lines = BTreeSet::new();
+    let mut assignment_lines = BTreeSet::new();
 
     let line_starts = LineStarts::new(source);
     for (offset, character) in source.char_indices() {
@@ -728,6 +801,72 @@ fn analyze_source_impl(
                 continue;
             }
         }
+        if matches!(tokens.first(), Some(parser::Token::Word("elif")))
+            && !registry.applet_names().contains(&"elif")
+        {
+            if let Some(repair) = control_foreign_repair(
+                source,
+                content,
+                tokens,
+                token_ranges,
+                content_source_offset,
+                &line_starts,
+            ) {
+                diagnostics.push(repair);
+                local_error_lines.insert(line_number);
+                continue;
+            }
+        }
+        if matches!(tokens.first(), Some(parser::Token::Word(head @ ("set" | "let"))) if !registry.applet_names().contains(head))
+        {
+            if let Some(repair) = assignment_foreign_repair(
+                source,
+                content,
+                tokens,
+                token_ranges,
+                content_source_offset,
+                &line_starts,
+            ) {
+                diagnostics.push(repair);
+                local_error_lines.insert(line_number);
+                assignment_lines.insert(line_number);
+                continue;
+            }
+        }
+        if matches!(
+            tokens.first(),
+            Some(parser::Token::Word("accept" | "produce"))
+        ) {
+            if let Some(repair) = declaration_foreign_repair(
+                source,
+                content,
+                tokens,
+                token_ranges,
+                content_source_offset,
+                &line_starts,
+            ) {
+                diagnostics.push(repair);
+                local_error_lines.insert(line_number);
+                continue;
+            }
+        }
+        if matches!(
+            tokens.first(),
+            Some(parser::Token::Word("if" | "otherwise" | "while"))
+        ) {
+            if let Some(repair) = condition_foreign_repair(
+                source,
+                content,
+                tokens,
+                token_ranges,
+                content_source_offset,
+                &line_starts,
+            ) {
+                diagnostics.push(repair);
+                local_error_lines.insert(line_number);
+                continue;
+            }
+        }
         if is_contextual_header(tokens) {
             continue;
         }
@@ -735,6 +874,7 @@ fn analyze_source_impl(
             let message = format!("{error:#}");
             let mut diagnostic =
                 classified_parse_error(source, &message, line_number, &line_starts);
+            let mut repaired = false;
             if message.contains("stray token") {
                 let repair = foreign_construct_repair(
                     source,
@@ -758,6 +898,7 @@ fn analyze_source_impl(
                 });
                 if let Some(repair) = repair {
                     diagnostic = repair;
+                    repaired = true;
                 }
             } else if message.contains("unsupported control") {
                 if let Some(repair) = control_foreign_repair(
@@ -769,26 +910,43 @@ fn analyze_source_impl(
                     &line_starts,
                 ) {
                     diagnostic = repair;
+                    repaired = true;
+                }
+            } else if message.contains("expected `then save to")
+                || message.contains("expected `then append to")
+            {
+                if let Some(repair) = save_missing_to_repair(
+                    source,
+                    content,
+                    tokens,
+                    token_ranges,
+                    content_source_offset,
+                    &line_starts,
+                ) {
+                    diagnostic = repair;
+                    repaired = true;
                 }
             }
-            if let Some(span) = error
-                .downcast_ref::<parser::LocatedParseError>()
-                .and_then(parser::LocatedParseError::token_index)
-                .and_then(|index| token_ranges.get(index))
-                .and_then(|range| {
-                    content_source_offset.map(|offset| {
-                        line_starts.span_at(
-                            source,
-                            offset + range.start,
-                            offset + range.end,
-                            SpanPrecision::Token,
-                        )
+            if !repaired {
+                if let Some(span) = error
+                    .downcast_ref::<parser::LocatedParseError>()
+                    .and_then(parser::LocatedParseError::token_index)
+                    .and_then(|index| token_ranges.get(index))
+                    .and_then(|range| {
+                        content_source_offset.map(|offset| {
+                            line_starts.span_at(
+                                source,
+                                offset + range.start,
+                                offset + range.end,
+                                SpanPrecision::Token,
+                            )
+                        })
                     })
-                })
-            {
-                // Preserve semantic classifier ranges when the parser has no
-                // concrete unexpected token. Replace only with a proven range.
-                diagnostic.span = span;
+                {
+                    // Preserve semantic classifier ranges when the parser has no
+                    // concrete unexpected token. Replace only with a proven range.
+                    diagnostic.span = span;
+                }
             }
             let content_start = content_source_offset
                 .unwrap_or_else(|| line_starts.start(line_number) + statement.indent);
@@ -1073,6 +1231,9 @@ fn analyze_source_impl(
         }
     }
 
+    diagnostics.retain(|diagnostic| {
+        !(diagnostic.code == "applet.unknown" && assignment_lines.contains(&diagnostic.span.line))
+    });
     diagnostics.retain(|diagnostic| {
         diagnostic.severity != DiagnosticSeverity::Warning
             || !warning_suppressed(source, diagnostic.span.line, &diagnostic.code)
@@ -3728,11 +3889,36 @@ fn syntax_code(message: &str) -> &'static str {
 enum ForeignForm {
     Pipe,
     DiscardStderr,
+    RedirectStdout,
+    RedirectStderr,
 }
 
-/// Recognise a shell pipe `|` or a `2>/dev/null` redirect on a line that already
-/// fails to parse. The diagnostic is always returned, and its fix is attached only
-/// when the rewritten line or lines parse, so an offered fix always checks.
+fn format_redirect_target(token: &parser::Token<'_>, raw: &str) -> Option<String> {
+    match token {
+        parser::Token::String(_) => Some(raw.to_owned()),
+        parser::Token::Word(word) if !word.is_empty() => serde_json::to_string(word).ok(),
+        _ => None,
+    }
+}
+
+fn classify_redirect_word(text: &str) -> Option<ForeignForm> {
+    if text == "|" {
+        Some(ForeignForm::Pipe)
+    } else if text == "2>/dev/null" {
+        Some(ForeignForm::DiscardStderr)
+    } else if text == "2>&1" || text == "2>" || text == "2>>" || text.starts_with("2>") {
+        Some(ForeignForm::RedirectStderr)
+    } else if text == ">>" || text == ">" || text.starts_with(">>") || text.starts_with('>') {
+        Some(ForeignForm::RedirectStdout)
+    } else {
+        None
+    }
+}
+
+/// Recognise a shell pipe `|`, a `2>/dev/null` redirect, a stdout redirect `>`/`>>`,
+/// or a stderr redirect `2>FILE`/`2>>FILE`/`2>&1` on a line that already fails to
+/// parse. The diagnostic is always returned, and its fix is attached only when the
+/// rewritten line or lines parse, so an offered fix always checks.
 fn foreign_construct_repair(
     source: &str,
     content: &str,
@@ -3743,16 +3929,29 @@ fn foreign_construct_repair(
     line_starts: &LineStarts,
 ) -> Option<Diagnostic> {
     let offset = content_source_offset?;
-    let (index, form) = tokens
-        .iter()
-        .enumerate()
-        .find_map(|(index, token)| match token {
-            parser::Token::Word(text) if *text == "|" => Some((index, ForeignForm::Pipe)),
-            parser::Token::Word(text) if *text == "2>/dev/null" => {
-                Some((index, ForeignForm::DiscardStderr))
-            }
-            _ => None,
-        })?;
+    let (index, form) = tokens.iter().enumerate().find_map(|(index, token)| {
+        let parser::Token::Word(text) = token else {
+            return None;
+        };
+        let mut form = classify_redirect_word(text)?;
+        if matches!(form, ForeignForm::RedirectStderr)
+            && matches!(*text, "2>" | "2>>")
+            && (matches!(
+                tokens.get(index + 1),
+                Some(parser::Token::String(target)) if target.as_ref() == "/dev/null"
+            ) || matches!(
+                tokens.get(index + 1),
+                Some(parser::Token::Word("/dev/null"))
+            ))
+        {
+            form = ForeignForm::DiscardStderr;
+        }
+        Some((index, form))
+    })?;
+    let token_text = match tokens.get(index) {
+        Some(parser::Token::Word(text)) => *text,
+        _ => return None,
+    };
     let span_of = |range: &std::ops::Range<usize>| {
         line_starts.span_at(
             source,
@@ -3772,6 +3971,42 @@ fn foreign_construct_repair(
             "`2>/dev/null` is not Execute syntax; use `and discard stderr` after the command",
             "replace `2>/dev/null` with `and discard stderr`",
         ),
+        ForeignForm::RedirectStdout => {
+            if token_text.starts_with(">>") {
+                (
+                    "parse.foreign.redirect_stdout",
+                    "`>>` is not Execute syntax; write `then append to \"FILE\"` on the next line at the same indentation",
+                    "move `>>` redirect to a `then append to` line",
+                )
+            } else {
+                (
+                    "parse.foreign.redirect_stdout",
+                    "`>` is not Execute syntax; write `then save to \"FILE\"` on the next line at the same indentation",
+                    "move `>` redirect to a `then save to` line",
+                )
+            }
+        }
+        ForeignForm::RedirectStderr => {
+            if token_text == "2>&1" {
+                (
+                    "parse.foreign.redirect_stderr",
+                    "`2>&1` is not Execute syntax; use `and stderr merged` after the command",
+                    "replace `2>&1` with `and stderr merged`",
+                )
+            } else if token_text.starts_with("2>>") {
+                (
+                    "parse.foreign.redirect_stderr",
+                    "`2>>` is not Execute syntax; use `and stderr appended to \"FILE\"` after the command",
+                    "replace `2>>` with `and stderr appended to`",
+                )
+            } else {
+                (
+                    "parse.foreign.redirect_stderr",
+                    "`2>` is not Execute syntax; use `and stderr to \"FILE\"` after the command",
+                    "replace `2>` with `and stderr to`",
+                )
+            }
+        }
     };
     let mut diagnostic = Diagnostic::error(code, message, span_of(token_ranges.get(index)?));
     if let Some(edits) = foreign_rewrite(content, tokens, token_ranges, form, indent) {
@@ -3799,13 +4034,15 @@ fn foreign_rewrite(
     indent: usize,
 ) -> Option<Vec<(std::ops::Range<usize>, String)>> {
     let mut edits = Vec::new();
-    for (index, token) in tokens.iter().enumerate() {
-        let parser::Token::Word(text) = token else {
+    let mut index = 0;
+    while index < tokens.len() {
+        let Some(parser::Token::Word(text)) = tokens.get(index) else {
+            index += 1;
             continue;
         };
         let range = token_ranges.get(index)?;
-        match (form, *text) {
-            (ForeignForm::Pipe, "|") => {
+        match form {
+            ForeignForm::Pipe if *text == "|" => {
                 // The next stage moves to its own line, so the edit also takes the
                 // whitespace that separated it from the previous word.
                 let previous = token_ranges.get(index.checked_sub(1)?)?;
@@ -3813,11 +4050,82 @@ fn foreign_rewrite(
                     previous.end..range.end,
                     format!("\n{}pipe to", " ".repeat(indent)),
                 ));
+                index += 1;
             }
-            (ForeignForm::DiscardStderr, "2>/dev/null") => {
+            ForeignForm::DiscardStderr if *text == "2>/dev/null" => {
                 edits.push((range.clone(), "and discard stderr".to_owned()));
+                index += 1;
             }
-            _ => {}
+            ForeignForm::DiscardStderr
+                if matches!(*text, "2>" | "2>>")
+                    && (matches!(
+                        tokens.get(index + 1),
+                        Some(parser::Token::String(target)) if target.as_ref() == "/dev/null"
+                    ) || matches!(
+                        tokens.get(index + 1),
+                        Some(parser::Token::Word("/dev/null"))
+                    )) =>
+            {
+                let target_range = token_ranges.get(index + 1)?;
+                edits.push((
+                    range.start..target_range.end,
+                    "and discard stderr".to_owned(),
+                ));
+                index += 2;
+            }
+            ForeignForm::RedirectStdout if text.starts_with('>') => {
+                let (keyword, inline) = if let Some(rest) = text.strip_prefix(">>") {
+                    ("then append to", rest)
+                } else {
+                    ("then save to", text.strip_prefix('>')?)
+                };
+                let previous = token_ranges.get(index.checked_sub(1)?)?;
+                let (end, target) = if inline.is_empty() {
+                    if index + 2 != tokens.len() {
+                        return None;
+                    }
+                    let target_token = tokens.get(index + 1)?;
+                    let target_range = token_ranges.get(index + 1)?;
+                    let raw = content.get(target_range.clone())?;
+                    (target_range.end, format_redirect_target(target_token, raw)?)
+                } else {
+                    if index + 1 != tokens.len() {
+                        return None;
+                    }
+                    (range.end, serde_json::to_string(inline).ok()?)
+                };
+                edits.push((
+                    previous.end..end,
+                    format!("\n{}{keyword} {target}", " ".repeat(indent)),
+                ));
+                break;
+            }
+            ForeignForm::RedirectStderr if *text == "2>&1" => {
+                edits.push((range.clone(), "and stderr merged".to_owned()));
+                index += 1;
+            }
+            ForeignForm::RedirectStderr if text.starts_with("2>") => {
+                let (keyword, inline) = if let Some(rest) = text.strip_prefix("2>>") {
+                    ("and stderr appended to", rest)
+                } else {
+                    ("and stderr to", text.strip_prefix("2>")?)
+                };
+                let (end, target, step) = if inline.is_empty() {
+                    let target_token = tokens.get(index + 1)?;
+                    let target_range = token_ranges.get(index + 1)?;
+                    let raw = content.get(target_range.clone())?;
+                    (
+                        target_range.end,
+                        format_redirect_target(target_token, raw)?,
+                        2,
+                    )
+                } else {
+                    (range.end, serde_json::to_string(inline).ok()?, 1)
+                };
+                edits.push((range.start..end, format!("{keyword} {target}")));
+                index += step;
+            }
+            _ => index += 1,
         }
     }
     if edits.is_empty() {
@@ -3832,9 +4140,14 @@ fn foreign_rewrite(
     }
     rewritten.push_str(content.get(cursor..)?);
     // A pipe stage only follows a `run` stage, so other heads are not repaired.
+    let head = content.split_whitespace().next();
     let head_ok = match form {
-        ForeignForm::Pipe => content.split_whitespace().next() == Some("run"),
+        ForeignForm::Pipe => head == Some("run"),
         ForeignForm::DiscardStderr => true,
+        ForeignForm::RedirectStdout => {
+            matches!(head, Some("run" | "then" | "pipe" | "use" | "read"))
+        }
+        ForeignForm::RedirectStderr => matches!(head, Some("run" | "then")),
     };
     let checks = head_ok
         && rewritten.split('\n').all(|line| {
@@ -3844,10 +4157,10 @@ fn foreign_rewrite(
     checks.then_some(edits)
 }
 
-/// Recognise an `else` head, or a `for X in` head, on a line that fails as an
-/// unsupported control block. The diagnostic is always returned, and its fix is
-/// attached only when the whole program parses after the one-line rewrite, because a
-/// control head does not parse on its own line.
+/// Recognise an `else`, `elif`, or `for X in` head on a line that fails as an
+/// unsupported control block or foreign header. The diagnostic is always returned,
+/// and its fix is attached only when the whole program parses after the one-line
+/// rewrite, because a control head does not parse on its own line.
 fn control_foreign_repair(
     source: &str,
     content: &str,
@@ -3876,6 +4189,12 @@ fn control_foreign_repair(
             "`else` is not Execute syntax; use `otherwise` under the `if` it follows",
             "replace `else` with `otherwise`",
             (head_range.clone(), "otherwise".to_owned()),
+        ),
+        "elif" => (
+            "parse.foreign.elif",
+            "`elif` is not Execute syntax; use `otherwise if` under the `if` it follows",
+            "replace `elif` with `otherwise if`",
+            (head_range.clone(), "otherwise if".to_owned()),
         ),
         "for" if word(1).is_some_and(|name| name != "each") && word(2) == Some("in") => {
             let name_range = token_ranges.get(1)?;
@@ -3918,6 +4237,419 @@ fn control_foreign_repair(
         }
     }
     Some(diagnostic)
+}
+
+/// Recognise `set`/`let` assignments (`set x to 5`, `set x = 5`, `let x = 5`,
+/// `set x=5`) and rewrite them to `use value <value> as <name>` instead of
+/// falling through to `applet.unknown` (which would suggest `run "set"`).
+fn assignment_foreign_repair(
+    source: &str,
+    content: &str,
+    tokens: &[parser::Token<'_>],
+    token_ranges: &[std::ops::Range<usize>],
+    content_source_offset: Option<usize>,
+    line_starts: &LineStarts,
+) -> Option<Diagnostic> {
+    let offset = content_source_offset?;
+    let word = |index: usize| match tokens.get(index) {
+        Some(parser::Token::Word(text)) => Some(*text),
+        _ => None,
+    };
+    let head = word(0)?;
+    if !matches!(head, "set" | "let") {
+        return None;
+    }
+    let parsed_assignment = match (word(1), word(2)) {
+        (Some(name), Some("to" | "=")) if parser::is_identifier(name) => {
+            let value_text = token_ranges
+                .get(3)
+                .and_then(|first| content.get(first.start..))
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            Some((name.to_owned(), value_text.map(str::to_owned)))
+        }
+        (Some(assign), _) if assign.contains('=') => {
+            let (name, rest) = assign.split_once('=')?;
+            if !parser::is_identifier(name) {
+                None
+            } else if !rest.is_empty() {
+                let tail = token_ranges
+                    .get(2)
+                    .and_then(|next| content.get(next.start..))
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                let value_text = match tail {
+                    Some(tail) => format!("{rest} {tail}"),
+                    None => rest.to_owned(),
+                };
+                Some((name.to_owned(), Some(value_text)))
+            } else {
+                let value_text = token_ranges
+                    .get(2)
+                    .and_then(|first| content.get(first.start..))
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                Some((name.to_owned(), value_text.map(str::to_owned)))
+            }
+        }
+        _ => None,
+    }?;
+    let (name, value_text) = parsed_assignment;
+    let span = line_starts.span_at(source, offset, offset + content.len(), SpanPrecision::Token);
+    let Some(value_text) = value_text else {
+        return Some(Diagnostic::error(
+            "parse.foreign.assignment",
+            format!("`{head}` assignment is not Execute syntax; use `use value <value> as {name}`"),
+            span,
+        ));
+    };
+    let replacement = format!("use value {value_text} as {name}");
+    let mut diagnostic = Diagnostic::error(
+        "parse.foreign.assignment",
+        format!("`{content}` is not Execute syntax; use `{replacement}`"),
+        span.clone(),
+    );
+    let checks = parser::tokenize_with_ranges(&replacement)
+        .is_ok_and(|(repaired, _)| parser::validate_statement(&repaired).is_ok());
+    if checks {
+        diagnostic.fixes.push(SuggestedFix::replace(
+            format!("replace `{head}` assignment with `{replacement}`"),
+            span,
+            replacement,
+        ));
+    }
+    Some(diagnostic)
+}
+
+/// Recognise foreign type aliases (`string`, `str`, `int`, `number`) and
+/// `from args`/`from argv` in `accept` and `produce` declarations.
+fn declaration_foreign_repair(
+    source: &str,
+    content: &str,
+    tokens: &[parser::Token<'_>],
+    token_ranges: &[std::ops::Range<usize>],
+    content_source_offset: Option<usize>,
+    line_starts: &LineStarts,
+) -> Option<Diagnostic> {
+    let offset = content_source_offset?;
+    let word = |index: usize| match tokens.get(index) {
+        Some(parser::Token::Word(text)) => Some(*text),
+        _ => None,
+    };
+    let span_of = |range: &std::ops::Range<usize>| {
+        line_starts.span_at(
+            source,
+            offset + range.start,
+            offset + range.end,
+            SpanPrecision::Token,
+        )
+    };
+    let head = word(0)?;
+    let (type_start, is_input) = match head {
+        "accept" if word(2) == Some("as") => (3, true),
+        "produce" => (1, false),
+        _ => return None,
+    };
+    let alias_index = if word(type_start) == Some("list") && word(type_start + 1) == Some("of") {
+        type_start + 2
+    } else {
+        type_start
+    };
+    let mut fix_spec: Option<(&str, String, &str, usize, &str)> = None;
+    if let Some(alias) = word(alias_index) {
+        let replacement = match alias {
+            "string" | "str" => Some(("text", None)),
+            "int" => Some(("integer", None)),
+            "number" => Some((
+                "integer",
+                Some(if is_input {
+                    "`number` is not an input type in Execute; use `integer` for whole numbers or `json` for decimals"
+                } else {
+                    "`number` is not an output type in Execute; use `integer` for whole numbers or `json` for decimals"
+                }),
+            )),
+            _ => None,
+        };
+        if let Some((target_type, custom_message)) = replacement {
+            let message = match custom_message {
+                Some(text) => text.to_owned(),
+                None => format!("`{alias}` is not Execute syntax; use `{target_type}`"),
+            };
+            fix_spec = Some((
+                "parse.foreign.type_alias",
+                message,
+                target_type,
+                alias_index,
+                if alias == "number" {
+                    "replace `number` with `integer`"
+                } else if target_type == "text" {
+                    "replace type alias with `text`"
+                } else {
+                    "replace type alias with `integer`"
+                },
+            ));
+        }
+    }
+    if fix_spec.is_none() && is_input {
+        for index in type_start..tokens.len().saturating_sub(1) {
+            if word(index) == Some("from") && matches!(word(index + 1), Some("args" | "argv")) {
+                let bad = word(index + 1)?;
+                fix_spec = Some((
+                    "parse.foreign.arguments",
+                    format!("`from {bad}` is not Execute syntax; use `from arguments`"),
+                    "arguments",
+                    index + 1,
+                    "replace with `arguments`",
+                ));
+                break;
+            }
+        }
+    }
+    let (code, message, replacement, edit_index, fix_message) = fix_spec?;
+    let edit_range = token_ranges.get(edit_index)?;
+    let mut diagnostic = Diagnostic::error(code, message, span_of(edit_range));
+    let rewritten_line = format!(
+        "{}{}{}",
+        content.get(..edit_range.start)?,
+        replacement,
+        content.get(edit_range.end..)?
+    );
+    if source.get(offset..offset + content.len()) == Some(content) {
+        let whole = format!(
+            "{}{}{}",
+            source.get(..offset)?,
+            rewritten_line,
+            source.get(offset + content.len()..)?
+        );
+        if parser::parse(&whole).is_ok() {
+            diagnostic.fixes.push(SuggestedFix::replace(
+                fix_message,
+                span_of(edit_range),
+                replacement,
+            ));
+        }
+    }
+    Some(diagnostic)
+}
+
+/// Recognise compound boolean operators (`&&`, `and`) and numeric comparison
+/// operators (`>`, `<`, `>=`, `<=`) inside `if`, `otherwise if`, or `while`
+/// value conditions. Message only: Execute nests `if` blocks and calls
+/// `number.compare`.
+fn condition_foreign_repair(
+    source: &str,
+    content: &str,
+    tokens: &[parser::Token<'_>],
+    token_ranges: &[std::ops::Range<usize>],
+    content_source_offset: Option<usize>,
+    line_starts: &LineStarts,
+) -> Option<Diagnostic> {
+    let offset = content_source_offset?;
+    let word = |index: usize| match tokens.get(index) {
+        Some(parser::Token::Word(text)) => Some(*text),
+        _ => None,
+    };
+    let (keyword, cond_start) = match (word(0), word(1)) {
+        (Some("if"), _) => ("if", 1),
+        (Some("otherwise"), Some("if")) => ("otherwise if", 2),
+        (Some("while"), _) => ("while", 1),
+        _ => return None,
+    };
+    if word(cond_start) == Some("run") {
+        return None;
+    }
+    let span_of = |range: &std::ops::Range<usize>| {
+        line_starts.span_at(
+            source,
+            offset + range.start,
+            offset + range.end,
+            SpanPrecision::Token,
+        )
+    };
+    let mut depth = 0usize;
+    let mut comparison_hit: Option<(usize, &str, String, String)> = None;
+    for (index, token) in tokens.iter().enumerate().skip(cond_start) {
+        match token {
+            parser::Token::LeftBracket | parser::Token::LeftBrace => depth += 1,
+            parser::Token::RightBracket | parser::Token::RightBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            parser::Token::Word(text) if depth == 0 => {
+                if *text == "&&" || *text == "and" || text.contains("&&") {
+                    let op = if *text == "and" { "and" } else { "&&" };
+                    let range = token_ranges.get(index)?;
+                    return Some(Diagnostic::error(
+                        "parse.foreign.compound_condition",
+                        format!(
+                            "`{op}` is not supported in `{keyword}` conditions; nest a second `if` inside the first `if` body (or compute a boolean with an applet first)"
+                        ),
+                        span_of(range),
+                    ));
+                }
+                if comparison_hit.is_none() {
+                    if matches!(*text, ">" | "<" | ">=" | "<=") {
+                        let left = if index > cond_start {
+                            let start = token_ranges.get(cond_start)?.start;
+                            let end = token_ranges.get(index - 1)?.end;
+                            content.get(start..end).unwrap_or("<left>").to_owned()
+                        } else {
+                            "<left>".to_owned()
+                        };
+                        let right = if index + 1 < tokens.len() {
+                            let start = token_ranges.get(index + 1)?.start;
+                            let end = token_ranges.last()?.end;
+                            content.get(start..end).unwrap_or("<right>").to_owned()
+                        } else {
+                            "<right>".to_owned()
+                        };
+                        comparison_hit = Some((index, *text, left, right));
+                    } else if let Some((op, left, right)) = split_inline_comparison(text) {
+                        comparison_hit = Some((index, op, left.to_owned(), right.to_owned()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (index, op, left, right) = comparison_hit?;
+    let check = match op {
+        ">" => "cmp is 1",
+        "<" => "cmp is -1",
+        ">=" => "cmp is not -1",
+        "<=" => "cmp is not 1",
+        _ => "cmp is 1",
+    };
+    let range = token_ranges.get(index)?;
+    Some(Diagnostic::error(
+        "parse.foreign.comparison",
+        format!(
+            "`{op}` is not supported in `{keyword}` conditions; use `run number.compare with left {left} and right {right} as cmp` and check `{keyword} {check}`"
+        ),
+        span_of(range),
+    ))
+}
+
+fn split_inline_comparison(text: &str) -> Option<(&'static str, &str, &str)> {
+    for op in [">=", "<=", ">", "<"] {
+        if let Some((left, right)) = text.split_once(op) {
+            if left.is_empty() || right.is_empty() {
+                continue;
+            }
+            if op == ">" && (left.ends_with('-') || left.ends_with('=')) {
+                continue;
+            }
+            return Some((op, left, right));
+        }
+    }
+    None
+}
+
+/// Recognise `then save "file"` or `then append "file"` missing the `to` keyword.
+fn save_missing_to_repair(
+    source: &str,
+    content: &str,
+    tokens: &[parser::Token<'_>],
+    token_ranges: &[std::ops::Range<usize>],
+    content_source_offset: Option<usize>,
+    line_starts: &LineStarts,
+) -> Option<Diagnostic> {
+    let offset = content_source_offset?;
+    let word = |index: usize| match tokens.get(index) {
+        Some(parser::Token::Word(text)) => Some(*text),
+        _ => None,
+    };
+    if word(0) != Some("then") {
+        return None;
+    }
+    let verb = match word(1) {
+        Some(verb @ ("save" | "append")) => verb,
+        _ => return None,
+    };
+    if word(2) == Some("to") {
+        return None;
+    }
+    let span_of = |range: &std::ops::Range<usize>| {
+        line_starts.span_at(
+            source,
+            offset + range.start,
+            offset + range.end,
+            SpanPrecision::Token,
+        )
+    };
+    let Some(target_range) = token_ranges.get(2) else {
+        let verb_range = token_ranges.get(1)?;
+        return Some(Diagnostic::error(
+            "parse.foreign.save_missing_to",
+            format!("`then {verb}` requires `to`; write `then {verb} to <file>`"),
+            span_of(verb_range),
+        ));
+    };
+    let mut diagnostic = Diagnostic::error(
+        "parse.foreign.save_missing_to",
+        format!("`then {verb}` requires `to`; write `then {verb} to <file>`"),
+        span_of(target_range),
+    );
+    let rewritten_line = format!(
+        "{}to {}",
+        content.get(..target_range.start)?,
+        content.get(target_range.start..)?
+    );
+    let checks = parser::tokenize_with_ranges(&rewritten_line)
+        .is_ok_and(|(repaired, _)| parser::validate_statement(&repaired).is_ok());
+    if checks {
+        let insert_span = line_starts.span_at(
+            source,
+            offset + target_range.start,
+            offset + target_range.start,
+            SpanPrecision::Token,
+        );
+        diagnostic.fixes.push(SuggestedFix::replace(
+            format!("insert `to` in `then {verb} to`"),
+            insert_span,
+            "to ",
+        ));
+    }
+    Some(diagnostic)
+}
+
+/// Find a safe top-level insertion offset for an `accept ... from arguments`
+/// declaration. Returns `None` when `line` sits inside a `define` block so we
+/// never inject a top-level input for a reusable program's local reference.
+fn foreign_arguments_insert_offset(source: &str, line: usize) -> Option<usize> {
+    let line_starts = LineStarts::new(source);
+    let mut insert_after: Option<usize> = None;
+    let mut in_definition = false;
+    for statement in parser::logical_lines(source).unwrap_or_default() {
+        if statement.number == line {
+            if statement.indent == 0 {
+                in_definition = false;
+            }
+            break;
+        }
+        if statement.number > line {
+            break;
+        }
+        let Ok(tokens) = parser::tokenize(&statement.text) else {
+            continue;
+        };
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        if statement.indent == 0 {
+            in_definition = matches!(first, parser::Token::Word("define"));
+            if matches!(first, parser::Token::Word("execute" | "accept" | "produce")) {
+                let line_start = line_starts.start(statement.number);
+                let line_end = source[line_start..]
+                    .find('\n')
+                    .map_or(source.len(), |end| line_start + end + 1);
+                insert_after = Some(line_end);
+            }
+        }
+    }
+    if in_definition {
+        return None;
+    }
+    Some(insert_after.unwrap_or(0))
 }
 
 /// When a stray-token failure is only an invocation suffix-order error, build a
@@ -4314,10 +5046,12 @@ fn collect_program_diagnostics(
                     ),
                     span.clone(),
                 );
-                if name == "args" && span.precision == SpanPrecision::Token {
+                if matches!(name.as_str(), "args" | "argv")
+                    && span.precision == SpanPrecision::Token
+                {
                     diagnostic.message.push_str("; did you mean \"arguments\"?");
                     diagnostic.fixes.push(SuggestedFix::replace(
-                        "rename `args` to `arguments`",
+                        format!("rename `{name}` to `arguments`"),
                         span,
                         "arguments",
                     ));
@@ -6105,22 +6839,56 @@ fn collect_undefined_references(
             else {
                 return;
             };
-            let mut diagnostic = Diagnostic::error(
-                "check.undefined_name",
-                format!("undefined result {name:?}"),
-                span.clone(),
-            );
-            if let Some(suggestion) = suggest::closest(name, known_names.iter().map(String::as_str))
-            {
+            let diagnostic = if matches!(name.as_str(), "args" | "argv") {
+                let mut diagnostic = Diagnostic::error(
+                    "parse.foreign.arguments",
+                    format!(
+                        "`{name}` is not a built-in binding in Execute; declare `accept {name} as list of text from arguments` at the top of the program"
+                    ),
+                    span.clone(),
+                );
+                if let Some(insert_offset) = foreign_arguments_insert_offset(source, line) {
+                    let declaration = format!("accept {name} as list of text from arguments\n");
+                    if let (Some(prefix), Some(suffix)) =
+                        (source.get(..insert_offset), source.get(insert_offset..))
+                    {
+                        let whole = format!("{prefix}{declaration}{suffix}");
+                        if parser::parse(&whole).is_ok() {
+                            let insert_span = line_starts.span_at(
+                                source,
+                                insert_offset,
+                                insert_offset,
+                                SpanPrecision::Token,
+                            );
+                            diagnostic.fixes.push(SuggestedFix::replace(
+                                format!("declare `{name}` with `from arguments`"),
+                                insert_span,
+                                declaration,
+                            ));
+                        }
+                    }
+                }
                 diagnostic
-                    .message
-                    .push_str(&format!("; did you mean {suggestion:?}?"));
-                diagnostic.fixes.push(SuggestedFix::replace(
-                    format!("replace {name:?} with {suggestion:?}"),
-                    span,
-                    suggestion,
-                ));
-            }
+            } else {
+                let mut diagnostic = Diagnostic::error(
+                    "check.undefined_name",
+                    format!("undefined result {name:?}"),
+                    span.clone(),
+                );
+                if let Some(suggestion) =
+                    suggest::closest(name, known_names.iter().map(String::as_str))
+                {
+                    diagnostic
+                        .message
+                        .push_str(&format!("; did you mean {suggestion:?}?"));
+                    diagnostic.fixes.push(SuggestedFix::replace(
+                        format!("replace {name:?} with {suggestion:?}"),
+                        span,
+                        suggestion,
+                    ));
+                }
+                diagnostic
+            };
             diagnostics.push(diagnostic);
         }
         Value::List(values) => {
@@ -6210,8 +6978,11 @@ fn unknown_applet_diagnostic(
 
     if fix.is_none() && token {
         let rest = source[span.end_byte..].split('\n').next().unwrap_or("");
+        let is_foreign_assignment_head = matches!(words.first(), Some(&"set" | &"let"))
+            && (phrase.contains('=') || words.get(2) == Some(&"to"));
         let plain = source[span.start_byte..span.end_byte] == *phrase
-            && !phrase.contains(['"', '\\'])
+            && !phrase.contains(['"', '\\', '='])
+            && !is_foreign_assignment_head
             && parser::strip_comment(rest).trim().is_empty();
         if let (true, Some(executable)) = (plain, words.first()) {
             let mut replacement = format!("\"{executable}\"");

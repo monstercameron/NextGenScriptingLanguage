@@ -1,9 +1,16 @@
-//! Shell habits with one Execute form: a `|` pipe and a `2>/dev/null` redirect get a
-//! `parse.foreign.*` diagnostic, and the offered fix must make the program check.
-//! A keyword suggestion never names a keyword for a first word that is a known applet.
+//! Shell and scripting habits with one Execute form get a `parse.foreign.*`
+//! diagnostic (or `check.parameter.direct` for direct-executable `args`/`argv`),
+//! and every offered fix must make the program check. A keyword suggestion never
+//! names a keyword for a first word that is a known applet, and `set x to 5` never
+//! suggests running `set`.
 
-use flow::diagnostics::{analyze_source, Diagnostic, DiagnosticSeverity, SuggestedFix};
+use flow::diagnostics::{
+    analyze_source, code_info, Diagnostic, DiagnosticSeverity, SuggestedFix, CODES,
+};
 use flow::manifest::Registry;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::path::Path;
 
 /// Apply every edit of a fix, highest offset first so earlier offsets stay valid.
 fn apply(source: &str, fix: &SuggestedFix) -> String {
@@ -170,4 +177,368 @@ fn a_for_in_loop_becomes_for_each_that_checks() {
         "for each item in [\"a\", \"b\"]\n  run \"true\"\n"
     );
     assert!(errors(&repaired, &registry).is_empty(), "{repaired:?}");
+}
+
+#[test]
+fn stdout_redirects_become_then_save_to_and_then_append_to() {
+    let registry = Registry::default();
+    for (source, needle, expected) in [
+        (
+            "run \"ls\" with arguments [\"-l\"] > \"out.txt\"\n",
+            "then save to",
+            "run \"ls\" with arguments [\"-l\"]\nthen save to \"out.txt\"\n",
+        ),
+        (
+            "run \"ls\" >> \"log.txt\"\n",
+            "then append to",
+            "run \"ls\"\nthen append to \"log.txt\"\n",
+        ),
+        (
+            "run \"ls\" >out.txt\n",
+            "then save to",
+            "run \"ls\"\nthen save to \"out.txt\"\n",
+        ),
+    ] {
+        let diagnostic = only_diagnostic(source, &registry, "parse.foreign.redirect_stdout");
+        assert!(
+            diagnostic.message.contains(needle),
+            "{}",
+            diagnostic.message
+        );
+        let fix = diagnostic.fixes.first().expect("a stdout redirect fix");
+        let repaired = apply(source, fix);
+        assert_eq!(repaired, expected);
+        assert!(errors(&repaired, &registry).is_empty(), "{repaired:?}");
+    }
+}
+
+#[test]
+fn stderr_file_redirect_becomes_and_stderr_to() {
+    let registry = Registry::default();
+    for (source, expected) in [
+        (
+            "run \"ls\" 2>\"err.txt\"\n",
+            "run \"ls\" and stderr to \"err.txt\"\n",
+        ),
+        (
+            "run \"ls\" 2>err.txt\n",
+            "run \"ls\" and stderr to \"err.txt\"\n",
+        ),
+    ] {
+        let diagnostic = only_diagnostic(source, &registry, "parse.foreign.redirect_stderr");
+        assert!(
+            diagnostic.message.contains("and stderr to"),
+            "{}",
+            diagnostic.message
+        );
+        let fix = diagnostic.fixes.first().expect("a stderr redirect fix");
+        let repaired = apply(source, fix);
+        assert_eq!(repaired, expected);
+        assert!(errors(&repaired, &registry).is_empty(), "{repaired:?}");
+    }
+}
+
+#[test]
+fn elif_becomes_otherwise_if_that_checks() {
+    let registry = Registry::default();
+    let source = "if true is true\n  run \"true\"\nelif false is true\n  run \"false\"\n";
+    let diagnostic = only_diagnostic(source, &registry, "parse.foreign.elif");
+    assert!(
+        diagnostic.message.contains("`otherwise if`"),
+        "{}",
+        diagnostic.message
+    );
+    let fix = diagnostic.fixes.first().expect("an otherwise if fix");
+    let repaired = apply(source, fix);
+    assert_eq!(
+        repaired,
+        "if true is true\n  run \"true\"\notherwise if false is true\n  run \"false\"\n"
+    );
+    assert!(errors(&repaired, &registry).is_empty(), "{repaired:?}");
+
+    let standalone = "elif true is true\n  run \"true\"\n";
+    let standalone_diag = only_diagnostic(standalone, &registry, "parse.foreign.elif");
+    assert!(
+        standalone_diag.fixes.is_empty(),
+        "an otherwise if with no if does not check: {standalone_diag:#?}"
+    );
+}
+
+#[test]
+fn args_and_argv_suggest_from_arguments_or_arguments_parameter() {
+    let registry = Registry::default();
+    for (source, expected) in [
+        (
+            "run \"printf\" with arguments args\n",
+            "accept args as list of text from arguments\nrun \"printf\" with arguments args\n",
+        ),
+        (
+            "run \"printf\" with arguments argv\n",
+            "accept argv as list of text from arguments\nrun \"printf\" with arguments argv\n",
+        ),
+        (
+            "accept x as list of text from args\n",
+            "accept x as list of text from arguments\n",
+        ),
+        (
+            "accept x as list of text from argv\n",
+            "accept x as list of text from arguments\n",
+        ),
+    ] {
+        let diagnostic = only_diagnostic(source, &registry, "parse.foreign.arguments");
+        assert!(
+            diagnostic.message.contains("from arguments"),
+            "{}",
+            diagnostic.message
+        );
+        let fix = diagnostic.fixes.first().expect("an arguments fix");
+        let repaired = apply(source, fix);
+        assert_eq!(repaired, expected);
+        assert!(errors(&repaired, &registry).is_empty(), "{repaired:?}");
+    }
+
+    for source in [
+        "run \"grep\" with args [\"needle\"]\n",
+        "run \"grep\" with argv [\"needle\"]\n",
+    ] {
+        let diagnostic = only_diagnostic(source, &registry, "check.parameter.direct");
+        assert!(
+            diagnostic.message.contains("`arguments`"),
+            "{}",
+            diagnostic.message
+        );
+        let fix = diagnostic.fixes.first().expect("a parameter rename fix");
+        let repaired = apply(source, fix);
+        assert_eq!(repaired, "run \"grep\" with arguments [\"needle\"]\n");
+        assert!(errors(&repaired, &registry).is_empty(), "{repaired:?}");
+    }
+}
+
+#[test]
+fn foreign_type_aliases_rewrite_to_text_or_integer() {
+    let registry = Registry::default();
+    for (source, needle, expected) in [
+        ("accept name as string\n", "`text`", "accept name as text\n"),
+        ("accept name as str\n", "`text`", "accept name as text\n"),
+        (
+            "accept count as int\n",
+            "`integer`",
+            "accept count as integer\n",
+        ),
+        (
+            "accept count as number\n",
+            "not an input type",
+            "accept count as integer\n",
+        ),
+        (
+            "accept items as list of string\n",
+            "`text`",
+            "accept items as list of text\n",
+        ),
+    ] {
+        let diagnostic = only_diagnostic(source, &registry, "parse.foreign.type_alias");
+        assert!(
+            diagnostic.message.contains(needle),
+            "{}",
+            diagnostic.message
+        );
+        let fix = diagnostic.fixes.first().expect("a type alias fix");
+        let repaired = apply(source, fix);
+        assert_eq!(repaired, expected);
+        assert!(errors(&repaired, &registry).is_empty(), "{repaired:?}");
+    }
+}
+
+#[test]
+fn compound_and_numeric_comparison_conditions_explain_execute_form_without_fix() {
+    let registry = Registry::default();
+    for source in [
+        "if a is 1 && b is 2\n  run \"true\"\n",
+        "if n is 1 and n is 2\n  run \"true\"\n",
+        "while a is 1 && b is 2\n  run \"true\"\n",
+    ] {
+        let diagnostic = only_diagnostic(source, &registry, "parse.foreign.compound_condition");
+        assert!(
+            diagnostic.message.contains("nest a second `if`"),
+            "{}",
+            diagnostic.message
+        );
+        assert!(diagnostic.fixes.is_empty(), "{diagnostic:#?}");
+    }
+
+    for (source, check) in [
+        ("if count > 3\n  run \"true\"\n", "cmp is 1"),
+        ("if count < 3\n  run \"true\"\n", "cmp is -1"),
+        ("if count >= 3\n  run \"true\"\n", "cmp is not -1"),
+        ("if count <= 3\n  run \"true\"\n", "cmp is not 1"),
+        ("if count>3\n  run \"true\"\n", "cmp is 1"),
+    ] {
+        let diagnostic = only_diagnostic(source, &registry, "parse.foreign.comparison");
+        assert!(
+            diagnostic.message.contains("number.compare") && diagnostic.message.contains(check),
+            "{}",
+            diagnostic.message
+        );
+        assert!(diagnostic.fixes.is_empty(), "{diagnostic:#?}");
+    }
+
+    // Quoted strings containing foreign operators are literal values, not errors.
+    for source in [
+        "if a is \"foo && bar\"\n  run \"true\"\n",
+        "if a is \"1 > 2\"\n  run \"true\"\n",
+    ] {
+        let diagnostics = analyze_source(source, &registry);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| !d.code.starts_with("parse.foreign.")),
+            "{diagnostics:#?}"
+        );
+    }
+}
+
+#[test]
+fn then_save_missing_to_inserts_to_that_checks() {
+    let registry = Registry::default();
+    for (source, needle, expected) in [
+        (
+            "run \"ls\"\nthen save \"out.txt\"\n",
+            "then save to",
+            "run \"ls\"\nthen save to \"out.txt\"\n",
+        ),
+        (
+            "run \"ls\"\nthen append \"log.txt\"\n",
+            "then append to",
+            "run \"ls\"\nthen append to \"log.txt\"\n",
+        ),
+    ] {
+        let diagnostic = only_diagnostic(source, &registry, "parse.foreign.save_missing_to");
+        assert!(
+            diagnostic.message.contains(needle),
+            "{}",
+            diagnostic.message
+        );
+        let fix = diagnostic.fixes.first().expect("a missing-to fix");
+        let repaired = apply(source, fix);
+        assert_eq!(repaired, expected);
+        assert!(errors(&repaired, &registry).is_empty(), "{repaired:?}");
+    }
+}
+
+#[test]
+fn set_and_let_suggest_use_value_and_never_run_set() {
+    let registry = Registry::default();
+    for (source, expected) in [
+        ("set x to 5\n", "use value 5 as x\n"),
+        ("set x = 5\n", "use value 5 as x\n"),
+        ("let x = 5\n", "use value 5 as x\n"),
+        ("set msg to \"hello\"\n", "use value \"hello\" as msg\n"),
+        ("set x=5\n", "use value 5 as x\n"),
+    ] {
+        let diagnostics = analyze_source(source, &registry);
+        for diagnostic in &diagnostics {
+            assert_ne!(diagnostic.code, "applet.unknown", "{diagnostics:#?}");
+            assert!(
+                !diagnostic.message.contains("run \"set\"")
+                    && !diagnostic.message.contains("run \"let\""),
+                "{diagnostics:#?}"
+            );
+            for fix in &diagnostic.fixes {
+                for edit in &fix.edits {
+                    assert!(
+                        !edit.replacement.contains("run \"set\"")
+                            && !edit.replacement.contains("run \"let\""),
+                        "{diagnostics:#?}"
+                    );
+                }
+            }
+        }
+        let diagnostic = only_diagnostic(source, &registry, "parse.foreign.assignment");
+        assert!(
+            diagnostic.message.contains("use value"),
+            "{}",
+            diagnostic.message
+        );
+        let fix = diagnostic.fixes.first().expect("an assignment fix");
+        let repaired = apply(source, fix);
+        assert_eq!(repaired, expected);
+        assert!(errors(&repaired, &registry).is_empty(), "{repaired:?}");
+    }
+
+    let with_equals = only_diagnostic("foo=bar\n", &registry, "applet.unknown");
+    assert!(
+        with_equals.fixes.is_empty(),
+        "unknown applet containing `=` must not be quoted as an executable: {with_equals:#?}"
+    );
+}
+
+#[test]
+fn foreign_constructs_json_matches_diagnostics_and_codes() {
+    let registry = Registry::default();
+    let catalog_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/foreign_constructs.json");
+    let raw = std::fs::read_to_string(&catalog_path).expect("read tools/foreign_constructs.json");
+    let catalog: Value = serde_json::from_str(&raw).expect("parse tools/foreign_constructs.json");
+    assert_eq!(catalog["schema"], "execute.foreign_constructs.v1");
+
+    let constructs = catalog["constructs"].as_array().expect("constructs array");
+    let mut ids = BTreeSet::new();
+    let mut catalog_codes = BTreeSet::new();
+    for entry in constructs {
+        let id = entry["id"].as_str().expect("id string");
+        assert!(ids.insert(id), "duplicate construct id {id}");
+
+        let code = entry["code"].as_str().expect("code string");
+        assert!(
+            code_info(code).is_some(),
+            "construct {id} references unpublished code {code}"
+        );
+        catalog_codes.insert(code);
+
+        let example = entry["example"].as_str().expect("example string");
+        let message_contains = entry["message_contains"]
+            .as_str()
+            .expect("message_contains string");
+        let fixable = entry["fixable"].as_bool().expect("fixable bool");
+        let checks_after_fix = entry["checks_after_fix"]
+            .as_bool()
+            .expect("checks_after_fix bool");
+
+        let diagnostic = only_diagnostic(example, &registry, code);
+        assert!(
+            diagnostic.message.contains(message_contains),
+            "construct {id}: message {:?} missing {:?}",
+            diagnostic.message,
+            message_contains
+        );
+        if fixable {
+            let expected_fix = entry["expected_fix"].as_str().expect("expected_fix string");
+            let fix = diagnostic
+                .fixes
+                .first()
+                .unwrap_or_else(|| panic!("construct {id}: expected a fix in {diagnostic:#?}"));
+            let repaired = apply(example, fix);
+            assert_eq!(repaired, expected_fix, "construct {id}");
+            if checks_after_fix {
+                assert!(
+                    errors(&repaired, &registry).is_empty(),
+                    "construct {id}: repaired {repaired:?} did not check"
+                );
+            }
+        } else {
+            assert!(
+                diagnostic.fixes.is_empty(),
+                "construct {id}: expected no fix in {diagnostic:#?}"
+            );
+        }
+    }
+
+    for info in CODES {
+        if info.code.starts_with("parse.foreign.") {
+            assert!(
+                catalog_codes.contains(info.code),
+                "published foreign code {} missing from tools/foreign_constructs.json",
+                info.code
+            );
+        }
+    }
 }

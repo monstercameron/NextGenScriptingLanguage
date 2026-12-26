@@ -1,9 +1,15 @@
 {
   "corpus": "examples",
   "counts": {
+    "example.hardcoded_tmp": 4,
     "example.jq_object_build": 246,
+    "example.missing_header": 367,
     "example.printf_bind": 60,
+    "example.printf_json": 1,
+    "example.shell_out": 0,
+    "example.text_concat_chain": 0,
     "example.text_concat_json": 0,
+    "example.unannotated_allow": 0,
     "example.unread_binding": 241
   },
   "version": 1

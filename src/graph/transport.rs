@@ -4391,6 +4391,11 @@ impl GraphExecutor for RuntimeGraphExecutor {
                 bail!("renderer backend {backend:?} is not installed in this executor")
             }
             GraphNodeKind::Zip => run_zip(io),
+            GraphNodeKind::LatestOf => run_latest_of(node, io),
+            GraphNodeKind::KeyedJoin {
+                key_pointer,
+                max_pending_per_side,
+            } => run_keyed_join(io, key_pointer, *max_pending_per_side),
         }
     }
 }
@@ -4423,6 +4428,223 @@ fn run_zip(io: &mut NodeIo) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Maintains the latest value seen on each bound streaming input port. Once
+/// every required input (or every declared input when none is marked
+/// `required`) has emitted at least once, emits a combined record keyed by
+/// input port name on `latest` whenever any input emits. Exits cleanly when
+/// all inputs reach EOF, or promptly on cancellation.
+fn run_latest_of(node: &GraphNode, io: &mut NodeIo) -> Result<()> {
+    let declared_inputs = &node.inputs;
+    let has_explicit_required = declared_inputs.values().any(|port| port.required);
+    let required_count = if has_explicit_required {
+        declared_inputs
+            .values()
+            .filter(|port| port.required)
+            .count()
+    } else {
+        declared_inputs.len()
+    };
+    let mut latest = BTreeMap::<String, Value>::new();
+    let mut required_seen = BTreeSet::<String>::new();
+
+    while let Some(event) = io.recv_any()? {
+        let port = event
+            .input
+            .as_ref()
+            .map(|input| input.port.clone())
+            .ok_or_else(|| anyhow!("latest_of node {:?} received an unrouted event", io.node))?;
+        let Some(port_schema) = declared_inputs.get(&port) else {
+            bail!("latest_of node {:?} has no input {port:?}", io.node);
+        };
+        let PortValue::Value(value) = event.payload else {
+            bail!(
+                "latest_of node {:?} combines record/event values, not bytes",
+                io.node
+            );
+        };
+        if !has_explicit_required || port_schema.required {
+            required_seen.insert(port.clone());
+        }
+        latest.insert(port, value);
+        if required_seen.len() >= required_count {
+            let combined = Value::Record(latest.clone());
+            io.emit("latest", PortValue::Value(combined))?;
+        }
+    }
+    Ok(())
+}
+
+/// Inner equi-join of records arriving on `left` and `right`, matched by the
+/// RFC 6901 JSON pointer `key_pointer`. Matching pairs are consumed FIFO per
+/// key (1-to-1) and emitted deterministically on `joined` as
+/// `{ "key", "left", "right" }`. Unmatched records are buffered per side up to
+/// `max_pending_per_side`; exceeding either buffer fails closed.
+fn run_keyed_join(io: &mut NodeIo, key_pointer: &str, max_pending_per_side: usize) -> Result<()> {
+    if max_pending_per_side == 0
+        || max_pending_per_side > super::plan::MAX_KEYED_JOIN_PENDING_PER_SIDE
+    {
+        bail!(
+            "keyed_join node {:?} max_pending_per_side {} must be in 1..={}",
+            io.node,
+            max_pending_per_side,
+            super::plan::MAX_KEYED_JOIN_PENDING_PER_SIDE
+        );
+    }
+    if key_pointer.len() > crate::contracts::JSON_POINTER_MAX_BYTES {
+        bail!(
+            "keyed_join node {:?} key_pointer exceeds {} bytes",
+            io.node,
+            crate::contracts::JSON_POINTER_MAX_BYTES
+        );
+    }
+    let segments = crate::contracts::json_pointer_segments(key_pointer).with_context(|| {
+        format!(
+            "keyed_join node {:?} has invalid key_pointer {key_pointer:?}",
+            io.node
+        )
+    })?;
+    if segments.len() > crate::contracts::JSON_POINTER_MAX_SEGMENTS {
+        bail!(
+            "keyed_join node {:?} key_pointer exceeds {} segments",
+            io.node,
+            crate::contracts::JSON_POINTER_MAX_SEGMENTS
+        );
+    }
+
+    let mut pending_left = BTreeMap::<String, VecDeque<Value>>::new();
+    let mut pending_right = BTreeMap::<String, VecDeque<Value>>::new();
+    let mut left_count = 0usize;
+    let mut right_count = 0usize;
+
+    while let Some(event) = io.recv_any()? {
+        let port = event
+            .input
+            .as_ref()
+            .map(|input| input.port.clone())
+            .ok_or_else(|| anyhow!("keyed_join node {:?} received an unrouted event", io.node))?;
+        let PortValue::Value(value) = event.payload else {
+            bail!(
+                "keyed_join node {:?} joins record values, not bytes",
+                io.node
+            );
+        };
+        let key_value = lookup_json_pointer_segments(&value, &segments)
+            .with_context(|| {
+                format!(
+                    "keyed_join node {:?} input {port:?} failed to extract key_pointer {key_pointer:?}",
+                    io.node
+                )
+            })?
+            .clone();
+        let canonical_key = serde_json::to_string(&value_to_json(key_value.clone())?)
+            .with_context(|| {
+                format!(
+                    "keyed_join node {:?} failed to canonicalize join key",
+                    io.node
+                )
+            })?;
+
+        match port.as_str() {
+            "left" => {
+                let matched = if let Some(queue) = pending_right.get_mut(&canonical_key) {
+                    let right = queue.pop_front();
+                    if queue.is_empty() {
+                        pending_right.remove(&canonical_key);
+                    }
+                    right
+                } else {
+                    None
+                };
+                if let Some(right) = matched {
+                    right_count -= 1;
+                    let joined = Value::Record(BTreeMap::from([
+                        ("key".into(), key_value),
+                        ("left".into(), value),
+                        ("right".into(), right),
+                    ]));
+                    io.emit("joined", PortValue::Value(joined))?;
+                } else {
+                    if left_count >= max_pending_per_side {
+                        bail!(
+                            "keyed_join node {:?} left pending buffer overflow (limit {max_pending_per_side})",
+                            io.node
+                        );
+                    }
+                    pending_left
+                        .entry(canonical_key)
+                        .or_default()
+                        .push_back(value);
+                    left_count += 1;
+                }
+            }
+            "right" => {
+                let matched = if let Some(queue) = pending_left.get_mut(&canonical_key) {
+                    let left = queue.pop_front();
+                    if queue.is_empty() {
+                        pending_left.remove(&canonical_key);
+                    }
+                    left
+                } else {
+                    None
+                };
+                if let Some(left) = matched {
+                    left_count -= 1;
+                    let joined = Value::Record(BTreeMap::from([
+                        ("key".into(), key_value),
+                        ("left".into(), left),
+                        ("right".into(), value),
+                    ]));
+                    io.emit("joined", PortValue::Value(joined))?;
+                } else {
+                    if right_count >= max_pending_per_side {
+                        bail!(
+                            "keyed_join node {:?} right pending buffer overflow (limit {max_pending_per_side})",
+                            io.node
+                        );
+                    }
+                    pending_right
+                        .entry(canonical_key)
+                        .or_default()
+                        .push_back(value);
+                    right_count += 1;
+                }
+            }
+            other => bail!("keyed_join node {:?} has no input {other:?}", io.node),
+        }
+    }
+    Ok(())
+}
+
+fn lookup_json_pointer_segments<'a>(value: &'a Value, segments: &[String]) -> Result<&'a Value> {
+    let mut current = value;
+    for segment in segments {
+        current = match current {
+            Value::Record(fields) => fields
+                .get(segment)
+                .ok_or_else(|| anyhow!("record has no join key field {segment:?}"))?,
+            Value::List(items) => {
+                if segment == "-"
+                    || segment.is_empty()
+                    || (segment.len() > 1 && segment.starts_with('0'))
+                    || !segment.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    bail!(
+                        "JSON pointer list segment {segment:?} must be a canonical nonnegative index"
+                    );
+                }
+                let index = segment
+                    .parse::<usize>()
+                    .context("JSON pointer list index is out of range")?;
+                items
+                    .get(index)
+                    .ok_or_else(|| anyhow!("list has no join key index {index}"))?
+            }
+            _ => bail!("JSON pointer cannot traverse through a non-container value at {segment:?}"),
+        };
+    }
+    Ok(current)
 }
 
 fn apply_input(

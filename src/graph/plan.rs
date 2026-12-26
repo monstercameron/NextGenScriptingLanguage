@@ -199,7 +199,28 @@ pub enum GraphNodeKind {
     /// record arriving on `left` is paired with the nth record arriving on
     /// `right`, and each pair is emitted on `pairs` as a two-element list.
     Zip,
+    /// Built-in combinator executed in process, with no applet call. Maintains
+    /// the latest value from each bound streaming input port (`records` or
+    /// `events`). Once every required input (or every declared input if none is
+    /// marked `required`) has emitted at least once, emits a combined record
+    /// keyed by input port name on `latest` whenever any input emits.
+    LatestOf,
+    /// Built-in combinator executed in process, with no applet call. Inner
+    /// equi-join of two streaming record inputs `left` and `right`, matched by
+    /// the RFC 6901 JSON pointer `key_pointer`. Matching pairs are consumed
+    /// FIFO per key (1-to-1) and emitted on `joined` as
+    /// `{ "key", "left", "right" }`. Each side buffers at most
+    /// `max_pending_per_side` unmatched records and fails closed on overflow.
+    KeyedJoin {
+        key_pointer: String,
+        max_pending_per_side: usize,
+    },
 }
+
+/// Maximum declared input ports allowed on one [`GraphNodeKind::LatestOf`] node.
+pub(crate) const MAX_LATEST_OF_INPUTS: usize = 64;
+/// Maximum allowed `max_pending_per_side` for one [`GraphNodeKind::KeyedJoin`] node.
+pub(crate) const MAX_KEYED_JOIN_PENDING_PER_SIDE: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraphNode {
@@ -229,7 +250,9 @@ impl GraphNodeKind {
             GraphNodeKind::Renderer { .. } => Some(super::checkpoint::PersistentNodeKind::Renderer),
             GraphNodeKind::Applet { .. }
             | GraphNodeKind::AppletResultEvent { .. }
-            | GraphNodeKind::Zip => None,
+            | GraphNodeKind::Zip
+            | GraphNodeKind::LatestOf
+            | GraphNodeKind::KeyedJoin { .. } => None,
         }
     }
 }
@@ -709,13 +732,35 @@ impl GraphPlan {
                 .push(edge);
         }
         for node in &self.nodes {
-            if matches!(&node.kind, GraphNodeKind::Zip) {
-                let incoming = incoming_by_target
-                    .get(node.id.as_str())
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                validate_zip_node(node, incoming)?;
-                continue;
+            match &node.kind {
+                GraphNodeKind::Zip => {
+                    let incoming = incoming_by_target
+                        .get(node.id.as_str())
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    validate_zip_node(node, incoming)?;
+                    continue;
+                }
+                GraphNodeKind::LatestOf => {
+                    let incoming = incoming_by_target
+                        .get(node.id.as_str())
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    validate_latest_of_node(node, incoming)?;
+                    continue;
+                }
+                GraphNodeKind::KeyedJoin {
+                    key_pointer,
+                    max_pending_per_side,
+                } => {
+                    let incoming = incoming_by_target
+                        .get(node.id.as_str())
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    validate_keyed_join_node(node, incoming, key_pointer, *max_pending_per_side)?;
+                    continue;
+                }
+                _ => {}
             }
             if matches!(&node.kind, GraphNodeKind::NativeStream { .. })
                 && node
@@ -1265,6 +1310,62 @@ impl GraphPlan {
                 }
                 validate_timer_event_port(node, &mut issues);
             }
+            if let GraphNodeKind::KeyedJoin {
+                key_pointer,
+                max_pending_per_side,
+            } = &node.kind
+            {
+                if *max_pending_per_side == 0
+                    || *max_pending_per_side > MAX_KEYED_JOIN_PENDING_PER_SIDE
+                {
+                    issues.push(GraphDiagnostic {
+                        code: "invalid_keyed_join_limit",
+                        message: format!(
+                            "keyed_join node {:?} max_pending_per_side {} must be in 1..={}",
+                            node.id, max_pending_per_side, MAX_KEYED_JOIN_PENDING_PER_SIDE
+                        ),
+                        line: node.line,
+                    });
+                }
+                if key_pointer.len() > crate::contracts::JSON_POINTER_MAX_BYTES {
+                    issues.push(GraphDiagnostic {
+                        code: "invalid_keyed_join_pointer",
+                        message: format!(
+                            "keyed_join node {:?} key_pointer exceeds {} bytes",
+                            node.id,
+                            crate::contracts::JSON_POINTER_MAX_BYTES
+                        ),
+                        line: node.line,
+                    });
+                } else {
+                    match crate::contracts::json_pointer_segments(key_pointer) {
+                        Ok(segments)
+                            if segments.len() > crate::contracts::JSON_POINTER_MAX_SEGMENTS =>
+                        {
+                            issues.push(GraphDiagnostic {
+                                code: "invalid_keyed_join_pointer",
+                                message: format!(
+                                    "keyed_join node {:?} key_pointer exceeds {} segments",
+                                    node.id,
+                                    crate::contracts::JSON_POINTER_MAX_SEGMENTS
+                                ),
+                                line: node.line,
+                            });
+                        }
+                        Err(error) => {
+                            issues.push(GraphDiagnostic {
+                                code: "invalid_keyed_join_pointer",
+                                message: format!(
+                                    "keyed_join node {:?} has invalid key_pointer {key_pointer:?}: {error}",
+                                    node.id
+                                ),
+                                line: node.line,
+                            });
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
         }
 
         let mut incoming: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -1521,11 +1622,20 @@ impl GraphPlan {
                     })?;
                 }
             }
-            if matches!(&node.kind, GraphNodeKind::Zip) {
-                bail!(
+            match &node.kind {
+                GraphNodeKind::Zip => bail!(
                     "graph node {:?} is a zip combinator; checkpointed graphs do not support zip nodes",
                     node.id
-                );
+                ),
+                GraphNodeKind::LatestOf => bail!(
+                    "graph node {:?} is a latest_of combinator; checkpointed graphs do not support latest_of nodes",
+                    node.id
+                ),
+                GraphNodeKind::KeyedJoin { .. } => bail!(
+                    "graph node {:?} is a keyed_join combinator; checkpointed graphs do not support keyed_join nodes",
+                    node.id
+                ),
+                _ => {}
             }
             // Count only bound stream inputs, as plan validation does, so a graph
             // that runs without checkpoints is not refused for an unbound port.
@@ -1795,6 +1905,8 @@ fn node_kind_name(kind: &GraphNodeKind) -> &'static str {
         GraphNodeKind::NativeStream { .. } => "native-stream/persistent",
         GraphNodeKind::Renderer { .. } => "renderer/persistent",
         GraphNodeKind::Zip => "zip/in-process",
+        GraphNodeKind::LatestOf => "latest-of/in-process",
+        GraphNodeKind::KeyedJoin { .. } => "keyed-join/in-process",
     }
 }
 
@@ -2097,7 +2209,7 @@ fn validate_zip_node(node: &GraphNode, edges: &[&EdgeSpec]) -> Result<()> {
     for name in ["left", "right"] {
         let bound = edges
             .iter()
-            .filter(|edge| edge.to.node == node.id && edge.to.port == name)
+            .filter(|edge| edge.to.node == node.id && edge.to.port == *name)
             .count();
         if bound != 1 {
             bail!(
@@ -2105,6 +2217,247 @@ fn validate_zip_node(node: &GraphNode, edges: &[&EdgeSpec]) -> Result<()> {
                 node.id
             );
         }
+    }
+    Ok(())
+}
+
+/// A `latest_of` node declares at least two streaming inputs (`records` or
+/// `events`, non-bytes) and a single `records` output named `latest` with a
+/// `record` or `json` schema, and no events.
+fn validate_latest_of_node(node: &GraphNode, edges: &[&EdgeSpec]) -> Result<()> {
+    let outputs = node.outputs.keys().map(String::as_str).collect::<Vec<_>>();
+    if outputs != ["latest"] || !node.events.is_empty() {
+        bail!(
+            "graph latest_of node {:?} must declare output latest and no events",
+            node.id
+        );
+    }
+    if node.inputs.len() < 2 || node.inputs.len() > MAX_LATEST_OF_INPUTS {
+        bail!(
+            "graph latest_of node {:?} must declare between 2 and {} streaming inputs, found {}",
+            node.id,
+            MAX_LATEST_OF_INPUTS,
+            node.inputs.len()
+        );
+    }
+    let output_port = &node.outputs["latest"];
+    if output_port.delivery != PortDelivery::Records {
+        bail!(
+            "graph latest_of node {:?} output \"latest\" must use records delivery",
+            node.id
+        );
+    }
+    for (name, port) in &node.inputs {
+        if port.delivery == PortDelivery::Single {
+            bail!(
+                "graph latest_of node {:?} input {name:?} must use records or events delivery",
+                node.id
+            );
+        }
+        if port.schema.kind == OutputType::Bytes {
+            bail!(
+                "graph latest_of node {:?} input {name:?} cannot carry bytes; latest_of emits JSON records",
+                node.id
+            );
+        }
+        let bound = edges
+            .iter()
+            .filter(|edge| edge.to.node == node.id && edge.to.port == *name)
+            .count();
+        if bound == 0 {
+            bail!(
+                "graph latest_of node {:?} input {name:?} must be fed by at least one edge",
+                node.id
+            );
+        }
+    }
+    match output_port.schema.kind {
+        OutputType::Json => {}
+        OutputType::Record => {
+            let has_explicit_required = node.inputs.values().any(|port| port.required);
+            for (name, port) in &node.inputs {
+                let Some(field_schema) = output_port
+                    .schema
+                    .fields
+                    .get(name)
+                    .or(output_port.schema.additional_properties.as_deref())
+                else {
+                    bail!(
+                        "graph latest_of node {:?} output \"latest\" schema does not allow input field {name:?}",
+                        node.id
+                    );
+                };
+                if !schemas_assignable(&port.schema, field_schema) {
+                    bail!(
+                        "graph latest_of node {:?} input {name:?} schema is incompatible with output \"latest\" field {name:?}",
+                        node.id
+                    );
+                }
+            }
+            for req in &output_port.schema.required {
+                let Some(input) = node.inputs.get(req) else {
+                    bail!(
+                        "graph latest_of node {:?} output \"latest\" requires unknown field {req:?}",
+                        node.id
+                    );
+                };
+                if has_explicit_required && !input.required {
+                    bail!(
+                        "graph latest_of node {:?} output \"latest\" requires optional input {req:?}",
+                        node.id
+                    );
+                }
+            }
+        }
+        other => bail!(
+            "graph latest_of node {:?} output \"latest\" must have record or json schema, found {other:?}",
+            node.id
+        ),
+    }
+    Ok(())
+}
+
+/// A `keyed_join` node declares exactly inputs `left` and `right` and output
+/// `joined`, all `records`, and no events. Each input must be fed by exactly
+/// one edge so duplicate-key FIFO matching stays deterministic.
+fn validate_keyed_join_node(
+    node: &GraphNode,
+    edges: &[&EdgeSpec],
+    key_pointer: &str,
+    max_pending_per_side: usize,
+) -> Result<()> {
+    let inputs = node.inputs.keys().map(String::as_str).collect::<Vec<_>>();
+    let outputs = node.outputs.keys().map(String::as_str).collect::<Vec<_>>();
+    if inputs != ["left", "right"] || outputs != ["joined"] || !node.events.is_empty() {
+        bail!(
+            "graph keyed_join node {:?} must declare inputs left and right, output joined, and no events",
+            node.id
+        );
+    }
+    if node
+        .inputs
+        .values()
+        .chain(node.outputs.values())
+        .any(|port| port.delivery != PortDelivery::Records)
+    {
+        bail!("graph keyed_join node {:?} must use records ports", node.id);
+    }
+    if max_pending_per_side == 0 || max_pending_per_side > MAX_KEYED_JOIN_PENDING_PER_SIDE {
+        bail!(
+            "graph keyed_join node {:?} max_pending_per_side {} must be in 1..={}",
+            node.id,
+            max_pending_per_side,
+            MAX_KEYED_JOIN_PENDING_PER_SIDE
+        );
+    }
+    if key_pointer.len() > crate::contracts::JSON_POINTER_MAX_BYTES {
+        bail!(
+            "graph keyed_join node {:?} key_pointer exceeds {} bytes",
+            node.id,
+            crate::contracts::JSON_POINTER_MAX_BYTES
+        );
+    }
+    let segments = crate::contracts::json_pointer_segments(key_pointer).map_err(|error| {
+        anyhow!(
+            "graph keyed_join node {:?} has invalid key_pointer {key_pointer:?}: {error}",
+            node.id
+        )
+    })?;
+    if segments.len() > crate::contracts::JSON_POINTER_MAX_SEGMENTS {
+        bail!(
+            "graph keyed_join node {:?} key_pointer exceeds {} segments",
+            node.id,
+            crate::contracts::JSON_POINTER_MAX_SEGMENTS
+        );
+    }
+    for name in ["left", "right"] {
+        if node.inputs[name].schema.kind == OutputType::Bytes {
+            bail!(
+                "graph keyed_join node {:?} input {name:?} cannot carry bytes",
+                node.id
+            );
+        }
+        let bound = edges
+            .iter()
+            .filter(|edge| edge.to.node == node.id && edge.to.port == *name)
+            .count();
+        if bound != 1 {
+            bail!(
+                "graph keyed_join node {:?} input {name:?} must be fed by exactly one edge, found {bound}",
+                node.id
+            );
+        }
+    }
+    let left_schema = &node.inputs["left"].schema;
+    let right_schema = &node.inputs["right"].schema;
+    let left_key = crate::contracts::schema_at_pointer(left_schema, key_pointer).map_err(|e| {
+        anyhow!(
+            "graph keyed_join node {:?} left key_pointer {key_pointer:?}: {e}",
+            node.id
+        )
+    })?;
+    let right_key =
+        crate::contracts::schema_at_pointer(right_schema, key_pointer).map_err(|e| {
+            anyhow!(
+                "graph keyed_join node {:?} right key_pointer {key_pointer:?}: {e}",
+                node.id
+            )
+        })?;
+    if let (Some(lk), Some(rk)) = (&left_key, &right_key) {
+        if lk.kind == OutputType::Bytes || rk.kind == OutputType::Bytes {
+            bail!(
+                "graph keyed_join node {:?} key_pointer {key_pointer:?} cannot select bytes",
+                node.id
+            );
+        }
+        if !schemas_assignable(lk, rk) && !schemas_assignable(rk, lk) {
+            bail!(
+                "graph keyed_join node {:?} left and right key schemas at {key_pointer:?} are incompatible",
+                node.id
+            );
+        }
+    }
+    let output_schema = &node.outputs["joined"].schema;
+    match output_schema.kind {
+        OutputType::Json => {}
+        OutputType::Record => {
+            for req in &output_schema.required {
+                if !matches!(req.as_str(), "key" | "left" | "right") {
+                    bail!(
+                        "graph keyed_join node {:?} output \"joined\" requires unknown field {req:?}",
+                        node.id
+                    );
+                }
+            }
+            for (field, source_schema) in [
+                ("left", Some(left_schema)),
+                ("right", Some(right_schema)),
+                ("key", left_key.as_ref().or(right_key.as_ref())),
+            ] {
+                let Some(target_field) = output_schema
+                    .fields
+                    .get(field)
+                    .or(output_schema.additional_properties.as_deref())
+                else {
+                    bail!(
+                        "graph keyed_join node {:?} output \"joined\" schema must allow field {field:?}",
+                        node.id
+                    );
+                };
+                if let Some(source) = source_schema {
+                    if !schemas_assignable(source, target_field) {
+                        bail!(
+                            "graph keyed_join node {:?} field {field:?} schema is incompatible with output \"joined\"",
+                            node.id
+                        );
+                    }
+                }
+            }
+        }
+        other => bail!(
+            "graph keyed_join node {:?} output \"joined\" must have record or json schema, found {other:?}",
+            node.id
+        ),
     }
     Ok(())
 }

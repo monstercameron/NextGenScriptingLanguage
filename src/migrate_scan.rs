@@ -8,7 +8,7 @@
 //! command parser, the feature categories and the verdict rule keep the Python
 //! names and order. Comments on each rule give the Python lines it mirrors.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
@@ -1172,6 +1172,7 @@ fn assignment_len(s: &[char]) -> Option<usize> {
 struct Analysis {
     features: BTreeSet<&'static str>,
     external_commands: Vec<String>,
+    sourced_patterns: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1386,7 +1387,23 @@ fn analyze_source(source: &str) -> Result<Analysis, LexError> {
 
     // Python tool lines 552-554: external commands exclude builtins, non-external names and functions.
     let mut external_commands: BTreeSet<String> = BTreeSet::new();
+    let mut sourced_patterns: BTreeSet<String> = BTreeSet::new();
     for name in &commands {
+        match name.as_str() {
+            "export" => {
+                sourced_patterns.insert("export".to_string());
+            }
+            "alias" => {
+                sourced_patterns.insert("alias".to_string());
+            }
+            "cd" => {
+                sourced_patterns.insert("cd".to_string());
+            }
+            "source" | "." => {
+                sourced_patterns.insert("source".to_string());
+            }
+            _ => {}
+        }
         let builtin = shell_builtin_feature(name).is_some();
         if !builtin && !NON_EXTERNAL.contains(&name.as_str()) && !functions.contains(name) {
             external_commands.insert(name.clone());
@@ -1395,6 +1412,7 @@ fn analyze_source(source: &str) -> Result<Analysis, LexError> {
     Ok(Analysis {
         features,
         external_commands: external_commands.into_iter().collect(),
+        sourced_patterns,
     })
 }
 
@@ -1459,6 +1477,1665 @@ pub fn render_text(report: &ScanReport) -> String {
         totals.not_a_script
     );
     out
+}
+
+/// Systemd user unit directory relative to a home root.
+pub const SYSTEMD_USER_ROOT: &str = ".config/systemd/user";
+
+/// Shell startup files discovered under a home root.
+pub const SHELL_RC_FILES: &[&str] = &[".bashrc", ".zshrc", ".config/fish/config.fish"];
+
+/// Built-in mapping from common Unix/Omarchy command basenames to shipped Execute applet names.
+/// Every applet name here corresponds to a manifest under `manifests/`.
+const COMMAND_APPLET_MAP: &[(&str, &[&str])] = &[
+    ("apt", &["apt.autoremove", "apt.ensure", "apt.policy"]),
+    ("apt-get", &["apt.autoremove", "apt.ensure", "apt.policy"]),
+    ("awk", &["awk"]),
+    ("basename", &["path.basename"]),
+    (
+        "busctl",
+        &[
+            "dbus.call",
+            "dbus.monitor_system",
+            "dbus.monitor_user",
+            "dbus.wait_name",
+        ],
+    ),
+    ("cat", &["cat", "fs.read"]),
+    ("checkupdates", &["package.check_updates"]),
+    ("chmod", &["fs.chmod"]),
+    ("chown", &["fs.chown"]),
+    ("comm", &["comm"]),
+    ("cp", &["fs.copy"]),
+    ("curl", &["http.download", "http.get", "http.request"]),
+    ("cut", &["cut"]),
+    ("dconf", &["dconf.dump", "dconf.load"]),
+    ("dirname", &["path.dirname"]),
+    ("dpkg", &["dpkg.list"]),
+    ("find", &["fs.find"]),
+    ("fuzzel", &["menu.fuzzel"]),
+    ("gh", &["gh.repo"]),
+    ("git", &["git.commit"]),
+    ("grep", &["grep", "text.regex_find_all", "text.regex_match"]),
+    (
+        "gsettings",
+        &[
+            "gsettings.get",
+            "gsettings.list",
+            "gsettings.reset",
+            "gsettings.set",
+        ],
+    ),
+    (
+        "gum",
+        &["menu.gum_choose", "menu.gum_confirm", "menu.gum_input"],
+    ),
+    ("head", &["head"]),
+    (
+        "hyprctl",
+        &[
+            "hypr.activewindow",
+            "hypr.clients",
+            "hypr.dispatch",
+            "hypr.dispatch_exec",
+            "hypr.monitors",
+            "hypr.workspaces",
+        ],
+    ),
+    ("join", &["join"]),
+    ("jq", &["jq", "json.filter", "json.get", "json.parse"]),
+    ("kill", &["proc.signal"]),
+    ("ln", &["fs.ensure_symlink"]),
+    ("ls", &["fs.list", "ls"]),
+    ("makoctl", &["notify.dismiss", "notify.restore"]),
+    ("mkdir", &["fs.ensure_dir", "fs.mkdir", "mkdir"]),
+    ("mv", &["fs.move"]),
+    ("notify-send", &["notify.send"]),
+    (
+        "pacman",
+        &[
+            "package.install",
+            "package.query",
+            "pkg.ensure",
+            "pkg.info",
+            "pkg.list",
+            "pkg.owner",
+        ],
+    ),
+    ("paste", &["paste"]),
+    ("printf", &["printf", "text.format"]),
+    ("ps", &["proc.find", "ps"]),
+    ("pwd", &["pwd"]),
+    ("realpath", &["fs.realpath"]),
+    ("rm", &["fs.remove", "fs.unlink_checked"]),
+    ("sed", &["sed", "text.regex_replace", "text.replace"]),
+    ("sha256sum", &["hash.sha256"]),
+    ("sha512sum", &["hash.sha512"]),
+    ("sleep", &["time.sleep"]),
+    ("snap", &["snap.ensure", "snap.list", "snap.refresh_plan"]),
+    ("socat", &["hypr.socket2", "unix.request"]),
+    ("sort", &["list.sort", "sort"]),
+    ("stat", &["fs.stat"]),
+    ("sudo", &["sudo.authorize", "sudo.revoke", "sudo.status"]),
+    (
+        "swayosd-client",
+        &["osd.brightness", "osd.caps", "osd.volume"],
+    ),
+    (
+        "systemctl",
+        &[
+            "systemd.daemon_reload",
+            "systemd.ensure",
+            "systemd.list_failed",
+            "systemd.list_timers",
+            "systemd.reload",
+            "systemd.reset_failed",
+            "systemd.try_restart",
+            "systemd.unit_state",
+            "systemd.user.disable",
+            "systemd.user.enable",
+            "systemd.user.is_active",
+            "systemd.user.restart",
+            "systemd.user.start",
+            "systemd.user.stop",
+        ],
+    ),
+    ("tail", &["tail", "tail.follow"]),
+    ("touch", &["fs.ensure_file", "fs.touch"]),
+    ("tr", &["text.lower", "text.upper", "tr"]),
+    ("uniq", &["list.unique", "uniq"]),
+    ("walker", &["menu.walker"]),
+    ("wc", &["count.lines", "wc"]),
+    ("wget", &["http.download", "http.get"]),
+    ("which", &["exec.which"]),
+    ("yay", &["package.install_aur"]),
+];
+
+/// Where a user customisation item was discovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomizationKind {
+    Hook,
+    HookD,
+    LocalBin,
+    SystemdService,
+    SystemdTimer,
+    ShellRc,
+}
+
+impl CustomizationKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hook => "hook",
+            Self::HookD => "hook_d",
+            Self::LocalBin => "local_bin",
+            Self::SystemdService => "systemd_service",
+            Self::SystemdTimer => "systemd_timer",
+            Self::ShellRc => "shell_rc",
+        }
+    }
+}
+
+/// Migration readiness classification for a customisation item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum MigrationClass {
+    #[serde(rename = "portable")]
+    Portable,
+    #[serde(rename = "partial")]
+    Partial,
+    #[serde(rename = "keep-sourced")]
+    KeepSourced,
+    #[serde(rename = "manual-review")]
+    ManualReview,
+}
+
+impl MigrationClass {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Portable => "portable",
+            Self::Partial => "partial",
+            Self::KeepSourced => "keep-sourced",
+            Self::ManualReview => "manual-review",
+        }
+    }
+}
+
+/// Mapping from one discovered command name to candidate shipped Execute applets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppletMapping {
+    pub command: String,
+    pub applets: Vec<String>,
+}
+
+/// One discovered item from [`scan_user_customizations`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CustomizationItem {
+    /// Path relative to the root that discovered it, with `/` separators.
+    pub path: String,
+    /// Root path that discovered this item, with `/` separators.
+    pub root: String,
+    pub kind: CustomizationKind,
+    pub classification: MigrationClass,
+    pub verdict: Verdict,
+    pub reason: Option<String>,
+    pub crlf: bool,
+    pub is_symlink: bool,
+    pub symlink_target: Option<String>,
+    pub features: Vec<FeatureUse>,
+    pub external_commands: Vec<String>,
+    pub applet_mappings: Vec<AppletMapping>,
+    pub sourced_patterns: Vec<String>,
+    pub exec_commands: Vec<String>,
+}
+
+impl CustomizationItem {
+    fn manual_unknown(
+        root: &str,
+        path: &str,
+        kind: CustomizationKind,
+        reason: String,
+        is_symlink: bool,
+        symlink_target: Option<String>,
+    ) -> Self {
+        Self {
+            path: path.to_string(),
+            root: root.to_string(),
+            kind,
+            classification: MigrationClass::ManualReview,
+            verdict: Verdict::Unknown,
+            reason: Some(reason),
+            crlf: false,
+            is_symlink,
+            symlink_target,
+            features: Vec::new(),
+            external_commands: Vec::new(),
+            applet_mappings: Vec::new(),
+            sourced_patterns: Vec::new(),
+            exec_commands: Vec::new(),
+        }
+    }
+}
+
+/// Counts of discovered customisations by [`MigrationClass`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct CustomizationTotals {
+    pub items: usize,
+    pub portable: usize,
+    pub partial: usize,
+    pub keep_sourced: usize,
+    pub manual_review: usize,
+}
+
+/// Result of [`scan_user_customizations`]. Emits deterministic JSON under [`PROTOCOL`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CustomizationReport {
+    pub protocol: &'static str,
+    pub roots: Vec<String>,
+    pub totals: CustomizationTotals,
+    pub truncated: bool,
+    pub items: Vec<CustomizationItem>,
+    pub findings: Vec<Finding>,
+}
+
+fn normalize_path_str(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Map discovered command names to candidate shipped Execute applets using the built-in
+/// mapping table and, when provided, an additional manifest [`crate::manifest::Registry`].
+pub fn map_commands_to_applets(
+    commands: &[String],
+    registry: Option<&crate::manifest::Registry>,
+) -> Vec<AppletMapping> {
+    let mut dynamic: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if let Some(reg) = registry {
+        if let Ok(manifests) = reg.manifests() {
+            for manifest in manifests {
+                if manifest.binary.starts_with('@') {
+                    continue;
+                }
+                let bin = basename(&manifest.binary);
+                if !bin.is_empty() {
+                    dynamic
+                        .entry(bin.to_string())
+                        .or_default()
+                        .insert(manifest.name.clone());
+                }
+            }
+        }
+        for name in reg.applet_names() {
+            dynamic
+                .entry(name.to_string())
+                .or_default()
+                .insert(name.to_string());
+        }
+    }
+
+    let mut mapped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for raw in commands {
+        let key = basename(raw);
+        if key.is_empty() {
+            continue;
+        }
+        let mut applets = BTreeSet::new();
+        if let Some((_, list)) = COMMAND_APPLET_MAP.iter().find(|(cmd, _)| *cmd == key) {
+            for &name in *list {
+                applets.insert(name.to_string());
+            }
+        }
+        if let Some(extra) = dynamic.get(key) {
+            applets.extend(extra.iter().cloned());
+        }
+        if !applets.is_empty() {
+            mapped.entry(key.to_string()).or_default().extend(applets);
+        }
+    }
+
+    mapped
+        .into_iter()
+        .map(|(command, applets)| AppletMapping {
+            command,
+            applets: applets.into_iter().collect(),
+        })
+        .collect()
+}
+
+/// Scan one or more user customisation roots (typically `&[home]`) for hooks,
+/// `~/.local/bin` scripts, systemd user units (`*.service`, `*.timer`), and shell rc
+/// files (`.bashrc`, `.zshrc`, `.config/fish/config.fish`).
+///
+/// Read-only: nothing is executed and nothing is written.
+pub fn scan_user_customizations<P: AsRef<Path>>(
+    roots: &[P],
+) -> Result<CustomizationReport, String> {
+    scan_user_customizations_with_options(roots, DEFAULT_LIMITS, None)
+}
+
+/// Same as [`scan_user_customizations`], with explicit [`Limits`] and an optional
+/// [`crate::manifest::Registry`] to enrich command-to-applet mappings.
+pub fn scan_user_customizations_with_options<P: AsRef<Path>>(
+    roots: &[P],
+    limits: Limits,
+    registry: Option<&crate::manifest::Registry>,
+) -> Result<CustomizationReport, String> {
+    let mut normalized_roots: BTreeSet<String> = BTreeSet::new();
+    let mut seen_canonical: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut ordered_roots: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+
+    for root in roots {
+        let path = root.as_ref();
+        let canonical = fs::canonicalize(path)
+            .map_err(|error| format!("cannot read root {}: {error}", path.display()))?;
+        let display = normalize_path_str(path);
+        normalized_roots.insert(display.clone());
+        if seen_canonical.insert(canonical.clone()) {
+            ordered_roots.push((path.to_path_buf(), canonical, display));
+        }
+    }
+    ordered_roots.sort_by(|a, b| a.2.cmp(&b.2));
+
+    let mut scanner = CustomizationScanner {
+        current_root: PathBuf::new(),
+        current_root_label: String::new(),
+        limits,
+        registry,
+        items: Vec::new(),
+        findings: Vec::new(),
+        truncated: false,
+    };
+
+    for (root_path, canonical, label) in ordered_roots {
+        scanner.current_root = canonical.clone();
+        scanner.current_root_label = label;
+        if canonical.is_dir() {
+            scanner.scan_home_dir(&root_path);
+        } else if canonical.is_file() {
+            scanner.scan_explicit_file(&root_path);
+        } else {
+            scanner.finding(
+                "not_walked",
+                &scanner.current_root_label.clone(),
+                "root is not a regular file or directory",
+            );
+        }
+    }
+
+    scanner.items.sort_by(|a, b| {
+        (&a.root, &a.path, a.kind.label()).cmp(&(&b.root, &b.path, b.kind.label()))
+    });
+    scanner.findings.sort_by(|a, b| {
+        (a.kind, a.path.as_str(), a.detail.as_str()).cmp(&(
+            b.kind,
+            b.path.as_str(),
+            b.detail.as_str(),
+        ))
+    });
+
+    let totals = customization_totals(&scanner.items);
+    Ok(CustomizationReport {
+        protocol: PROTOCOL,
+        roots: normalized_roots.into_iter().collect(),
+        totals,
+        truncated: scanner.truncated,
+        items: scanner.items,
+        findings: scanner.findings,
+    })
+}
+
+fn customization_totals(items: &[CustomizationItem]) -> CustomizationTotals {
+    let mut totals = CustomizationTotals {
+        items: items.len(),
+        ..CustomizationTotals::default()
+    };
+    for item in items {
+        match item.classification {
+            MigrationClass::Portable => totals.portable += 1,
+            MigrationClass::Partial => totals.partial += 1,
+            MigrationClass::KeepSourced => totals.keep_sourced += 1,
+            MigrationClass::ManualReview => totals.manual_review += 1,
+        }
+    }
+    totals
+}
+
+struct CustomizationScanner<'a> {
+    current_root: PathBuf,
+    current_root_label: String,
+    limits: Limits,
+    registry: Option<&'a crate::manifest::Registry>,
+    items: Vec<CustomizationItem>,
+    findings: Vec<Finding>,
+    truncated: bool,
+}
+
+impl CustomizationScanner<'_> {
+    fn finding(&mut self, kind: &'static str, path: &str, detail: impl Into<String>) {
+        self.findings.push(Finding {
+            kind,
+            path: path.to_string(),
+            detail: detail.into(),
+        });
+    }
+
+    fn unreadable(&mut self, rel: &str, error: &io::Error) {
+        self.finding("unreadable", rel, error.to_string());
+    }
+
+    fn push_item(&mut self, item: CustomizationItem) -> bool {
+        if self.items.len() >= self.limits.max_entries {
+            self.truncated = true;
+            let detail = format!(
+                "more than {} entries; the rest are not listed",
+                self.limits.max_entries
+            );
+            let path = item.path;
+            self.finding("truncated", &path, detail);
+            return false;
+        }
+        self.items.push(item);
+        true
+    }
+
+    fn scan_home_dir(&mut self, home: &Path) {
+        // Hooks and ~/.local/bin
+        for &(rel, entry_kind) in ROOTS {
+            if self.truncated {
+                return;
+            }
+            let kind = match entry_kind {
+                EntryKind::Hook => CustomizationKind::Hook,
+                EntryKind::HookD => CustomizationKind::HookD,
+                EntryKind::LocalBin => CustomizationKind::LocalBin,
+            };
+            self.scan_dir_root(home, rel, kind, kind == CustomizationKind::Hook, false);
+        }
+        // Systemd user units (*.service, *.timer)
+        if !self.truncated {
+            self.scan_dir_root(
+                home,
+                SYSTEMD_USER_ROOT,
+                CustomizationKind::SystemdService,
+                false,
+                true,
+            );
+        }
+        // Shell rc files
+        for &rel in SHELL_RC_FILES {
+            if self.truncated {
+                return;
+            }
+            self.scan_rc_path(&home.join(rel), rel);
+        }
+    }
+
+    fn scan_explicit_file(&mut self, path: &Path) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let rel = normalize_path_str(path);
+        let kind = match name.as_str() {
+            ".bashrc" | ".zshrc" | "config.fish" => CustomizationKind::ShellRc,
+            n if n.ends_with(".service") => CustomizationKind::SystemdService,
+            n if n.ends_with(".timer") => CustomizationKind::SystemdTimer,
+            _ => CustomizationKind::LocalBin,
+        };
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                self.unreadable(&rel, &error);
+                return;
+            }
+        };
+        let (is_symlink, symlink_target) = if meta.file_type().is_symlink() {
+            (
+                true,
+                fs::read_link(path).ok().map(|t| normalize_path_str(&t)),
+            )
+        } else {
+            (false, None)
+        };
+        self.read_and_classify(path, &rel, kind, is_symlink, symlink_target);
+    }
+
+    fn scan_rc_path(&mut self, path: &Path, rel: &str) {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.unreadable(rel, &error);
+                let root_label = self.current_root_label.clone();
+                self.push_item(CustomizationItem::manual_unknown(
+                    &root_label,
+                    rel,
+                    CustomizationKind::ShellRc,
+                    format!("could not be read: {error}"),
+                    false,
+                    None,
+                ));
+                return;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            self.handle_symlink(path, rel, CustomizationKind::ShellRc);
+        } else if meta.is_file() {
+            self.read_and_classify(path, rel, CustomizationKind::ShellRc, false, None);
+        } else {
+            self.finding("not_walked", rel, "not a regular file");
+        }
+    }
+
+    fn scan_dir_root(
+        &mut self,
+        home: &Path,
+        rel: &str,
+        kind: CustomizationKind,
+        hook_root: bool,
+        systemd_only: bool,
+    ) {
+        let root = home.join(rel);
+        let meta = match fs::symlink_metadata(&root) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.unreadable(rel, &error);
+                return;
+            }
+        };
+        let target = match fs::canonicalize(&root) {
+            Ok(target) => target,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if meta.file_type().is_symlink() {
+                    self.unreadable(rel, &error);
+                }
+                return;
+            }
+            Err(error) => {
+                self.unreadable(rel, &error);
+                return;
+            }
+        };
+        if !target.starts_with(&self.current_root) {
+            let detail = format!("resolves to {}; not read", target.display());
+            self.finding("link_leaves_home", rel, detail);
+            return;
+        }
+        if !target.is_dir() {
+            self.finding("unreadable", rel, "not a directory");
+            return;
+        }
+        self.visit_dir(&root, rel, 1, kind, hook_root, systemd_only);
+    }
+
+    fn visit_dir(
+        &mut self,
+        dir: &Path,
+        rel: &str,
+        depth: usize,
+        kind: CustomizationKind,
+        hook_root: bool,
+        systemd_only: bool,
+    ) {
+        let read = match fs::read_dir(dir) {
+            Ok(read) => read,
+            Err(error) => {
+                self.unreadable(rel, &error);
+                return;
+            }
+        };
+        let mut names: Vec<OsString> = Vec::new();
+        for item in read {
+            match item {
+                Ok(item) => names.push(item.file_name()),
+                Err(error) => self.unreadable(rel, &error),
+            }
+        }
+        names.sort();
+        for name in names {
+            if self.truncated {
+                return;
+            }
+            let name = name.to_string_lossy().into_owned();
+            let child_rel = format!("{rel}/{name}");
+            let path = dir.join(&name);
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    self.unreadable(&child_rel, &error);
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() {
+                let effective_kind = if systemd_only {
+                    match systemd_unit_kind(&name) {
+                        Some(k) => k,
+                        None => continue,
+                    }
+                } else {
+                    kind
+                };
+                self.handle_symlink(&path, &child_rel, effective_kind);
+            } else if meta.is_dir() {
+                if hook_root && !name.ends_with(".d") {
+                    self.finding(
+                        "not_walked",
+                        &child_rel,
+                        "not a hook directory: the name does not end in .d",
+                    );
+                    continue;
+                }
+                if depth >= self.limits.max_depth {
+                    let detail =
+                        format!("not walked: deeper than {} levels", self.limits.max_depth);
+                    self.finding("depth_limit", &child_rel, detail);
+                    continue;
+                }
+                let child_kind = if hook_root {
+                    CustomizationKind::HookD
+                } else {
+                    kind
+                };
+                self.visit_dir(
+                    &path,
+                    &child_rel,
+                    depth + 1,
+                    child_kind,
+                    false,
+                    systemd_only,
+                );
+            } else if meta.is_file() {
+                let effective_kind = if systemd_only {
+                    match systemd_unit_kind(&name) {
+                        Some(k) => k,
+                        None => continue,
+                    }
+                } else {
+                    kind
+                };
+                self.read_and_classify(&path, &child_rel, effective_kind, false, None);
+            } else {
+                self.finding("not_walked", &child_rel, "not a regular file or directory");
+            }
+        }
+    }
+
+    fn handle_symlink(&mut self, path: &Path, rel: &str, kind: CustomizationKind) {
+        let raw_target = fs::read_link(path).ok().map(|t| normalize_path_str(&t));
+        let root_label = self.current_root_label.clone();
+        match fs::canonicalize(path) {
+            Ok(target) if target.starts_with(&self.current_root) => {
+                if target.is_file() {
+                    self.read_and_classify(&target, rel, kind, true, raw_target);
+                } else {
+                    self.finding(
+                        "link_not_followed",
+                        rel,
+                        "symbolic link to a directory; not walked",
+                    );
+                }
+            }
+            Ok(target) => {
+                let detail = format!("symbolic link resolves to {}; not read", target.display());
+                self.finding("link_leaves_home", rel, detail.clone());
+                self.push_item(CustomizationItem::manual_unknown(
+                    &root_label,
+                    rel,
+                    kind,
+                    detail,
+                    true,
+                    raw_target,
+                ));
+            }
+            Err(error) => {
+                self.unreadable(rel, &error);
+                self.push_item(CustomizationItem::manual_unknown(
+                    &root_label,
+                    rel,
+                    kind,
+                    format!("dangling or unreadable symlink: {error}"),
+                    true,
+                    raw_target,
+                ));
+            }
+        }
+    }
+
+    fn read_and_classify(
+        &mut self,
+        read_path: &Path,
+        rel: &str,
+        kind: CustomizationKind,
+        is_symlink: bool,
+        symlink_target: Option<String>,
+    ) {
+        if self.items.len() >= self.limits.max_entries {
+            self.truncated = true;
+            let detail = format!(
+                "more than {} entries; the rest are not listed",
+                self.limits.max_entries
+            );
+            self.finding("truncated", rel, detail);
+            return;
+        }
+        let root_label = self.current_root_label.clone();
+        let size = match fs::metadata(read_path) {
+            Ok(meta) => meta.len(),
+            Err(error) => {
+                self.unreadable(rel, &error);
+                let item = CustomizationItem::manual_unknown(
+                    &root_label,
+                    rel,
+                    kind,
+                    format!("could not be read: {error}"),
+                    is_symlink,
+                    symlink_target,
+                );
+                self.items.push(item);
+                return;
+            }
+        };
+        let max_bytes = self.limits.max_file_bytes;
+        if size > max_bytes {
+            let item = CustomizationItem::manual_unknown(
+                &root_label,
+                rel,
+                kind,
+                format!("larger than {max_bytes} bytes; not read"),
+                is_symlink,
+                symlink_target,
+            );
+            self.items.push(item);
+            return;
+        }
+        let bytes = match fs::read(read_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.unreadable(rel, &error);
+                let item = CustomizationItem::manual_unknown(
+                    &root_label,
+                    rel,
+                    kind,
+                    format!("could not be read: {error}"),
+                    is_symlink,
+                    symlink_target,
+                );
+                self.items.push(item);
+                return;
+            }
+        };
+        let item = classify_customization_bytes(
+            &root_label,
+            rel,
+            kind,
+            &bytes,
+            is_symlink,
+            symlink_target,
+            self.registry,
+        );
+        self.items.push(item);
+    }
+}
+
+fn systemd_unit_kind(file_name: &str) -> Option<CustomizationKind> {
+    if file_name.ends_with(".service") {
+        Some(CustomizationKind::SystemdService)
+    } else if file_name.ends_with(".timer") {
+        Some(CustomizationKind::SystemdTimer)
+    } else {
+        None
+    }
+}
+
+fn classify_customization_bytes(
+    root: &str,
+    path: &str,
+    kind: CustomizationKind,
+    bytes: &[u8],
+    is_symlink: bool,
+    symlink_target: Option<String>,
+    registry: Option<&crate::manifest::Registry>,
+) -> CustomizationItem {
+    let decoded = String::from_utf8_lossy(bytes);
+    let crlf = decoded.contains("\r\n");
+    let source = decoded.replace("\r\n", "\n");
+
+    match kind {
+        CustomizationKind::SystemdService | CustomizationKind::SystemdTimer => {
+            classify_systemd_unit(
+                root,
+                path,
+                kind,
+                &source,
+                crlf,
+                is_symlink,
+                symlink_target,
+                registry,
+            )
+        }
+        CustomizationKind::ShellRc => classify_shell_rc(
+            root,
+            path,
+            &source,
+            crlf,
+            is_symlink,
+            symlink_target,
+            registry,
+        ),
+        CustomizationKind::Hook | CustomizationKind::HookD | CustomizationKind::LocalBin => {
+            let entry_kind = match kind {
+                CustomizationKind::Hook => EntryKind::Hook,
+                CustomizationKind::HookD => EntryKind::HookD,
+                _ => EntryKind::LocalBin,
+            };
+            let entry = classify_bytes(path, entry_kind, bytes);
+            let mut sourced_patterns: Vec<String> = Vec::new();
+            let mut only_sourced = false;
+            if entry.verdict != Verdict::NotAScript {
+                if let Ok(analysis) = analyze_source(&source) {
+                    sourced_patterns = analysis.sourced_patterns.into_iter().collect();
+                    only_sourced = !sourced_patterns.is_empty()
+                        && analysis.external_commands.is_empty()
+                        && analysis.features.iter().all(|f| {
+                            matches!(
+                                *f,
+                                "source" | "environment_variable" | "conditional" | "loop"
+                            )
+                        });
+                }
+            }
+            let applet_mappings = map_commands_to_applets(&entry.external_commands, registry);
+            let (classification, reason) = match entry.verdict {
+                Verdict::Blocked | Verdict::Unknown | Verdict::NotAScript => {
+                    (MigrationClass::ManualReview, entry.reason)
+                }
+                _ if sourced_patterns.iter().any(|p| p == "alias") || only_sourced => (
+                    MigrationClass::KeepSourced,
+                    Some(format!(
+                        "uses shell-state patterns ({}); keep sourced in shell",
+                        sourced_patterns.join(", ")
+                    )),
+                ),
+                Verdict::Partial => (MigrationClass::Partial, entry.reason),
+                Verdict::Portable => (MigrationClass::Portable, entry.reason),
+            };
+            CustomizationItem {
+                path: path.to_string(),
+                root: root.to_string(),
+                kind,
+                classification,
+                verdict: entry.verdict,
+                reason,
+                crlf: entry.crlf,
+                is_symlink,
+                symlink_target,
+                features: entry.features,
+                external_commands: entry.external_commands,
+                applet_mappings,
+                sourced_patterns,
+                exec_commands: Vec::new(),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_shell_rc(
+    root: &str,
+    path: &str,
+    source: &str,
+    crlf: bool,
+    is_symlink: bool,
+    symlink_target: Option<String>,
+    registry: Option<&crate::manifest::Registry>,
+) -> CustomizationItem {
+    let is_fish = path.ends_with(".fish");
+    let (line_patterns, line_commands) = scan_shell_rc_lines(source, is_fish);
+
+    let mut patterns: BTreeSet<String> = line_patterns;
+    let mut commands: BTreeSet<String> = line_commands;
+    let mut features: Vec<FeatureUse> = Vec::new();
+    let mut verdict = Verdict::Portable;
+    let mut lex_reason: Option<String> = None;
+
+    if !is_fish {
+        match analyze_source(source) {
+            Ok(analysis) => {
+                verdict = verdict_for(&analysis.features);
+                features = analysis
+                    .features
+                    .iter()
+                    .filter_map(|name| {
+                        feature_info(name).map(|(category, need)| FeatureUse {
+                            name,
+                            category,
+                            need,
+                        })
+                    })
+                    .collect();
+                commands.extend(analysis.external_commands);
+                patterns.extend(analysis.sourced_patterns);
+            }
+            Err(error) => {
+                verdict = Verdict::Blocked;
+                lex_reason = Some(format!("shell rc parse warning: {error}"));
+            }
+        }
+    }
+
+    let sourced_patterns: Vec<String> = patterns.into_iter().collect();
+    let external_commands: Vec<String> = commands.into_iter().collect();
+    let applet_mappings = map_commands_to_applets(&external_commands, registry);
+
+    let (classification, reason) = if !sourced_patterns.is_empty() {
+        (
+            MigrationClass::KeepSourced,
+            Some(format!(
+                "shell startup file uses sourced patterns: {}",
+                sourced_patterns.join(", ")
+            )),
+        )
+    } else if verdict == Verdict::Blocked {
+        (MigrationClass::ManualReview, lex_reason)
+    } else if verdict == Verdict::Partial {
+        (
+            MigrationClass::Partial,
+            Some("shell startup file uses partially portable features".to_string()),
+        )
+    } else {
+        (MigrationClass::Portable, None)
+    };
+
+    CustomizationItem {
+        path: path.to_string(),
+        root: root.to_string(),
+        kind: CustomizationKind::ShellRc,
+        classification,
+        verdict,
+        reason,
+        crlf,
+        is_symlink,
+        symlink_target,
+        features,
+        external_commands,
+        applet_mappings,
+        sourced_patterns,
+        exec_commands: Vec::new(),
+    }
+}
+
+/// Line-oriented scanner for shell rc files (`.bashrc`, `.zshrc`, `config.fish`).
+/// Strips comments and quoted bodies so literal words inside strings do not trigger
+/// false-positive `export`/`alias`/`cd`/`source` flags.
+fn scan_shell_rc_lines(source: &str, is_fish: bool) -> (BTreeSet<String>, BTreeSet<String>) {
+    const FISH_BUILTINS: &[&str] = &[
+        "set",
+        "set_color",
+        "abbr",
+        "function",
+        "end",
+        "begin",
+        "switch",
+        "case",
+        "if",
+        "else",
+        "for",
+        "while",
+        "and",
+        "or",
+        "not",
+        "return",
+        "exit",
+        "break",
+        "continue",
+        "status",
+        "string",
+        "contains",
+        "test",
+        "[",
+        "echo",
+        "printf",
+        "read",
+        "eval",
+        "exec",
+        "command",
+        "builtin",
+        "source",
+        ".",
+        "cd",
+        "alias",
+        "export",
+        "pwd",
+        "true",
+        "false",
+        "math",
+        "type",
+        "functions",
+        "bind",
+        "complete",
+        "ulimit",
+        "umask",
+        "fish_add_path",
+    ];
+    const OPENERS: &[&str] = &[
+        "then", "do", "else", "elif", "if", "while", "until", "and", "or", "not", "!", "{", "time",
+        "command", "builtin",
+    ];
+
+    let mut patterns = BTreeSet::new();
+    let mut commands = BTreeSet::new();
+
+    for raw_line in source.lines() {
+        let stripped = strip_shell_comment(raw_line);
+        for segment in split_shell_segments(&stripped) {
+            let words: Vec<String> = split_simple_words(segment);
+            let mut idx = 0;
+            while let Some(word) = words.get(idx) {
+                if OPENERS.contains(&word.as_str())
+                    || assignment_len(&word.chars().collect::<Vec<char>>()).is_some()
+                {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            let Some(cmd) = words.get(idx).map(String::as_str) else {
+                continue;
+            };
+            match cmd {
+                "export" => {
+                    patterns.insert("export".to_string());
+                }
+                "alias" => {
+                    patterns.insert("alias".to_string());
+                }
+                "abbr" if is_fish => {
+                    patterns.insert("alias".to_string());
+                }
+                "cd" => {
+                    patterns.insert("cd".to_string());
+                }
+                "source" | "." => {
+                    patterns.insert("source".to_string());
+                }
+                "set" if is_fish => {
+                    if words[idx + 1..].iter().any(|w| {
+                        w == "--export"
+                            || (w.starts_with('-') && !w.starts_with("--") && w.contains('x'))
+                    }) {
+                        patterns.insert("export".to_string());
+                    }
+                }
+                other => {
+                    let is_builtin = if is_fish {
+                        FISH_BUILTINS.contains(&other)
+                    } else {
+                        shell_builtin_feature(other).is_some()
+                            || NON_EXTERNAL.contains(&other)
+                            || matches!(
+                                other,
+                                "fi" | "done"
+                                    | "esac"
+                                    | "in"
+                                    | "for"
+                                    | "case"
+                                    | "select"
+                                    | "}"
+                                    | "[["
+                                    | "]]"
+                                    | "function"
+                                    | "setopt"
+                                    | "unsetopt"
+                                    | "autoload"
+                                    | "bindkey"
+                                    | "zstyle"
+                                    | "compdef"
+                                    | "compinit"
+                            )
+                    };
+                    if !is_builtin && is_command_token(other) {
+                        commands.insert(basename(other).to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    (patterns, commands)
+}
+
+fn is_command_token(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('$')
+        && !word.starts_with('-')
+        && !word.contains('=')
+        && word
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '.'))
+}
+
+fn strip_shell_comment(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_ws = true;
+    while let Some(c) = chars.next() {
+        if c == '\\' && !in_single {
+            out.push(c);
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+            prev_ws = false;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(c);
+            prev_ws = false;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            out.push(c);
+            prev_ws = false;
+            continue;
+        }
+        if c == '#' && !in_single && !in_double && prev_ws {
+            break;
+        }
+        prev_ws = matches!(c, ' ' | '\t' | ';' | '&' | '|');
+        out.push(c);
+    }
+    out
+}
+
+fn split_shell_segments(line: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if b == b';' {
+                segments.push(&line[start..i]);
+                i += 1;
+                start = i;
+                continue;
+            }
+            if (b == b'&' || b == b'|') && bytes.get(i + 1) == Some(&b) {
+                segments.push(&line[start..i]);
+                i += 2;
+                start = i;
+                continue;
+            }
+            if b == b'|' {
+                segments.push(&line[start..i]);
+                i += 1;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if start <= line.len() {
+        segments.push(&line[start..]);
+    }
+    segments
+}
+
+fn split_simple_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut chars = segment.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_token = false;
+
+    while let Some(c) = chars.next() {
+        if c == '\\' && !in_single {
+            has_token = true;
+            if let Some(next) = chars.next() {
+                current.push(next);
+            }
+            continue;
+        }
+        if c == '\'' && !in_double {
+            has_token = true;
+            in_single = !in_single;
+            continue;
+        }
+        if c == '"' && !in_single {
+            has_token = true;
+            in_double = !in_double;
+            continue;
+        }
+        if (c == ' ' || c == '\t') && !in_single && !in_double {
+            if has_token {
+                words.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+            continue;
+        }
+        has_token = true;
+        current.push(c);
+    }
+    if has_token {
+        words.push(current);
+    }
+    words
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_systemd_unit(
+    root: &str,
+    path: &str,
+    kind: CustomizationKind,
+    source: &str,
+    crlf: bool,
+    is_symlink: bool,
+    symlink_target: Option<String>,
+    registry: Option<&crate::manifest::Registry>,
+) -> CustomizationItem {
+    let mut logical_lines: Vec<String> = Vec::new();
+    let mut pending = String::new();
+    for line in source.lines() {
+        let trimmed_start = line.trim_start();
+        if pending.is_empty()
+            && (trimmed_start.is_empty()
+                || trimmed_start.starts_with('#')
+                || trimmed_start.starts_with(';'))
+        {
+            continue;
+        }
+        if let Some(without_slash) = line.strip_suffix('\\') {
+            pending.push_str(without_slash);
+            pending.push(' ');
+        } else {
+            pending.push_str(line);
+            logical_lines.push(std::mem::take(&mut pending));
+        }
+    }
+    if !pending.is_empty() {
+        logical_lines.push(pending);
+    }
+
+    let mut section = String::new();
+    let mut has_service_section = false;
+    let mut has_timer_section = false;
+    let mut has_timer_trigger = false;
+    let mut has_env_file = false;
+    let mut has_inline_shell = false;
+    let mut exec_commands: Vec<String> = Vec::new();
+    let mut commands: BTreeSet<String> = BTreeSet::new();
+    let mut feature_names: BTreeSet<&'static str> = BTreeSet::new();
+    let mut inline_verdict = Verdict::Portable;
+
+    for line in logical_lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = inner.trim().to_string();
+            if section == "Service" {
+                has_service_section = true;
+            } else if section == "Timer" {
+                has_timer_section = true;
+            }
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if section == "Timer"
+            && matches!(
+                key,
+                "OnCalendar"
+                    | "OnBootSec"
+                    | "OnUnitActiveSec"
+                    | "OnStartupSec"
+                    | "OnActiveSec"
+                    | "OnUnitInactiveSec"
+            )
+            && !value.is_empty()
+        {
+            has_timer_trigger = true;
+        }
+        if section == "Service" {
+            if key == "EnvironmentFile" && !value.is_empty() {
+                has_env_file = true;
+            }
+            if matches!(
+                key,
+                "ExecStart"
+                    | "ExecStartPre"
+                    | "ExecStartPost"
+                    | "ExecReload"
+                    | "ExecStop"
+                    | "ExecStopPost"
+            ) && !value.is_empty()
+            {
+                let cleaned = strip_systemd_exec_prefixes(value);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                exec_commands.push(cleaned.to_string());
+                let words = split_simple_words(cleaned);
+                let mut idx = 0;
+                while let Some(w) = words.get(idx) {
+                    if assignment_len(&w.chars().collect::<Vec<char>>()).is_some() {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if let Some(exe) = words.get(idx) {
+                    let base = basename(exe);
+                    if !base.is_empty() {
+                        commands.insert(base.to_string());
+                    }
+                    if SHELL_INTERPRETERS.contains(&base) {
+                        if let Some(flag_pos) = words[idx + 1..].iter().position(|w| {
+                            w == "-c"
+                                || (w.starts_with('-') && !w.starts_with("--") && w.contains('c'))
+                        }) {
+                            has_inline_shell = true;
+                            if let Some(script) = words.get(idx + 1 + flag_pos + 1) {
+                                if let Ok(analysis) = analyze_source(script) {
+                                    let v = verdict_for(&analysis.features);
+                                    if v == Verdict::Blocked
+                                        || (v == Verdict::Partial
+                                            && inline_verdict == Verdict::Portable)
+                                    {
+                                        inline_verdict = v;
+                                    }
+                                    feature_names.extend(analysis.features);
+                                    commands.extend(analysis.external_commands);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let external_commands: Vec<String> = commands.into_iter().collect();
+    let applet_mappings = map_commands_to_applets(&external_commands, registry);
+    let features: Vec<FeatureUse> = feature_names
+        .into_iter()
+        .filter_map(|name| {
+            feature_info(name).map(|(category, need)| FeatureUse {
+                name,
+                category,
+                need,
+            })
+        })
+        .collect();
+
+    let (classification, verdict, reason) = match kind {
+        CustomizationKind::SystemdTimer => {
+            if has_timer_section && has_timer_trigger {
+                (
+                    MigrationClass::Portable,
+                    Verdict::Portable,
+                    Some("declarative systemd timer unit".to_string()),
+                )
+            } else {
+                (
+                    MigrationClass::ManualReview,
+                    Verdict::Unknown,
+                    Some("timer unit has no recognized [Timer] trigger".to_string()),
+                )
+            }
+        }
+        _ => {
+            if !has_service_section || exec_commands.is_empty() {
+                (
+                    MigrationClass::ManualReview,
+                    Verdict::Unknown,
+                    Some("service unit has no ExecStart command".to_string()),
+                )
+            } else if has_inline_shell && inline_verdict == Verdict::Blocked {
+                (
+                    MigrationClass::ManualReview,
+                    Verdict::Blocked,
+                    Some("unit runs an inline shell command with unsupported features".to_string()),
+                )
+            } else if has_inline_shell {
+                (
+                    MigrationClass::Partial,
+                    Verdict::Partial,
+                    Some("unit runs an inline shell command".to_string()),
+                )
+            } else if has_env_file {
+                (
+                    MigrationClass::Partial,
+                    Verdict::Partial,
+                    Some("unit loads EnvironmentFile; map to env.load".to_string()),
+                )
+            } else if !external_commands.is_empty()
+                && applet_mappings.len() == external_commands.len()
+            {
+                (
+                    MigrationClass::Portable,
+                    Verdict::Portable,
+                    Some("systemd service commands map to shipped applets".to_string()),
+                )
+            } else {
+                (
+                    MigrationClass::Partial,
+                    Verdict::Partial,
+                    Some("unit runs command(s) without direct shipped applet mappings".to_string()),
+                )
+            }
+        }
+    };
+
+    CustomizationItem {
+        path: path.to_string(),
+        root: root.to_string(),
+        kind,
+        classification,
+        verdict,
+        reason,
+        crlf,
+        is_symlink,
+        symlink_target,
+        features,
+        external_commands,
+        applet_mappings,
+        sourced_patterns: Vec::new(),
+        exec_commands,
+    }
+}
+
+fn strip_systemd_exec_prefixes(raw: &str) -> &str {
+    let mut s = raw.trim_start();
+    while let Some(rest) = s
+        .strip_prefix("!!")
+        .or_else(|| s.strip_prefix(['-', '@', '+', '!', ':']))
+    {
+        s = rest;
+    }
+    s.trim_start()
+}
+
+/// Deterministic JSON rendering of a [`CustomizationReport`], protocol [`PROTOCOL`].
+pub fn render_customizations_json(report: &CustomizationReport) -> Value {
+    serde_json::to_value(report).unwrap_or(Value::Null)
+}
+
+/// Readable summary report for a [`CustomizationReport`].
+pub fn render_customizations_text(report: &CustomizationReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Omarchy user customisation scan ({})",
+        report.roots.join(", ")
+    );
+    if report.items.is_empty() {
+        let _ = writeln!(out, "no customisations found");
+    }
+    for item in &report.items {
+        let _ = writeln!(
+            out,
+            "{:<14} {}  [{}]",
+            item.classification.label(),
+            item.path,
+            item.kind.label()
+        );
+        if let Some(reason) = &item.reason {
+            let _ = writeln!(out, "    reason: {reason}");
+        }
+        if item.is_symlink {
+            let target = item.symlink_target.as_deref().unwrap_or("<unknown>");
+            let _ = writeln!(out, "    symlink -> {target}");
+        }
+        if !item.sourced_patterns.is_empty() {
+            let _ = writeln!(
+                out,
+                "    sourced patterns: {}",
+                item.sourced_patterns.join(", ")
+            );
+        }
+        if !item.exec_commands.is_empty() {
+            let _ = writeln!(out, "    exec: {}", item.exec_commands.join("; "));
+        }
+        if !item.external_commands.is_empty() {
+            let _ = writeln!(out, "    commands: {}", item.external_commands.join(", "));
+        }
+        if !item.applet_mappings.is_empty() {
+            let rendered: Vec<String> = item
+                .applet_mappings
+                .iter()
+                .map(|m| format!("{} -> {}", m.command, m.applets.join("|")))
+                .collect();
+            let _ = writeln!(out, "    applets: {}", rendered.join(", "));
+        }
+        for feature in item.features.iter().filter(|f| f.category != "supported") {
+            let _ = writeln!(
+                out,
+                "    {} ({}): {}",
+                feature.name, feature.category, feature.need
+            );
+        }
+    }
+    for finding in &report.findings {
+        let _ = writeln!(
+            out,
+            "finding {}: {}: {}",
+            finding.kind, finding.path, finding.detail
+        );
+    }
+    let t = &report.totals;
+    let _ = writeln!(
+        out,
+        "{} items: {} portable, {} partial, {} keep-sourced, {} manual-review",
+        t.items, t.portable, t.partial, t.keep_sourced, t.manual_review
+    );
+    out
+}
+
+/// CLI helper for scanning user Omarchy customisations, ready to wire into `src/main.rs`.
+///
+/// Accepts `[scan] [--home DIR | --root DIR]... [--json] [--max-bytes N] [--max-entries N] [--max-depth N]`.
+/// Returns rendered output (JSON or plain text) ending with a newline, or an error string
+/// suitable for reporting to the user.
+pub fn migrate_scan_cli(args: &[String]) -> Result<String, String> {
+    const USAGE: &str = "usage: execute migrate scan [--home DIR]... [--root DIR]... [--json] [--max-bytes N] [--max-entries N] [--max-depth N]";
+
+    let rest = match args.first().map(String::as_str) {
+        Some("scan") => &args[1..],
+        _ => args,
+    };
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut json = false;
+    let mut limits = DEFAULT_LIMITS;
+    let mut index = 0;
+
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--help" | "-h" => return Ok(format!("{USAGE}\n")),
+            "--json" if !json => json = true,
+            "--home" | "--root" => {
+                let flag = rest[index].as_str();
+                index += 1;
+                let value = rest
+                    .get(index)
+                    .ok_or_else(|| format!("{flag} requires a directory"))?;
+                roots.push(PathBuf::from(value));
+            }
+            "--max-bytes" => {
+                index += 1;
+                let value = rest
+                    .get(index)
+                    .ok_or_else(|| "--max-bytes requires a number".to_string())?;
+                limits.max_file_bytes = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-bytes value: {value}"))?;
+            }
+            "--max-entries" => {
+                index += 1;
+                let value = rest
+                    .get(index)
+                    .ok_or_else(|| "--max-entries requires a number".to_string())?;
+                limits.max_entries = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-entries value: {value}"))?;
+            }
+            "--max-depth" => {
+                index += 1;
+                let value = rest
+                    .get(index)
+                    .ok_or_else(|| "--max-depth requires a number".to_string())?;
+                limits.max_depth = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-depth value: {value}"))?;
+            }
+            _ => return Err(USAGE.to_string()),
+        }
+        index += 1;
+    }
+
+    if roots.is_empty() {
+        let default_home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .ok_or_else(|| "no home directory: pass --home DIR".to_string())?;
+        roots.push(default_home);
+    }
+
+    let report = scan_user_customizations_with_options(&roots, limits, None)?;
+    if json {
+        let mut text = serde_json::to_string_pretty(&render_customizations_json(&report))
+            .map_err(|error| format!("failed to serialize report: {error}"))?;
+        text.push('\n');
+        Ok(text)
+    } else {
+        Ok(render_customizations_text(&report))
+    }
 }
 
 #[cfg(test)]

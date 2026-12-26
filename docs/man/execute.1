@@ -117,6 +117,10 @@ Run the Debug Adapter Protocol server.
 .TP
 .B daemon
 Serve, inspect or stop the per-user run daemon.
+.TP
+.B applets list|search|inspect|discover|match
+Browse, search, and inspect the bundled applet catalog (parameters, types,
+capabilities, declared effects, outcomes, and examples).
 .SH OPTIONS
 .TP
 .BI \-\-input " NAME=VALUE"
@@ -268,11 +272,17 @@ Bundled applet manifests, found from the installed binary's location.
 .I /usr/share/execute/docs
 Language and platform documentation.
 .TP
+.I /usr/share/execute/docs/applets/README.md
+Generated applet reference index covering core (\fIcore.md\fR), non-core
+(\fInon-core.md\fR), and per-applet pages (\fIby-name/<applet>.md\fR).
+.TP
 .I /usr/share/execute/editors
 Editor grammar for syntax highlighting.
 .SH SEE ALSO
 The language reference in
-.IR /usr/share/execute/docs .
+.IR /usr/share/execute/docs
+and the generated applet catalog in
+.IR /usr/share/execute/docs/applets/README.md .
 .SH AUTHORS
 Execute maintainers. Source:
 .UR https://github.com/monstercameron/NextGenScriptingLanguage

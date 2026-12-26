@@ -5,24 +5,28 @@ helper reads the program's current pipeline bytes on stdin and writes one
 normalized JSON result to stdout. Source builds must build both binaries with
 `cargo build --release`; the helper must sit beside `execute`. The ordinary
 `execute` runtime supervises it, including process-group cancellation and the
-outer command timeout and output-byte limit. Model calls are never cached and
-are never retried automatically. They do not change program control flow: parse
+outer command timeout and output-byte limit. Model calls are never retried
+automatically and are marked `"cacheable": false` (not stored in the pure-result
+response cache); use deterministic fixtures for replay and `--model-budget` for
+per-run cost and wall-time caps. They do not change program control flow: parse
 the result and use `.program` conditions to choose the next steps. Input bytes
 that are valid JSON strings, objects, or arrays are sent with that type; other
 input, including JSON numbers, booleans, and null, is sent as UTF-8 text.
 
-Every successful result has `protocol: "execute.model/1"`, `provider`, `model`,
-`kind`, `transport`, and a `usage` object with nonnegative integer
-`input_tokens`, `output_tokens`, and `total_tokens`. `transport` is `https` for a
-provider request and `fixture` for offline fixture mode. Explicit loopback HTTP test endpoints use
-`http_loopback`; ordinary provider endpoints require HTTPS. The operation-specific
-fields are:
+Every successful result has `protocol: "execute.model/1"`, `provider` (`jev`,
+`openai`, or `local`), `model`, `kind`, `transport`, and a `usage` object with
+nonnegative integer `input_tokens`, `output_tokens`, and `total_tokens`.
+`transport` is `https` for a remote provider request, `http_loopback` for an
+explicit loopback HTTP endpoint, and `fixture` for offline fixture mode.
+Ordinary remote provider endpoints require HTTPS. The operation-specific fields
+are:
 
 | Applet | `kind` | Result fields |
 | --- | --- | --- |
 | `jev.classify` | `classify` | `label` (text), `confidence_percent` (integer 0–100), `accepted` (boolean); with `act_on`: `act` (boolean), `reason` (text) |
 | `jev.judge` | `judge` | `decision` (boolean), `confidence_percent` (integer 0–100), `accepted` (boolean); with `act_on`: `act` (boolean), `reason` (text) |
 | `jev.score` | `score` | `score` (number), `confidence_percent` (integer 0–100), `accepted` (boolean); with `act_on`: `act` (boolean), `reason` (text) |
+| `jev.ask` | `ask` | `answers` (object mapping each named question to its normalized answer fields) |
 | `llm.ask` | `generate` | `text` (text) |
 | `llm.extract` | `extract` | `value` (JSON) |
 
@@ -33,9 +37,12 @@ result below the threshold succeeds with `accepted: false`; invalid provider
 responses fail the command instead of looking like a low-confidence result.
 
 The applets are declared in the manifest catalog as `jev.classify`, `jev.judge`,
-`jev.score`, `llm.ask`, and `llm.extract`. `jev.*` uses TypeSafe; `llm.*` uses
-OpenAI. The provider and operation are fixed by the selected applet. No shell
-interpolation or hidden HTTP call is performed by the `execute` runtime.
+`jev.score`, `jev.ask`, `llm.ask`, and `llm.extract`. `jev.*` uses TypeSafe by
+default (or a local backend for `jev.classify`, `jev.judge`, and `jev.score`
+when `endpoint`/`api` selects one; see below); `llm.*` uses OpenAI. The
+provider and operation are fixed by the selected applet unless a local backend
+is explicitly selected for bounded Jev decisions. No shell interpolation or
+hidden HTTP call is performed by the `execute` runtime.
 
 ## Classification
 
@@ -243,28 +250,145 @@ Process environment values take precedence over an `env_file` for the same name.
 Use `env_file` for the default keys on the default host, and `api_key_env` with an
 `EXECUTE_MODEL_KEY_` name for any other key.
 
-`api`, `effort` and `temperature` are OpenAI-only. Jev rejects them, and the
-helper rejects a duplicate of any of these options. Fixtures record `api`,
-`effort`, and `temperature` in the semantic request only when those options are
-used. `endpoint` is transport, so it is never part of the fixture request, which
-lets one fixture serve any loopback port. A fixture that describes
-`chat_completions` must include `"api": "chat_completions"`. Integer temperature
-values are stored as decimals, so write `1.0` in a fixture rather than `1`.
+`api`, `effort` and `temperature` are OpenAI-only for generation and
+extraction; `effort` and `temperature` are rejected for Jev and local Jev
+decisions, and the helper rejects a duplicate of any of these options. `jev.classify`,
+`jev.judge`, and `jev.score` accept `endpoint`, `api_key_env`, and `api`
+(`chat_completions` or `ollama`) for local backends (see below). Fixtures record
+`api`, `effort`, and `temperature` in the semantic request only when those
+options are used. `endpoint` is transport, so it is never part of the fixture
+request, which lets one fixture serve any loopback port. A fixture that
+describes `chat_completions` must include `"api": "chat_completions"`. Integer
+temperature values are stored as decimals, so write `1.0` in a fixture rather
+than `1`.
+
+### Local Ollama and llama.cpp backend for bounded Jev decisions
+
+`jev.classify`, `jev.judge`, and `jev.score` can run against a local inference
+server instead of TypeSafe using the same normalized output contract and local
+`act_on` gate. (`jev.ask` is hosted TypeSafe only.)
+
+Routing switches `provider` from `jev` to `local` when any of the following
+applies:
+
+- `--provider local` is passed directly to `execute-model`.
+- `api` is set to `"chat_completions"` or `"ollama"`.
+- `endpoint` targets `/api/chat`, `/api/generate`, `/chat/completions`, or port
+  `11434` with an empty path.
+
+A local backend requires `endpoint`. When `api` is omitted, `/api/chat`,
+`/api/generate`, and empty paths on port `11434` select `"ollama"`; all other
+local endpoints select `"chat_completions"`. The `"responses"` API is rejected
+for Jev and local decisions, and `"ollama"` is rejected for OpenAI calls.
+
+| Backend (`api`) | Path resolution | Request body | Response and usage |
+| --- | --- | --- | --- |
+| `chat_completions` (llama.cpp, vLLM, Ollama OpenAI-compat) | Keeps `/chat/completions`; turns `/v1` or empty path into `/v1/chat/completions`; otherwise appends `/chat/completions` | `stream: false`, `max_tokens: 64`, `temperature: 0`, `seed: 0`, `logprobs: true`, `top_logprobs: min(labels, 20)`, and strict `response_format` JSON schema (`execute_jev_local_decision`) | Reads `choices[0].message.content` and `usage.prompt_tokens`/`completion_tokens`. Uses first-token `top_logprobs` when present (up to 20 labels, single-letter aliases `A`–`Z`, duplicate tokens such as `"A"` and `" A"` merged in log space and softmax-normalized); otherwise parses strict structured JSON. `finish_reason` accepts `stop` or `length`; `content_filter` or non-null `refusal` fails as `refusal`. |
+| `ollama` (native Ollama) | Keeps `/api/chat` or `/api/generate`; otherwise appends `/api/chat` | `stream: false`, `format: "json"`, `options: {temperature: 0, seed: 0}`; uses `messages` for `/api/chat` and `system`/`prompt` for `/api/generate` | Reads `message.content` or `response`, rejects `done: false` as `incomplete` and non-null `error` as `provider_output`. Reads `prompt_eval_count` and `eval_count` (defaulting to `0` when omitted). Uses `logprobs[0].top_logprobs` when present, otherwise parses structured JSON. |
+
+Example with native Ollama:
+
+```text
+run "printf" with arguments ["%s", message]
+then jev.classify with question "Which team should handle this message?" and labels ["billing", "account", "other"] and endpoint "http://127.0.0.1:11434" and api "ollama" and model "llama3" and minimum 75 and fixture "fixture.json" as raw
+```
+
+Local backend details:
+
+- The default model name for `provider: "local"` is `"local"`.
+- Semantic requests record `"provider": "local"`, `"api"` (`"chat_completions"`
+  or `"ollama"`), and `"prompt_version": "jev-local/1"` so fixtures stay bound
+  to the prompt contract.
+- `max_tokens`, `schema`, `effort`, and `temperature` are rejected on local Jev
+  calls.
+- Local backends have no default provider key names; supply a key only via
+  `api_key_env` with an `EXECUTE_MODEL_KEY_` variable if required.
+- Non-loopback endpoints are refused unless authorized via the explicit origin
+  grant (`EXECUTE_MODEL_GRANTED_ORIGIN`); plain HTTP to non-loopback hosts is
+  always refused. Under a data-flow policy, loopback origins classify as the
+  `local` sink class (separate from `remote_sinks` when a `local` grant is
+  configured), and fixture replays classify as `fixture`.
 
 ## Limits, credentials, and offline fixtures
 
-The manifests expose `timeout_ms` (1–300,000), `max_bytes` (1–16,777,216), and
-optional `fixture` for each operation; Jev operations also accept `minimum`
-(0–100), optional `model`, and (for `jev.classify`, `jev.judge`, and
-`jev.score`) optional `act_on`. OpenAI operations accept `max_tokens`
-(1–65,536) and require an explicit `model`. `llm.ask` and
-`llm.extract` also accept `endpoint`, `api`, `effort`, and `temperature`; see
-the next section. `timeout_ms`
-bounds the helper's HTTP request. The runtime's `--command-timeout-ms` bounds the
-whole native pipeline, including helper startup and cleanup. `max_bytes` bounds
-the helper's input and provider request/response; the runtime's
-`--max-output-bytes` separately limits captured pipeline output. OpenAI requests default to an output token cap of 512; set `max_tokens` to
-change it. Provider token limits and byte limits measure different things.
+### Per-run model budgets
+
+`execute run` and `execute resume` accept `--model-budget SPEC`, or read
+`EXECUTE_MODEL_BUDGET` when the flag is omitted. The flag takes precedence over
+the environment variable and may be given only once. `check`, `explain`, and
+`inspect` refuse `--model-budget`. Builds without the `model` feature reject a
+budget request before starting steps.
+
+`SPEC` is a comma-separated list of `key=value` entries using any nonempty
+subset of these keys (each key at most once, positive ASCII integers only, no
+signs, spaces, or decimals):
+
+| Key | Allowed range | What it bounds |
+| --- | --- | --- |
+| `calls` | `1..=10,000,000` | Total `@execute-model` calls reserved in the run |
+| `tokens` | `1..=1,000,000,000,000` | Settled `usage.total_tokens` plus outstanding reservations |
+| `seconds` | `1..=31,536,000` | Sum of settled wall-clock durations across calls (in whole seconds) |
+
+Absent keys are unlimited. Malformed budgets fail before any step executes with
+an error naming `model budget`.
+
+```sh
+execute run triage.program --model-budget calls=50,tokens=200000,seconds=120
+EXECUTE_MODEL_BUDGET=calls=10 execute run triage.program --model-fixtures fixtures
+```
+
+Accounting semantics:
+
+- **Shared per run:** One `RunModelBudget` is shared safely across loops,
+  reusable calls, and parallel task groups.
+- **Reserve before spawn:** Before spawning an `@execute-model` stage, the
+  runtime checks `calls`, then `seconds`, then `tokens`, and reserves one call
+  plus the call's `--max-tokens` value (or **512** when omitted, including Jev
+  calls). If any limit would be exceeded, nothing is changed and no child
+  process is spawned.
+- **Typed refusal:** A refused call fails with `ResourceExhaust` and the static
+  diagnostic `model_budget_exhausted` (without prompt, response, or path text).
+  A `try` / `catch` block can catch it and run a deterministic fallback.
+- **Release on failed spawn:** If spawning the child fails, the reservation's
+  call count and tokens are returned in full and no wall time is added.
+- **Settle after wait:** Only a successful final stage's captured stdout
+  (`status == 0`) with a valid integer `usage.total_tokens` replaces the
+  reserved token count with reported usage (freeing unused tokens when reported
+  usage is smaller). Timeouts, nonzero exits, missing/unparseable usage,
+  intermediate pipeline stages, and dropped/cancelled leases keep the full
+  reservation as uncertain and still add elapsed wall time.
+
+### Latency, byte, and token caps
+
+The manifests expose `timeout_ms` (1–300,000, default 30,000), `max_bytes`
+(1–16,777,216, default 1,048,576), and optional `fixture` for each operation;
+Jev decision operations also accept `minimum` (0–100), optional `model`,
+optional `endpoint`, optional `api_key_env`, optional `api` (`chat_completions`
+or `ollama`), and optional `act_on`. OpenAI operations accept `max_tokens`
+(1–65,536, default 512) and require an explicit `model`, plus `endpoint`,
+`api_key_env`, `api`, `effort`, and `temperature`.
+
+Latency and size caps work at three layers:
+
+- **Per request (inside `execute-model`):** `timeout_ms` bounds the HTTP request
+  (`timeout_global`), `max_tokens` caps OpenAI output tokens (512 by default),
+  and `max_bytes` bounds stdin state, encoded request bytes, and provider
+  response bytes (fixture reads allow `4 * max_bytes + 4096`).
+- **Per pipeline group (inside `execute`):** `--command-timeout-ms` and
+  per-command `and timeout N UNIT` bound the whole native pipeline including
+  helper startup and cleanup; the smaller limit wins, kills and reaps the
+  process group, and reports `timeout` (keeping the model budget reservation
+  as uncertain). `--max-output-bytes` (default 16 MiB) separately bounds
+  captured pipeline output.
+- **Per run:** `--total-timeout-ms` bounds the entire run clock, and
+  `--model-budget seconds=N` refuses starting another model call once the sum of
+  settled call durations reaches `N` seconds. Because `seconds` is checked
+  between calls rather than preempting an in-flight request, combine it with
+  `timeout_ms` or `and timeout` to cap individual call latency.
+
+Provider token limits and byte limits measure different things.
+
+### Credentials and offline fixture replay
 
 Model names and required question or instruction text must contain non-whitespace
 text. The manifests reject empty and whitespace-only literals during `execute
@@ -294,6 +418,38 @@ mismatched fixture is an error and never falls back to a live provider request.
 Final-component links and non-regular files (such as FIFOs) are rejected
 without blocking; fixture reads carry a size cap plus a 30-second slow-drip
 deadline, with the outer command timeout as the ultimate bound.
+
+For multi-call programs, supply a content-addressed fixture directory instead of
+per-call `fixture` paths:
+
+- On `execute-model`: `--fixture-dir DIR` (mutually exclusive with `--fixture`).
+- On `execute run` / `execute resume`: `--model-fixtures DIR`, or
+  `EXECUTE_MODEL_FIXTURES=DIR` when the flag is absent. A call's own `fixture`
+  or `--fixture-dir` takes precedence over the run-level directory.
+
+Each file in the directory is named `<sha256>.json`, where `<sha256>` is the
+lowercase hex SHA-256 of the canonical (sorted-key) JSON `expected_request`.
+Any change to the state, model, question/instruction, labels/criteria/levels,
+minimum threshold, schema, `max_tokens`, `api`, `effort`, `temperature`, or
+`prompt_version` produces a different key (cache miss). A missing entry fails
+closed with the static diagnostic `fixture_missing`; `execute-model` also
+prints the name (never the value) of the first differing top-level field from
+the nearest recorded fixture of the same `kind`. Library callers can validate a
+directory with `flow::models::lint_fixture_dir`, which reports non-JSON entries,
+links, malformed objects, and files whose `expected_request` no longer hashes to
+their filename.
+
+### Response cache and static call-bound status
+
+All bundled model manifests currently declare `"cacheable": false` and
+`"uncertain_on_failure": true`. The runtime's general pure-result cache refuses
+`and cache` on model calls, and there is no opt-in live model response cache
+flag in this build; use `--fixture` / `--fixture-dir` / `--model-fixtures` for
+deterministic content-addressed replay and `--checkpoint` to restore completed
+model results on resume. Static analysis in `execute check` currently reports
+the lint warnings `model.result_unchecked`, `model.threshold_missing`, and
+`model.text_to_command`; static call-bound diagnostics for loops and an opt-in
+live response cache are planned future work.
 
 Platform limitations (not secure on these paths, by design). Parent
 authorization canonicalizes at check time while the child pins only the final
@@ -331,10 +487,14 @@ OpenAI adapter uses the Responses API with Structured Outputs for extraction.
 
 ## Current scope
 
-The adapter implements one classification, judgment, score, generation, or
-extraction per call. Batched named Jev questions, embeddings, streaming tokens,
-provider failover, and automatic tool execution are future work. Model results
-are data; executing any suggested command requires an explicit `.program` step.
+The adapter implements classification, judgment, scoring, batched named Jev
+questions (`jev.ask`), generation, extraction, single-condition `act_on` gating,
+per-run `--model-budget` accounting, content-addressed fixture directories, and
+the local Ollama / OpenAI-compatible backend for bounded Jev decisions.
+Opt-in live response caching, static call-bound diagnostics, embeddings,
+streaming tokens, provider failover, and automatic tool execution are future
+work. Model results are data; executing any suggested command requires an
+explicit `.program` step.
 
 The [validation receipt](model-integration-validation.json) records source hashes,
 fixture and adversarial coverage, bounded live connectivity checks, and measured

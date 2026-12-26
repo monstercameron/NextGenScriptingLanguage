@@ -1253,6 +1253,13 @@ thread_local! {
     static INJECT_TRACE_SYNC_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Test seam for #740: the next `sync_completed_record` on this thread fails
+    /// at the blob directory sync, before any finished marker is published.
+    static INJECT_BLOBS_DIR_SYNC_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Recorder {
     /// Create the record directory and store the program copy. Fails if the
     /// directory exists and is not empty, so a record is never mixed with another.
@@ -1532,15 +1539,28 @@ impl Recorder {
                 bail!("injected trace sync failure");
             }
         }
+        #[cfg(feature = "failpoints")]
+        crate::failpoint::hit("record.finish.trace_sync").context("syncing record trace")?;
         state
             .trace
             .get_ref()
             .sync_all()
             .context("syncing record trace")?;
         #[cfg(unix)]
-        self.blobs_handle
-            .sync_all()
-            .context("syncing record blob directory")?;
+        {
+            #[cfg(test)]
+            {
+                if INJECT_BLOBS_DIR_SYNC_FAILURE.with(|flag| flag.replace(false)) {
+                    bail!("injected blob directory sync failure");
+                }
+            }
+            #[cfg(feature = "failpoints")]
+            crate::failpoint::hit("record.finish.blobs_dir_sync")
+                .context("syncing record blob directory")?;
+            self.blobs_handle
+                .sync_all()
+                .context("syncing record blob directory")?;
+        }
         Ok(())
     }
 
@@ -4596,6 +4616,66 @@ mod policy_audit_tests {
         assert_eq!(run_document(&directory)["finished"], json!(true));
         let record = StoredRecord::open(directory.path()).unwrap();
         assert!(!record.trace_count_mismatch);
+    }
+
+    /// #740: a finished marker must never be published ahead of the blob
+    /// directory entries it references. An injected failure at the
+    /// completed-record blob directory sync must fail `finish` and leave
+    /// `run.json` unfinished while the synced blob file is already present,
+    /// and a retry must publish a verified record.
+    #[cfg(unix)]
+    #[test]
+    fn failed_blob_dir_sync_keeps_finished_marker_unpublished() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = crate::manifest::Registry::default();
+        let recorder = Recorder::start(RecordStart {
+            directory: directory.path(),
+            program_source: b"run text.concat with parts []",
+            plan: "plan",
+            inputs: json!({}),
+            registry: &registry,
+            audit_key: Some(TEST_AUDIT_KEY),
+            capability_policy_path: None,
+            data_flow_policy_path: None,
+            program_arguments: &[],
+            allow: &[],
+            what_if_fingerprint: None,
+            working_directory: directory.path(),
+        })
+        .unwrap();
+        let payload = b"blob durability payload";
+        let expected_blob = directory
+            .path()
+            .join(super::BLOB_DIR)
+            .join(super::sha256_hex(payload));
+        let summary = RunSummary {
+            ok: true,
+            exit_status: Some(0),
+            error: None,
+            output: payload.to_vec(),
+        };
+
+        super::INJECT_BLOBS_DIR_SYNC_FAILURE.with(|flag| flag.set(true));
+        let error = recorder.finish(&summary).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("injected blob directory sync failure"),
+            "{error:#}"
+        );
+        assert!(expected_blob.exists());
+        assert_ne!(run_document(&directory)["finished"], json!(true));
+
+        recorder.finish(&summary).unwrap();
+        assert_eq!(run_document(&directory)["finished"], json!(true));
+        let record = StoredRecord::open(directory.path()).unwrap();
+        assert!(!record.trace_count_mismatch);
+        assert_eq!(
+            record.blob(&record.run["result"]["output"]).unwrap(),
+            payload
+        );
+        assert_eq!(
+            record.record_integrity(&test_seal()),
+            super::RecordVerification::Verified
+        );
     }
 
     #[test]

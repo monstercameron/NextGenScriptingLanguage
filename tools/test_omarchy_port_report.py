@@ -114,6 +114,35 @@ class ExternalCommandTests(unittest.TestCase):
         self.assertEqual(result["external_commands"], ["ls"])
         self.assertEqual(result["functions"], ["helper", "usage"])
 
+    def test_all_shell_function_styles_and_forward_calls(self):
+        source = (
+            "# fake_commented() { rm x; }\n"
+            'echo "fake_quoted() { curl x; }"\n'
+            "echo 'also_quoted() { wget x; }'\n"
+            "main \"$@\"\n"
+            "function inline_fn { ls -la; }\n"
+            "function paren_fn() { cat a; }\n"
+            "function tight_fn(){ head -n1 b; }\n"
+            "my-helper() { tail -n1 c; }\n"
+            "log::info() { printf '%s\\n' \"$1\"; }\n"
+            "main() {\n"
+            "  inline_fn\n"
+            "  paren_fn\n"
+            "  tight_fn\n"
+            "  my-helper\n"
+            "  log::info ok\n"
+            "}\n"
+        )
+        result = report.analyze_source(source)
+        self.assertEqual(
+            result["functions"],
+            ["inline_fn", "log::info", "main", "my-helper", "paren_fn", "tight_fn"],
+        )
+        self.assertEqual(result["external_commands"], ["cat", "head", "ls", "tail"])
+        self.assertNotIn("fake_commented", result["functions"])
+        self.assertNotIn("fake_quoted", result["functions"])
+        self.assertNotIn("also_quoted", result["functions"])
+
     def test_case_labels_are_not_external_commands(self):
         source = (
             'case "$1" in\n'
@@ -124,6 +153,73 @@ class ExternalCommandTests(unittest.TestCase):
         )
         result = report.analyze_source(source)
         self.assertEqual(result["external_commands"], ["cat", "rm", "systemctl"])
+
+    def test_case_fallthrough_terminators_and_extglob_patterns(self):
+        source = (
+            'case "$1" in\n'
+            "  113) echo sunny ;&\n"
+            "  116|119) echo cloudy ;;&\n"
+            "  (toggle|off) ls ;;\n"
+            "  @(a|b)) cat x ;;\n"
+            "  !(c|d)|if|function|usage) rm -f y ;;\n"
+            '  "") echo empty ;;\n'
+            "  *) head z ;;\n"
+            "esac\n"
+        )
+        result = report.analyze_source(source)
+        self.assertEqual(result["external_commands"], ["cat", "head", "ls", "rm"])
+        self.assertNotIn("background_job", result["feature_names"])
+        self.assertNotIn("function_definition", result["feature_names"])
+        self.assertEqual(result["functions"], [])
+
+    def test_nested_case_and_case_inside_function(self):
+        source = (
+            "dispatch() {\n"
+            '  case "$1" in\n'
+            "    a)\n"
+            '      case "$2" in\n'
+            "        x) ls\n"
+            "      esac\n"
+            "      ;;\n"
+            "    b) cat f ;;\n"
+            "  esac\n"
+            "}\n"
+            "dispatch a x\n"
+        )
+        result = report.analyze_source(source)
+        self.assertEqual(result["functions"], ["dispatch"])
+        self.assertEqual(result["external_commands"], ["cat", "ls"])
+
+    def test_quoted_heredocs_and_comments_are_not_scanned(self):
+        source = (
+            "# sudo eval fake_cmd $(evil)\n"
+            "# fake_fn() { wget x; }\n"
+            "cat <<'EOF'\n"
+            "sudo rm -rf /\n"
+            "$(not_executed)\n"
+            "def main():\n"
+            "fake_in_heredoc() { curl x; }\n"
+            "eval dangerous\n"
+            "EOF\n"
+            'cat <<"END"\n'
+            "trap 'rm x' EXIT\n"
+            "$(also_ignored)\n"
+            "END\n"
+            "cat <<-'INDENT'\n"
+            "\tpython3 -c 'import os'\n"
+            "\tINDENT\n"
+            "echo ok # rm -rf / && eval bad\n"
+            "name=$(# comment inside cmdsub\n"
+            "  basename \"$1\"\n"
+            ")\n"
+            "ls\n"
+        )
+        result = report.analyze_source(source)
+        self.assertEqual(result["external_commands"], ["cat", "ls"])
+        self.assertEqual(result["functions"], [])
+        for feat in ("eval", "trap", "privileged_command", "function_definition"):
+            self.assertNotIn(feat, result["feature_names"])
+        self.assertIn("heredoc", result["feature_names"])
 
     def test_python_script_is_not_lexed_as_bash(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -136,6 +232,41 @@ class ExternalCommandTests(unittest.TestCase):
             self.assertEqual(result["verdict"], "out_of_scope")
             self.assertEqual(result["external_commands"], [])
 
+    def test_non_shell_shebangs_and_elf_binaries_are_out_of_scope(self):
+        cases = [
+            (b"#!/usr/bin/env python3\ndef f(): pass\n", "not_shell", "python"),
+            (b"#!/usr/bin/env -S python3 -u\nimport sys\n", "not_shell", "python"),
+            (b"#!/usr/bin/env -i FOO=1 python3.12\nimport os\n", "not_shell", "python"),
+            (b"#!/usr/bin/python3.11\nprint(1)\n", "not_shell", "python"),
+            (b"#!/usr/bin/env ruby\nputs 'hi'\n", "not_shell", "ruby"),
+            (b"#!/usr/bin/env node\nconsole.log('hi')\n", "not_shell", "node"),
+            (b"#!/usr/bin/env perl\nprint 'hi';\n", "not_shell", "perl"),
+            (b"#!/usr/bin/awk -f\n{ print $1 }\n", "not_shell", "awk"),
+            (b"#!/usr/bin/env gawk\n{ print $1 }\n", "not_shell", "awk"),
+            (b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00", "binary", "elf"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            for idx, (content, expected_analysis, expected_lang) in enumerate(cases):
+                path = os.path.join(directory, f"cmd_{idx}")
+                with open(path, "wb") as handle:
+                    handle.write(content)
+                result = report.analyze_file(path, None, set())
+                self.assertEqual(result["analysis"], expected_analysis, content)
+                self.assertEqual(result["language"], expected_lang, content)
+                self.assertEqual(result["verdict"], "out_of_scope", content)
+                self.assertEqual(result["external_commands"], [], content)
+
+    def test_env_s_bash_shebang_is_still_lexed_as_shell(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "script")
+            with open(path, "wb") as handle:
+                handle.write(b"#!/usr/bin/env -S bash -euo pipefail\nls\n")
+            result = report.analyze_file(path, None, set())
+            self.assertEqual(result["analysis"], "lexed")
+            self.assertEqual(result["language"], "shell")
+            self.assertEqual(result["verdict"], "portable")
+            self.assertEqual(result["external_commands"], [{"name": "ls", "manifest": False, "call_lines": 1}])
+
     def test_aggregate_ranking_has_no_function_label_or_python_token(self):
         with tempfile.TemporaryDirectory() as directory:
             bin_dir = os.path.join(directory, "bin")
@@ -144,6 +275,10 @@ class ExternalCommandTests(unittest.TestCase):
                 handle.write(b"usage() { ls; }\ncase \"$1\" in\n  fail) cat x ;;\n  *) usage ;;\nesac\n")
             with open(os.path.join(bin_dir, "helper"), "wb") as handle:
                 handle.write(b"#!/usr/bin/python3\ndef main():\n    import json\n")
+            with open(os.path.join(bin_dir, "rubytool"), "wb") as handle:
+                handle.write(b"#!/usr/bin/env ruby\nputs 'hi'\n")
+            with open(os.path.join(bin_dir, "native"), "wb") as handle:
+                handle.write(b"\x7fELF\x02\x01\x01\x00binary")
             out = os.path.join(directory, "report.json")
             manifests = os.path.join(directory, "manifests")
             os.mkdir(manifests)
@@ -152,7 +287,7 @@ class ExternalCommandTests(unittest.TestCase):
                 data = json.load(handle)
             names = [entry["name"] for entry in data["external_command_ranking"]]
             self.assertEqual(names, ["cat", "ls"])
-            self.assertEqual(data["verdicts"]["out_of_scope"], 1)
+            self.assertEqual(data["verdicts"]["out_of_scope"], 3)
 
 
 class TopCommandTableTests(unittest.TestCase):

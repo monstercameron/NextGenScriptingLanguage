@@ -242,17 +242,19 @@ NON_EXTERNAL = {
     "shift", "export", "unset", "return", "exit", "break", "continue", "wait", "jobs",
     "kill", "pwd", "let", "umask", "alias", "unalias", "readonly", "shopt",
 }
-# Longest first, so `<<<` and `<<-` are not read as `<<`.
+# Longest first, so `<<<`, `<<-`, `;;&` and `;&` are not split into shorter operators.
 OPERATORS = [
-    "&>>", "<<<", "<<-", ";;", "&&", "||", "|&", ">>", "<<", "<&", ">&", "<>", ">|",
+    "&>>", "<<<", "<<-", ";;&", ";;", ";&", "&&", "||", "|&", ">>", "<<", "<&", ">&", "<>", ">|",
     "&>", "|", "&", ";", "(", ")", "<", ">",
 ]
 REDIRECTIONS = {"&>>", "<<<", "<<-", ">>", "<<", "<&", ">&", "<>", ">|", "&>", "<", ">"}
-COMMAND_SEPARATORS = {";", ";;", "&&", "||", "|", "|&", "&", "(", ")"}
+COMMAND_SEPARATORS = {";", ";;", ";&", ";;&", "&&", "||", "|", "|&", "&", "(", ")"}
 COMMAND_OPENERS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "time"}
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+FUNC_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]*")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=")
 SHELL_INTERPRETERS = {"bash", "sh", "dash", "ash"}
+EXTGLOB_PREFIXES = ("?", "*", "+", "@", "!")
 
 
 class LexError(Exception):
@@ -398,7 +400,7 @@ class Lexer:
             if c == '"':
                 i = self._double_end(i)
                 continue
-            if c == "#" and (i == 0 or self.s[i - 1] in " \t\n;"):
+            if c == "#" and (i == 0 or self.s[i - 1] in " \t\n;&|()"):
                 end = self.s.find("\n", i)
                 i = len(self.s) if end < 0 else end
                 continue
@@ -583,8 +585,9 @@ def analyze_source(source: str) -> dict:
 
     commands: list[dict] = []
     functions: set[str] = set()
-    # One entry per open `case`: "subject" before `in`, "pattern" for labels, "body" for commands.
-    case_states: list[str] = []
+    # One entry per open `case`: (state, pattern_paren_depth)
+    # state is "subject" before `in`, "pattern" for labels, "body" for commands.
+    case_states: list[tuple[str, int]] = []
     command_start = True
     index = 0
     n = len(tokens)
@@ -595,10 +598,19 @@ def analyze_source(source: str) -> dict:
             index += 1
             continue
         if tok.kind == "OP":
-            if case_states and case_states[-1] == "pattern" and tok.text == ")":
-                case_states[-1] = "body"
-            elif case_states and case_states[-1] == "body" and tok.text == ";;":
-                case_states[-1] = "pattern"
+            if case_states and case_states[-1][0] == "pattern":
+                state, depth = case_states[-1]
+                if tok.text == "(":
+                    prev = tokens[index - 1] if index > 0 else None
+                    if prev is not None and prev.kind == "WORD" and prev.text.endswith(EXTGLOB_PREFIXES):
+                        case_states[-1] = (state, depth + 1)
+                elif tok.text == ")":
+                    if depth > 0:
+                        case_states[-1] = (state, depth - 1)
+                    else:
+                        case_states[-1] = ("body", 0)
+            elif case_states and case_states[-1][0] == "body" and tok.text in (";;", ";&", ";;&"):
+                case_states[-1] = ("pattern", 0)
             command_start = tok.text in COMMAND_SEPARATORS
             index += 1
             continue
@@ -607,19 +619,19 @@ def analyze_source(source: str) -> dict:
             index += 1
             continue
         word = tok.text
-        if case_states and case_states[-1] == "subject" and word == "in":
-            case_states[-1] = "pattern"
+        if case_states and case_states[-1][0] == "subject" and word == "in":
+            case_states[-1] = ("pattern", 0)
             command_start = True
             index += 1
             continue
-        if case_states and case_states[-1] == "pattern" and command_start and word != "esac":
-            # A case label such as `start|on)` or `*)` is a pattern, not a command.
+        if case_states and case_states[-1][0] == "pattern" and command_start and word != "esac":
+            # A case label such as `start|on)`, `@(a|b))`, or `*)` is a pattern, not a command.
             index += 1
             continue
         if command_start and word in ("if", "elif", "while", "until", "case"):
             note("conditional" if word in ("if", "elif", "case") else "loop", tok.line, word)
             if word == "case":
-                case_states.append("subject")
+                case_states.append(("subject", 0))
             command_start = word != "case"
             index += 1
             continue
@@ -640,10 +652,21 @@ def analyze_source(source: str) -> dict:
             continue
         if command_start and word == "function":
             note("function_definition", tok.line, "function keyword")
-            if index + 1 < n and tokens[index + 1].kind == "WORD":
-                functions.add(tokens[index + 1].text)
-            command_start = False
             index += 1
+            if index < n and tokens[index].kind == "WORD" and FUNC_NAME.fullmatch(tokens[index].text):
+                functions.add(tokens[index].text)
+                index += 1
+                if (
+                    index + 1 < n
+                    and tokens[index].kind == "OP"
+                    and tokens[index].text == "("
+                    and tokens[index + 1].kind == "OP"
+                    and tokens[index + 1].text == ")"
+                ):
+                    index += 2
+                command_start = True
+            else:
+                command_start = False
             continue
         if command_start and word in COMMAND_OPENERS:
             command_start = True
@@ -668,7 +691,7 @@ def analyze_source(source: str) -> dict:
             and tokens[index + 1].text == "("
             and tokens[index + 2].kind == "OP"
             and tokens[index + 2].text == ")"
-            and NAME.fullmatch(word)
+            and FUNC_NAME.fullmatch(word)
         ):
             note("function_definition", tok.line, word)
             functions.add(word)
@@ -730,16 +753,56 @@ def analyze_source(source: str) -> dict:
 
 def shebang_interpreter(source: str) -> str | None:
     """Return the interpreter named on the first line, or None when there is no shebang."""
-    first = source.split("\n", 1)[0]
+    first = source.split("\n", 1)[0].lstrip("\ufeff")
     if not first.startswith("#!"):
         return None
     words = first[2:].split()
     if not words:
         return None
     interpreter = os.path.basename(words[0])
-    if interpreter == "env" and len(words) > 1:
-        interpreter = os.path.basename(words[1])
+    if interpreter == "env":
+        i = 1
+        while i < len(words):
+            word = words[i]
+            if word in ("-u", "-C", "--unset", "--chdir"):
+                i += 2
+                continue
+            if word == "--":
+                i += 1
+                break
+            if word in ("-S", "--split-string"):
+                i += 1
+                continue
+            if word.startswith("-S") and len(word) > 2:
+                return os.path.basename(word[2:])
+            if word.startswith("-"):
+                i += 1
+                continue
+            if "=" in word and not word.startswith("/"):
+                i += 1
+                continue
+            break
+        if i >= len(words):
+            return None
+        interpreter = os.path.basename(words[i])
     return interpreter
+
+
+def _normalize_language(interpreter: str) -> str:
+    low = interpreter.lower()
+    if low.startswith("python"):
+        return "python"
+    if low.startswith("ruby"):
+        return "ruby"
+    if low in ("node", "nodejs"):
+        return "node"
+    if low.startswith("perl"):
+        return "perl"
+    if low in ("awk", "gawk", "mawk", "nawk"):
+        return "awk"
+    if low.startswith("lua"):
+        return "lua"
+    return low
 
 
 def manifest_binaries(manifest_dir: str) -> set[str]:
@@ -870,6 +933,21 @@ def analyze_file(path: str, expected_sha: str | None, manifests: set[str]) -> di
     with open(path, "rb") as handle:
         raw = handle.read()
     digest = hashlib.sha256(raw).hexdigest()
+    if raw.startswith(b"\x7fELF"):
+        return {
+            "sha256": digest,
+            "sha256_matches_inventory": (expected_sha == digest) if expected_sha else None,
+            "line_endings": "binary",
+            "lines": 0,
+            "analysis": "binary",
+            "language": "elf",
+            "verdict": "out_of_scope",
+            "counts": {},
+            "features": [],
+            "feature_names": [],
+            "functions": [],
+            "external_commands": [],
+        }
     decoded = raw.decode("utf-8", errors="replace")
     # Checked-out Windows fixtures carry CRLF. Bash on Linux would see the CR as
     # part of every word, so normalize before lexing and say so in the report.
@@ -883,10 +961,10 @@ def analyze_file(path: str, expected_sha: str | None, manifests: set[str]) -> di
     }
     interpreter = shebang_interpreter(source)
     if interpreter is not None and interpreter not in SHELL_INTERPRETERS:
-        # Not shell: the Bash lexer would read Python tokens as commands, so skip it.
+        # Not shell: the Bash lexer would read Python/other tokens as commands, so skip it.
         result.update({
             "analysis": "not_shell",
-            "language": "python" if interpreter.startswith("python") else interpreter,
+            "language": _normalize_language(interpreter),
             "verdict": "out_of_scope",
             "counts": {},
             "features": [],

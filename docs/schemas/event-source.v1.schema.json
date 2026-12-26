@@ -1,0 +1,223 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/event-source.v1.schema.json",
+  "title": "Execute typed event-source contract and events, protocol execute.event-source/1",
+  "description": "Published schema for typed event-source contracts and execute.event-source/1 event envelopes emitted by D-Bus, udev, NetworkManager, PipeWire, systemd, and fs.watch producers (issue #329).",
+  "oneOf": [
+    { "$ref": "#/$defs/contract" },
+    { "$ref": "#/$defs/event" }
+  ],
+  "$defs": {
+    "source_kind": {
+      "type": "string",
+      "enum": ["dbus", "udev", "network_manager", "pipewire", "systemd", "fs_watch"]
+    },
+    "coalesce_policy": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "latest_only" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "capacity"],
+          "properties": {
+            "kind": { "const": "drop_oldest" },
+            "capacity": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "backoff_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["initial_ms", "max_ms", "multiplier"],
+      "properties": {
+        "initial_ms": { "type": "integer", "minimum": 1 },
+        "max_ms": { "type": "integer", "minimum": 1 },
+        "multiplier": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "kind",
+        "schema",
+        "coalesce_policy",
+        "backoff",
+        "max_restarts",
+        "health_timeout_ms"
+      ],
+      "properties": {
+        "version": { "const": 1 },
+        "kind": { "$ref": "#/$defs/source_kind" },
+        "schema": { "type": "string", "minLength": 1 },
+        "coalesce_policy": { "$ref": "#/$defs/coalesce_policy" },
+        "backoff": { "$ref": "#/$defs/backoff_policy" },
+        "max_restarts": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "health_timeout_ms": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "dbus_payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["interface", "member", "path", "sender", "args"],
+      "properties": {
+        "interface": { "type": "string", "minLength": 1 },
+        "member": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "sender": { "type": ["string", "null"] },
+        "args": { "type": "array" }
+      }
+    },
+    "udev_payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "devpath", "subsystem", "properties"],
+      "properties": {
+        "action": { "type": "string", "minLength": 1 },
+        "devpath": { "type": "string", "minLength": 1 },
+        "subsystem": { "type": "string", "minLength": 1 },
+        "properties": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "network_manager_payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["device", "event", "state"],
+      "properties": {
+        "device": { "type": ["string", "null"] },
+        "event": { "type": "string", "minLength": 1 },
+        "state": { "type": "string", "minLength": 1 }
+      }
+    },
+    "pipewire_payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "node_name", "media_class", "props"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 0 },
+        "type": { "type": "string", "minLength": 1 },
+        "node_name": { "type": ["string", "null"] },
+        "media_class": { "type": ["string", "null"] },
+        "props": { "type": "object" }
+      }
+    },
+    "systemd_payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["unit", "active_state", "sub_state", "message"],
+      "properties": {
+        "unit": { "type": "string", "minLength": 1 },
+        "active_state": { "type": ["string", "null"] },
+        "sub_state": { "type": ["string", "null"] },
+        "message": { "type": "string" }
+      }
+    },
+    "fs_watch_payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "kind"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "kind": {
+          "type": "string",
+          "enum": ["create", "modify", "remove", "rename"]
+        }
+      }
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "source",
+        "kind",
+        "topic",
+        "sequence",
+        "timestamp_ms",
+        "coalesced_count",
+        "payload"
+      ],
+      "properties": {
+        "protocol": { "const": "execute.event-source/1" },
+        "source": { "type": "string", "minLength": 1 },
+        "kind": { "$ref": "#/$defs/source_kind" },
+        "topic": { "type": "string", "minLength": 1 },
+        "sequence": { "type": "integer", "minimum": 1 },
+        "timestamp_ms": { "type": "integer", "minimum": 0 },
+        "coalesced_count": { "type": "integer", "minimum": 0 },
+        "payload": { "type": "object" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "kind": { "const": "dbus" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": { "payload": { "$ref": "#/$defs/dbus_payload" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "udev" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": { "payload": { "$ref": "#/$defs/udev_payload" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "network_manager" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": { "payload": { "$ref": "#/$defs/network_manager_payload" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "pipewire" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": { "payload": { "$ref": "#/$defs/pipewire_payload" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "systemd" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": { "payload": { "$ref": "#/$defs/systemd_payload" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "fs_watch" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": { "payload": { "$ref": "#/$defs/fs_watch_payload" } }
+          }
+        }
+      ]
+    }
+  }
+}

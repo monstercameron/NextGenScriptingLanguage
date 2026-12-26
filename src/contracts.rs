@@ -540,15 +540,16 @@ pub type Effect = String;
 
 /// Shipped effect names that the prefix rules below do not place. Each one is mapped on
 /// purpose: reading host state is `reads`; creating or locking a file is `writes`; an
-/// action that starts or drives another program is `process`. Installing packages and
-/// controlling services change the system, so they are `system`, which approving
-/// `process` does not cover.
+/// action that starts or drives another program is `process`. Installing packages,
+/// elevating privileges, and controlling services change the system, so they are
+/// `system`, which approving `process` does not cover.
 const EXPLICIT_EFFECTS: &[(&str, &str)] = &[
     ("clock.read", "reads"),
     ("compositor.dispatch", "process"),
     ("filesystem.lock", "writes"),
     ("network.loopback", "network"),
     ("package.install", "system"),
+    ("privilege.elevate", "system"),
     ("systemd.control", "system"),
 ];
 
@@ -3440,6 +3441,224 @@ impl AppletContract {
     pub fn effects(&self) -> &[String] {
         &self.effects
     }
+
+    /// Symbolic error codes implied by this contract's declared non-success
+    /// outcomes (both exit-status codes from [`exit_status_code`] and declared
+    /// outcome names).
+    pub fn declared_error_codes(&self) -> BTreeSet<String> {
+        let mut codes = BTreeSet::new();
+        for outcome in &self.outcomes {
+            if outcome.kind != OutcomeKind::Success {
+                if let Some(code) = exit_status_code(outcome.status) {
+                    codes.insert(code.to_owned());
+                }
+                codes.insert(outcome.name.clone());
+            }
+        }
+        codes
+    }
+
+    /// Whether `code` is covered by this contract's declared non-success
+    /// outcomes or by an explicit list of additional returnable codes.
+    pub fn can_return_error_code(&self, code: &str, extra_codes: &[ErrorCodeSpec]) -> bool {
+        if self.outcomes.iter().any(|outcome| {
+            outcome.kind != OutcomeKind::Success
+                && (outcome.name == code || exit_status_code(outcome.status) == Some(code))
+        }) {
+            return true;
+        }
+        extra_codes.iter().any(|spec| spec.code == code)
+    }
+}
+
+/// Symbolic failure code for a process exit status: the sysexits names plus
+/// the shell's 126, 127 and 130 conventions. Every other status has no code;
+/// an unlisted status is never guessed.
+pub const fn exit_status_code(status: i32) -> Option<&'static str> {
+    match status {
+        64 => Some("usage"),
+        65 => Some("data_error"),
+        66 => Some("no_input"),
+        69 => Some("unavailable"),
+        70 => Some("software"),
+        75 => Some("temp_fail"),
+        77 => Some("no_permission"),
+        78 => Some("config"),
+        126 => Some("not_executable"),
+        127 => Some("not_found"),
+        130 => Some("interrupted"),
+        _ => None,
+    }
+}
+
+/// HTTP status class for a numeric HTTP status code (issue #238).
+pub const fn http_status_class(status: u16) -> Option<&'static str> {
+    match status {
+        100..=199 => Some("informational"),
+        200..=299 => Some("success"),
+        300..=399 => Some("redirect"),
+        400..=499 => Some("client_error"),
+        500..=599 => Some("server_error"),
+        _ => None,
+    }
+}
+
+/// Symbolic error code for a non-2xx HTTP status code (issue #238).
+/// Only 3xx, 4xx and 5xx statuses carry a symbolic error code; 1xx, 2xx and
+/// out-of-range values return `None`.
+pub const fn http_error_code(status: u16) -> Option<&'static str> {
+    match status {
+        300..=399 => Some("http_redirect"),
+        400 => Some("http_bad_request"),
+        401 => Some("http_unauthorized"),
+        403 => Some("http_forbidden"),
+        404 => Some("http_not_found"),
+        405 => Some("http_method_not_allowed"),
+        408 => Some("http_timeout"),
+        409 => Some("http_conflict"),
+        410 => Some("http_gone"),
+        413 => Some("http_payload_too_large"),
+        422 => Some("http_unprocessable"),
+        429 => Some("http_rate_limited"),
+        400..=499 => Some("http_client_error"),
+        502 => Some("http_bad_gateway"),
+        503 => Some("http_unavailable"),
+        504 => Some("http_gateway_timeout"),
+        500..=599 => Some("http_server_error"),
+        _ => None,
+    }
+}
+
+/// Structured HTTP error metadata extracted from a failed HTTP response (issue #238).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpErrorInfo {
+    pub status: u16,
+    pub class: Option<&'static str>,
+    pub code: Option<&'static str>,
+}
+
+impl HttpErrorInfo {
+    pub const fn from_status(status: u16) -> Self {
+        Self {
+            status,
+            class: http_status_class(status),
+            code: http_error_code(status),
+        }
+    }
+}
+
+/// Whether `value` is a valid symbolic error code identifier: 1..=128 bytes
+/// of ASCII lowercase letters, digits, `_`, `.`, or `-`.
+pub fn valid_error_code(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+        })
+}
+
+/// Optional declaration of a symbolic error code an applet can return
+/// (issue #238). Kept as a standalone validated type alongside
+/// [`AppletContract`] so contracts can declare returnable codes (such as
+/// `http_not_found`, `http_rate_limited`, or custom applet codes) without
+/// breaking existing exhaustive contract literals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorCodeSpec {
+    pub code: String,
+    #[serde(default)]
+    pub retryable: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub http_status: Option<u16>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub description: Option<String>,
+}
+
+impl ErrorCodeSpec {
+    pub fn validate(&self) -> Result<()> {
+        if !valid_error_code(&self.code) {
+            bail!(
+                "error code {:?} must be 1..=128 ASCII lowercase letters, digits, '_', '.', or '-'",
+                self.code
+            );
+        }
+        if let Some(status) = self.http_status {
+            if http_error_code(status).is_none() {
+                bail!(
+                    "error code {:?} http_status {status} must be a 3xx, 4xx, or 5xx HTTP status",
+                    self.code
+                );
+            }
+        }
+        if let Some(description) = &self.description {
+            if description.trim().is_empty() || description.contains('\0') {
+                bail!(
+                    "error code {:?} description must be nonempty without NUL bytes",
+                    self.code
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validate a declared list of symbolic error code strings (unique, valid syntax).
+pub fn validate_declared_error_codes(codes: &[String]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for code in codes {
+        if !valid_error_code(code) {
+            bail!(
+                "error code {:?} must be 1..=128 ASCII lowercase letters, digits, '_', '.', or '-'",
+                code
+            );
+        }
+        if !seen.insert(code.as_str()) {
+            bail!("declared error code {:?} is duplicated", code);
+        }
+    }
+    Ok(())
+}
+
+/// Validate a declared list of [`ErrorCodeSpec`] entries (unique codes, valid fields).
+pub fn validate_error_code_specs(specs: &[ErrorCodeSpec]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for spec in specs {
+        spec.validate()?;
+        if !seen.insert(spec.code.as_str()) {
+            bail!("declared error code {:?} is duplicated", spec.code);
+        }
+    }
+    Ok(())
+}
+
+/// Check that a code matched by a script belongs to a contract's returnable
+/// error codes (derived from non-success outcomes plus `declared` specs).
+pub fn validate_matched_error_code(
+    contract: &AppletContract,
+    declared: &[ErrorCodeSpec],
+    code: &str,
+) -> Result<()> {
+    if !valid_error_code(code) {
+        bail!(
+            "error code {:?} must be 1..=128 ASCII lowercase letters, digits, '_', '.', or '-'",
+            code
+        );
+    }
+    if contract.can_return_error_code(code, declared) {
+        return Ok(());
+    }
+    bail!(
+        "error code {:?} is not declared as returnable by this applet contract",
+        code
+    )
 }
 
 fn valid_capability_id(value: &str) -> bool {
@@ -3756,6 +3975,22 @@ impl RemoteError {
         Self {
             kind,
             effect_certainty,
+        }
+    }
+
+    /// HTTP status code when this error came from a non-2xx HTTP response.
+    pub const fn http_status(&self) -> Option<u16> {
+        match self.kind {
+            RemoteErrorKind::HttpStatus(status) => Some(status),
+            _ => None,
+        }
+    }
+
+    /// Structured HTTP error metadata when this error came from a non-2xx HTTP response.
+    pub const fn http_error(&self) -> Option<HttpErrorInfo> {
+        match self.kind {
+            RemoteErrorKind::HttpStatus(status) => Some(HttpErrorInfo::from_status(status)),
+            _ => None,
         }
     }
 }

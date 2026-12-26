@@ -254,6 +254,30 @@ pub fn diagnostic(error: &anyhow::Error) -> String {
         .unwrap_or_else(|| "provider_output".to_owned())
 }
 
+/// Structured HTTP error metadata when `error` failed due to a non-2xx HTTP
+/// status (issue #238).
+pub fn http_error(error: &anyhow::Error) -> Option<crate::contracts::HttpErrorInfo> {
+    error
+        .downcast_ref::<ModelFailure>()
+        .and_then(|failure| match failure.0 {
+            FailureClass::HttpStatus(status) => {
+                Some(crate::contracts::HttpErrorInfo::from_status(status))
+            }
+            _ => None,
+        })
+}
+
+/// Numeric HTTP status code when `error` failed due to a non-2xx HTTP status.
+pub fn http_status(error: &anyhow::Error) -> Option<u16> {
+    http_error(error).map(|info| info.status)
+}
+
+/// Construct a sanitized HTTP-status error with the same diagnostic shape as
+/// live provider HTTP failures (`"http_status <code>"`).
+pub fn http_status_error(status: u16) -> anyhow::Error {
+    failure(FailureClass::HttpStatus(status))
+}
+
 /// Run one provider request or deterministic fixture request.
 ///
 /// Errors intentionally contain no request body, response body, endpoint, or

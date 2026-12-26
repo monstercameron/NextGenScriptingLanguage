@@ -7,11 +7,14 @@
 //! happen after the remote service has performed its effect.
 
 use crate::ast;
+pub use crate::contracts::{
+    http_error_code, http_status_class, EffectCertainty, HttpErrorInfo, RemoteError,
+    RemoteErrorKind,
+};
 use crate::contracts::{
     AppletContract, Outcome, OutcomeKind, OutputType, PortDelivery, RemoteAuthSource,
     RemoteEndpointConfig, ValueSchema,
 };
-pub use crate::contracts::{EffectCertainty, RemoteError, RemoteErrorKind};
 use crate::ssrf;
 mod transport;
 use serde::{Deserialize, Serialize};
@@ -761,7 +764,7 @@ impl RemoteResponse {
             ));
         }
         if let Some(error) = &self.error {
-            if !valid_error_code(&error.code)
+            if !crate::contracts::valid_error_code(&error.code)
                 || error.message.len() > MAX_TEXT_FIELD_BYTES
                 || error.message.chars().any(|ch| ch == '\0')
             {
@@ -2141,14 +2144,6 @@ fn valid_scope(value: &str) -> bool {
         && value
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ':' | '/' | '.' | '_' | '-'))
-}
-
-fn valid_error_code(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
-        })
 }
 
 fn contracts_have_same_interface(left: &AppletContract, right: &AppletContract) -> bool {

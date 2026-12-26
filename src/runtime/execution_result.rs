@@ -749,6 +749,7 @@ impl ExecutionResult {
             Value::String(self.effect_certainty.as_str().into()),
         );
         insert_io_fields(&mut fields, None);
+        insert_http_fields(&mut fields, None);
         Value::Record(fields)
     }
 
@@ -792,6 +793,9 @@ pub struct ExecutionFailure {
     pub(crate) io: Option<IoErrorDetail>,
     /// Milliseconds from spawn to reap for a timeout outcome (issue #310). Unset otherwise.
     pub(crate) elapsed_ms: Option<u64>,
+    /// Structured HTTP error metadata when a failure came from an HTTP response
+    /// (issue #238). Kept beside the result like `io` and `elapsed_ms`.
+    pub(crate) http: Option<crate::contracts::HttpErrorInfo>,
 }
 
 impl ExecutionFailure {
@@ -800,6 +804,7 @@ impl ExecutionFailure {
             result,
             io: None,
             elapsed_ms: None,
+            http: None,
         }
     }
 
@@ -807,6 +812,7 @@ impl ExecutionFailure {
         let mut value = self.result.to_value();
         if let Value::Record(fields) = &mut value {
             insert_io_fields(fields, self.io);
+            insert_http_fields(fields, self.http);
             insert_elapsed_field(fields, self.elapsed_ms);
         }
         value
@@ -864,6 +870,50 @@ fn insert_io_fields(fields: &mut BTreeMap<String, Value>, io: Option<IoErrorDeta
         "os_error".into(),
         optional_integer(io.and_then(|io| io.os_error)),
     );
+}
+
+/// Adds structured HTTP error fields to a failure record (issue #238).
+/// `http_status` is the numeric status code, `http_class` is `redirect`,
+/// `client_error`, or `server_error`, and `code` is set to the symbolic HTTP
+/// code (e.g. `http_not_found`, `http_rate_limited`, `http_server_error`) when
+/// no exit-status `code` is already present.
+fn insert_http_fields(
+    fields: &mut BTreeMap<String, Value>,
+    http: Option<crate::contracts::HttpErrorInfo>,
+) {
+    fields.insert(
+        "http_status".into(),
+        optional_integer(http.map(|info| i32::from(info.status))),
+    );
+    fields.insert(
+        "http_class".into(),
+        optional_text(http.and_then(|info| info.class)),
+    );
+    if let Some(code) = http.and_then(|info| info.code) {
+        if matches!(fields.get("code"), None | Some(Value::Null)) {
+            fields.insert("code".into(), Value::String(code.to_owned()));
+        }
+    }
+}
+
+/// The structured HTTP error metadata of a runtime error, looking through an
+/// applet invocation wrapper.
+fn http_error_for_error(error: &anyhow::Error) -> Option<crate::contracts::HttpErrorInfo> {
+    if let Some(error) = error.downcast_ref::<super::AppletInvocationError>() {
+        return http_error_for_error(&error.source);
+    }
+    if let Some(failure) = error.downcast_ref::<ExecutionFailure>() {
+        return failure.http;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(error) = error.downcast_ref::<crate::contracts::RemoteError>() {
+        return error.http_error();
+    }
+    #[cfg(all(feature = "model", not(target_arch = "wasm32")))]
+    if let Some(info) = crate::models::http_error(error) {
+        return Some(info);
+    }
+    None
 }
 
 /// The I/O detail of a runtime error, looking through an applet invocation wrapper.
@@ -966,6 +1016,7 @@ pub fn error_value(error: &anyhow::Error) -> Value {
     let mut value = result_for_error(error).to_value();
     if let Value::Record(fields) = &mut value {
         insert_io_fields(fields, io_detail_for_error(error));
+        insert_http_fields(fields, http_error_for_error(error));
         let elapsed_ms = error
             .downcast_ref::<ExecutionFailure>()
             .and_then(|failure| failure.elapsed_ms);
@@ -1077,6 +1128,15 @@ pub(crate) fn result_for_error(error: &anyhow::Error) -> ExecutionResult {
         );
     }
 
+    #[cfg(all(feature = "model", not(target_arch = "wasm32")))]
+    if crate::models::http_error(error).is_some() {
+        return ExecutionResult::runtime_failure(
+            ExecutionKind::TransportError,
+            crate::models::diagnostic(error),
+            EffectCertainty::Uncertain,
+        );
+    }
+
     ExecutionResult::runtime_failure(
         ExecutionKind::UnknownError,
         error.to_string(),
@@ -1152,7 +1212,9 @@ pub(crate) fn remote_failure(
     };
     let mut result = ExecutionResult::runtime_failure(kind, message, certainty);
     result.stages.push(stage);
-    ExecutionFailure::new(result)
+    let mut failure = ExecutionFailure::new(result);
+    failure.http = error.http_error();
+    failure
 }
 
 fn worker_error_result(
@@ -1443,32 +1505,14 @@ fn bytes_value(bytes: &[u8]) -> Value {
     )
 }
 
-/// Symbolic failure code for a process exit status: the sysexits names plus
-/// the shell's 126, 127 and 130 conventions. Every other status has no code;
-/// an unlisted status is never guessed.
-pub(crate) const fn exit_status_code(status: i32) -> Option<&'static str> {
-    match status {
-        64 => Some("usage"),
-        65 => Some("data_error"),
-        66 => Some("no_input"),
-        69 => Some("unavailable"),
-        70 => Some("software"),
-        75 => Some("temp_fail"),
-        77 => Some("no_permission"),
-        78 => Some("config"),
-        126 => Some("not_executable"),
-        127 => Some("not_found"),
-        130 => Some("interrupted"),
-        _ => None,
-    }
-}
+pub use crate::contracts::exit_status_code;
 
 /// POSIX signal name for a signal number of the platform this build runs on.
 /// The numbers come from the libc constants, so they differ correctly between
 /// Linux and macOS (SIGBUS, SIGUSR1, SIGCHLD and others). Windows has no
 /// signals, so every number is unnamed there.
 #[cfg(unix)]
-pub(crate) fn signal_name(signal: i32) -> Option<&'static str> {
+pub fn signal_name(signal: i32) -> Option<&'static str> {
     const NAMES: &[(i32, &str)] = &[
         (libc::SIGHUP, "SIGHUP"),
         (libc::SIGINT, "SIGINT"),
@@ -1506,7 +1550,7 @@ pub(crate) fn signal_name(signal: i32) -> Option<&'static str> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn signal_name(_signal: i32) -> Option<&'static str> {
+pub fn signal_name(_signal: i32) -> Option<&'static str> {
     None
 }
 
@@ -1693,7 +1737,7 @@ fn has_ssh_batch_mode(program: &str, argv: &[&str]) -> bool {
 /// one errno. Ambiguous kinds (`WouldBlock`, `InvalidInput`, `Unsupported`,
 /// `Other`, and anything new) have no name. std maps Windows error codes to
 /// these kinds, so the names match across platforms.
-pub(crate) fn errno_name_for_kind(kind: std::io::ErrorKind) -> Option<&'static str> {
+pub fn errno_name_for_kind(kind: std::io::ErrorKind) -> Option<&'static str> {
     use std::io::ErrorKind;
     Some(match kind {
         ErrorKind::NotFound => "ENOENT",

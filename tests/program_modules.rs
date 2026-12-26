@@ -171,6 +171,7 @@ fn versioned_module_exports_typed_record_and_resolves_source_from_manifest_origi
             source_sha256: None,
             allow_unpinned: true,
             package_manifest: None,
+            package_manifest_sha256: None,
             package_lock: None,
             package_lock_sha256: None,
         },
@@ -265,7 +266,13 @@ fn dependency_semver_interface_and_cycle_checks_are_local_and_bounded() {
             interface_max_exclusive: 2,
         },
     );
-    fs::write(&first_path, serde_json::to_vec(&first).unwrap()).unwrap();
+    let first_bytes = serde_json::to_vec(&first).unwrap();
+    fs::write(&first_path, &first_bytes).unwrap();
+    second
+        .dependencies
+        .get_mut("first")
+        .unwrap()
+        .manifest_sha256 = digest(&first_bytes);
     fs::write(&second_path, serde_json::to_vec(&second).unwrap()).unwrap();
     let error = load_program_module_package(&second_path, &root, None).unwrap_err();
     assert!(format!("{error:#}").contains("program module dependency cycle"));
@@ -365,6 +372,7 @@ fn package_descriptor_uses_manifest_origin_lock_and_transitive_checkpoint_identi
         source_sha256: None,
         allow_unpinned: false,
         package_manifest: Some(PathBuf::from("../main/program.modules.json")),
+        package_manifest_sha256: None,
         package_lock: Some(PathBuf::from("../main/program.modules.lock.json")),
         package_lock_sha256: None,
     };

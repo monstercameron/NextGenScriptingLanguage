@@ -424,6 +424,7 @@ fn socket_module_source_is_refused_as_non_regular() {
         source_sha256: None,
         allow_unpinned: true,
         package_manifest: None,
+        package_manifest_sha256: None,
         package_lock: None,
         package_lock_sha256: None,
     };
@@ -456,6 +457,7 @@ fn world_writable_module_source_is_refused_with_the_source_named() {
         source_sha256: None,
         allow_unpinned: true,
         package_manifest: None,
+        package_manifest_sha256: None,
         package_lock: None,
         package_lock_sha256: None,
     };

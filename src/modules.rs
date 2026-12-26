@@ -836,6 +836,7 @@ fn build_dependency_scope(
                 allow_unpinned: false,
                 package_manifest: None,
                 package_lock: None,
+                package_manifest_sha256: None,
                 package_lock_sha256: None,
             };
             reference.validate()?;
@@ -1156,6 +1157,7 @@ impl LoadedProgramModulePackage {
                 allow_unpinned: false,
                 package_manifest: None,
                 package_lock: None,
+                package_manifest_sha256: None,
                 package_lock_sha256: None,
             },
             package_name: self.manifest.name.clone(),
@@ -1236,6 +1238,16 @@ pub fn load_program_module_package(
     allowed_root: &Path,
     lock_path: Option<&Path>,
 ) -> Result<LoadedProgramModulePackage> {
+    load_program_module_package_with_pins(manifest_path, allowed_root, lock_path, None, None)
+}
+
+fn load_program_module_package_with_pins(
+    manifest_path: &Path,
+    allowed_root: &Path,
+    lock_path: Option<&Path>,
+    expected_manifest_sha256: Option<&str>,
+    expected_lock_sha256: Option<&str>,
+) -> Result<LoadedProgramModulePackage> {
     reject_overly_broad_module_root(allowed_root)?;
     let root = canonical_directory(allowed_root, "module root")?;
     let mut state = LoadState {
@@ -1246,9 +1258,9 @@ pub fn load_program_module_package(
         packages: 0,
         total_bytes: 0,
     };
-    let mut loaded = load_package_inner(manifest_path, &mut state, 0)?;
+    let mut loaded = load_package_inner(manifest_path, &mut state, 0, expected_manifest_sha256)?;
     if let Some(lock_path) = lock_path {
-        verify_lock(lock_path, &root, &loaded)?;
+        verify_lock(lock_path, &root, &loaded, expected_lock_sha256)?;
     }
     loaded.expanded_bytes = state.total_bytes;
     Ok(loaded)
@@ -1358,24 +1370,12 @@ pub fn load_program_module(
                     &root,
                     "program module package lock",
                 )?;
-                if let Some(pinned) = &reference.package_lock_sha256 {
-                    let lock_bytes = read_limited(
-                        &package_lock_path,
-                        MAX_MODULE_MANIFEST_BYTES,
-                        "program module package lock",
-                    )?;
-                    let actual = sha256_hex(&lock_bytes);
-                    if !pinned.eq_ignore_ascii_case(&actual) {
-                        bail!(
-                            "program module package lock {} hash mismatch: pinned package_lock_sha256 {pinned} does not match actual {actual}",
-                            package_lock_path.display()
-                        );
-                    }
-                }
-                let package = load_program_module_package(
+                let package = load_program_module_package_with_pins(
                     &package_manifest_path,
                     &root,
                     Some(&package_lock_path),
+                    reference.package_manifest_sha256.as_deref(),
+                    reference.package_lock_sha256.as_deref(),
                 )?;
                 let export = package.export(&reference.entry)?;
                 if export.source_path != source_path {
@@ -1622,6 +1622,7 @@ fn load_package_inner(
     manifest_path: &Path,
     state: &mut LoadState,
     depth: usize,
+    expected_manifest_sha256: Option<&str>,
 ) -> Result<LoadedProgramModulePackage> {
     if depth >= MAX_PROGRAM_MODULE_DEPTH {
         bail!("program module dependency depth exceeds {MAX_PROGRAM_MODULE_DEPTH}");
@@ -1646,14 +1647,29 @@ fn load_package_inner(
     }
     state.active.push(manifest_path.clone());
     let result = (|| {
-        let (manifest, manifest_bytes) = read_json_file::<ProgramModulePackageManifest>(
+        let manifest_bytes = read_limited(
             &manifest_path,
             MAX_MODULE_MANIFEST_BYTES,
             "program module manifest",
         )?;
+        let manifest_sha256 = sha256_hex(&manifest_bytes);
+        if let Some(pinned) = expected_manifest_sha256 {
+            if !pinned.eq_ignore_ascii_case(&manifest_sha256) {
+                bail!(
+                    "program module package manifest {} hash mismatch: pinned package_manifest_sha256 {pinned} does not match actual {manifest_sha256}",
+                    manifest_path.display()
+                );
+            }
+        }
+        let manifest: ProgramModulePackageManifest = serde_json::from_slice(&manifest_bytes)
+            .with_context(|| {
+                format!(
+                    "decoding program module manifest {}",
+                    manifest_path.display()
+                )
+            })?;
         charge_bytes(state, manifest_bytes.len())?;
         validate_package_manifest(&manifest)?;
-        let manifest_sha256 = sha256_hex(&manifest_bytes);
         if let Some(previous) = state.loaded_names.get(&manifest.name) {
             if previous != &manifest_path {
                 bail!(
@@ -1758,8 +1774,13 @@ fn load_package_inner(
                 &state.root,
                 "dependency manifest",
             )?;
-            let child = load_package_inner(&child_path, state, depth + 1)
-                .with_context(|| format!("loading program module dependency {alias:?}"))?;
+            let child = load_package_inner(
+                &child_path,
+                state,
+                depth + 1,
+                Some(&dependency.manifest_sha256),
+            )
+            .with_context(|| format!("loading program module dependency {alias:?}"))?;
             if !child
                 .source_sha256
                 .eq_ignore_ascii_case(&dependency.source_sha256)
@@ -1852,7 +1873,7 @@ fn validate_package_manifest(manifest: &ProgramModulePackageManifest) -> Result<
             PROGRAM_MODULE_SERVICE_INTERFACE_VERSION
         );
     }
-    if !is_manifest_relative_path(&manifest.source) {
+    if !is_relative_module_path(&manifest.source) {
         bail!("program module source must be a nonempty relative path");
     }
     validate_sha256(&manifest.source_sha256, "source_sha256")?;
@@ -2305,7 +2326,7 @@ fn validate_dependency(alias: &str, dependency: &ProgramModuleDependency) -> Res
     if !valid_identifier(alias) {
         bail!("program module dependency alias {alias:?} must be an identifier");
     }
-    if !is_manifest_relative_path(&dependency.manifest) {
+    if !is_relative_module_path(&dependency.manifest) {
         bail!("program module dependency manifest must be a nonempty relative path");
     }
     validate_sha256(&dependency.source_sha256, "dependency source_sha256")?;
@@ -2318,13 +2339,25 @@ fn validate_dependency(alias: &str, dependency: &ProgramModuleDependency) -> Res
     Ok(())
 }
 
-fn verify_lock(lock_path: &Path, root: &Path, loaded: &LoadedProgramModulePackage) -> Result<()> {
+fn verify_lock(
+    lock_path: &Path,
+    root: &Path,
+    loaded: &LoadedProgramModulePackage,
+    expected_lock_sha256: Option<&str>,
+) -> Result<()> {
     let lock_path = resolve_inside_root(lock_path, root, "program module lock")?;
-    let (lock, _) = read_json_file::<ProgramModuleLock>(
-        &lock_path,
-        MAX_MODULE_MANIFEST_BYTES,
-        "program module lock",
-    )?;
+    let lock_bytes = read_limited(&lock_path, MAX_MODULE_MANIFEST_BYTES, "program module lock")?;
+    if let Some(pinned) = expected_lock_sha256 {
+        let actual = sha256_hex(&lock_bytes);
+        if !pinned.eq_ignore_ascii_case(&actual) {
+            bail!(
+                "program module package lock {} hash mismatch: pinned package_lock_sha256 {pinned} does not match actual {actual}",
+                lock_path.display()
+            );
+        }
+    }
+    let lock: ProgramModuleLock = serde_json::from_slice(&lock_bytes)
+        .with_context(|| format!("decoding program module lock {}", lock_path.display()))?;
     if lock.lock_version != PROGRAM_MODULE_LOCK_FORMAT {
         bail!(
             "unsupported program module lock version {}; supported version is {}",
@@ -2353,13 +2386,54 @@ fn resolve_relative_file(
     root: &Path,
     what: &str,
 ) -> Result<PathBuf> {
-    if !is_manifest_relative_path(relative) {
+    if !is_relative_module_path(relative) {
         bail!("{what} path must be relative to its declaring manifest");
     }
     let parent = manifest_path
         .parent()
         .ok_or_else(|| anyhow!("{} has no parent directory", manifest_path.display()))?;
+    if !is_manifest_relative_path(relative) {
+        // Allow sibling-relative `..` references only when every lexical step
+        // remains inside `root` so escape attempts fail closed before any
+        // filesystem canonicalization.
+        ensure_lexically_inside_root(parent, relative, root, what)?;
+    }
     resolve_inside_root(&parent.join(relative), root, what)
+}
+
+fn ensure_lexically_inside_root(
+    parent: &Path,
+    relative: &Path,
+    root: &Path,
+    what: &str,
+) -> Result<()> {
+    if !parent.starts_with(root) {
+        bail!(
+            "{what} base {} is outside allowed module root {}",
+            parent.display(),
+            root.display()
+        );
+    }
+    let mut current = parent.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(segment) => current.push(segment),
+            Component::ParentDir => {
+                if current == root || !current.pop() || !current.starts_with(root) {
+                    bail!(
+                        "{what} {} escapes allowed module root {}",
+                        relative.display(),
+                        root.display()
+                    );
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                bail!("{what} path must be relative to its declaring manifest");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve_inside_root(path: &Path, root: &Path, what: &str) -> Result<PathBuf> {
@@ -2394,12 +2468,26 @@ fn resolve_inside_root(path: &Path, root: &Path, what: &str) -> Result<PathBuf> 
     Ok(canonical)
 }
 
-fn is_manifest_relative_path(path: &Path) -> bool {
+/// Whether `path` is a non-empty relative path with no prefix, root, or NUL
+/// byte. Parent segments (`..`) are still accepted here so callers can perform
+/// lexical containment checks against the declaring manifest's module root.
+fn is_relative_module_path(path: &Path) -> bool {
     !path.as_os_str().is_empty()
         && !path.is_absolute()
+        && !path.as_os_str().as_encoded_bytes().contains(&0)
         && !path
             .components()
             .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+}
+
+/// Whether `path` is strictly downward-relative to its declaring manifest:
+/// non-empty, non-absolute, and free of `Prefix`, `RootDir`, and `ParentDir`
+/// (`..`) components.
+fn is_manifest_relative_path(path: &Path) -> bool {
+    is_relative_module_path(path)
+        && !path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
 }
 
 fn canonical_directory(path: &Path, what: &str) -> Result<PathBuf> {
@@ -2414,33 +2502,98 @@ fn canonical_directory(path: &Path, what: &str) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-/// Reject a module root that would silently trust the whole filesystem or the
-/// user's entire home directory. A catalog or single-file manifest selector
-/// placed there makes the selector file's parent directory the module root,
-/// so a module path could reach anywhere beneath it. Use a dedicated manifest
-/// directory so program module files stay confined. Unresolvable paths are
-/// left for the loader's canonicalization to report.
+/// Common top-level personal/container folders directly beneath `$HOME` that
+/// are too wide to act as an implicit program-module trust root.
+const BROAD_HOME_SUBDIRS: &[&str] = &[
+    "code",
+    "desktop",
+    "dev",
+    "documents",
+    "downloads",
+    "library",
+    "music",
+    "pictures",
+    "projects",
+    "public",
+    "repos",
+    "src",
+    "templates",
+    "videos",
+    "work",
+    "workspace",
+];
+
+/// Reject a module root that would silently trust the whole filesystem, a
+/// top-level directory, a temporary directory, the user's home directory, or
+/// a broad personal/projects folder directly beneath it. A catalog or
+/// single-file manifest selector placed there makes the selector file's parent
+/// directory the module root, so a module path could reach anywhere beneath
+/// it. Use a dedicated manifest directory so program module files stay
+/// confined. Unresolvable paths are left for the loader's canonicalization to
+/// report.
 fn reject_overly_broad_module_root(allowed_root: &Path) -> Result<()> {
     let Ok(root) = fs::canonicalize(allowed_root) else {
         return Ok(());
     };
-    if root.parent().is_none() {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .map(|home| fs::canonicalize(&home).unwrap_or(home));
+    let temp = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    reject_overly_broad_module_root_with(&root, home.as_deref(), &temp)
+}
+
+fn reject_overly_broad_module_root_with(
+    root: &Path,
+    home: Option<&Path>,
+    temp_dir: &Path,
+) -> Result<()> {
+    let normal_count = root
+        .components()
+        .filter(|component| matches!(component, Component::Normal(_)))
+        .count();
+    if normal_count == 0 {
         bail!(
             "module root {} is the filesystem root; use a dedicated manifest directory so program module files stay confined",
             root.display()
         );
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from);
+    if normal_count == 1 {
+        bail!(
+            "module root {} is a top-level directory; use a dedicated manifest directory so program module files stay confined",
+            root.display()
+        );
+    }
+    if root == temp_dir || (cfg!(unix) && root == Path::new("/var/tmp")) {
+        bail!(
+            "module root {} is a temporary directory; use a dedicated manifest directory so program module files stay confined",
+            root.display()
+        );
+    }
     if let Some(home) = home {
-        let home = fs::canonicalize(&home).unwrap_or(home);
         if root == home {
             bail!(
                 "module root {} is the home directory; use a dedicated manifest directory so program module files stay confined",
                 root.display()
             );
+        }
+        if home.parent().is_some_and(|parent| root == parent) {
+            bail!(
+                "module root {} is the home parent directory; use a dedicated manifest directory so program module files stay confined",
+                root.display()
+            );
+        }
+        if root.parent() == Some(home) {
+            if let Some(name) = root.file_name().and_then(|name| name.to_str()) {
+                let lower = name.to_ascii_lowercase();
+                if BROAD_HOME_SUBDIRS.contains(&lower.as_str()) {
+                    bail!(
+                        "module root {} is a broad home subdirectory; use a dedicated manifest directory so program module files stay confined",
+                        root.display()
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -3810,6 +3963,7 @@ mod tests {
             allow_unpinned: true,
             package_manifest: None,
             package_lock: None,
+            package_manifest_sha256: None,
             package_lock_sha256: None,
         }
         .validate()
@@ -3822,6 +3976,7 @@ mod tests {
             allow_unpinned: true,
             package_manifest: None,
             package_lock: None,
+            package_manifest_sha256: None,
             package_lock_sha256: None,
         }
         .validate()
@@ -3834,6 +3989,7 @@ mod tests {
             allow_unpinned: true,
             package_manifest: None,
             package_lock: None,
+            package_manifest_sha256: None,
             package_lock_sha256: None,
         }
         .validate()
@@ -3846,6 +4002,7 @@ mod tests {
             allow_unpinned: true,
             package_manifest: None,
             package_lock: None,
+            package_manifest_sha256: None,
             package_lock_sha256: None,
         }
         .validate()
@@ -3871,6 +4028,7 @@ mod tests {
                 allow_unpinned: true,
                 package_manifest: None,
                 package_lock: None,
+                package_manifest_sha256: None,
                 package_lock_sha256: None,
             },
             &applet_manifest_path,
@@ -3888,6 +4046,7 @@ mod tests {
                 allow_unpinned: true,
                 package_manifest: None,
                 package_lock: None,
+                package_manifest_sha256: None,
                 package_lock_sha256: None,
             },
             &applet_manifest_path,
@@ -3917,6 +4076,7 @@ mod tests {
             allow_unpinned,
             package_manifest: None,
             package_lock: None,
+            package_manifest_sha256: None,
             package_lock_sha256: None,
         };
         let pin = sha256_hex(source.as_bytes());
@@ -4013,6 +4173,7 @@ mod tests {
             allow_unpinned: false,
             package_manifest: Some(PathBuf::from("example/program.modules.json")),
             package_lock: Some(PathBuf::from("program.modules.lock.json")),
+            package_manifest_sha256: None,
             package_lock_sha256,
         };
 
@@ -4077,6 +4238,92 @@ mod tests {
         assert!(
             reject_overly_broad_module_root(Path::new("/definitely-not-a-module-root")).is_ok()
         );
+    }
+
+    #[test]
+    fn manifest_relative_path_rejects_parent_dir_and_lexical_escapes_fail_closed() {
+        assert!(is_manifest_relative_path(Path::new("src/library.program")));
+        assert!(is_manifest_relative_path(Path::new("./library.program")));
+        assert!(!is_manifest_relative_path(Path::new("")));
+        assert!(!is_manifest_relative_path(Path::new(
+            "/abs/library.program"
+        )));
+        assert!(!is_manifest_relative_path(Path::new("../escape.program")));
+        assert!(!is_manifest_relative_path(Path::new(
+            "sub/../escape.program"
+        )));
+
+        let root = Path::new("/tmp/module-root");
+        let nested = root.join("applets");
+        assert!(ensure_lexically_inside_root(
+            &nested,
+            Path::new("../libs/mod.program"),
+            root,
+            "program module source"
+        )
+        .is_ok());
+        assert!(ensure_lexically_inside_root(
+            &nested,
+            Path::new("../../outside.program"),
+            root,
+            "program module source"
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("escapes allowed module root"));
+        assert!(ensure_lexically_inside_root(
+            &nested,
+            Path::new("../../module-root/inside.program"),
+            root,
+            "program module source"
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("escapes allowed module root"));
+        assert!(ensure_lexically_inside_root(
+            root,
+            Path::new("../outside.program"),
+            root,
+            "program module source"
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("escapes allowed module root"));
+    }
+
+    #[test]
+    fn broad_home_subdirectories_and_temp_roots_are_rejected() {
+        let home = Path::new("/home/tester");
+        let temp = Path::new("/tmp");
+        assert!(reject_overly_broad_module_root_with(Path::new("/"), Some(home), temp).is_err());
+        assert!(reject_overly_broad_module_root_with(Path::new("/opt"), Some(home), temp).is_err());
+        assert!(reject_overly_broad_module_root_with(temp, Some(home), temp).is_err());
+        assert!(reject_overly_broad_module_root_with(home, Some(home), temp).is_err());
+        assert!(
+            reject_overly_broad_module_root_with(Path::new("/home"), Some(home), temp).is_err()
+        );
+        assert!(
+            reject_overly_broad_module_root_with(&home.join("projects"), Some(home), temp)
+                .unwrap_err()
+                .to_string()
+                .contains("broad home subdirectory")
+        );
+        assert!(
+            reject_overly_broad_module_root_with(&home.join("Documents"), Some(home), temp)
+                .is_err()
+        );
+        assert!(reject_overly_broad_module_root_with(
+            &home.join("projects/my-tool/manifests"),
+            Some(home),
+            temp
+        )
+        .is_ok());
+        assert!(reject_overly_broad_module_root_with(
+            &temp.join("dedicated-catalog"),
+            Some(home),
+            temp
+        )
+        .is_ok());
     }
 
     #[cfg(windows)]

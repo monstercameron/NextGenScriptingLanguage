@@ -223,6 +223,7 @@ fn source_direct_applet(root: &Path, source: &str) -> (ProgramModule, PathBuf) {
             source_sha256: None,
             allow_unpinned: true,
             package_manifest: None,
+            package_manifest_sha256: None,
             package_lock: None,
             package_lock_sha256: None,
         },
@@ -330,6 +331,7 @@ fn v2_listener_export_uses_the_persistent_service_root_and_typed_contract() {
         source_sha256: None,
         allow_unpinned: false,
         package_manifest: Some(PathBuf::from("../package/program.modules.json")),
+        package_manifest_sha256: None,
         package_lock: Some(PathBuf::from("../package/program.modules.lock.json")),
         package_lock_sha256: None,
     };
@@ -375,6 +377,7 @@ fn listener_trigger_applet_is_retained_in_the_verified_package_scope() {
         source_sha256: None,
         allow_unpinned: false,
         package_manifest: Some(PathBuf::from("package/program.modules.json")),
+        package_manifest_sha256: None,
         package_lock: Some(PathBuf::from("package/program.modules.lock.json")),
         package_lock_sha256: None,
     };
@@ -613,6 +616,7 @@ fn service_event_uses_the_canonical_decoded_result_envelope_schema() {
         source_sha256: None,
         allow_unpinned: true,
         package_manifest: None,
+        package_manifest_sha256: None,
         package_lock: None,
         package_lock_sha256: None,
     };
@@ -684,6 +688,7 @@ fn interface_lifecycle_pairing_is_explicit_and_package_ports_match_contract_exac
         source_sha256: None,
         allow_unpinned: false,
         package_manifest: Some(PathBuf::from("../package/program.modules.json")),
+        package_manifest_sha256: None,
         package_lock: None,
         package_lock_sha256: None,
     };
@@ -744,6 +749,7 @@ fn interface_lifecycle_pairing_is_explicit_and_package_ports_match_contract_exac
         source_sha256: None,
         allow_unpinned: false,
         package_manifest: Some(PathBuf::from("../package/program.modules.json")),
+        package_manifest_sha256: None,
         package_lock: Some(PathBuf::from("../package/program.modules.lock.json")),
         package_lock_sha256: None,
     };
@@ -770,6 +776,7 @@ fn scheduled_modules_are_rejected_from_finite_program_calls_during_preflight() {
         source_sha256: None,
         allow_unpinned: true,
         package_manifest: None,
+        package_manifest_sha256: None,
         package_lock: None,
         package_lock_sha256: None,
     };

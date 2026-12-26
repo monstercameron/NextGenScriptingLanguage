@@ -61,18 +61,31 @@ For a package export, also set both `package_manifest` and `package_lock` in
 `contract.program`. They use the same applet-manifest-relative path rule. The
 descriptor's `source` must resolve to the source selected by the named package
 export, and `entry` selects that package's public export name. The loader checks
-the explicit lock before execution. Set `package_lock_sha256` in
-`contract.program` to the SHA-256 of the lock file bytes to anchor that lock
-in the applet manifest; the loader verifies the lock bytes on every run before
-trusting the lock, so a lock edited in the writable module root is refused with
-a hash mismatch. Direct source descriptors omit both package
-paths and do not discover package dependencies implicitly; they rely on the
-inline `source_sha256` pin described above instead of a lock. `modules lock`
-writes its `--output` file atomically (temporary file plus rename) and refuses
-to write through a symbolic link. A module root that spans the filesystem root
-or the user's home directory is refused at load time: place a catalog or
-single-file manifest selector in a dedicated manifest directory so module
-paths stay confined.
+the explicit lock before execution. Set `package_manifest_sha256` and
+`package_lock_sha256` in `contract.program` to the SHA-256 digests of the
+package manifest and lock file bytes to anchor both files in the applet
+manifest; the loader verifies each against the exact bytes read before parsing
+or trusting the file, so a manifest or lock edited in the writable module root
+is refused with a hash mismatch (and transitive dependency manifests are
+already pinned by each parent's `manifest_sha256`). Direct source descriptors
+omit both package paths and do not discover package dependencies implicitly;
+they rely on the inline `source_sha256` pin described above instead of a lock.
+`modules lock` writes its `--output` file atomically (temporary file plus
+rename) and refuses to write through a symbolic link.
+
+Path containment is enforced both lexically and canonically: downward-only
+manifest-relative paths must be non-empty, non-absolute, and free of prefix,
+root, NUL, and `..` (`ParentDir`) components. Sibling-relative `..` references
+(such as `../records.program` inside a nested package directory) are permitted
+only when every lexical component step remains inside the configured module
+root; any step that climbs above the root fails closed before filesystem
+canonicalization, and symlinks resolving outside the root are refused. A module
+root that spans the filesystem root, a top-level directory, a temporary
+directory, the user's home directory, the home parent directory, or a broad
+home subdirectory (such as `Projects`, `Documents`, `Desktop`, `Downloads`,
+`Repos`, `Code`, `Src`, `Work`, `Workspace`, or `Dev`) is refused at load time:
+place a catalog or single-file manifest selector in a dedicated manifest
+directory so module paths stay confined.
 
 ## Package manifest
 

@@ -296,6 +296,16 @@ pub struct ProgramModule {
         skip_serializing_if = "Option::is_none"
     )]
     pub package_lock: Option<PathBuf>,
+    /// SHA-256 of the package manifest file bytes. When present (package mode
+    /// only), the loader verifies the manifest bytes on every run before
+    /// parsing or trusting the package manifest, anchoring its export metadata
+    /// and dependency pins in the applet manifest.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub package_manifest_sha256: Option<String>,
     /// SHA-256 of the package lock file bytes. When present (package mode
     /// only), the loader verifies the lock bytes on every run before trusting
     /// the lock, anchoring the whole pinned package graph in the applet
@@ -333,6 +343,18 @@ impl ProgramModule {
             if pin.len() != 64 || !pin.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 bail!("program module source_sha256 must be a 64-character SHA-256 hex digest");
             }
+        }
+        if let Some(pin) = &self.package_manifest_sha256 {
+            if pin.len() != 64 || !pin.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                bail!(
+                    "program module package_manifest_sha256 must be a 64-character SHA-256 hex digest"
+                );
+            }
+        }
+        if self.package_manifest_sha256.is_some() && self.package_manifest.is_none() {
+            bail!(
+                "program module package_manifest_sha256 requires package_manifest and package_lock"
+            );
         }
         if let Some(pin) = &self.package_lock_sha256 {
             if pin.len() != 64 || !pin.bytes().all(|byte| byte.is_ascii_hexdigit()) {

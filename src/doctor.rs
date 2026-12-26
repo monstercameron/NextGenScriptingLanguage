@@ -36,6 +36,19 @@ use std::process::Stdio;
 
 /// Protocol id of the `--json` rendering, in the `execute.<name>/<n>` house style.
 pub const PROTOCOL: &str = "execute.doctor/1";
+/// Protocol id of dry-run recovery ranking JSON output (#390).
+pub const RECOVERY_PROTOCOL: &str = "execute.doctor.recovery/1";
+/// Stable check id for dry-run recovery ranking diagnostics (#390).
+pub const RECOVERY_DRY_RUN_ID: &str = "recovery.dry-run";
+
+pub use crate::model_schema::recovery::{
+    rank_recovery_actions, redact_failure_context, ActionReversibility, BlastRadius, Decider,
+    EvaluatedFaultHint, EvidenceBundle, ExcludedAction, ExclusionReason, FailureContext, FaultHint,
+    IncidentState, RankedActionScore, RankingReason, RankingStatus, Reason, RecoveryActionSpec,
+    RecoveryRankingDecision, RecoveryRankingPolicy, RefusedAdvisoryAction, ScoreBreakdown,
+    TriedAction, DEFAULT_FAULT_HINT_MINIMUM_CONFIDENCE, DEFAULT_MINIMUM_CONFIDENCE, ESCALATE,
+    EVENT_LIMIT, FAILED_ACTION_LIMIT, STDERR_TAIL_LIMIT,
+};
 
 /// Helper binaries the runtime looks for beside the running executable:
 /// (check id, title, binary name without `.exe`, trust check id, trust check title).
@@ -422,6 +435,196 @@ pub fn render_text(checks: &[Check]) -> String {
         count(Status::Skipped),
         count(Status::Ok)
     );
+    out
+}
+
+/// Evaluate a recovery ranking policy in dry-run mode (#390) without mutating
+/// incident state or affecting the default `run_checks` installation report.
+pub fn run_recovery_dry_run(
+    policy: &RecoveryRankingPolicy,
+    failure_context: &FailureContext,
+    fault_hint: Option<&FaultHint>,
+) -> RecoveryRankingDecision {
+    let mut decision = rank_recovery_actions(policy, failure_context, fault_hint);
+    decision.dry_run = true;
+    decision
+}
+
+/// Build a single doctor [`Check`] describing the dry-run recovery ranking
+/// outcome for operator review (#390). Raw secrets are never included.
+pub fn recovery_dry_run_check(
+    policy: &RecoveryRankingPolicy,
+    failure_context: &FailureContext,
+    fault_hint: Option<&FaultHint>,
+) -> Check {
+    let decision = run_recovery_dry_run(policy, failure_context, fault_hint);
+    recovery_decision_to_check(&decision)
+}
+
+fn recovery_decision_to_check(decision: &RecoveryRankingDecision) -> Check {
+    let title = "Recovery ranking dry-run";
+    let decider = match decision.decided_by {
+        Decider::Policy => "policy",
+        Decider::Model => "model",
+    };
+    let evidence_prefix = decision
+        .evidence_sha256
+        .as_deref()
+        .map(|hash| hash.get(..12).unwrap_or(hash))
+        .unwrap_or("none");
+
+    match decision.status {
+        RankingStatus::SkippedOnSuccess => check(
+            RECOVERY_DRY_RUN_ID,
+            title,
+            Status::Skipped,
+            "no fault present; ranking skipped on success path",
+            None,
+        ),
+        RankingStatus::TableMatched => check(
+            RECOVERY_DRY_RUN_ID,
+            title,
+            Status::Ok,
+            format!(
+                "dry-run would run `{}` via table row {} (decided_by={decider}, reason={})",
+                decision.selected_action.as_deref().unwrap_or(ESCALATE),
+                decision.table_row.unwrap_or(0),
+                decision.reason.as_str(),
+            ),
+            None,
+        ),
+        RankingStatus::Ranked => {
+            let action = decision.selected_action.as_deref().unwrap_or(ESCALATE);
+            let confidence = decision
+                .confidence
+                .map(|value| format!("{value}%"))
+                .unwrap_or_else(|| "deterministic".to_owned());
+            let score = decision
+                .ranked
+                .iter()
+                .find(|entry| entry.action == action)
+                .map(|entry| entry.score.total_score)
+                .unwrap_or(0);
+            check(
+                RECOVERY_DRY_RUN_ID,
+                title,
+                Status::Ok,
+                format!(
+                    "dry-run would run `{action}` (decided_by={decider}, reason={}, score={score}, confidence={confidence}, redactions={}, evidence={evidence_prefix})",
+                    decision.reason.as_str(),
+                    decision.redaction_count,
+                ),
+                None,
+            )
+        }
+        RankingStatus::Escalated => {
+            let refused = decision
+                .refused_advisory_action
+                .as_ref()
+                .map(|entry| format!(", refused=`{}`", entry.action))
+                .unwrap_or_default();
+            check(
+                RECOVERY_DRY_RUN_ID,
+                title,
+                Status::Warn,
+                format!(
+                    "dry-run would escalate (decided_by={decider}, reason={}{refused}, redactions={}, evidence={evidence_prefix})",
+                    decision.reason.as_str(),
+                    decision.redaction_count,
+                ),
+                Some("review the fault evidence and declared reversible recovery actions before retrying"),
+            )
+        }
+        RankingStatus::UnmatchedFail => check(
+            RECOVERY_DRY_RUN_ID,
+            title,
+            Status::Warn,
+            "no recovery row matched and unmatched=fail stops the run unchanged",
+            Some("add a matching recovery row or set unmatched to rank or escalate"),
+        ),
+    }
+}
+
+/// Stable JSON rendering of a dry-run recovery ranking report (#390).
+pub fn render_recovery_dry_run_json(
+    policy: &RecoveryRankingPolicy,
+    failure_context: &FailureContext,
+    fault_hint: Option<&FaultHint>,
+) -> Value {
+    let decision = run_recovery_dry_run(policy, failure_context, fault_hint);
+    let summary_check = recovery_decision_to_check(&decision);
+    json!({
+        "protocol": RECOVERY_PROTOCOL,
+        "dry_run": true,
+        "check": {
+            "id": summary_check.id,
+            "title": summary_check.title,
+            "status": summary_check.status.label(),
+            "detail": summary_check.detail,
+            "remedy": summary_check.remedy,
+        },
+        "decision": decision,
+    })
+}
+
+/// Human-readable dry-run report for operator triage (#390).
+pub fn render_recovery_dry_run_text(
+    policy: &RecoveryRankingPolicy,
+    failure_context: &FailureContext,
+    fault_hint: Option<&FaultHint>,
+) -> String {
+    let decision = run_recovery_dry_run(policy, failure_context, fault_hint);
+    let summary_check = recovery_decision_to_check(&decision);
+    let mut out = String::new();
+    let tag = format!("[{}]", summary_check.status.label());
+    let _ = writeln!(
+        out,
+        "{tag:<10}{} ({}): {}",
+        summary_check.title, summary_check.id, summary_check.detail
+    );
+    if let Some(remedy) = &summary_check.remedy {
+        let _ = writeln!(out, "          fix: {remedy}");
+    }
+    if let Some(hash) = &decision.evidence_sha256 {
+        let _ = writeln!(out, "          evidence_sha256: {hash}");
+    }
+    if !decision.eligible_labels.is_empty() {
+        let _ = writeln!(
+            out,
+            "          eligible_labels: {}",
+            decision.eligible_labels.join(", ")
+        );
+    }
+    if let Some(hint) = &decision.fault_hint {
+        let _ = writeln!(
+            out,
+            "          fault_hint: code={} confidence={} accepted={}",
+            hint.code.as_str(),
+            hint.confidence,
+            hint.accepted
+        );
+    }
+    for entry in &decision.ranked {
+        let _ = writeln!(
+            out,
+            "          candidate `{}`: total={} (rev={} pre={} blast={} penalty={}) radius={}",
+            entry.action,
+            entry.score.total_score,
+            entry.score.reversibility_score,
+            entry.score.precondition_score,
+            entry.score.blast_radius_score,
+            entry.score.tried_penalty,
+            entry.blast_radius.as_str(),
+        );
+    }
+    for excluded in &decision.excluded_actions {
+        let _ = writeln!(
+            out,
+            "          excluded `{}`: {}",
+            excluded.action,
+            excluded.reason.as_str()
+        );
+    }
     out
 }
 

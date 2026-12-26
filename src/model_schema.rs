@@ -16,10 +16,19 @@ use std::fmt;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod narrate;
 
-/// Decision core for faults no recovery policy row matches (#390). Pure: the
-/// runtime that calls it is not built, so the non-test build allows dead code.
+/// Decision and ranking core for faults no recovery policy row matches (#390).
+/// Pure except for deterministic redaction via `crate::redact`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod recovery;
+
+#[allow(unused_imports)]
+pub(crate) use recovery::{
+    rank_recovery_actions, redact_failure_context, ActionReversibility, BlastRadius,
+    EvaluatedFaultHint, ExcludedAction, ExclusionReason, FailureContext, FaultHint,
+    RankedActionScore, RankingReason, RankingStatus, RecoveryActionSpec, RecoveryRankingDecision,
+    RecoveryRankingPolicy, RefusedAdvisoryAction, ScoreBreakdown,
+    DEFAULT_FAULT_HINT_MINIMUM_CONFIDENCE,
+};
 
 #[derive(Debug)]
 pub(crate) struct DuplicateJsonKey;

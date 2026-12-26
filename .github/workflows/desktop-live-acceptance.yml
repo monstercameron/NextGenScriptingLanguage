@@ -26,6 +26,16 @@ jobs:
     name: Arch + Hyprland + Quickshell smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    env:
+      WLR_BACKENDS: headless
+      AQ_BACKEND: headless
+      WLR_RENDERER: pixman
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      QT_QPA_PLATFORM: wayland
+      QT_QUICK_BACKEND: software
+      QSG_RHI_BACKEND: opengl
+      QSG_INFO: "1"
+      QT_LOGGING_RULES: "quickshell.*=true;qt.qpa.*=true;qt.qml.*=true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,6 +59,9 @@ jobs:
             xvfb
           sudo apt-get clean
 
+      - name: Verify offline desktop acceptance harness
+        run: python3 -m unittest tests/desktop_acceptance.py
+
       - name: Check Xvfb, llvmpipe, and QEMU virgl startup
         run: bash tools/desktop_ci/host-preflight.sh
 
@@ -62,6 +75,53 @@ jobs:
           cargo --version
           cargo build --locked --release --bin execute --features full
 
+      - name: Validate headless Wayland/Qt runtime environment
+        run: |
+          set -euo pipefail
+          artifact_dir="${RUNNER_TEMP}/desktop-ci-artifacts"
+          mkdir -p "$artifact_dir"
+          if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+            if [[ -L "$XDG_RUNTIME_DIR" || ! -d "$XDG_RUNTIME_DIR" ]]; then
+              echo "XDG_RUNTIME_DIR must be a real directory" >&2
+              exit 1
+            fi
+            chmod 0700 "$XDG_RUNTIME_DIR"
+            runtime_mode="$(stat -c '%a' "$XDG_RUNTIME_DIR")"
+            if [[ "$runtime_mode" != "700" ]]; then
+              echo "XDG_RUNTIME_DIR permissions must be 0700 (found $runtime_mode)" >&2
+              exit 1
+            fi
+          fi
+          if [[ -n "${WAYLAND_DISPLAY:-}" && -n "${XDG_RUNTIME_DIR:-}" ]]; then
+            wayland_socket="$WAYLAND_DISPLAY"
+            if [[ "$wayland_socket" != /* ]]; then
+              wayland_socket="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}"
+            fi
+            for _ in $(seq 1 100); do
+              if [[ -S "$wayland_socket" ]]; then
+                break
+              fi
+              sleep 0.1
+            done
+            if [[ ! -S "$wayland_socket" ]]; then
+              echo "WAYLAND_DISPLAY socket did not become ready: $wayland_socket" >&2
+              exit 1
+            fi
+          fi
+          {
+            printf 'WLR_BACKENDS=%s\n' "${WLR_BACKENDS:-}"
+            printf 'AQ_BACKEND=%s\n' "${AQ_BACKEND:-}"
+            printf 'WLR_RENDERER=%s\n' "${WLR_RENDERER:-}"
+            printf 'LIBGL_ALWAYS_SOFTWARE=%s\n' "${LIBGL_ALWAYS_SOFTWARE:-}"
+            printf 'QT_QPA_PLATFORM=%s\n' "${QT_QPA_PLATFORM:-}"
+            printf 'QT_QUICK_BACKEND=%s\n' "${QT_QUICK_BACKEND:-}"
+            printf 'QSG_RHI_BACKEND=%s\n' "${QSG_RHI_BACKEND:-}"
+            printf 'QSG_INFO=%s\n' "${QSG_INFO:-}"
+            printf 'QT_LOGGING_RULES=%s\n' "${QT_LOGGING_RULES:-}"
+            printf 'XDG_RUNTIME_DIR_PRESENT=%s\n' "$([[ -n "${XDG_RUNTIME_DIR:-}" ]] && echo true || echo false)"
+            printf 'WAYLAND_DISPLAY_PRESENT=%s\n' "$([[ -n "${WAYLAND_DISPLAY:-}" ]] && echo true || echo false)"
+          } > "$artifact_dir/workflow-headless-env.txt"
+
       - name: Run the live Arch guest acceptance
         env:
           ARCH_BOXES_RELEASE: ${{ inputs.arch_boxes_release }}
@@ -70,7 +130,69 @@ jobs:
           GH_RUN_ID: ${{ github.run_id }}
           GH_RUN_ATTEMPT: ${{ github.run_attempt }}
           GH_SOURCE_SHA: ${{ github.sha }}
+          WLR_BACKENDS: ${{ env.WLR_BACKENDS }}
+          AQ_BACKEND: ${{ env.AQ_BACKEND }}
+          WLR_RENDERER: ${{ env.WLR_RENDERER }}
+          LIBGL_ALWAYS_SOFTWARE: ${{ env.LIBGL_ALWAYS_SOFTWARE }}
+          QT_QPA_PLATFORM: ${{ env.QT_QPA_PLATFORM }}
+          QT_QUICK_BACKEND: ${{ env.QT_QUICK_BACKEND }}
+          QSG_RHI_BACKEND: ${{ env.QSG_RHI_BACKEND }}
+          QSG_INFO: ${{ env.QSG_INFO }}
+          QT_LOGGING_RULES: ${{ env.QT_LOGGING_RULES }}
         run: bash tools/desktop_ci/run-arch-qemu.sh
+
+      - name: Capture diagnostic artifacts
+        if: always()
+        run: |
+          set -uo pipefail
+          artifact_dir="${RUNNER_TEMP}/desktop-ci-artifacts"
+          diag_dir="$artifact_dir/diagnostics"
+          mkdir -p "$diag_dir"
+          env | sort | sed -E 's/^([^=]*(TOKEN|SECRET|PASSWORD|PASSWD|KEY|AUTH|COOKIE|CREDENTIAL)[^=]*)=.*/\1=<redacted>/I' > "$diag_dir/env.txt" 2>&1 || true
+          if command -v qs >/dev/null 2>&1; then
+            qs --version > "$diag_dir/qs-version.txt" 2>&1 || true
+          else
+            printf 'qs not installed on host runner (guest version recorded under guest/quickshell-version.txt)\n' > "$diag_dir/qs-version.txt"
+          fi
+          if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then
+            ls -la "$XDG_RUNTIME_DIR" > "$diag_dir/xdg-runtime-dir.txt" 2>&1 || true
+          else
+            printf 'XDG_RUNTIME_DIR=%s (missing or unset)\n' "${XDG_RUNTIME_DIR:-unset}" > "$diag_dir/xdg-runtime-dir.txt"
+          fi
+          if command -v systemctl >/dev/null 2>&1; then
+            systemctl --user status --no-pager > "$diag_dir/systemctl-user-status.txt" 2>&1 || true
+          else
+            printf 'systemctl unavailable\n' > "$diag_dir/systemctl-user-status.txt"
+          fi
+          {
+            if [[ -n "${XDG_RUNTIME_DIR:-}" && -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -f "${XDG_RUNTIME_DIR}/hypr/${HYPRLAND_INSTANCE_SIGNATURE}/hyprland.log" ]]; then
+              echo "=== host hyprland.log ==="
+              tail -c 65536 "${XDG_RUNTIME_DIR}/hypr/${HYPRLAND_INSTANCE_SIGNATURE}/hyprland.log"
+            fi
+            if [[ -d "$artifact_dir/guest" ]]; then
+              find "$artifact_dir/guest" -maxdepth 4 -type f \( -name '*hyprland*.log' -o -name '*quickshell*' -o -name 'harness.stderr.log' -o -name 'system-journal.log' \) | sort | while IFS= read -r log_file; do
+                echo "=== ${log_file#$artifact_dir/} ==="
+                tail -c 65536 "$log_file" || true
+              done
+            fi
+          } > "$diag_dir/hyprland-and-quickshell-logs.txt" 2>&1 || true
+          if [[ -s "$artifact_dir/guest/evidence.json" ]]; then
+            python3 - "$artifact_dir/guest/evidence.json" "$diag_dir/quickshell-diagnostics.json" <<'PY' || true
+          import json
+          import sys
+          from pathlib import Path
+          evidence = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          summary = {
+              "status": evidence.get("status"),
+              "failure": evidence.get("failure"),
+              "renderer_launch": evidence.get("renderer_launch"),
+              "renderer_diagnostics": evidence.get("renderer_diagnostics"),
+              "session_evidence": evidence.get("session_evidence"),
+              "tool_versions": evidence.get("tool_versions"),
+          }
+          Path(sys.argv[2]).write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          PY
+          fi
 
       - name: Upload logs, screenshot, receipts, and harness report
         if: always()

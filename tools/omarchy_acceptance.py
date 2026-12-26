@@ -39,7 +39,30 @@ FRAME_LIMIT = 1024 * 1024
 WIDGET_LIMIT = 256
 EVENT_LIMIT = 256
 COMMAND_TIMEOUT = 3.0
+WAYLAND_READY_TIMEOUT = 10.0
+WAYLAND_READY_POLL_INTERVAL = 0.1
+IPC_READY_TIMEOUT = 15.0
 RENDERER_LOG_TAIL_BYTES = 64 * 1024
+DIAGNOSTIC_TEXT_LIMIT_BYTES = 64 * 1024
+DIAGNOSTIC_QT_LOGGING_RULES = "quickshell.*=true;qt.qpa.*=true;qt.qml.*=true"
+HEADLESS_SOFTWARE_ENV_DEFAULTS: dict[str, str] = {
+    "WLR_BACKENDS": "headless",
+    "AQ_BACKEND": "headless",
+    "WLR_RENDERER": "pixman",
+    "LIBGL_ALWAYS_SOFTWARE": "1",
+    "QT_QPA_PLATFORM": "wayland",
+    "QT_QUICK_BACKEND": "software",
+    "QSG_RHI_BACKEND": "opengl",
+    "QSG_INFO": "1",
+    "QT_LOGGING_RULES": DIAGNOSTIC_QT_LOGGING_RULES,
+}
+_SAFE_SIGNATURE_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+)
+_SENSITIVE_ENV_KEY_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|COOKIE|CREDENTIAL|BEARER|AUTH)",
+    re.IGNORECASE,
+)
 
 
 def sha256_file(path: Path) -> str | None:
@@ -278,6 +301,154 @@ def read_os_release() -> dict[str, str]:
     return result
 
 
+def build_quickshell_env(base_env: dict[str, str], temp_path: Path) -> dict[str, str]:
+    """Build an isolated Quickshell env with headless/software rendering defaults."""
+    isolated_env = dict(base_env)
+    isolated_env.update(
+        {
+            "XDG_CONFIG_HOME": str(temp_path / "config"),
+            "XDG_CACHE_HOME": str(temp_path / "cache"),
+            "XDG_STATE_HOME": str(temp_path / "state"),
+            "XDG_DATA_HOME": str(temp_path / "data"),
+            "QS_DISABLE_FILE_WATCHER": "1",
+        }
+    )
+    for key, value in HEADLESS_SOFTWARE_ENV_DEFAULTS.items():
+        if not isolated_env.get(key):
+            isolated_env[key] = value
+    return isolated_env
+
+
+def redact_env(environment: dict[str, str]) -> dict[str, str]:
+    """Return a sorted environment snapshot with secret-like keys redacted."""
+    return {
+        key: ("<redacted>" if _SENSITIVE_ENV_KEY_RE.search(key) else value)
+        for key, value in sorted(environment.items())
+    }
+
+
+def _decode_bounded_bytes(payload: bytes, limit_bytes: int = DIAGNOSTIC_TEXT_LIMIT_BYTES) -> tuple[str, bool, int]:
+    total_bytes = len(payload)
+    truncated = total_bytes > limit_bytes
+    captured = payload[-limit_bytes:] if truncated else payload
+    return captured.decode("utf-8", "replace"), truncated, total_bytes
+
+
+def capture_command_output(
+    command: list[str],
+    *,
+    timeout: float = COMMAND_TIMEOUT,
+    limit_bytes: int = DIAGNOSTIC_TEXT_LIMIT_BYTES,
+    command_runner: Any = None,
+) -> dict[str, Any]:
+    """Run a diagnostic command and return bounded UTF-8 stdout/stderr."""
+    runner = command_runner or subprocess.run
+    try:
+        completed = runner(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError as error:
+        return {
+            "status": "unavailable",
+            "command": command,
+            "error": {"type": type(error).__name__, "message": str(error)},
+        }
+    except subprocess.TimeoutExpired as error:
+        return {
+            "status": "timeout",
+            "command": command,
+            "error": {"type": type(error).__name__, "message": str(error)},
+        }
+    except OSError as error:
+        return {
+            "status": "error",
+            "command": command,
+            "error": {"type": type(error).__name__, "message": str(error)},
+        }
+    raw_stdout = completed.stdout if isinstance(completed.stdout, bytes) else str(completed.stdout or "").encode("utf-8", "replace")
+    raw_stderr = completed.stderr if isinstance(completed.stderr, bytes) else str(completed.stderr or "").encode("utf-8", "replace")
+    stdout_text, stdout_truncated, stdout_bytes = _decode_bounded_bytes(raw_stdout, limit_bytes)
+    stderr_text, stderr_truncated, stderr_bytes = _decode_bounded_bytes(raw_stderr, limit_bytes)
+    return {
+        "status": "captured",
+        "command": command,
+        "returncode": completed.returncode,
+        "stdout": stdout_text,
+        "stdout_bytes": stdout_bytes,
+        "stdout_truncated": stdout_truncated,
+        "stderr": stderr_text,
+        "stderr_bytes": stderr_bytes,
+        "stderr_truncated": stderr_truncated,
+    }
+
+
+def capture_hyprland_log(runtime_dir: Path | None, signature: str | None) -> dict[str, Any]:
+    """Capture the bounded tail of the active Hyprland session log."""
+    if runtime_dir is None:
+        return {"status": "unavailable", "reason": "XDG_RUNTIME_DIR is unavailable"}
+    if not signature or any(character not in _SAFE_SIGNATURE_CHARS for character in signature):
+        return {"status": "unavailable", "reason": "HYPRLAND_INSTANCE_SIGNATURE is missing or malformed"}
+    log_path = runtime_dir / "hypr" / signature / "hyprland.log"
+    return capture_renderer_log_tail(log_path)
+
+
+def capture_runtime_dir_listing(
+    runtime_dir: Path | None,
+    *,
+    command_runner: Any = None,
+) -> dict[str, Any]:
+    """Capture mode, owner, and `ls -la` listing for XDG_RUNTIME_DIR."""
+    if runtime_dir is None:
+        return {"status": "unavailable", "reason": "XDG_RUNTIME_DIR is unavailable"}
+    listing = capture_command_output(
+        ["ls", "-la", str(runtime_dir)],
+        command_runner=command_runner,
+    )
+    try:
+        info = runtime_dir.lstat()
+        listing["mode"] = oct(stat.S_IMODE(info.st_mode))
+        listing["uid"] = info.st_uid
+    except OSError as error:
+        listing["stat_error"] = {"type": type(error).__name__, "message": str(error)}
+    return listing
+
+
+def collect_session_diagnostics(
+    runtime_dir: Path | None,
+    qs_path: str | None,
+    renderer_env: dict[str, str] | None = None,
+    *,
+    command_runner: Any = None,
+) -> dict[str, Any]:
+    """Collect pass/failure VM diagnostics without raising or leaking secrets."""
+    env_source = dict(renderer_env) if renderer_env is not None else dict(os.environ)
+    signature = env_source.get("HYPRLAND_INSTANCE_SIGNATURE")
+    systemctl_path = shutil.which("systemctl")
+    if qs_path:
+        qs_version = capture_command_output([qs_path, "--version"], command_runner=command_runner)
+    else:
+        qs_version = {"status": "unavailable", "reason": "qs not found"}
+    if systemctl_path:
+        systemctl_status = capture_command_output(
+            [systemctl_path, "--user", "status", "--no-pager"],
+            command_runner=command_runner,
+        )
+    else:
+        systemctl_status = {"status": "unavailable", "reason": "systemctl not found"}
+    return {
+        "hyprland_log": capture_hyprland_log(runtime_dir, signature),
+        "env": redact_env(env_source),
+        "qs_version": qs_version,
+        "runtime_dir_listing": capture_runtime_dir_listing(runtime_dir, command_runner=command_runner),
+        "systemctl_user_status": systemctl_status,
+    }
+
+
 def check_runtime_dir() -> tuple[Path | None, str | None]:
     raw = os.environ.get("XDG_RUNTIME_DIR", "")
     if not raw:
@@ -291,12 +462,83 @@ def check_runtime_dir() -> tuple[Path | None, str | None]:
         return None, "XDG_RUNTIME_DIR must be a real directory, not a symlink"
     if info.st_uid != os.getuid():
         return None, "XDG_RUNTIME_DIR is not owned by the current user"
-    if stat.S_IMODE(info.st_mode) & 0o077:
-        return None, "XDG_RUNTIME_DIR permissions must exclude group and other users"
+    mode = stat.S_IMODE(info.st_mode)
+    if mode != 0o700:
+        return None, f"XDG_RUNTIME_DIR permissions must be 0700 (found {oct(mode)})"
     try:
         return candidate.resolve(strict=True), None
     except OSError as error:
         return None, f"XDG_RUNTIME_DIR cannot be resolved: {error}"
+
+
+def wait_for_wayland_display(
+    runtime_dir: Path,
+    wayland_name: str,
+    *,
+    timeout: float = WAYLAND_READY_TIMEOUT,
+    poll_interval: float = WAYLAND_READY_POLL_INTERVAL,
+    sleep_fn: Any = time.sleep,
+    monotonic_fn: Any = time.monotonic,
+) -> tuple[dict[str, Any], str | None]:
+    """Wait until WAYLAND_DISPLAY names a user-owned socket under XDG_RUNTIME_DIR."""
+    if not wayland_name:
+        reason = "WAYLAND_DISPLAY is unset"
+        return {"status": "blocked", "reason": reason, "attempts": 0, "wait_seconds": 0.0}, reason
+    wayland_path = Path(wayland_name)
+    candidate = wayland_path if wayland_path.is_absolute() else runtime_dir / wayland_path
+    start = monotonic_fn()
+    deadline = start + max(0.0, timeout)
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(runtime_dir)
+            info = resolved.stat()
+        except FileNotFoundError as error:
+            remaining = deadline - monotonic_fn()
+            if remaining <= 0:
+                waited = max(0.0, monotonic_fn() - start)
+                reason = (
+                    f"Wayland socket validation failed after waiting {waited:.2f}s: {error}"
+                )
+                return {
+                    "status": "blocked",
+                    "display": wayland_name,
+                    "reason": reason,
+                    "attempts": attempts,
+                    "wait_seconds": round(waited, 4),
+                }, reason
+            sleep_fn(min(poll_interval, remaining))
+            continue
+        except (OSError, ValueError) as error:
+            waited = max(0.0, monotonic_fn() - start)
+            reason = f"Wayland socket validation failed: {error}"
+            return {
+                "status": "blocked",
+                "display": wayland_name,
+                "reason": reason,
+                "attempts": attempts,
+                "wait_seconds": round(waited, 4),
+            }, reason
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+            waited = max(0.0, monotonic_fn() - start)
+            reason = "Wayland socket must be a user-owned socket under XDG_RUNTIME_DIR"
+            return {
+                "status": "blocked",
+                "display": wayland_name,
+                "reason": reason,
+                "attempts": attempts,
+                "wait_seconds": round(waited, 4),
+            }, reason
+        waited = max(0.0, monotonic_fn() - start)
+        return {
+            "status": "pass",
+            "display": wayland_name,
+            "sha256": hashlib.sha256(os.fsencode(resolved.name)).hexdigest(),
+            "attempts": attempts,
+            "wait_seconds": round(waited, 4),
+        }, None
 
 
 def inspect_live_session(
@@ -315,27 +557,13 @@ def inspect_live_session(
     }
 
     wayland_name = os.environ.get("WAYLAND_DISPLAY", "")
-    wayland_path = Path(wayland_name)
-    if not wayland_name:
-        errors.append("WAYLAND_DISPLAY is unset")
-    else:
-        candidate = wayland_path if wayland_path.is_absolute() else runtime_dir / wayland_path
-        try:
-            resolved = candidate.resolve(strict=True)
-            resolved.relative_to(runtime_dir)
-            info = resolved.stat()
-            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
-                raise RuntimeError("Wayland socket must be a user-owned socket under XDG_RUNTIME_DIR")
-            evidence["wayland_socket"] = {
-                "status": "pass",
-                "sha256": hashlib.sha256(os.fsencode(resolved.name)).hexdigest(),
-            }
-        except (OSError, RuntimeError, ValueError) as error:
-            errors.append(f"Wayland socket validation failed: {error}")
-            evidence["wayland_socket"] = {"status": "blocked", "reason": str(error)}
+    wayland_evidence, wayland_error = wait_for_wayland_display(runtime_dir, wayland_name)
+    evidence["wayland_socket"] = wayland_evidence
+    if wayland_error:
+        errors.append(wayland_error)
 
     signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
-    if not signature or any(character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for character in signature):
+    if not signature or any(character not in _SAFE_SIGNATURE_CHARS for character in signature):
         errors.append("HYPRLAND_INSTANCE_SIGNATURE is missing or malformed")
     else:
         hypr_directory = runtime_dir / "hypr" / signature
@@ -533,7 +761,7 @@ class RendererClient:
             raise RuntimeError(f"renderer rejected request ({body.get('code')}): {body.get('message')}")
         return response
 
-    def negotiate(self) -> None:
+    def negotiate(self, timeout: float = IPC_READY_TIMEOUT) -> None:
         request = self.frame(
             {
                 "kind": "negotiate",
@@ -545,7 +773,7 @@ class RendererClient:
             negotiation=True,
             revision=0,
         )
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + timeout
         last_error: Exception | None = None
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
@@ -745,6 +973,7 @@ def invoke_live(binary: Path, report: dict[str, Any]) -> None:
     run_id = uuid.uuid4().hex
     temp_path: Path | None = None
     process: subprocess.Popen[bytes] | None = None
+    isolated_env: dict[str, str] | None = None
     process_logs: list[Any] = []
     renderer_log_paths: list[tuple[str, Path, Path]] = []
     outcomes: dict[str, Any] = {}
@@ -775,16 +1004,7 @@ def invoke_live(binary: Path, report: dict[str, Any]) -> None:
         }
         logs = temp_path / "logs"
         logs.mkdir(mode=0o700)
-        isolated_env = os.environ.copy()
-        isolated_env.update(
-            {
-                "XDG_CONFIG_HOME": str(temp_path / "config"),
-                "XDG_CACHE_HOME": str(temp_path / "cache"),
-                "XDG_STATE_HOME": str(temp_path / "state"),
-                "XDG_DATA_HOME": str(temp_path / "data"),
-                "QS_DISABLE_FILE_WATCHER": "1",
-            }
-        )
+        isolated_env = build_quickshell_env(os.environ.copy(), temp_path)
         for key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"):
             Path(isolated_env[key]).mkdir(mode=0o700)
         for directory in temp_path.iterdir():
@@ -955,6 +1175,7 @@ def invoke_live(binary: Path, report: dict[str, Any]) -> None:
             except OSError:
                 pass
         report["cleanup"] = {"renderer": final_stop}
+        session_diagnostics = collect_session_diagnostics(runtime_dir, qs_path, isolated_env)
         report["renderer_diagnostics"] = {
             "tail_limit_bytes_per_stream": RENDERER_LOG_TAIL_BYTES,
             "logs": [
@@ -965,6 +1186,8 @@ def invoke_live(binary: Path, report: dict[str, Any]) -> None:
                 }
                 for stage, stdout_path, stderr_path in renderer_log_paths
             ],
+            "renderer_env": redact_env(isolated_env) if isolated_env is not None else None,
+            "session": session_diagnostics,
         }
         if temp_path is not None:
             try:

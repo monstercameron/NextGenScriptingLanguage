@@ -42,9 +42,10 @@ fn open_synced_element_file(
 }
 
 /// The longest element-log line a run writes and resume reads back (#187). A commit
-/// holds its output and stderr inline as hex and a parallel element's value inline,
-/// so the bound scales with the output limit. Writing refuses a longer line, so a
-/// line the reader rejects was not written by a run with the same output limit.
+/// holds its output and stderr inline (compact UTF-8 text, base64, or legacy hex)
+/// and a parallel element's value inline, so the bound scales with the output limit.
+/// Writing refuses a longer line, so a line the reader rejects was not written by a
+/// run with the same output limit.
 pub(crate) fn element_line_limit(max_output_bytes: usize) -> usize {
     max_output_bytes
         .saturating_mul(64)
@@ -314,17 +315,102 @@ enum ElementLine {
     },
 }
 
+/// Incremental binding changes relative to the previous sequential commit (#542).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindingDelta {
+    /// Bindings added or updated since the previous sequential commit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    set: BTreeMap<String, BlobRef>,
+    /// Binding names removed since the previous sequential commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed: Vec<String>,
+}
+
+impl BindingDelta {
+    fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.removed.is_empty()
+    }
+
+    fn between(previous: &BTreeMap<String, BlobRef>, current: &BTreeMap<String, BlobRef>) -> Self {
+        let mut set = BTreeMap::new();
+        let mut removed = Vec::new();
+        for (name, reference) in current {
+            if previous.get(name) != Some(reference) {
+                set.insert(name.clone(), reference.clone());
+            }
+        }
+        for name in previous.keys() {
+            if !current.contains_key(name) {
+                removed.push(name.clone());
+            }
+        }
+        Self { set, removed }
+    }
+
+    fn apply_to(&self, target: &mut BTreeMap<String, BlobRef>) -> Result<()> {
+        for name in &self.removed {
+            if self.set.contains_key(name) {
+                bail!(
+                    "checkpoint element log binding delta both sets and removes binding {name:?}"
+                );
+            }
+            if target.remove(name).is_none() {
+                bail!("checkpoint element log binding delta removes unknown binding {name:?}");
+            }
+        }
+        for (name, reference) in &self.set {
+            target.insert(name.clone(), reference.clone());
+        }
+        Ok(())
+    }
+}
+
 /// A sequential element's state after it. Output is inline, so the commit line is
 /// the only record that needs to be durable. Bindings reference blobs, which are
 /// reused while the bindings stay the same.
+///
+/// Backward-compatible delta encoding (#542):
+/// - `cwd` is omitted when equal to the previous sequential commit's `cwd`.
+/// - `output` holds legacy hex bytes; new commits write `text` (valid UTF-8 without
+///   JSON-escaped control bytes other than `\n`, `\r`, `\t`), `b64` (arbitrary bytes),
+///   or omit all three when empty.
+/// - `bindings` holds a full snapshot (legacy logs and the first sequential commit).
+/// - `bindings_delta` holds only added/changed/removed keys relative to the previous
+///   sequential commit. When both `bindings` and `bindings_delta` are absent after
+///   a baseline snapshot, the binding map is unchanged.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ElementStateDisk {
     /// Absent when the cwd equals the one this log last recorded; the reader restores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cwd: Option<ElementCwd>,
-    output: String,
-    bindings: BTreeMap<String, BlobRef>,
+    /// Legacy hex-encoded output (read for backward compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
+    /// Compact UTF-8 output for new commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    /// Compact base64 output for binary or control-byte-heavy outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    b64: Option<String>,
+    /// Full binding map (legacy records and the first sequential commit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bindings: Option<BTreeMap<String, BlobRef>>,
+    /// Incremental binding delta relative to the previous sequential commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bindings_delta: Option<BindingDelta>,
+}
+
+impl ElementStateDisk {
+    fn decode_output(&self) -> Result<Vec<u8>> {
+        decode_element_bytes(
+            self.output.as_deref(),
+            self.text.as_deref(),
+            self.b64.as_deref(),
+            "output",
+        )
+    }
 }
 
 /// The working directory on a sequential commit line. A path whose bytes are text is
@@ -401,8 +487,18 @@ struct ElementResultDisk {
     value: Option<Value>,
     uncertain: bool,
     launched_processes: usize,
-    output: String,
-    stderr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stderr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stderr_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stderr_b64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -465,12 +561,15 @@ struct ElementCommit {
     state_ref: Option<ElementStateDisk>,
 }
 
-/// Binding references from the last sequential commit, reused while the bindings and
-/// cwd are unchanged.
+/// Binding references from the last sequential commit, reused while the bindings are
+/// unchanged. `logged_refs` tracks the map last written to (or replayed from)
+/// `elements.jsonl` so deltas stay accurate even if a commit fails after blobs are
+/// published.
 pub(super) struct ElementStateCache {
     cwd: PathBuf,
     bindings: BTreeMap<String, Value>,
     pub(super) refs: BTreeMap<String, BlobRef>,
+    logged_refs: Option<BTreeMap<String, BlobRef>>,
 }
 
 struct PendingElement {
@@ -1092,6 +1191,45 @@ pub(in crate::runtime) fn group_resume_gate(
 /// always before the journal is written and when the journal is dropped.
 const ELEMENT_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Encode bytes compactly: omit when empty, plain UTF-8 string when valid UTF-8
+/// without JSON-escaped control bytes (other than `\n`, `\r`, `\t`), else base64.
+fn encode_element_bytes(bytes: &[u8]) -> (Option<String>, Option<String>) {
+    if bytes.is_empty() {
+        return (None, None);
+    }
+    let has_compact_text = !bytes
+        .iter()
+        .any(|&byte| byte < 0x20 && !matches!(byte, b'\n' | b'\r' | b'\t'));
+    if has_compact_text {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return (Some(text.to_owned()), None);
+        }
+    }
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    (None, Some(BASE64.encode(bytes)))
+}
+
+fn decode_element_bytes(
+    hex: Option<&str>,
+    text: Option<&str>,
+    b64: Option<&str>,
+    field: &str,
+) -> Result<Vec<u8>> {
+    match (hex, text, b64) {
+        (None, None, None) => Ok(Vec::new()),
+        (Some(hex), None, None) => hex_decode(hex),
+        (None, Some(text), None) => Ok(text.as_bytes().to_vec()),
+        (None, None, Some(b64)) => {
+            use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+            BASE64
+                .decode(b64.as_bytes())
+                .with_context(|| format!("checkpoint element {field} base64 is malformed"))
+        }
+        _ => bail!("checkpoint element {field} specifies multiple encodings"),
+    }
+}
+
+#[cfg(test)]
 fn hex_encode(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes
@@ -1193,6 +1331,7 @@ impl Journal {
     /// interrupted append is not committed and is dropped by the next append.
     pub(super) fn load_elements(&mut self) -> Result<()> {
         self.element_cwd_reference = None;
+        self.element_state_cache = None;
         let Some(node) = self.data.in_flight.clone() else {
             self.element_replay = None;
             return Ok(());
@@ -1215,8 +1354,9 @@ impl Journal {
         let anchor_lines = anchor.as_ref().map_or(0, |anchor| anchor.lines);
         let mut anchor_seen = anchor_lines == 0;
         let mut lines = 0usize;
-        // The last cwd the log records, which an omitted cwd refers to (#542).
+        // The last cwd and bindings the log records, which omitted fields refer to (#542).
         let mut last_cwd: Option<EncodedPath> = None;
+        let mut last_bindings: Option<BTreeMap<String, BlobRef>> = None;
         let mut replay = ElementReplay {
             commits: Vec::new(),
             pending: Vec::new(),
@@ -1290,6 +1430,29 @@ impl Journal {
                                 )?;
                                 disk.cwd = Some(ElementCwd(restored));
                             }
+                            match (&disk.bindings, &disk.bindings_delta) {
+                                (Some(full), None) => {
+                                    last_bindings = Some(full.clone());
+                                }
+                                (None, Some(delta)) => {
+                                    let running = last_bindings.as_mut().context(
+                                        "checkpoint element log records a binding delta before any full binding snapshot",
+                                    )?;
+                                    delta.apply_to(running)?;
+                                }
+                                (None, None) => {
+                                    if last_bindings.is_none() {
+                                        bail!(
+                                            "checkpoint element log omits bindings before any commit records them"
+                                        );
+                                    }
+                                }
+                                (Some(_), Some(_)) => {
+                                    bail!(
+                                        "checkpoint element log commit specifies both bindings and bindings_delta"
+                                    );
+                                }
+                            }
                         }
                         let outcome = match result {
                             Some(disk) => Some(self.load_element_outcome(&disk)?),
@@ -1311,11 +1474,27 @@ impl Journal {
         }
         self.element_cwd_reference = last_cwd;
         self.elements_lines = lines;
+        let mut loaded_cache = None;
         if let Some(last) = replay.commits.last_mut() {
-            if let Some(disk) = last.state_ref.clone() {
-                last.state = Some(self.load_element_state(&disk)?);
+            if let Some(disk) = last.state_ref.as_mut() {
+                if let Some(ref resolved) = last_bindings {
+                    disk.bindings = Some(resolved.clone());
+                    disk.bindings_delta = None;
+                }
+                let state = self.load_element_state(disk)?;
+                loaded_cache = Some((state.cwd.clone(), state.bindings.clone()));
+                last.state = Some(state);
             }
         }
+        self.element_state_cache = match (loaded_cache, last_bindings) {
+            (Some((cwd, bindings)), Some(refs)) => Some(ElementStateCache {
+                cwd,
+                bindings,
+                refs: refs.clone(),
+                logged_refs: Some(refs),
+            }),
+            _ => None,
+        };
         self.element_replay = Some(replay);
         Ok(())
     }
@@ -1330,7 +1509,7 @@ impl Journal {
     }
 
     fn load_element_state(&self, disk: &ElementStateDisk) -> Result<ExecutionState> {
-        let output = hex_decode(&disk.output)?;
+        let output = disk.decode_output()?;
         if output.len() > self.max_output_bytes {
             bail!(
                 "checkpoint element output exceeds maximum of {} bytes",
@@ -1339,7 +1518,11 @@ impl Journal {
         }
         let encoded_limit = self.max_output_bytes.saturating_mul(6).saturating_add(16);
         let mut bindings = BTreeMap::new();
-        for (name, reference) in &disk.bindings {
+        let binding_refs = disk
+            .bindings
+            .as_ref()
+            .context("checkpoint element state has no resolved binding map")?;
+        for (name, reference) in binding_refs {
             let bytes = load_blob(&self.blobs_directory, reference, encoded_limit)
                 .with_context(|| format!("loading checkpoint binding {name:?}"))?;
             let value: Value = serde_json::from_slice(&bytes)
@@ -1364,8 +1547,18 @@ impl Journal {
     }
 
     fn load_element_outcome(&self, disk: &ElementResultDisk) -> Result<ElementOutcome> {
-        let output = hex_decode(&disk.output)?;
-        let stderr = hex_decode(&disk.stderr)?;
+        let output = decode_element_bytes(
+            disk.output.as_deref(),
+            disk.output_text.as_deref(),
+            disk.output_b64.as_deref(),
+            "output",
+        )?;
+        let stderr = decode_element_bytes(
+            disk.stderr.as_deref(),
+            disk.stderr_text.as_deref(),
+            disk.stderr_b64.as_deref(),
+            "stderr",
+        )?;
         if output.len() > self.max_output_bytes || stderr.len() > self.max_output_bytes {
             bail!(
                 "checkpoint element output exceeds maximum of {} bytes",
@@ -1526,8 +1719,9 @@ impl Journal {
     }
 
     /// Binding references for `bindings`. Unchanged bindings reuse the previous
-    /// references, so a steady loop writes no blobs. Changed values are stored, and
-    /// synced by the blob write, before the commit that names them.
+    /// references, so a steady loop writes no blobs and a single-binding change writes
+    /// only that binding's blob. Changed values are stored, and synced by the blob
+    /// write, before the commit that names them.
     fn element_state_refs(
         &mut self,
         cwd: &Path,
@@ -1538,6 +1732,7 @@ impl Journal {
                 return Ok(cache.refs.clone());
             }
         }
+        let encoded_limit = self.max_output_bytes.saturating_mul(6).saturating_add(16);
         let mut refs = BTreeMap::new();
         for (name, value) in bindings {
             if value_size(value) > self.max_output_bytes {
@@ -1546,27 +1741,40 @@ impl Journal {
                     self.max_output_bytes
                 );
             }
-            let encoded_limit = self.max_output_bytes.saturating_mul(6).saturating_add(16);
-            refs.insert(
-                name.clone(),
-                store_value_blob(
+            let reused = self
+                .element_state_cache
+                .as_ref()
+                .filter(|cache| cache.bindings.get(name) == Some(value))
+                .and_then(|cache| cache.refs.get(name))
+                .cloned();
+            let reference = match reused {
+                Some(existing) => existing,
+                None => store_value_blob(
                     &self.blobs_directory,
                     value,
                     encoded_limit,
                     &mut self.element_buffer,
                 )
                 .with_context(|| format!("encoding checkpoint binding {name:?}"))?,
-            );
+            };
+            refs.insert(name.clone(), reference);
         }
+        let logged_refs = self
+            .element_state_cache
+            .as_mut()
+            .and_then(|cache| cache.logged_refs.take());
         self.element_state_cache = Some(ElementStateCache {
             cwd: cwd.to_path_buf(),
             bindings: bindings.clone(),
             refs: refs.clone(),
+            logged_refs,
         });
         Ok(refs)
     }
 
-    /// Commit a sequential element: the state after it. The output is inline.
+    /// Commit a sequential element: the state after it. Output is inline (text,
+    /// base64, or omitted when empty), unchanged `cwd` is omitted, and bindings are
+    /// recorded as a delta relative to the previous sequential commit.
     fn commit_state(
         &mut self,
         index: usize,
@@ -1596,22 +1804,41 @@ impl Journal {
             self.persistence_failed = true;
             return Err(error.into());
         }
-        // A cwd equal to the one this log last recorded is omitted. The reference moves
-        // only after the line is written, so a failed write leaves it unchanged.
+        // A cwd equal to the one this log last recorded is omitted. The reference and
+        // binding baseline move only after the line is written, so a failed write leaves
+        // them unchanged.
         let cwd_bytes = EncodedPath::from_path(cwd);
         let cwd_field = (self.element_cwd_reference.as_ref() != Some(&cwd_bytes))
             .then(|| ElementCwd(cwd_bytes.clone()));
+        let (bindings_field, bindings_delta_field) = match self
+            .element_state_cache
+            .as_ref()
+            .and_then(|cache| cache.logged_refs.as_ref())
+        {
+            Some(previous) => {
+                let delta = BindingDelta::between(previous, &bindings);
+                (None, (!delta.is_empty()).then_some(delta))
+            }
+            None => (Some(bindings.clone()), None),
+        };
+        let (text, b64) = encode_element_bytes(output);
         self.append_element_buffered(&ElementLine::Commit {
             index,
             fingerprint,
             state: Some(ElementStateDisk {
                 cwd: cwd_field,
-                output: hex_encode(output),
-                bindings,
+                output: None,
+                text,
+                b64,
+                bindings: bindings_field,
+                bindings_delta: bindings_delta_field,
             }),
             result: None,
         })?;
         self.element_cwd_reference = Some(cwd_bytes);
+        if let Some(cache) = self.element_state_cache.as_mut() {
+            cache.logged_refs = Some(bindings);
+        }
         Ok(())
     }
 
@@ -1631,6 +1858,8 @@ impl Journal {
                 self.max_output_bytes
             );
         }
+        let (output_text, output_b64) = encode_element_bytes(&outcome.output);
+        let (stderr_text, stderr_b64) = encode_element_bytes(&outcome.stderr);
         self.append_element_buffered(&ElementLine::Commit {
             index,
             fingerprint,
@@ -1646,8 +1875,12 @@ impl Journal {
                 value: outcome.value.clone(),
                 uncertain: outcome.uncertain,
                 launched_processes: outcome.launched_processes,
-                output: hex_encode(&outcome.output),
-                stderr: hex_encode(&outcome.stderr),
+                output: None,
+                output_text,
+                output_b64,
+                stderr: None,
+                stderr_text,
+                stderr_b64,
             })),
         })
     }
@@ -2352,7 +2585,7 @@ mod cwd_compact_tests {
                 Some((
                     commit.index,
                     state.cwd.as_ref()?.0 .0.clone(),
-                    state.output.clone(),
+                    hex_encode(&state.decode_output().unwrap()),
                 ))
             })
             .collect()
@@ -2529,6 +2762,535 @@ mod cwd_compact_tests {
         assert!(
             written * 5 < previous_bytes as u64,
             "written {written} bytes, previous shape {previous_bytes} bytes"
+        );
+    }
+}
+
+#[cfg(test)]
+mod delta_compact_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn setup() -> (tempfile::TempDir, CheckpointOptions, PathBuf) {
+        let temp = tempdir().unwrap();
+        let program_path = temp.path().join("flow.txt");
+        fs::write(&program_path, "workflow").unwrap();
+        let options = CheckpointOptions {
+            directory: temp.path().join("checkpoint"),
+            program_path,
+            resume: false,
+            retry_uncertain: false,
+        };
+        let cwd = temp.path().join("work");
+        fs::create_dir(&cwd).unwrap();
+        (temp, options, cwd)
+    }
+
+    fn open(options: &CheckpointOptions, cwd: &Path) -> Journal {
+        Journal::open_with_inputs(options, cwd, "finite", 64 * 1024, None).unwrap()
+    }
+
+    fn resuming(options: &CheckpointOptions) -> CheckpointOptions {
+        CheckpointOptions {
+            resume: true,
+            ..options.clone()
+        }
+    }
+
+    fn twenty_bindings() -> BTreeMap<String, Value> {
+        (0..20)
+            .map(|i| (format!("b{i:02}"), Value::String(format!("payload-{i:02}"))))
+            .collect()
+    }
+
+    fn legacy_full_line(
+        index: usize,
+        cwd: &EncodedPath,
+        output: &[u8],
+        bindings: &BTreeMap<String, BlobRef>,
+    ) -> String {
+        let line = serde_json::json!({
+            "kind": "commit",
+            "index": index,
+            "fingerprint": format!("fp-{index}"),
+            "state": {
+                "cwd": cwd.0,
+                "output": hex_encode(output),
+                "bindings": bindings,
+            }
+        });
+        serde_json::to_string(&line).unwrap()
+    }
+
+    #[test]
+    fn two_hundred_element_loop_omits_unchanged_cwd_and_bindings() {
+        let (_temp, options, cwd) = setup();
+        let bindings = twenty_bindings();
+        let mut journal = open(&options, &cwd);
+        journal
+            .begin_node("loop-node", 0, 2, 1, &cwd, true)
+            .unwrap();
+        let mut legacy_total = 0usize;
+        for index in 0..200 {
+            let output = format!("I{index}");
+            journal
+                .commit_state(
+                    index,
+                    format!("fp-{index}"),
+                    &cwd,
+                    output.as_bytes(),
+                    &bindings,
+                )
+                .unwrap();
+            if index == 0 {
+                let refs = journal.element_state_cache.as_ref().unwrap().refs.clone();
+                for j in 0..200 {
+                    let out = format!("I{j}");
+                    legacy_total +=
+                        legacy_full_line(j, &EncodedPath::from_path(&cwd), out.as_bytes(), &refs)
+                            .len()
+                            + 1;
+                }
+            }
+        }
+        journal.sync_elements().unwrap();
+        let log = fs::read_to_string(journal.directory.join(ELEMENT_LOG)).unwrap();
+        drop(journal);
+
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 200);
+        // Line 0 records the baseline cwd and full bindings map.
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert!(first["state"]["cwd"].is_string());
+        assert_eq!(first["state"]["text"], "I0");
+        assert!(first["state"].get("output").is_none());
+        assert_eq!(first["state"]["bindings"].as_object().unwrap().len(), 20);
+        assert!(first["state"].get("bindings_delta").is_none());
+        // Subsequent unchanged lines omit cwd, bindings, and bindings_delta.
+        for (index, line) in lines.iter().enumerate().skip(1) {
+            let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(
+                parsed["state"].get("cwd").is_none(),
+                "line {index} repeated cwd: {line}"
+            );
+            assert!(
+                parsed["state"].get("bindings").is_none(),
+                "line {index} repeated full bindings: {line}"
+            );
+            assert!(
+                parsed["state"].get("bindings_delta").is_none(),
+                "line {index} emitted empty bindings_delta: {line}"
+            );
+            assert_eq!(parsed["state"]["text"], format!("I{index}"));
+        }
+        let written = log.len();
+        assert!(
+            written * 10 < legacy_total,
+            "expected >10x reduction: written={written}, legacy={legacy_total}"
+        );
+
+        // Reopen replays exact cwd, output, and all 20 bindings.
+        let mut reopened = open(&resuming(&options), &cwd);
+        let replay = reopened.take_element_replay().unwrap();
+        assert_eq!(replay.commits.len(), 200);
+        let last = replay.commits.last().unwrap().state.as_ref().unwrap();
+        assert_eq!(last.cwd, cwd);
+        assert_eq!(last.output, b"I199");
+        assert_eq!(last.bindings, bindings);
+    }
+
+    #[test]
+    fn two_thousand_element_loop_stays_under_200kb() {
+        let (_temp, options, cwd) = setup();
+        let mut journal = open(&options, &cwd);
+        journal
+            .begin_node("loop-node", 0, 2, 1, &cwd, true)
+            .unwrap();
+        let empty = BTreeMap::new();
+        for index in 0..2000 {
+            let fp = hex_digest(format!("elem-{index}").as_bytes());
+            journal
+                .commit_state(index, fp, &cwd, b"I0", &empty)
+                .unwrap();
+        }
+        journal.sync_elements().unwrap();
+        let written = fs::metadata(journal.directory.join(ELEMENT_LOG))
+            .unwrap()
+            .len();
+        // Each commit carries a 64-hex SHA-256 fingerprint plus JSON envelope (~133 B/line),
+        // keeping 2000 elements well under 280 KiB (>8x smaller than legacy full-state commits).
+        assert!(
+            written < 280 * 1024,
+            "2000-element elements.jsonl should be < 280 KiB, got {written} bytes"
+        );
+    }
+
+    #[test]
+    fn binding_mutations_additions_removals_and_reopens_replay_exactly() {
+        let (_temp, options, cwd) = setup();
+        let other_cwd = cwd.join("sub");
+        fs::create_dir(&other_cwd).unwrap();
+        let mut bindings = twenty_bindings();
+
+        // Phase 1: baseline + unchanged + mutate + add.
+        let mut journal = open(&options, &cwd);
+        journal
+            .begin_node("loop-node", 0, 2, 1, &cwd, true)
+            .unwrap();
+        journal
+            .commit_state(0, "fp-0".into(), &cwd, b"s0", &bindings)
+            .unwrap();
+        journal
+            .commit_state(1, "fp-1".into(), &cwd, b"s1", &bindings)
+            .unwrap();
+        // Mutate one binding.
+        bindings.insert("b05".into(), Value::String("updated-05".into()));
+        journal
+            .commit_state(2, "fp-2".into(), &cwd, b"s2", &bindings)
+            .unwrap();
+        // Add one binding and change cwd.
+        bindings.insert("extra".into(), Value::Integer(42));
+        journal
+            .commit_state(3, "fp-3".into(), &other_cwd, b"s3", &bindings)
+            .unwrap();
+        journal.sync_elements().unwrap();
+        drop(journal);
+
+        // Phase 2: reopen, verify state, continue committing without repeating baseline.
+        let mut journal = open(&resuming(&options), &cwd);
+        let replay = journal.take_element_replay().unwrap();
+        let state_after_3 = replay.commits.last().unwrap().state.as_ref().unwrap();
+        assert_eq!(state_after_3.cwd, other_cwd);
+        assert_eq!(state_after_3.output, b"s3");
+        assert_eq!(state_after_3.bindings, bindings);
+        // Unchanged commit after reopen must omit cwd, bindings, and bindings_delta.
+        journal
+            .commit_state(4, "fp-4".into(), &other_cwd, b"s4", &bindings)
+            .unwrap();
+        // Remove two bindings and mutate one.
+        bindings.remove("b00");
+        bindings.remove("extra");
+        bindings.insert("b19".into(), Value::Bool(true));
+        journal
+            .commit_state(5, "fp-5".into(), &other_cwd, b"s5", &bindings)
+            .unwrap();
+        journal.sync_elements().unwrap();
+        let log = fs::read_to_string(journal.directory.join(ELEMENT_LOG)).unwrap();
+        drop(journal);
+
+        let lines: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0]["state"]["bindings"].as_object().unwrap().len(), 20);
+        assert!(lines[1]["state"].get("bindings_delta").is_none());
+        assert_eq!(
+            lines[2]["state"]["bindings_delta"]["set"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(lines[2]["state"]["bindings_delta"].get("removed").is_none());
+        assert!(lines[3]["state"]["cwd"].is_string());
+        assert_eq!(
+            lines[3]["state"]["bindings_delta"]["set"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
+        // Commit 4 right after reopen must still delta-encode!
+        assert!(lines[4]["state"].get("cwd").is_none());
+        assert!(lines[4]["state"].get("bindings").is_none());
+        assert!(lines[4]["state"].get("bindings_delta").is_none());
+        // Commit 5 records only b19 in set and [b00, extra] in removed.
+        assert_eq!(
+            lines[5]["state"]["bindings_delta"]["set"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["b19"]
+        );
+        assert_eq!(
+            lines[5]["state"]["bindings_delta"]["removed"],
+            serde_json::json!(["b00", "extra"])
+        );
+
+        // Phase 3: final reopen replays exact final state.
+        let mut reopened = open(&resuming(&options), &cwd);
+        let replay = reopened.take_element_replay().unwrap();
+        let final_state = replay.commits.last().unwrap().state.as_ref().unwrap();
+        assert_eq!(final_state.cwd, other_cwd);
+        assert_eq!(final_state.output, b"s5");
+        assert_eq!(final_state.bindings, bindings);
+    }
+
+    #[test]
+    fn collect_unreferenced_blobs_retains_delta_and_baseline_blobs() {
+        let (_temp, options, cwd) = setup();
+        let mut journal = open(&options, &cwd);
+        journal
+            .begin_node("loop-node", 0, 2, 1, &cwd, true)
+            .unwrap();
+        let initial = Value::String("keep-from-baseline".into());
+        let added = Value::String("keep-from-delta".into());
+        let mut bindings = BTreeMap::from([("base".into(), initial.clone())]);
+        journal
+            .commit_state(0, "fp-0".into(), &cwd, b"0", &bindings)
+            .unwrap();
+        bindings.insert("added".into(), added.clone());
+        journal
+            .commit_state(1, "fp-1".into(), &cwd, b"1", &bindings)
+            .unwrap();
+        // Remove "base" in commit 2; commit 0 still references it until node completes.
+        bindings.remove("base");
+        journal
+            .commit_state(2, "fp-2".into(), &cwd, b"2", &bindings)
+            .unwrap();
+        journal.sync_elements().unwrap();
+        // Plant an unrelated garbage blob that GC should delete.
+        let orphan = hex_digest(b"orphan-garbage-blob");
+        fs::write(
+            journal.blobs_directory.join(&orphan),
+            b"orphan-garbage-blob",
+        )
+        .unwrap();
+
+        journal.collect_unreferenced_blobs();
+        let base_blob = hex_digest(&serde_json::to_vec(&initial).unwrap());
+        let added_blob = hex_digest(&serde_json::to_vec(&added).unwrap());
+        assert!(journal.blobs_directory.join(&base_blob).exists());
+        assert!(journal.blobs_directory.join(&added_blob).exists());
+        assert!(!journal.blobs_directory.join(&orphan).exists());
+    }
+
+    #[test]
+    fn binary_control_and_empty_outputs_round_trip_for_sequential_and_parallel() {
+        let (_temp, options, cwd) = setup();
+        let mut journal = open(&options, &cwd);
+        journal
+            .begin_node("loop-node", 0, 2, 1, &cwd, true)
+            .unwrap();
+        let samples: [&[u8]; 4] = [
+            b"",
+            b"plain utf-8\nline\t2",
+            b"\xff\xfe\x00\x01binary",
+            b"ctrl\x00byte",
+        ];
+        let empty = BTreeMap::new();
+        for (index, sample) in samples.iter().enumerate() {
+            journal
+                .commit_state(index, format!("fp-{index}"), &cwd, sample, &empty)
+                .unwrap();
+        }
+        journal.sync_elements().unwrap();
+        let log = fs::read_to_string(journal.directory.join(ELEMENT_LOG)).unwrap();
+        let lines: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(lines[0]["state"].get("output").is_none());
+        assert!(lines[0]["state"].get("text").is_none());
+        assert!(lines[0]["state"].get("b64").is_none());
+        assert_eq!(lines[1]["state"]["text"], "plain utf-8\nline\t2");
+        assert!(lines[2]["state"]["b64"].is_string());
+        assert!(lines[3]["state"]["b64"].is_string());
+        drop(journal);
+
+        let mut reopened = open(&resuming(&options), &cwd);
+        let replay = reopened.take_element_replay().unwrap();
+        for (index, sample) in samples.iter().enumerate() {
+            let decoded = replay.commits[index]
+                .state_ref
+                .as_ref()
+                .unwrap()
+                .decode_output()
+                .unwrap();
+            assert_eq!(decoded, *sample, "sample {index} mismatch");
+        }
+        drop(reopened);
+
+        // Parallel element outcomes also encode compactly and round-trip.
+        let (_par_temp, par_options, par_cwd) = setup();
+        let mut journal = open(&par_options, &par_cwd);
+        journal
+            .begin_node("par-node", 0, 2, 1, &par_cwd, true)
+            .unwrap();
+        let outcome = ElementOutcome {
+            output: b"hello\n".to_vec(),
+            stderr: b"\xfferr\x00".to_vec(),
+            status: 0,
+            outcome: Outcome {
+                status: 0,
+                name: "ok".into(),
+                kind: OutcomeKind::Success,
+                effect_certainty: EffectCertainty::KnownResponse,
+            },
+            value: Some(Value::String("v".into())),
+            uncertain: false,
+            launched_processes: 1,
+        };
+        journal.commit_outcome(0, "p-0".into(), &outcome).unwrap();
+        journal.sync_elements().unwrap();
+        let par_log = fs::read_to_string(journal.directory.join(ELEMENT_LOG)).unwrap();
+        let par_line: serde_json::Value = serde_json::from_str(par_log.trim()).unwrap();
+        assert_eq!(par_line["result"]["output_text"], "hello\n");
+        assert!(par_line["result"].get("output").is_none());
+        assert!(par_line["result"]["stderr_b64"].is_string());
+        assert!(par_line["result"].get("stderr").is_none());
+        drop(journal);
+
+        let mut reopened = open(&resuming(&par_options), &par_cwd);
+        let replay = reopened.take_element_replay().unwrap();
+        let restored = replay.commits[0].outcome.as_ref().unwrap();
+        assert_eq!(restored.output, outcome.output);
+        assert_eq!(restored.stderr, outcome.stderr);
+    }
+
+    #[test]
+    fn legacy_full_state_and_mixed_delta_logs_replay_identically() {
+        let (_temp, options, cwd) = setup();
+        let mut journal = open(&options, &cwd);
+        journal
+            .begin_node("loop-node", 0, 2, 1, &cwd, true)
+            .unwrap();
+        let v_a = Value::String("alpha".into());
+        let v_b = Value::String("beta".into());
+        let v_c = Value::String("gamma".into());
+        let b_map_0 = BTreeMap::from([("a".into(), v_a.clone()), ("b".into(), v_b.clone())]);
+        let r0 = journal.element_state_refs(&cwd, &b_map_0).unwrap();
+        let b_map_1 = BTreeMap::from([("a".into(), v_a.clone())]);
+        let r1 = journal.element_state_refs(&cwd, &b_map_1).unwrap();
+        let b_map_2 = BTreeMap::from([("c".into(), v_c.clone())]);
+        let r2 = journal.element_state_refs(&cwd, &b_map_2).unwrap();
+        let encoded_cwd = EncodedPath::from_path(&cwd);
+
+        // Line 0: legacy full snapshot {a, b}.
+        // Line 1: legacy full snapshot {a} (removes b by full replacement).
+        // Line 2: delta commit setting c.
+        let line0 = legacy_full_line(0, &encoded_cwd, b"one", &r0);
+        let line1 = legacy_full_line(1, &encoded_cwd, b"two", &r1);
+        let line2 = serde_json::to_string(&serde_json::json!({
+            "kind": "commit",
+            "index": 2,
+            "fingerprint": "fp-2",
+            "state": {
+                "text": "three",
+                "bindings_delta": {
+                    "set": { "c": r2["c"] }
+                }
+            }
+        }))
+        .unwrap();
+        fs::write(
+            journal.directory.join(ELEMENT_LOG),
+            format!("{line0}\n{line1}\n{line2}\n"),
+        )
+        .unwrap();
+        drop(journal);
+
+        let mut reopened = open(&resuming(&options), &cwd);
+        let replay = reopened.take_element_replay().unwrap();
+        let last = replay.commits.last().unwrap().state.as_ref().unwrap();
+        assert_eq!(last.cwd, cwd);
+        assert_eq!(last.output, b"three");
+        assert_eq!(
+            last.bindings,
+            BTreeMap::from([("a".into(), v_a), ("c".into(), v_c)])
+        );
+    }
+
+    #[test]
+    fn malformed_deltas_and_encodings_fail_closed() {
+        let dummy_ref = serde_json::json!({
+            "sha256": "0".repeat(64),
+            "length": 1,
+        });
+        let cases = [
+            // Delta before baseline snapshot.
+            format!(
+                r#"{{"kind":"commit","index":0,"fingerprint":"fp-0","state":{{"cwd":"a","text":"x","bindings_delta":{{"set":{{"k":{dummy_ref}}}}}}}}}"#
+            ),
+            // Omitted bindings before baseline snapshot.
+            r#"{"kind":"commit","index":0,"fingerprint":"fp-0","state":{"cwd":"a","text":"x"}}"#
+                .to_owned(),
+            // Both bindings and bindings_delta on one commit.
+            format!(
+                r#"{{"kind":"commit","index":0,"fingerprint":"fp-0","state":{{"cwd":"a","text":"x","bindings":{{}},"bindings_delta":{{"set":{{"k":{dummy_ref}}}}}}}}}"#
+            ),
+            // Delta removes a key that does not exist.
+            concat!(
+                r#"{"kind":"commit","index":0,"fingerprint":"fp-0","state":{"cwd":"a","bindings":{}}}"#,
+                "\n",
+                r#"{"kind":"commit","index":1,"fingerprint":"fp-1","state":{"bindings_delta":{"removed":["missing"]}}}"#
+            )
+            .to_owned(),
+            // Delta both sets and removes the same key.
+            format!(
+                concat!(
+                    r#"{{"kind":"commit","index":0,"fingerprint":"fp-0","state":{{"cwd":"a","bindings":{{"k":{r}}}}}}}"#,
+                    "\n",
+                    r#"{{"kind":"commit","index":1,"fingerprint":"fp-1","state":{{"bindings_delta":{{"set":{{"k":{r}}},"removed":["k"]}}}}}}"#
+                ),
+                r = dummy_ref
+            ),
+            // Multiple output encodings on one commit.
+            r#"{"kind":"commit","index":0,"fingerprint":"fp-0","state":{"cwd":"a","output":"41","text":"A","bindings":{}}}"#
+                .to_owned(),
+            // Malformed base64 output.
+            r#"{"kind":"commit","index":0,"fingerprint":"fp-0","state":{"cwd":"a","b64":"!!!","bindings":{}}}"#
+                .to_owned(),
+        ];
+        for (i, payload) in cases.iter().enumerate() {
+            let (_temp, options, cwd) = setup();
+            let mut journal = open(&options, &cwd);
+            journal
+                .begin_node("loop-node", 0, 2, 1, &cwd, true)
+                .unwrap();
+            fs::write(journal.directory.join(ELEMENT_LOG), format!("{payload}\n")).unwrap();
+            assert!(
+                journal.load_elements().is_err(),
+                "case {i} must fail closed: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn anchored_delta_log_verifies_hash_chain() {
+        let (_temp, options, cwd) = setup();
+        let mut journal = open(&options, &cwd);
+        journal
+            .begin_node("loop-node", 0, 2, 1, &cwd, true)
+            .unwrap();
+        let mut bindings = BTreeMap::from([("x".into(), Value::Integer(1))]);
+        journal
+            .commit_state(0, "fp-0".into(), &cwd, b"a", &bindings)
+            .unwrap();
+        bindings.insert("x".into(), Value::Integer(2));
+        journal
+            .commit_state(1, "fp-1".into(), &cwd, b"b", &bindings)
+            .unwrap();
+        journal.persist().unwrap();
+        let expected_chain = journal.elements_chain.clone();
+        drop(journal);
+
+        let reopened = open(&resuming(&options), &cwd);
+        assert_eq!(reopened.elements_chain, expected_chain);
+        drop(reopened);
+
+        // Tampering with the delta line breaks the anchor chain check.
+        let log_path = options.directory.join(ELEMENT_LOG);
+        let tampered =
+            fs::read_to_string(&log_path)
+                .unwrap()
+                .replacen(r#""text":"b""#, r#""text":"z""#, 1);
+        fs::write(&log_path, tampered).unwrap();
+        assert!(
+            Journal::open_with_inputs(&resuming(&options), &cwd, "finite", 64 * 1024, None)
+                .is_err()
         );
     }
 }

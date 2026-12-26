@@ -26,6 +26,8 @@ MAINTAINED = [
     "docs/migrating-from-bash.md",
     "docs/omarchy-quickstart.md",
     "docs/language.md",
+    "docs/platforms.md",
+    "docs/stability.md",
     "docs/runtime-reference.md",
     "docs/internals/checkpoint-format.md",
     "docs/language-server.md",

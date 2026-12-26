@@ -193,3 +193,125 @@ jobs:
           path: target/*.json
           if-no-files-found: warn
           retention-days: 30
+
+  cpu-variants:
+    name: CPU variant matrix & fallback dispatch (${{ matrix.arch }})
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            baseline_level: x86-64
+            tiers: "x86-64-v2 x86-64-v3"
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            baseline_level: baseline
+            tiers: "armv8.2-a neoverse-n1"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build CPU variants, verify fallback dispatch, and evaluate gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCH="${{ matrix.arch }}"
+          BASELINE_LEVEL="${{ matrix.baseline_level }}"
+          TIERS="${{ matrix.tiers }}"
+          OUT_DIR="target/cpu-variants-${ARCH}"
+          mkdir -p "$OUT_DIR"
+
+          python3 tools/cpu_variants.py detect --arch "$ARCH" --json-out "$OUT_DIR/host-cpu.json"
+          HOST_LEVEL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["level"])' "$OUT_DIR/host-cpu.json")"
+          HOST_RANK="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("rank", 0))' "$OUT_DIR/host-cpu.json")"
+          echo "Host arch=$ARCH detected_level=$HOST_LEVEL rank=$HOST_RANK"
+
+          # Build baseline artifact using exact RUSTFLAGS from tools/cpu_variants.py
+          BASE_FLAGS="$(python3 tools/cpu_variants.py rustflags --arch "$ARCH" --level "$BASELINE_LEVEL")"
+          echo "Building baseline ($BASELINE_LEVEL) with RUSTFLAGS=$BASE_FLAGS"
+          RUSTFLAGS="$BASE_FLAGS" cargo build --locked --release --bin execute
+          BASE_BIN="$OUT_DIR/execute-${BASELINE_LEVEL}"
+          cp target/release/execute "$BASE_BIN"
+          size -A "$BASE_BIN" > "$OUT_DIR/size-${BASELINE_LEVEL}.txt"
+          python3 tools/bash_compare.py "$BASE_BIN" \
+            --manifest-dir manifests \
+            --runs 7 --warmup 1 \
+            --only startup --only builtin_loop --only text_upper --only json_get \
+            --json-out "$OUT_DIR/compare-${BASELINE_LEVEL}.json"
+
+          CAND_ARGS=()
+          PAIRED_ARGS=()
+          for tier in $TIERS; do
+            TIER_FLAGS="$(python3 tools/cpu_variants.py rustflags --arch "$ARCH" --level "$tier")"
+            TIER_RANK="$(python3 -c 'import sys; sys.path.insert(0, "tools"); import cpu_variants; print(cpu_variants.get_level(sys.argv[1], arch=sys.argv[2]).rank)' "$tier" "$ARCH")"
+            echo "Building tier ($tier) with RUSTFLAGS=$TIER_FLAGS"
+            RUSTFLAGS="$TIER_FLAGS" cargo build --locked --release --bin execute
+            TIER_BIN="$OUT_DIR/execute-${tier}"
+            cp target/release/execute "$TIER_BIN"
+            size -A "$TIER_BIN" > "$OUT_DIR/size-${tier}.txt"
+
+            if [ "$HOST_RANK" -ge "$TIER_RANK" ]; then
+              for program in examples/*.program; do "$TIER_BIN" check "$program"; done
+              diff -u \
+                <(printf '{"sample":{"name":"profile","items":[1,2,3]}}\n' | "$BASE_BIN" run examples/json-compact.program) \
+                <(printf '{"sample":{"name":"profile","items":[1,2,3]}}\n' | "$TIER_BIN" run examples/json-compact.program)
+              python3 tools/bash_compare.py "$TIER_BIN" \
+                --manifest-dir manifests \
+                --runs 7 --warmup 1 \
+                --only startup --only builtin_loop --only text_upper --only json_get \
+                --json-out "$OUT_DIR/compare-${tier}.json"
+              python3 tools/compare_latency.py \
+                --baseline "$BASE_BIN" \
+                --candidate "$TIER_BIN" \
+                --baseline-label "$BASELINE_LEVEL" \
+                --candidate-label "$tier" \
+                --manifest-dir manifests \
+                --runs 7 --warmup 1 \
+                --json-out "$OUT_DIR/paired-${tier}.json"
+              CAND_ARGS+=(--candidate "${tier}=$OUT_DIR/compare-${tier}.json")
+              PAIRED_ARGS+=(--paired "${tier}=$OUT_DIR/paired-${tier}.json")
+            else
+              echo "Skipping execution of $tier (host rank $HOST_RANK < tier rank $TIER_RANK)"
+            fi
+          done
+
+          # Generate and smoke-test the conservative fallback dispatch wrapper.
+          python3 tools/cpu_variants.py wrapper \
+            --arch "$ARCH" \
+            --binary-basename execute \
+            --output "$OUT_DIR/execute"
+          diff -u \
+            <(printf '{"sample":{"name":"profile","items":[1,2,3]}}\n' | "$BASE_BIN" run examples/json-compact.program) \
+            <(printf '{"sample":{"name":"profile","items":[1,2,3]}}\n' | "$OUT_DIR/execute" run examples/json-compact.program)
+          diff -u \
+            <(printf '{"sample":{"name":"profile","items":[1,2,3]}}\n' | "$BASE_BIN" run examples/json-compact.program) \
+            <(printf '{"sample":{"name":"profile","items":[1,2,3]}}\n' | EXECUTE_CPU_VARIANT=baseline "$OUT_DIR/execute" run examples/json-compact.program)
+
+          if [ "${#CAND_ARGS[@]}" -gt 0 ]; then
+            python3 tools/cpu_variants.py evaluate \
+              --baseline-json "$OUT_DIR/compare-${BASELINE_LEVEL}.json" \
+              --baseline-label "$BASELINE_LEVEL" \
+              "${CAND_ARGS[@]}" \
+              "${PAIRED_ARGS[@]}" \
+              --min-speedup-pct 5.0 \
+              --max-size-growth-pct 10.0 \
+              --json-out "$OUT_DIR/cpu-variants-decision.json" \
+              ${GITHUB_STEP_SUMMARY:+--summary-out "$GITHUB_STEP_SUMMARY"}
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: codegen-cpu-variants-${{ matrix.arch }}-${{ github.sha }}
+          path: |
+            target/cpu-variants-${{ matrix.arch }}/*.json
+            target/cpu-variants-${{ matrix.arch }}/size-*.txt
+          if-no-files-found: warn
+          retention-days: 30

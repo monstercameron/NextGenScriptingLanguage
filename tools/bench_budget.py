@@ -16,6 +16,9 @@ Deterministic offline modes require no built binary:
   --check-report REPORT.json --budget BUDGET.json
       Verify a saved benchmark report against latency (ms/us), RSS (KiB),
       thread-count, and idle wakeup budgets.
+  --check-element-log ELEMENTS.jsonl --budget BUDGET.json
+      Verify a Wave 11 #542 checkpoint element log against byte size,
+      bytes-per-element, and legacy full-state compression ratio budgets.
   --compare BASELINE.json CANDIDATE.json --tolerance PCT [--budget BUDGET.json]
       Compare two saved benchmark reports and fail when latency, RSS, threads,
       or idle wakeup rate regress by more than PCT percent.
@@ -55,6 +58,28 @@ PARALLEL_LIMIT = 8
 PARALLEL_EACH_ITEMS = 10000
 PARALLEL_EACH_LIMIT = 64
 FOR_EACH_ITEMS = 10000
+FOR_EACH_200_ELEMENTS = 200
+
+ELEMENT_LOG_BUDGET_KEY = "for_each_200_elements_log_max_bytes"
+ELEMENT_LOG_PER_ELEMENT_KEY = "for_each_200_elements_log_max_bytes_per_element"
+ELEMENT_LOG_MIN_REDUCTION_KEY = "for_each_200_elements_log_min_reduction_ratio"
+PIPE_1MB_MIN_MIB_PER_SEC_KEY = "pipe_1mb_min_mib_per_sec"
+
+EFFICIENCY_GATE_KEYS = (
+    "startup_median_ms",
+    "startup_max_rss_kb",
+    "startup_vs_bash_max_ratio",
+    "one_command_vs_bash_max_ratio",
+    "pipeline_5_vs_bash_max_ratio",
+    "json_vs_bash_max_ratio",
+    "json_roundtrip_100_median_ms",
+    "json_roundtrip_100_max_rss_kb",
+    "pipe_1mb_min_mib_per_sec",
+    "pipe_100mb_vs_bash_max_ratio",
+    ELEMENT_LOG_BUDGET_KEY,
+    ELEMENT_LOG_PER_ELEMENT_KEY,
+    ELEMENT_LOG_MIN_REDUCTION_KEY,
+)
 
 
 def execute_command(binary, program, manifests):
@@ -103,6 +128,34 @@ def parallel_each_10000():
         "  run text.trim_final_lf with text item\n"
     )
     return body, False
+
+
+def for_each_200_element_log_program():
+    """Return the Wave 11 #542 200-element checkpoint write-amplification program."""
+    lines = ['use value "before" as mutable']
+    for i in range(20):
+        lines.append(f'use value "unchanged-binding-payload-{i:02d}" as b{i:02d}')
+    items = [f'"i{i}"' for i in range(FOR_EACH_200_ELEMENTS)] + ['"STOP"']
+    lines.append(f"for each item in [{', '.join(items)}]")
+    lines.append('  if item is "i100"')
+    lines.append('    use value "after" as mutable')
+    lines.append('  if item is "STOP"')
+    lines.append('    read "stop-flag.txt"')
+    lines.append("  use value item")
+    lines.append("use value mutable")
+    lines.append("then encode mutable as json")
+    return "\n".join(lines) + "\n", True
+
+
+def efficiency_gate_summary(budget: dict[str, Any]) -> dict[str, Any]:
+    """Summarize which #254 runtime-efficiency gates are enforced by budget."""
+    configured = [key for key in EFFICIENCY_GATE_KEYS if budget.get(key) is not None]
+    missing = [key for key in EFFICIENCY_GATE_KEYS if budget.get(key) is None]
+    return {
+        "configured": configured,
+        "missing": missing,
+        "complete": not missing,
+    }
 
 
 # name, program builder, needs a POSIX tool, description
@@ -301,7 +354,50 @@ def normalize_report(data: Any, source: str = "report") -> dict[str, Any]:
             "elapsed_s": elapsed_s,
         }
 
-    if not benchmarks and idle_group is None:
+    element_log = None
+    if "element_log" in data and data["element_log"] is not None:
+        raw_log = data["element_log"]
+        if not isinstance(raw_log, dict):
+            raise ValueError(f"{source}.element_log must be a JSON object")
+        ctx = f"{source}.element_log"
+        log_bytes = _require_non_negative(raw_log.get("bytes"), f"{ctx}.bytes")
+        commits = None
+        if "commits" in raw_log and raw_log["commits"] is not None:
+            if (
+                isinstance(raw_log["commits"], bool)
+                or not isinstance(raw_log["commits"], int)
+                or raw_log["commits"] < 1
+            ):
+                raise ValueError(f"{ctx}.commits must be a positive integer, got {raw_log['commits']!r}")
+            commits = raw_log["commits"]
+        estimated_legacy = None
+        if "estimated_legacy_bytes" in raw_log and raw_log["estimated_legacy_bytes"] is not None:
+            estimated_legacy = _require_non_negative(
+                raw_log["estimated_legacy_bytes"], f"{ctx}.estimated_legacy_bytes"
+            )
+        reduction_ratio = None
+        if "reduction_ratio" in raw_log and raw_log["reduction_ratio"] is not None:
+            reduction_ratio = _require_non_negative(
+                raw_log["reduction_ratio"], f"{ctx}.reduction_ratio"
+            )
+        elif estimated_legacy is not None and log_bytes > 0:
+            reduction_ratio = estimated_legacy / log_bytes
+        bytes_per_element = None
+        if "bytes_per_element" in raw_log and raw_log["bytes_per_element"] is not None:
+            bytes_per_element = _require_non_negative(
+                raw_log["bytes_per_element"], f"{ctx}.bytes_per_element"
+            )
+        elif commits is not None:
+            bytes_per_element = log_bytes / commits
+        element_log = {
+            "bytes": log_bytes,
+            "commits": commits,
+            "bytes_per_element": bytes_per_element,
+            "estimated_legacy_bytes": estimated_legacy,
+            "reduction_ratio": reduction_ratio,
+        }
+
+    if not benchmarks and idle_group is None and element_log is None:
         raise ValueError(f"{source} contains no benchmark entries")
 
     result: dict[str, Any] = {
@@ -310,6 +406,8 @@ def normalize_report(data: Any, source: str = "report") -> dict[str, Any]:
     }
     if idle_group is not None:
         result["parallel_native_idle_group"] = idle_group
+    if element_log is not None:
+        result["element_log"] = element_log
     if isinstance(data.get("metadata"), dict):
         result["metadata"] = data["metadata"]
     return result
@@ -371,6 +469,90 @@ def _check_entry(
     return entry
 
 
+def evaluate_element_log_metrics(
+    log_path: Path,
+    *,
+    expected_commits: int | None = None,
+) -> dict[str, Any]:
+    """Inspect a Wave 11 #542 ``elements.jsonl`` log and compute size metrics."""
+    if not log_path.is_file():
+        raise ValueError(f"element log file {log_path} does not exist")
+    try:
+        raw_bytes = log_path.read_bytes()
+    except OSError as error:
+        raise ValueError(f"could not read element log file {log_path}: {error}") from error
+    actual_bytes = float(len(raw_bytes))
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"element log file {log_path} is not valid UTF-8: {error}") from error
+
+    baseline_line_bytes: int | None = None
+    commit_count = 0
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError as error:
+            raise ValueError(
+                f"invalid JSON in element log {log_path} line {line_number}: {error}"
+            ) from error
+        if not isinstance(record, dict):
+            raise ValueError(f"element log {log_path} line {line_number} must be a JSON object")
+        if record.get("kind") == "commit":
+            commit_count += 1
+            if baseline_line_bytes is None:
+                compact = json.dumps(record, separators=(",", ":"), ensure_ascii=False)
+                baseline_line_bytes = len(compact.encode("utf-8")) + 1
+
+    if expected_commits is not None and commit_count != expected_commits:
+        raise ValueError(
+            f"element log {log_path} has {commit_count} commits, expected {expected_commits}"
+        )
+    estimated_legacy = (
+        float(baseline_line_bytes * commit_count)
+        if baseline_line_bytes is not None and commit_count > 0
+        else None
+    )
+    bytes_per_element = (actual_bytes / commit_count) if commit_count > 0 else None
+    reduction_ratio = (
+        (estimated_legacy / actual_bytes)
+        if estimated_legacy is not None and actual_bytes > 0
+        else None
+    )
+    return {
+        "bytes": actual_bytes,
+        "commits": commit_count if commit_count > 0 else None,
+        "bytes_per_element": bytes_per_element,
+        "estimated_legacy_bytes": estimated_legacy,
+        "reduction_ratio": reduction_ratio,
+    }
+
+
+def _check_min_entry(
+    benchmark: str,
+    metric: str,
+    unit: str,
+    value: float | None,
+    minimum: float | None,
+) -> dict[str, Any]:
+    if value is None:
+        status = "skipped"
+    elif minimum is None:
+        status = "unbounded"
+    else:
+        status = "pass" if value + REGRESSION_EPS >= minimum else "fail"
+    return {
+        "benchmark": benchmark,
+        "metric": metric,
+        "unit": unit,
+        "value": value,
+        "limit": minimum,
+        "status": status,
+    }
+
+
 def evaluate_budget(
     report: dict[str, Any],
     budget: dict[str, Any],
@@ -395,6 +577,22 @@ def evaluate_budget(
                     f"{name} median {measured['median_ms']:.3f} ms ({measured['median_ms'] * 1000.0:.1f} us) "
                     f"exceeds {limit} ms"
                 )
+            if name == "pipe_1mb" and measured["median_ms"] > 0:
+                min_mib_s = budget.get(PIPE_1MB_MIN_MIB_PER_SEC_KEY)
+                if min_mib_s is not None:
+                    throughput = 1.0 / (measured["median_ms"] / 1000.0)
+                    tp_entry = _check_min_entry(
+                        name,
+                        "min_mib_per_sec",
+                        "MiB/s",
+                        throughput,
+                        float(min_mib_s),
+                    )
+                    checks.append(tp_entry)
+                    if tp_entry["status"] == "fail":
+                        failures.append(
+                            f"{name} throughput {throughput:.1f} MiB/s is below {float(min_mib_s):.1f} MiB/s"
+                        )
         if measured.get("p95_ms") is not None:
             p95_limit = _budget_metric_limit(budget, name, "p95_ms")
             if p95_limit is not None:
@@ -450,6 +648,52 @@ def evaluate_budget(
                 f"exceeds {wake_limit}/s{suffix}"
             )
 
+    element_log = report.get("element_log")
+    if element_log is not None:
+        max_bytes = budget.get(ELEMENT_LOG_BUDGET_KEY)
+        bytes_entry = _check_entry(
+            "for_each_200_elements_log",
+            "bytes",
+            "bytes",
+            element_log["bytes"],
+            None if max_bytes is None else float(max_bytes),
+        )
+        checks.append(bytes_entry)
+        if bytes_entry["status"] == "fail":
+            failures.append(
+                f"element log size {element_log['bytes']:.0f} bytes exceeds {float(max_bytes):.0f} bytes"
+            )
+        max_bpe = budget.get(ELEMENT_LOG_PER_ELEMENT_KEY)
+        if element_log.get("bytes_per_element") is not None or max_bpe is not None:
+            bpe_entry = _check_entry(
+                "for_each_200_elements_log",
+                "bytes_per_element",
+                "bytes/el",
+                element_log.get("bytes_per_element"),
+                None if max_bpe is None else float(max_bpe),
+            )
+            checks.append(bpe_entry)
+            if bpe_entry["status"] == "fail":
+                failures.append(
+                    f"element log bytes/element {element_log['bytes_per_element']:.1f} "
+                    f"exceeds {float(max_bpe):.1f}"
+                )
+        min_ratio = budget.get(ELEMENT_LOG_MIN_REDUCTION_KEY)
+        if element_log.get("reduction_ratio") is not None or min_ratio is not None:
+            ratio_entry = _check_min_entry(
+                "for_each_200_elements_log",
+                "reduction_ratio",
+                "x",
+                element_log.get("reduction_ratio"),
+                None if min_ratio is None else float(min_ratio),
+            )
+            checks.append(ratio_entry)
+            if ratio_entry["status"] == "fail":
+                failures.append(
+                    f"element log reduction ratio {element_log['reduction_ratio']:.2f}x "
+                    f"is below {float(min_ratio):.2f}x"
+                )
+
     summary = {
         "total_checks": len(checks),
         "passed": sum(1 for c in checks if c["status"] == "pass"),
@@ -468,6 +712,8 @@ def evaluate_budget(
     }
     if idle is not None:
         payload["parallel_native_idle_group"] = idle
+    if element_log is not None:
+        payload["element_log"] = element_log
     if paired_comparison is not None:
         payload["paired_comparison"] = paired_comparison
     if budget_source is not None:
@@ -535,7 +781,11 @@ def compare_reports(
     cand_idle = candidate.get("parallel_native_idle_group")
     has_idle_pair = base_idle is not None and cand_idle is not None
 
-    if not common_names and not has_idle_pair:
+    base_log = baseline.get("element_log")
+    cand_log = candidate.get("element_log")
+    has_log_pair = base_log is not None and cand_log is not None
+
+    if not common_names and not has_idle_pair and not has_log_pair:
         raise ValueError("baseline and candidate reports share no common benchmarks")
 
     comparisons: list[dict[str, Any]] = []
@@ -584,6 +834,28 @@ def compare_reports(
                 f"{base_idle['wake_rate_per_sec']:g} -> {cand_idle['wake_rate_per_sec']:g} wakeups/s "
                 f"({pct_text}, tolerance +{tolerance:g}%)"
             )
+
+    if has_log_pair:
+        for metric, unit in (("bytes", "bytes"), ("bytes_per_element", "bytes/el")):
+            b_val = base_log.get(metric)
+            c_val = cand_log.get(metric)
+            if b_val is None or c_val is None:
+                continue
+            entry = _compare_metric(
+                "for_each_200_elements_log",
+                metric,
+                unit,
+                float(b_val),
+                float(c_val),
+                tolerance,
+            )
+            comparisons.append(entry)
+            if entry["status"] == "fail":
+                pct_text = "from 0" if entry["pct_change"] is None else f"{entry['pct_change']:+.2f}%"
+                failures.append(
+                    f"for_each_200_elements_log {metric} regressed: "
+                    f"{b_val:g} -> {c_val:g} {unit} ({pct_text}, tolerance +{tolerance:g}%)"
+                )
 
     if not comparisons:
         raise ValueError("baseline and candidate reports share no comparable metrics")
@@ -981,6 +1253,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="validate a saved benchmark report JSON against --budget without running binaries",
     )
     parser.add_argument(
+        "--check-element-log",
+        type=Path,
+        metavar="ELEMENTS_JSONL",
+        help="validate a Wave 11 #542 checkpoint elements.jsonl file against --budget",
+    )
+    parser.add_argument(
         "--budget",
         dest="budget_file",
         type=Path,
@@ -1021,9 +1299,41 @@ def main(argv=None):
     if args.check_report is not None and args.compare is not None:
         print("error: --check-report and --compare cannot be used together", file=sys.stderr)
         return EXIT_INVALID
+    if args.check_element_log is not None and (args.check_report is not None or args.compare is not None):
+        print(
+            "error: --check-element-log cannot be combined with --check-report or --compare",
+            file=sys.stderr,
+        )
+        return EXIT_INVALID
     if not _is_finite_number(args.tolerance) or args.tolerance < 0:
         print("error: --tolerance must be a non-negative finite number", file=sys.stderr)
         return EXIT_INVALID
+
+    if args.check_element_log is not None:
+        budget_path = args.budget_file or args.budget
+        if budget_path is None:
+            print("error: --check-element-log requires --budget", file=sys.stderr)
+            return EXIT_INVALID
+        try:
+            log_metrics = evaluate_element_log_metrics(args.check_element_log)
+            budget = load_budget(budget_path)
+            report = {
+                "protocol": PROTOCOL,
+                "benchmarks": {},
+                "element_log": log_metrics,
+            }
+            payload = evaluate_budget(
+                report,
+                budget,
+                mode="check-element-log",
+                budget_source=str(budget_path),
+                report_source=str(args.check_element_log),
+            )
+        except ValueError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return EXIT_INVALID
+        _emit_payload(payload, args)
+        return EXIT_BREACH if payload["failures"] else EXIT_OK
 
     if args.check_report is not None:
         budget_path = args.budget_file or args.budget

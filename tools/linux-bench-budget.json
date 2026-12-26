@@ -15,5 +15,18 @@
   "parallel_each_10000_max_rss_kb": 32768,
   "parallel_each_10000_max_threads": 65,
   "parallel_native_idle_group_max_wakeups_per_sec": 10.0,
-  "note": "Tightened from the measured Linux x86_64 baseline at commit 234c1fc (1.76 ms startup, 4.30 ms 5-stage pipeline, 2.80 ms for 1,000 builtin applet calls, 63.86 ms for 100 spawns, 27.45 ms for 100 MB pipe, 6.2 MB / ~6,349 KiB startup peak). ten_step_pipeline 13.0 ms is ~1.51x a linear 10-stage estimate (8.6 ms) from the 4.30 ms 5-stage baseline (down from 50.0 ms / ~10x); applet_100 4.2 ms is 1.50x the 2.80 ms 1,000-call baseline (down from 50.0 ms / ~18x); pipe_1mb 10.0 ms sets a >100 MiB/s floor vs 27.45 ms for 100 MB (down from 250.0 ms / ~4 MiB/s). Scenarios without retained Linux CI sample JSONs (for_each_10000, checkpointed loop, parallel_limit_8, parallel_each_10000) are tightened conservatively from 1-5 s to 250-1500 ms and RSS caps from 32-64 MiB to 10-32 MiB pending retained CI samples. parallel_each_10000_max_threads (65) and parallel_native_idle_group_max_wakeups_per_sec (10.0) are unchanged."
+  "startup_median_ms": 2.5,
+  "startup_max_rss_kb": 9216,
+  "json_roundtrip_100_median_ms": 10.0,
+  "json_roundtrip_100_max_rss_kb": 12288,
+  "pipe_1mb_min_mib_per_sec": 100.0,
+  "startup_vs_bash_max_ratio": 1.15,
+  "one_command_vs_bash_max_ratio": 1.15,
+  "pipeline_5_vs_bash_max_ratio": 1.25,
+  "json_vs_bash_max_ratio": 1.0,
+  "pipe_100mb_vs_bash_max_ratio": 1.15,
+  "for_each_200_elements_log_max_bytes": 65536,
+  "for_each_200_elements_log_max_bytes_per_element": 328.0,
+  "for_each_200_elements_log_min_reduction_ratio": 5.0,
+  "note": "Tightened from the measured Linux x86_64 baseline at commit 234c1fc (1.76 ms startup, 4.30 ms 5-stage pipeline, 2.80 ms for 1,000 builtin applet calls, 63.86 ms for 100 spawns, 27.45 ms for 100 MB pipe, 6.2 MB / ~6,349 KiB startup peak). ten_step_pipeline 13.0 ms is ~1.51x a linear 10-stage estimate (8.6 ms) from the 4.30 ms 5-stage baseline (down from 50.0 ms / ~10x); applet_100 4.2 ms is 1.50x the 2.80 ms 1,000-call baseline (down from 50.0 ms / ~18x); pipe_1mb 10.0 ms sets a >100 MiB/s floor vs 27.45 ms for 100 MB (down from 250.0 ms / ~4 MiB/s). Scenarios without retained Linux CI sample JSONs (for_each_10000, checkpointed loop, parallel_limit_8, parallel_each_10000) are tightened conservatively from 1-5 s to 250-1500 ms and RSS caps from 32-64 MiB to 10-32 MiB pending retained CI samples. parallel_each_10000_max_threads (65) and parallel_native_idle_group_max_wakeups_per_sec (10.0) are unchanged. #254 adds flat numeric startup/json/pipe efficiency gates (from CI 39101832218 ratios: startup 0.98x, one_command 1.04x, 5-stage 1.10x, json 0.73x, 100 MB pipe 1.02x vs bash) and Wave 11 #542 element-log size ceilings (<= 65536 bytes, <= 328 B/element, >= 5x reduction vs legacy full-state elements.jsonl on 200 elements with 20 unchanged bindings)."
 }

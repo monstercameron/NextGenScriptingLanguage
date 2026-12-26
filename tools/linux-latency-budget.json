@@ -7,5 +7,16 @@
   "one_line_max_rss_kb": 10240,
   "ten_step_max_rss_kb": 12288,
   "hot_loop_max_rss_kb": 16384,
-  "note": "Tightened from the measured Linux x86_64 baseline at commit 234c1fc (1.76 ms startup, 2.76 ms one command, 4.30 ms 5-stage pipeline, 2.80 ms per 1,000 builtin applet calls, 6.2 MB / ~6,349 KiB startup peak; #518 GNU time startup peak 5,568 KiB at 35483ce). version 2.5 ms is 1.42x the 1.76 ms startup; hot_loop 406.0 ms is 1.45x the 280.0 ms linear extrapolation of 1,000 builtin calls. RSS ceilings 9,216/10,240/12,288/16,384 KiB are 1.45x/1.61x/1.94x/2.58x the 6,349 KiB startup peak (replacing 2.5x-5.0x slack). one_line 5.0 ms and ten_step 8.0 ms remain pinned by tools/test_paired_latency.py until tools/regenerate_latency_budget.py recomputes all rows from 3+ retained Linux CI sample JSON files for #518."
+  "version_p95_ms": 3.5,
+  "one_line_p95_ms": 7.0,
+  "ten_step_p95_ms": 11.0,
+  "hot_loop_p95_ms": 500.0,
+  "startup_vs_bash_max_ratio": 1.15,
+  "one_command_vs_bash_max_ratio": 1.15,
+  "pipeline_5_vs_bash_max_ratio": 1.25,
+  "json_vs_bash_max_ratio": 1.0,
+  "pipe_100mb_vs_bash_max_ratio": 1.15,
+  "element_log_200_max_bytes": 65536,
+  "element_log_200_min_reduction_ratio": 5.0,
+  "note": "Tightened from the measured Linux x86_64 baseline at commit 234c1fc (1.76 ms startup, 2.76 ms one command, 4.30 ms 5-stage pipeline, 2.80 ms per 1,000 builtin applet calls, 6.2 MB / ~6,349 KiB startup peak; #518 GNU time startup peak 5,568 KiB at 35483ce). version 2.5 ms is 1.42x the 1.76 ms startup; hot_loop 406.0 ms is 1.45x the 280.0 ms linear extrapolation of 1,000 builtin calls. RSS ceilings 9,216/10,240/12,288/16,384 KiB are 1.45x/1.61x/1.94x/2.58x the 6,349 KiB startup peak (replacing 2.5x-5.0x slack). one_line 5.0 ms and ten_step 8.0 ms remain pinned by tools/test_paired_latency.py until tools/regenerate_latency_budget.py recomputes all rows from 3+ retained Linux CI sample JSON files for #518. #254 adds p95 latency ceilings, startup/json/pipe vs-bash ratio ceilings (CI 39101832218), and Wave 11 #542 element-log size ceilings aligned with tools/linux-bench-budget.json."
 }

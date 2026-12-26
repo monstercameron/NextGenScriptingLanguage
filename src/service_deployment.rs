@@ -60,6 +60,22 @@ pub fn render_for_workflow(request: &WorkflowServiceRequest<'_>) -> Result<Strin
     render_for_workflow_with_launchd_home(request, None)
 }
 
+/// Render a service definition with optional checkpoint, readiness
+/// (`Type=notify`), and watchdog (`WatchdogSec=`) wiring.
+pub fn render_for_workflow_with_reliability(
+    request: &WorkflowServiceRequest<'_>,
+    reliability: &SystemdReliabilityOptions,
+) -> Result<String> {
+    render_for_workflow_with_launchd_home_and_catalog(
+        request,
+        None,
+        None,
+        None,
+        HardeningMode::Derived,
+        reliability,
+    )
+}
+
 /// Render a systemd unit with an explicit hardening mode. In `Derived` mode the
 /// program's effect plan is computed with `registry`; any undeclared step makes
 /// the unit get the baseline, with that step named in a comment.
@@ -68,12 +84,32 @@ pub fn render_for_workflow_with_hardening(
     registry: &crate::manifest::Registry,
     hardening: HardeningMode,
 ) -> Result<String> {
+    let reliability = SystemdReliabilityOptions::default();
     render_for_workflow_with_launchd_home_and_catalog(
         request,
         None,
         None,
         Some(registry),
         hardening,
+        &reliability,
+    )
+}
+
+/// Render a systemd unit with both an explicit hardening mode and optional
+/// checkpoint, readiness (`Type=notify`), and watchdog (`WatchdogSec=`) wiring.
+pub fn render_for_workflow_with_hardening_and_reliability(
+    request: &WorkflowServiceRequest<'_>,
+    registry: &crate::manifest::Registry,
+    hardening: HardeningMode,
+    reliability: &SystemdReliabilityOptions,
+) -> Result<String> {
+    render_for_workflow_with_launchd_home_and_catalog(
+        request,
+        None,
+        None,
+        Some(registry),
+        hardening,
+        reliability,
     )
 }
 
@@ -85,12 +121,14 @@ pub fn render_for_workflow_with_manifest_catalog(
     request: &WorkflowServiceRequest<'_>,
     manifest_catalog: &Path,
 ) -> Result<String> {
+    let reliability = SystemdReliabilityOptions::default();
     render_for_workflow_with_launchd_home_and_catalog(
         request,
         None,
         Some(manifest_catalog),
         None,
         HardeningMode::Derived,
+        &reliability,
     )
 }
 
@@ -98,12 +136,14 @@ fn render_for_workflow_with_launchd_home(
     request: &WorkflowServiceRequest<'_>,
     launchd_home: Option<&Path>,
 ) -> Result<String> {
+    let reliability = SystemdReliabilityOptions::default();
     render_for_workflow_with_launchd_home_and_catalog(
         request,
         launchd_home,
         None,
         None,
         HardeningMode::Derived,
+        &reliability,
     )
 }
 
@@ -113,7 +153,9 @@ fn render_for_workflow_with_launchd_home_and_catalog(
     manifest_catalog: Option<&Path>,
     registry: Option<&crate::manifest::Registry>,
     hardening_mode: HardeningMode,
+    reliability: &SystemdReliabilityOptions,
 ) -> Result<String> {
+    let validated_reliability = validate_reliability_options(request.format, reliability)?;
     if manifest_catalog.is_some() && request.manifest_directory.is_some() {
         bail!("manifest directory and packed manifest catalog are mutually exclusive");
     }
@@ -298,6 +340,13 @@ fn render_for_workflow_with_launchd_home_and_catalog(
             argv.push(format!("{name}={value}"));
         }
     }
+    if let Some(checkpoint_dir) = &validated_reliability.checkpoint_dir {
+        argv.extend([
+            "--checkpoint".into(),
+            checkpoint_dir.clone(),
+            "--resume".into(),
+        ]);
+    }
     argv.push(utf8_path(&workflow, "workflow")?);
     if !request.program_arguments.is_empty() {
         argv.push("--".into());
@@ -306,7 +355,13 @@ fn render_for_workflow_with_launchd_home_and_catalog(
     validate_arguments(&argv)?;
 
     match request.format {
-        ServiceFormat::Systemd => render_systemd(&label, &working_directory, &argv, &hardening),
+        ServiceFormat::Systemd => render_systemd(
+            &label,
+            &working_directory,
+            &argv,
+            &hardening,
+            &validated_reliability,
+        ),
         ServiceFormat::SystemdTimer => render_systemd_timer(
             &label,
             &working_directory,
@@ -314,6 +369,7 @@ fn render_for_workflow_with_launchd_home_and_catalog(
             &calendar,
             request.persistent,
             &hardening,
+            &validated_reliability,
         ),
         ServiceFormat::Launchd => render_launchd(&label, &working_directory, &argv, launchd_home),
     }
@@ -946,11 +1002,335 @@ fn working_directory_value(path: &str) -> Result<String> {
     Ok(escaped)
 }
 
+/// Maximum accepted `WatchdogSec=` duration in seconds (24 hours).
+pub const MAX_WATCHDOG_SEC: u64 = 86_400;
+
+/// Maximum accepted `StartLimitIntervalSec=` duration in seconds (24 hours).
+pub const MAX_START_LIMIT_INTERVAL_SEC: u64 = 86_400;
+
+/// Maximum accepted `StartLimitBurst=` count.
+pub const MAX_START_LIMIT_BURST: u32 = 1_000;
+
+/// Maximum accepted `sd_notify` datagram payload length in bytes.
+const MAX_NOTIFY_PAYLOAD_BYTES: usize = 65_535;
+
+/// Optional checkpoint, readiness (`Type=notify`), and watchdog wiring for
+/// generated systemd service definitions.
+///
+/// The default value leaves rendered units identical to the legacy
+/// `Type=simple` output.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemdReliabilityOptions {
+    /// Durable checkpoint directory passed via `--checkpoint <dir> --resume` on
+    /// `ExecStart` so restarts resume their prior checkpoint instead of
+    /// starting blank.
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Systemd `StateDirectory=` relative directory identifier.
+    pub state_directory: Option<String>,
+    /// Systemd `RuntimeDirectory=` relative directory identifier.
+    pub runtime_directory: Option<String>,
+    /// Emit `Type=notify` and `NotifyAccess=main` so systemd waits for
+    /// `sd_notify` `READY=1`.
+    pub notify_ready: bool,
+    /// Emit `WatchdogSec=<n>s` (and `NotifyAccess=main`) alongside
+    /// `Restart=on-failure`. Must be in `1..=MAX_WATCHDOG_SEC`.
+    pub watchdog_sec: Option<u64>,
+    /// Optional systemd `[Unit]` `StartLimitIntervalSec=<n>s` bound.
+    /// Must be in `1..=MAX_START_LIMIT_INTERVAL_SEC`.
+    pub start_limit_interval_sec: Option<u64>,
+    /// Optional systemd `[Unit]` `StartLimitBurst=<n>` bound.
+    /// Must be in `1..=MAX_START_LIMIT_BURST`.
+    pub start_limit_burst: Option<u32>,
+}
+
+impl SystemdReliabilityOptions {
+    fn is_default(&self) -> bool {
+        self.checkpoint_dir.is_none()
+            && self.state_directory.is_none()
+            && self.runtime_directory.is_none()
+            && !self.notify_ready
+            && self.watchdog_sec.is_none()
+            && self.start_limit_interval_sec.is_none()
+            && self.start_limit_burst.is_none()
+    }
+}
+
+#[derive(Debug, Default)]
+struct ValidatedReliability {
+    checkpoint_dir: Option<String>,
+    state_directory: Option<String>,
+    runtime_directory: Option<String>,
+    notify_ready: bool,
+    watchdog_sec: Option<u64>,
+    start_limit_interval_sec: Option<u64>,
+    start_limit_burst: Option<u32>,
+}
+
+fn validate_checkpoint_dir(path: &Path) -> Result<String> {
+    let text = utf8_path(path, "checkpoint directory")?;
+    if text.is_empty() {
+        bail!("checkpoint directory must not be empty");
+    }
+    if text
+        .bytes()
+        .any(|byte| byte == 0 || byte.is_ascii_control())
+    {
+        bail!("checkpoint directory cannot contain NUL or control characters");
+    }
+    if !path.is_absolute() {
+        bail!("checkpoint directory must be an absolute path: {text}");
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        bail!("checkpoint directory cannot contain '..' path traversal components: {text}");
+    }
+    Ok(text)
+}
+
+fn validate_systemd_directory_name(value: &str, directive: &str) -> Result<String> {
+    if value.is_empty() || value.len() > 255 {
+        bail!("{directive} must be between 1 and 255 bytes");
+    }
+    if value.starts_with('/') || value.ends_with('/') {
+        bail!("{directive} must be a relative directory name without leading or trailing '/'");
+    }
+    if value
+        .bytes()
+        .any(|byte| byte == 0 || byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        bail!("{directive} cannot contain NUL, control characters, or whitespace");
+    }
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/'))
+    {
+        bail!(
+            "{directive} must use only ASCII letters, digits, '-', '_', '.', and '/' segment separators"
+        );
+    }
+    for segment in value.split('/') {
+        if segment.is_empty() {
+            bail!("{directive} must not contain empty path segments");
+        }
+        if segment.starts_with('.') || segment.starts_with('-') {
+            bail!("{directive} path segments must not start with '.' or '-'");
+        }
+    }
+    Ok(value.to_owned())
+}
+
+fn validate_reliability_options(
+    format: ServiceFormat,
+    options: &SystemdReliabilityOptions,
+) -> Result<ValidatedReliability> {
+    match format {
+        ServiceFormat::Launchd => {
+            if !options.is_default() {
+                bail!(
+                    "systemd reliability options apply only to systemd service formats, not launchd"
+                );
+            }
+            return Ok(ValidatedReliability::default());
+        }
+        ServiceFormat::SystemdTimer => {
+            if options.checkpoint_dir.is_some() {
+                bail!(
+                    "checkpoint_dir cannot be combined with systemd-timer (--once cannot be combined with checkpoints)"
+                );
+            }
+            if options.notify_ready {
+                bail!("notify_ready (Type=notify) applies only to systemd, not systemd-timer");
+            }
+            if options.watchdog_sec.is_some() {
+                bail!("watchdog_sec (WatchdogSec=) applies only to systemd, not systemd-timer");
+            }
+            if options.start_limit_interval_sec.is_some() || options.start_limit_burst.is_some() {
+                bail!("start limit directives apply only to systemd, not systemd-timer");
+            }
+        }
+        ServiceFormat::Systemd => {}
+    }
+
+    let checkpoint_dir = options
+        .checkpoint_dir
+        .as_deref()
+        .map(validate_checkpoint_dir)
+        .transpose()?;
+    let state_directory = options
+        .state_directory
+        .as_deref()
+        .map(|value| validate_systemd_directory_name(value, "StateDirectory"))
+        .transpose()?;
+    let runtime_directory = options
+        .runtime_directory
+        .as_deref()
+        .map(|value| validate_systemd_directory_name(value, "RuntimeDirectory"))
+        .transpose()?;
+    if let Some(seconds) = options.watchdog_sec {
+        if !(1..=MAX_WATCHDOG_SEC).contains(&seconds) {
+            bail!("WatchdogSec must be between 1 and {MAX_WATCHDOG_SEC} seconds");
+        }
+    }
+    if let Some(seconds) = options.start_limit_interval_sec {
+        if !(1..=MAX_START_LIMIT_INTERVAL_SEC).contains(&seconds) {
+            bail!(
+                "StartLimitIntervalSec must be between 1 and {MAX_START_LIMIT_INTERVAL_SEC} seconds"
+            );
+        }
+    }
+    if let Some(burst) = options.start_limit_burst {
+        if !(1..=MAX_START_LIMIT_BURST).contains(&burst) {
+            bail!("StartLimitBurst must be between 1 and {MAX_START_LIMIT_BURST}");
+        }
+    }
+
+    Ok(ValidatedReliability {
+        checkpoint_dir,
+        state_directory,
+        runtime_directory,
+        notify_ready: options.notify_ready,
+        watchdog_sec: options.watchdog_sec,
+        start_limit_interval_sec: options.start_limit_interval_sec,
+        start_limit_burst: options.start_limit_burst,
+    })
+}
+
+/// Well-known systemd notification states sent over `NOTIFY_SOCKET`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyState {
+    /// Service finished startup and is ready to handle work (`READY=1`).
+    Ready,
+    /// Watchdog keepalive ping (`WATCHDOG=1`).
+    Watchdog,
+    /// Service is shutting down cleanly (`STOPPING=1`).
+    Stopping,
+}
+
+impl NotifyState {
+    /// Wire payload sent to systemd over `NOTIFY_SOCKET`.
+    pub fn as_payload(self) -> &'static str {
+        match self {
+            Self::Ready => "READY=1",
+            Self::Watchdog => "WATCHDOG=1",
+            Self::Stopping => "STOPPING=1",
+        }
+    }
+}
+
+fn validate_notify_socket(socket_path: &str) -> Result<()> {
+    if socket_path.is_empty() {
+        bail!("NOTIFY_SOCKET must not be empty");
+    }
+    if socket_path
+        .bytes()
+        .any(|byte| byte == 0 || byte.is_ascii_control())
+    {
+        bail!("NOTIFY_SOCKET cannot contain NUL or control characters");
+    }
+    if let Some(abstract_name) = socket_path.strip_prefix('@') {
+        if abstract_name.is_empty() {
+            bail!("abstract NOTIFY_SOCKET name must not be empty");
+        }
+        return Ok(());
+    }
+    if !socket_path.starts_with('/') {
+        bail!(
+            "NOTIFY_SOCKET must be an absolute path starting with '/' or an abstract socket starting with '@'"
+        );
+    }
+    Ok(())
+}
+
+fn validate_notify_payload(payload: &str) -> Result<()> {
+    if payload.is_empty() {
+        bail!("sd_notify payload must not be empty");
+    }
+    if payload.len() > MAX_NOTIFY_PAYLOAD_BYTES {
+        bail!("sd_notify payload exceeds {MAX_NOTIFY_PAYLOAD_BYTES} bytes");
+    }
+    if payload.as_bytes().contains(&0) {
+        bail!("sd_notify payload cannot contain NUL bytes");
+    }
+    Ok(())
+}
+
+/// Send a systemd readiness, watchdog, or shutdown notification over the socket
+/// named by `NOTIFY_SOCKET`.
+///
+/// Returns `Ok(false)` when `NOTIFY_SOCKET` is unset or empty, matching
+/// `sd_notify(3)` outside a systemd-managed service.
+pub fn sd_notify(state: NotifyState) -> Result<bool> {
+    let value = std::env::var_os("NOTIFY_SOCKET");
+    sd_notify_from_env(value.as_deref(), state)
+}
+
+fn sd_notify_from_env(value: Option<&std::ffi::OsStr>, state: NotifyState) -> Result<bool> {
+    let Some(raw) = value else {
+        return Ok(false);
+    };
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    let socket_path = raw
+        .to_str()
+        .ok_or_else(|| anyhow!("NOTIFY_SOCKET path must be valid UTF-8"))?;
+    sd_notify_socket(socket_path, state.as_payload())?;
+    Ok(true)
+}
+
+/// Send a raw `sd_notify` datagram payload to an explicit Unix socket path (or
+/// Linux `@abstract` namespace socket).
+pub fn sd_notify_socket(socket_path: &str, payload: &str) -> Result<()> {
+    validate_notify_socket(socket_path)?;
+    validate_notify_payload(payload)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixDatagram;
+        let socket =
+            UnixDatagram::unbound().context("creating Unix datagram socket for sd_notify")?;
+        let sent = if let Some(abstract_name) = socket_path.strip_prefix('@') {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                use std::os::linux::net::SocketAddrExt;
+                let addr =
+                    std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes())
+                        .context("invalid abstract NOTIFY_SOCKET name")?;
+                socket
+                    .send_to_addr(payload.as_bytes(), &addr)
+                    .with_context(|| format!("sending sd_notify payload to {socket_path}"))?
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                let _ = abstract_name;
+                bail!("abstract NOTIFY_SOCKET addresses are only supported on Linux");
+            }
+        } else {
+            socket
+                .send_to(payload.as_bytes(), socket_path)
+                .with_context(|| format!("sending sd_notify payload to {socket_path}"))?
+        };
+        if sent != payload.len() {
+            bail!(
+                "short sd_notify write to {socket_path}: sent {sent} of {} bytes",
+                payload.len()
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        bail!("sd_notify over NOTIFY_SOCKET is only supported on Unix platforms");
+    }
+}
+
 fn render_systemd(
     label: &str,
     working_directory: &Path,
     argv: &[String],
     hardening: &str,
+    reliability: &ValidatedReliability,
 ) -> Result<String> {
     let description = unit_value(&format!("Execute workflow {label}"))?;
     let working_directory =
@@ -960,17 +1340,49 @@ fn render_systemd(
         .map(|argument| exec_argument(argument))
         .collect::<Result<Vec<_>>>()?
         .join(" ");
+    let mut unit_limits = String::new();
+    if let Some(seconds) = reliability.start_limit_interval_sec {
+        unit_limits.push_str(&format!("StartLimitIntervalSec={seconds}s\n"));
+    }
+    if let Some(burst) = reliability.start_limit_burst {
+        unit_limits.push_str(&format!("StartLimitBurst={burst}\n"));
+    }
+    let service_type = if reliability.notify_ready {
+        "notify"
+    } else {
+        "simple"
+    };
+    let notify_access = if reliability.notify_ready || reliability.watchdog_sec.is_some() {
+        "NotifyAccess=main\n"
+    } else {
+        ""
+    };
+    let mut directory_directives = String::new();
+    if let Some(state_directory) = &reliability.state_directory {
+        directory_directives.push_str(&format!("StateDirectory={state_directory}\n"));
+    }
+    if let Some(runtime_directory) = &reliability.runtime_directory {
+        directory_directives.push_str(&format!("RuntimeDirectory={runtime_directory}\n"));
+    }
+    let watchdog_directive = reliability
+        .watchdog_sec
+        .map(|seconds| format!("WatchdogSec={seconds}s\n"))
+        .unwrap_or_default();
     Ok(format!(
         "# Generated for review. Save as {label}.service and inspect before enabling.\n\
 [Unit]\n\
 Description={description}\n\
+{unit_limits}\
 \n\
 [Service]\n\
-Type=simple\n\
+Type={service_type}\n\
+{notify_access}\
 WorkingDirectory={working_directory}\n\
 ExecStart={command}\n\
+{directory_directives}\
 Restart=on-failure\n\
 RestartSec=5s\n\
+{watchdog_directive}\
 KillMode=control-group\n\
 StandardOutput=journal\n\
 StandardError=journal\n\
@@ -1111,6 +1523,7 @@ fn render_systemd_timer(
     calendar: &[CalendarSpec],
     persistent: bool,
     hardening: &str,
+    reliability: &ValidatedReliability,
 ) -> Result<String> {
     let description = unit_value(&format!("Execute workflow {label}"))?;
     let working_directory =
@@ -1120,6 +1533,13 @@ fn render_systemd_timer(
         .map(|argument| exec_argument(argument))
         .collect::<Result<Vec<_>>>()?
         .join(" ");
+    let mut directory_directives = String::new();
+    if let Some(state_directory) = &reliability.state_directory {
+        directory_directives.push_str(&format!("StateDirectory={state_directory}\n"));
+    }
+    if let Some(runtime_directory) = &reliability.runtime_directory {
+        directory_directives.push_str(&format!("RuntimeDirectory={runtime_directory}\n"));
+    }
     let mut timer = format!(
         "# ---- timer unit: save as {label}.timer. Generated for review; nothing is installed.\n\
 [Unit]\n\
@@ -1147,6 +1567,7 @@ Description={description}\n\
 Type=oneshot\n\
 WorkingDirectory={working_directory}\n\
 ExecStart={command}\n\
+{directory_directives}\
 StandardOutput=journal\n\
 StandardError=journal\n\
 {hardening}"
@@ -4933,5 +5354,82 @@ exec '/usr/bin/execute' run '/home/cam/theme.program' --confirm sha256:abc123\n"
                 .unwrap();
         assert!(baseline.contains("PrivateTmp=yes\n"));
         assert!(!baseline.contains("NoNewPrivileges"));
+    }
+
+    #[test]
+    fn reliability_validator_rejects_invalid_dirs_and_bounds() {
+        assert!(validate_checkpoint_dir(Path::new("relative/ckpt")).is_err());
+        assert!(validate_checkpoint_dir(Path::new("/var/lib/ckpt/../escape")).is_err());
+        assert!(validate_checkpoint_dir(Path::new("/var/lib/ckpt\nExecStart=/bin/sh")).is_err());
+        assert!(validate_checkpoint_dir(Path::new("/var/lib/ckpt\0bad")).is_err());
+
+        assert!(validate_systemd_directory_name("", "StateDirectory").is_err());
+        assert!(validate_systemd_directory_name("/etc/evil", "StateDirectory").is_err());
+        assert!(validate_systemd_directory_name("foo/", "StateDirectory").is_err());
+        assert!(validate_systemd_directory_name("foo//bar", "StateDirectory").is_err());
+        assert!(validate_systemd_directory_name("../escape", "StateDirectory").is_err());
+        assert!(validate_systemd_directory_name("foo/../bar", "StateDirectory").is_err());
+        assert!(validate_systemd_directory_name("foo bar", "StateDirectory").is_err());
+        assert!(
+            validate_systemd_directory_name("foo\nExecStart=/bin/sh", "StateDirectory").is_err()
+        );
+        assert!(validate_systemd_directory_name("%h/state", "StateDirectory").is_err());
+        assert_eq!(
+            validate_systemd_directory_name("execute/worker-1", "StateDirectory").unwrap(),
+            "execute/worker-1"
+        );
+
+        let zero_watchdog = SystemdReliabilityOptions {
+            watchdog_sec: Some(0),
+            ..Default::default()
+        };
+        assert!(validate_reliability_options(ServiceFormat::Systemd, &zero_watchdog).is_err());
+        let huge_watchdog = SystemdReliabilityOptions {
+            watchdog_sec: Some(MAX_WATCHDOG_SEC + 1),
+            ..Default::default()
+        };
+        assert!(validate_reliability_options(ServiceFormat::Systemd, &huge_watchdog).is_err());
+        let valid_watchdog = SystemdReliabilityOptions {
+            watchdog_sec: Some(30),
+            ..Default::default()
+        };
+        assert!(validate_reliability_options(ServiceFormat::Systemd, &valid_watchdog).is_ok());
+    }
+
+    #[test]
+    fn sd_notify_from_env_is_noop_when_unset_or_empty() {
+        assert!(!sd_notify_from_env(None, NotifyState::Ready).unwrap());
+        assert!(
+            !sd_notify_from_env(Some(std::ffi::OsStr::new("")), NotifyState::Watchdog).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sd_notify_delivers_ready_watchdog_and_stopping_over_unix_datagram() {
+        use std::os::unix::net::UnixDatagram;
+
+        let directory = tempdir().unwrap();
+        let socket_path = directory.path().join("notify.sock");
+        let server = UnixDatagram::bind(&socket_path).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let socket_str = socket_path.to_str().unwrap();
+
+        for (state, expected) in [
+            (NotifyState::Ready, "READY=1"),
+            (NotifyState::Watchdog, "WATCHDOG=1"),
+            (NotifyState::Stopping, "STOPPING=1"),
+        ] {
+            assert!(sd_notify_from_env(Some(socket_path.as_os_str()), state).unwrap());
+            let mut buffer = [0u8; 64];
+            let count = server.recv(&mut buffer).unwrap();
+            assert_eq!(std::str::from_utf8(&buffer[..count]).unwrap(), expected);
+        }
+
+        assert!(sd_notify_socket("relative.sock", "READY=1").is_err());
+        assert!(sd_notify_socket(socket_str, "").is_err());
+        assert!(sd_notify_socket(socket_str, "READY=1\0BAD").is_err());
     }
 }

@@ -1,0 +1,48 @@
+# pacman install script for execute-omarchy (opt-in [omarchy] package).
+# Informational only: performs no file mutations, enables no services, and leaves
+# all existing Omarchy Bash scripts and user configuration untouched.
+
+post_install() {
+  cat <<'EOF'
+==> execute-omarchy is installed as an opt-in companion package.
+    No files under /usr/bin/omarchy*, /etc/, or ~/.config/omarchy/ were modified.
+    Existing Bash scripts remain the default runtime.
+
+    Reference files and coexistence guide:
+      /usr/share/execute-omarchy/README.md
+      /usr/share/execute-omarchy/docs/omarchy-upstream-rfc.md
+      /usr/share/execute-omarchy/docs/demo-branch-checklist.md
+      /usr/share/execute-omarchy/examples/omarchy-ports/
+
+    To evaluate a single port safely without replacing system commands:
+      execute check /usr/share/execute-omarchy/examples/omarchy-ports/interface-ports/omarchy-notification-dismiss.program
+      execute explain /usr/share/execute-omarchy/examples/omarchy-ports/interface-ports/omarchy-notification-dismiss.program
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> execute-omarchy has been upgraded.
+    No existing Omarchy Bash scripts or user configuration were modified.
+    If you manually installed shims with `execute shim`, verify them with:
+      execute shim verify --out <your-shim-dir>
+EOF
+}
+
+pre_remove() {
+  cat <<'EOF'
+==> Removing execute-omarchy.
+    If you manually created stubs with `execute shim`, remove them first with:
+      execute shim uninstall --out <your-shim-dir>
+EOF
+}
+
+post_remove() {
+  cat <<'EOF'
+==> execute-omarchy has been removed.
+    Existing Omarchy Bash scripts and ~/.config/omarchy/ were not touched.
+    Per-user Execute state (such as $XDG_STATE_HOME/execute/what-if.key and any
+    user checkpoint directories) is preserved intentionally; remove it manually
+    only when you no longer need to resume existing checkpoints.
+EOF
+}

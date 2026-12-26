@@ -3633,6 +3633,29 @@ fn bind_call_output(
     }
 }
 
+const INTERNAL_STATUS_BINDING: &str = "__flow_internal_status";
+
+fn keeps_typed_output(call: &Invocation, manifest: &Manifest) -> bool {
+    (call.binding.is_some()
+        || call.result_binding.is_some()
+        || call.status_binding.as_deref() == Some(INTERNAL_STATUS_BINDING))
+        && manifest.has_json_encoded_output_schema()
+}
+
+fn decode_manifest_output(
+    manifest: &Manifest,
+    typed_json: Option<serde_json::Value>,
+    bytes: &[u8],
+    status: i32,
+) -> Result<AppletOutput> {
+    match typed_json {
+        Some(value) if manifest.has_json_encoded_output_schema() => {
+            manifest.decode_json_output_value(value, bytes, status)
+        }
+        _ => manifest.decode_output(bytes, status),
+    }
+}
+
 fn decode_call_output(output: CallOutput<'_>) -> Result<Value> {
     let CallOutput {
         manifest,
@@ -3673,14 +3696,8 @@ fn decode_call_output(output: CallOutput<'_>) -> Result<Value> {
             let outcome = manifest.outcome_for(status);
             decode_failure(error, Some(outcome))
         };
-        let decoded = match typed_json {
-            Some(value) if manifest.has_json_encoded_output_schema() => manifest
-                .decode_json_output_value(value, bytes, status)
-                .map_err(decode_failure_for_status)?,
-            _ => manifest
-                .decode_output(bytes, status)
-                .map_err(decode_failure_for_status)?,
-        };
+        let decoded = decode_manifest_output(manifest, typed_json, bytes, status)
+            .map_err(decode_failure_for_status)?;
         match decoded {
             AppletOutput::Value(value) => value,
             AppletOutput::Bytes(bytes) => Value::String(
@@ -3862,8 +3879,7 @@ fn execute_in_process(site: CallSite<'_>, input: Input, env: LaunchEnv<'_>) -> R
         Ok(value) => {
             // Text and path results are raw UTF-8; records and lists stay JSON.
             // The byte output owns the same allocation as the applet's String.
-            let keep_typed_value = (call.binding.is_some() || call.result_binding.is_some())
-                && manifest.has_json_encoded_output_schema();
+            let keep_typed_value = keeps_typed_output(call, manifest);
             let (bytes, value) = match value {
                 serde_json::Value::String(text) if manifest.in_process_text_output() => {
                     if keep_typed_value {
@@ -4668,28 +4684,38 @@ fn execute_remote_applet(
         .as_ref()
         .map(|error| format!("{}: {}", error.code, error.message))
         .unwrap_or_default();
+    let keep_typed_value = keeps_typed_output(call, manifest);
     let output_schema = contract.output.as_ref();
-    let output_bytes = match (response.outputs.len(), output_schema) {
-        (0, _) => Vec::new(),
+    let (output_bytes, typed_json) = match (response.outputs.len(), output_schema) {
+        (0, _) => (Vec::new(), None),
         (1, schema) => {
             let (_, value) = response.outputs.iter().next().expect("one output");
             match value {
-                RemoteValue::Base64(_) => value
-                    .decode_bytes(endpoint.max_response_bytes)?
-                    .unwrap_or_default(),
+                RemoteValue::Base64(_) => (
+                    value
+                        .decode_bytes(endpoint.max_response_bytes)?
+                        .unwrap_or_default(),
+                    None,
+                ),
                 RemoteValue::Json(value)
                     if schema.is_some_and(|schema| {
                         schema.encoding == OutputEncoding::Raw
                             && matches!(schema.kind, OutputType::Text | OutputType::Path)
                     }) =>
                 {
-                    value
-                        .as_str()
-                        .ok_or_else(|| anyhow!("remote raw text output was not a JSON string"))?
-                        .as_bytes()
-                        .to_vec()
+                    (
+                        value
+                            .as_str()
+                            .ok_or_else(|| anyhow!("remote raw text output was not a JSON string"))?
+                            .as_bytes()
+                            .to_vec(),
+                        None,
+                    )
                 }
-                RemoteValue::Json(value) => serde_json::to_vec(value)?,
+                RemoteValue::Json(value) => (
+                    serde_json::to_vec(value)?,
+                    keep_typed_value.then(|| value.clone()),
+                ),
             }
         }
         (_, _) => {
@@ -4701,7 +4727,9 @@ fn execute_remote_applet(
                 };
                 values.insert(name.clone(), value);
             }
-            serde_json::to_vec(&serde_json::Value::Object(values))?
+            let object = serde_json::Value::Object(values);
+            let bytes = serde_json::to_vec(&object)?;
+            (bytes, keep_typed_value.then_some(object))
         }
     };
     check_retained_status(
@@ -4736,7 +4764,7 @@ fn execute_remote_applet(
     let diagnostic_bytes = diagnostic.into_bytes();
     Ok(GroupOutput {
         bytes: output_bytes,
-        typed_json: None,
+        typed_json,
         status: Some(status),
         diagnostic: diagnostic_bytes.clone(),
         stdout_captured: true,
@@ -5112,7 +5140,7 @@ pub fn invoke_applet(
         binding: None,
         cache: false,
         sensitive_binding: false,
-        status_binding: Some("__flow_internal_status".to_owned()),
+        status_binding: Some(INTERNAL_STATUS_BINDING.to_owned()),
         result_binding: None,
         retry: None,
         timeout_ms: None,
@@ -5152,7 +5180,7 @@ pub fn invoke_applet_with_module_session(
         binding: None,
         cache: false,
         sensitive_binding: false,
-        status_binding: Some("__flow_internal_status".to_owned()),
+        status_binding: Some(INTERNAL_STATUS_BINDING.to_owned()),
         result_binding: None,
         retry: None,
         timeout_ms: None,
@@ -5246,7 +5274,7 @@ pub(crate) fn invoke_call_with_context(
         binding: None,
         cache: false,
         sensitive_binding: false,
-        status_binding: Some("__flow_internal_status".to_owned()),
+        status_binding: Some(INTERNAL_STATUS_BINDING.to_owned()),
         result_binding: None,
         retry: None,
         timeout_ms: None,
@@ -5327,18 +5355,18 @@ pub(crate) fn invoke_call_with_context(
         let value = if manifest.execution_contract().is_some()
             && (outcome.kind == OutcomeKind::Success || manifest.result_envelope())
         {
-            let decoded = manifest
-                .decode_output(&completed.bytes, status)
-                .map_err(|error| {
-                    execution_result::contract_decode_failure(
-                        &error,
-                        outcome.clone(),
-                        completed.stdout_captured.then(|| completed.bytes.clone()),
-                        captured_stage_stderr(&call, manifest, &signals)
-                            .then(|| completed.diagnostic.clone()),
-                        completed.stages.clone(),
-                    )
-                })?;
+            let decoded =
+                decode_manifest_output(manifest, completed.typed_json, &completed.bytes, status)
+                    .map_err(|error| {
+                        execution_result::contract_decode_failure(
+                            &error,
+                            outcome.clone(),
+                            completed.stdout_captured.then(|| completed.bytes.clone()),
+                            captured_stage_stderr(&call, manifest, &signals)
+                                .then(|| completed.diagnostic.clone()),
+                            completed.stages.clone(),
+                        )
+                    })?;
             match decoded {
                 AppletOutput::Value(value) => Some(value),
                 AppletOutput::Bytes(_) => None,
@@ -7266,6 +7294,148 @@ mod typed_worker_json_reuse_tests {
             crate::contracts::strict_json_parse_calls(),
             1,
             "the module boundary must parse JSON once and the caller must reuse its typed value"
+        );
+    }
+
+    #[test]
+    fn in_process_typed_chain_skips_contract_json_reparse() {
+        let csv_parse = serde_json::json!({
+            "name": "csv.parse",
+            "binary": "@execute-applet",
+            "accepts_stdin": true,
+            "parameters": {
+                "text": {"type": "string"},
+                "has_headers": {"type": "boolean"}
+            },
+            "arguments": [{"literal": "csv.parse"}, {"literal": "--args"}, {"json_arguments": true}],
+            "contract": {
+                "version": 1,
+                "backend": "in_process",
+                "lifecycle": {"kind": "oneshot"},
+                "output": {
+                    "type": "record",
+                    "encoding": "json",
+                    "fields": {
+                        "headers": {"type": "list", "items": {"type": "text"}},
+                        "rows": {"type": "list", "items": {"type": "list", "items": {"type": "text"}}}
+                    },
+                    "required": ["headers", "rows"]
+                }
+            }
+        });
+        let json_map = serde_json::json!({
+            "name": "json.map",
+            "binary": "@execute-applet",
+            "accepts_stdin": true,
+            "parameters": {
+                "document": {"type": "json"},
+                "pointer": {"type": "string"},
+                "select": {"type": "string", "required": true}
+            },
+            "arguments": [{"literal": "json.map"}, {"literal": "--args"}, {"json_arguments": true}],
+            "contract": {
+                "version": 1,
+                "backend": "in_process",
+                "lifecycle": {"kind": "oneshot"},
+                "output": {"type": "list", "encoding": "json", "items": {"type": "json"}}
+            }
+        });
+        let registry = Registry::from_sources(&[csv_parse.to_string(), json_map.to_string()])
+            .expect("valid inline in-process manifests");
+        let program = crate::parser::parse(
+            "run csv.parse with text \"name,city\\nAda,London\\nLin,Paris\\n\" as table\nrun json.map with document table and pointer \"/rows\" and select \"/0\" as names\nthen encode names as json\n",
+        )
+        .expect("valid typed chain program");
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let options = RunOptions {
+            max_output_bytes: 1024 * 1024,
+            ..RunOptions::new(directory.path().to_path_buf())
+        };
+
+        crate::contracts::reset_strict_json_parse_calls();
+        let result = run(&program, &registry, &options).expect("typed chain succeeds");
+        assert_eq!(result.output, br#"["Ada","Lin"]"#);
+        assert_eq!(
+            crate::contracts::strict_json_parse_calls(),
+            0,
+            "in-process typed outputs must propagate through bindings and typed_json_argument without calling parse_json_strict"
+        );
+    }
+
+    #[test]
+    fn invoke_applet_reuses_in_process_typed_output_without_json_reparse() {
+        let csv_parse = serde_json::json!({
+            "name": "csv.parse",
+            "binary": "@execute-applet",
+            "accepts_stdin": true,
+            "parameters": {
+                "text": {"type": "string"},
+                "has_headers": {"type": "boolean"}
+            },
+            "arguments": [{"literal": "csv.parse"}, {"literal": "--args"}, {"json_arguments": true}],
+            "contract": {
+                "version": 1,
+                "backend": "in_process",
+                "lifecycle": {"kind": "oneshot"},
+                "output": {
+                    "type": "record",
+                    "encoding": "json",
+                    "fields": {
+                        "headers": {"type": "list", "items": {"type": "text"}},
+                        "rows": {"type": "list", "items": {"type": "list", "items": {"type": "text"}}}
+                    },
+                    "required": ["headers", "rows"]
+                }
+            }
+        });
+        let registry = Registry::from_sources(&[csv_parse.to_string()])
+            .expect("valid inline csv.parse manifest");
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let options = RunOptions {
+            max_output_bytes: 1024 * 1024,
+            ..RunOptions::new(directory.path().to_path_buf())
+        };
+
+        crate::contracts::reset_strict_json_parse_calls();
+        let invoked = invoke_applet(
+            &registry,
+            "csv.parse",
+            BTreeMap::from([(
+                "text".to_owned(),
+                Value::String("name,city\nAda,London\n".to_owned()),
+            )]),
+            Vec::new(),
+            &options,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("invoke_applet succeeds");
+        assert_eq!(
+            invoked.output,
+            b"{\"headers\":[\"name\",\"city\"],\"rows\":[[\"Ada\",\"London\"]]}\n"
+        );
+        assert_eq!(
+            invoked.value,
+            Some(Value::Record(BTreeMap::from([
+                (
+                    "headers".to_owned(),
+                    Value::List(vec![
+                        Value::String("name".to_owned()),
+                        Value::String("city".to_owned()),
+                    ]),
+                ),
+                (
+                    "rows".to_owned(),
+                    Value::List(vec![Value::List(vec![
+                        Value::String("Ada".to_owned()),
+                        Value::String("London".to_owned()),
+                    ])]),
+                ),
+            ])))
+        );
+        assert_eq!(
+            crate::contracts::strict_json_parse_calls(),
+            0,
+            "invoke_applet must decode in-process JSON outputs from GroupOutput.typed_json without calling parse_json_strict"
         );
     }
 }

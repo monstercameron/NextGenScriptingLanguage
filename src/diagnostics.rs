@@ -7228,16 +7228,55 @@ fn collect_pipeline_step_pairs(
         if *connection == Connection::Then {
             // A then edge passes bytes or in-process values, so only the declared
             // schema is compared here; native framing is checked for pipe edges.
-            if producer_contract.then_edge_accepts(&input.schema) {
+            let (compatible, mismatch_reasons) =
+                if let Some(envelope) = producer_contract.result_envelope_schema() {
+                    if input.schema.kind == OutputType::Bytes
+                        || envelope.is_assignable_to(&input.schema)
+                    {
+                        (true, Vec::new())
+                    } else {
+                        (
+                            false,
+                            schema_mismatch_reasons(&envelope, &input.schema, "output", "stdin"),
+                        )
+                    }
+                } else if producer_contract.then_edge_accepts(&input.schema) {
+                    (true, Vec::new())
+                } else {
+                    let reasons = producer_contract
+                        .output
+                        .as_ref()
+                        .map(|output| {
+                            schema_mismatch_reasons(
+                                &output.value_schema(),
+                                &input.schema,
+                                "output",
+                                "stdin",
+                            )
+                        })
+                        .unwrap_or_default();
+                    (false, reasons)
+                };
+            if compatible {
                 continue;
             }
-            diagnostics.push(Diagnostic::error(
-                "applet.then.type_mismatch",
+            let message = if mismatch_reasons.is_empty() {
                 format!(
                     "then connects {:?} output to {:?} stdin, but the declared output schema does not fit the typed stdin input",
                     producer_manifest.name,
                     consumer_manifest.name,
-                ),
+                )
+            } else {
+                format!(
+                    "then connects {:?} output to {:?} stdin, but the declared output schema does not fit the typed stdin input: {}",
+                    producer_manifest.name,
+                    consumer_manifest.name,
+                    mismatch_reasons.join("; "),
+                )
+            };
+            diagnostics.push(Diagnostic::error(
+                "applet.pipeline.incompatible",
+                message,
                 line_starts.span(source, pair[1].line),
             ));
             continue;

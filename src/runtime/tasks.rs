@@ -10,6 +10,7 @@ use crate::tasks::{CancellationToken, TaskHandle, TaskScope};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(panic = "unwind")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -506,11 +507,23 @@ pub(super) fn run_group(
                 );
             }
             let sender = sender.clone();
+            let step_context = WorkerStepContext::capture();
+            let task_label = {
+                #[cfg(panic = "unwind")]
+                {
+                    format!("task {:?} (applet {:?})", task.id, task.applet)
+                }
+                #[cfg(not(panic = "unwind"))]
+                {
+                    String::new()
+                }
+            };
             let handle = match scope.spawn(move |token| {
                 let _output_scope = super::OutputScopeGuard::enter(super::OutputScope::TaskGroup);
+                let _step_context = step_context.enter();
                 let mut context = context;
                 context.cancel_wakes.push(token.cancellation_wake());
-                let result = catch_unwind(AssertUnwindSafe(|| {
+                let result = run_catching_task_panic(&task_label, || {
                     let _environment = environment
                         .map(|overlay| crate::capabilities::CommandEnvScope::enter(Some(overlay)));
                     token.check()?;
@@ -526,8 +539,7 @@ pub(super) fn run_group(
                         token.cancellation_flag(),
                         context,
                     )
-                }))
-                .unwrap_or_else(|payload| Err(task_panic(payload)));
+                });
                 let launched_processes = result
                     .as_ref()
                     .map(|result| result.launched_processes)
@@ -1175,10 +1187,22 @@ pub(super) fn run_each(
                 Arc::clone(&shared_options)
             };
             let sender = sender.clone();
+            let step_context = WorkerStepContext::capture();
+            let task_label = {
+                #[cfg(panic = "unwind")]
+                {
+                    format!("element {index} (applet {applet:?})")
+                }
+                #[cfg(not(panic = "unwind"))]
+                {
+                    String::new()
+                }
+            };
             let spawned = scope.spawn(move |token| {
                 let _output_scope = super::OutputScopeGuard::enter(super::OutputScope::TaskGroup);
+                let _step_context = step_context.enter();
                 context.cancel_wakes.push(token.cancellation_wake());
-                let result = catch_unwind(AssertUnwindSafe(|| {
+                let result = run_catching_task_panic(&task_label, || {
                     let _environment = environment
                         .map(|overlay| crate::capabilities::CommandEnvScope::enter(Some(overlay)));
                     token.check()?;
@@ -1197,8 +1221,7 @@ pub(super) fn run_each(
                         token.cancellation_flag(),
                         context,
                     )
-                }))
-                .unwrap_or_else(|payload| Err(task_panic(payload)));
+                });
                 let launched_processes = result
                     .as_ref()
                     .map(|result| result.launched_processes)
@@ -2032,13 +2055,143 @@ fn valid_task_identifier(name: &str) -> bool {
         && !matches!(name, "true" | "false")
 }
 
-fn task_panic(payload: Box<dyn std::any::Any + Send>) -> anyhow::Error {
+/// Snapshot of the caller thread's active step-id context, carried onto pooled
+/// task workers so panic hooks (`security::install_panic_hook`) and structured
+/// diagnostics report the enclosing step and source line instead of `null`.
+struct WorkerStepContext {
+    ids: Option<Arc<[Arc<str>]>>,
+    index: usize,
+}
+
+impl WorkerStepContext {
+    fn capture() -> Self {
+        let ids = super::STEP_IDS.with(|cell| cell.borrow().clone());
+        let index = super::STEP_INDEX.with(std::cell::Cell::get);
+        Self { ids, index }
+    }
+
+    fn enter(self) -> WorkerStepGuard {
+        let previous_ids = super::STEP_IDS.with(|cell| cell.replace(self.ids));
+        let previous_index = super::STEP_INDEX.with(|cell| cell.replace(self.index));
+        WorkerStepGuard {
+            previous_ids,
+            previous_index,
+        }
+    }
+}
+
+struct WorkerStepGuard {
+    previous_ids: Option<Arc<[Arc<str>]>>,
+    previous_index: usize,
+}
+
+impl Drop for WorkerStepGuard {
+    fn drop(&mut self) {
+        super::STEP_IDS.with(|cell| *cell.borrow_mut() = self.previous_ids.take());
+        super::STEP_INDEX.with(|cell| cell.set(self.previous_index));
+    }
+}
+
+/// Run a task worker closure. Under `panic = "unwind"` (debug and test builds),
+/// panics are converted into an error carrying worker source/step context so the
+/// completion channel still receives a record. Under `panic = "abort"` (release
+/// binaries), `catch_unwind` cannot contain panics: the host panic hook runs
+/// with the propagated step context and the process aborts.
+fn run_catching_task_panic<T>(
+    #[cfg_attr(not(panic = "unwind"), allow(unused_variables))] task_label: &str,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    #[cfg(panic = "unwind")]
+    {
+        catch_unwind(AssertUnwindSafe(work))
+            .unwrap_or_else(|payload| Err(task_panic(task_label, payload)))
+    }
+    #[cfg(not(panic = "unwind"))]
+    {
+        work()
+    }
+}
+
+#[cfg(panic = "unwind")]
+fn task_panic(task_label: &str, payload: Box<dyn std::any::Any + Send>) -> anyhow::Error {
     let message = payload
         .downcast_ref::<&str>()
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("non-string panic payload");
-    anyhow!("task worker panicked: {message}")
+    match crate::runtime::current_step_id() {
+        Some(step_id) => anyhow!("task worker panicked at {task_label}, step {step_id}: {message}"),
+        None => anyhow!("task worker panicked at {task_label}: {message}"),
+    }
+}
+
+#[cfg(test)]
+mod fault_context_tests {
+    use super::*;
+
+    #[test]
+    fn worker_step_context_propagates_and_restores_on_pooled_worker() {
+        let program = crate::parser::parse("use value \"first\"\nuse value \"second\"\n").unwrap();
+        let ids = crate::ast::step_ids(&program.steps);
+        let expected = ids[1].clone();
+
+        let _scope = crate::runtime::StepIdScope::enter(&program.steps, true);
+        crate::runtime::set_current_step(1);
+
+        let mut pool = TaskScope::new(1, None).unwrap();
+        let step_context = WorkerStepContext::capture();
+        let seen = pool
+            .spawn(move |_| {
+                let _guard = step_context.enter();
+                Ok(crate::runtime::current_step_id().map(|id| id.to_string()))
+            })
+            .and_then(|handle| pool.join(handle))
+            .unwrap();
+        assert_eq!(seen.as_deref(), Some(expected.as_str()));
+
+        // The next job on the same pooled worker thread must not see the prior step id.
+        let leaked = pool
+            .spawn(|_| Ok(crate::runtime::current_step_id().map(|id| id.to_string())))
+            .and_then(|handle| pool.join(handle))
+            .unwrap();
+        assert_eq!(leaked, None);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn catching_task_panic_reports_task_and_step_context() {
+        let program = crate::parser::parse("use value \"step\"\n").unwrap();
+        let expected = crate::ast::step_ids(&program.steps)[0].clone();
+
+        let _scope = crate::runtime::StepIdScope::enter(&program.steps, true);
+        crate::runtime::set_current_step(0);
+
+        let mut pool = TaskScope::new(1, None).unwrap();
+        let step_context = WorkerStepContext::capture();
+        let error = pool
+            .spawn(move |_| {
+                let _guard = step_context.enter();
+                run_catching_task_panic(
+                    "task \"doomed\" (applet \"fixture.panic\")",
+                    || -> Result<()> { panic!("synthetic worker panic") },
+                )
+            })
+            .and_then(|handle| pool.join(handle))
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("task worker panicked"), "{message}");
+        assert!(message.contains("doomed"), "{message}");
+        assert!(message.contains("fixture.panic"), "{message}");
+        assert!(message.contains(&expected), "{message}");
+        assert!(message.contains("synthetic worker panic"), "{message}");
+
+        // The guard must also restore the pooled worker after an unwind.
+        let leaked = pool
+            .spawn(|_| Ok(crate::runtime::current_step_id().map(|id| id.to_string())))
+            .and_then(|handle| pool.join(handle))
+            .unwrap();
+        assert_eq!(leaked, None);
+    }
 }
 
 #[cfg(test)]

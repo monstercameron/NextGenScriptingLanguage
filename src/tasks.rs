@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
+#[cfg(panic = "unwind")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -406,7 +407,10 @@ impl TaskScope {
     ///
     /// The closure must own its inputs and observe the token while it runs.
     /// A spawn attempted at capacity fails immediately, allowing schedulers to
-    /// decide which ready task should wait. Panics become ordinary task errors.
+    /// decide which ready task should wait. Under `panic = "unwind"` (debug
+    /// and test builds), panics become ordinary task errors; under
+    /// `panic = "abort"` (release binaries), a worker panic runs the host
+    /// panic hook and terminates the process.
     pub fn spawn<T, F>(&mut self, work: F) -> Result<TaskHandle<T>>
     where
         T: Send + 'static,
@@ -470,8 +474,7 @@ impl TaskScope {
                 deadline,
                 wake,
             };
-            let result = catch_unwind(AssertUnwindSafe(|| work(token)))
-                .unwrap_or_else(|payload| Err(task_panic(payload)));
+            let result = run_catching_task_panic(|| work(token));
             let _ = sender.send(result);
             worker_finished.store(true, Ordering::Release);
             worker_active.fetch_sub(1, Ordering::AcqRel);
@@ -604,7 +607,12 @@ fn worker_loop(queue: Arc<WorkerQueue>) {
             state.jobs.pop_front()
         };
         if let Some(job) = job {
+            // Only unwind builds can isolate a panicking job and keep the
+            // pooled worker alive; abort builds terminate in the panic hook.
+            #[cfg(panic = "unwind")]
             let _ = catch_unwind(AssertUnwindSafe(job));
+            #[cfg(not(panic = "unwind"))]
+            job();
         }
     }
 }
@@ -637,6 +645,21 @@ impl std::fmt::Display for TaskDeadlineExceeded {
 
 impl std::error::Error for TaskDeadlineExceeded {}
 
+/// Run a task closure, converting panics into task errors only when unwinding
+/// is enabled. Under `panic = "abort"` (release binaries), `catch_unwind`
+/// cannot contain panics: the host panic hook runs and the process aborts.
+fn run_catching_task_panic<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    #[cfg(panic = "unwind")]
+    {
+        catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|payload| Err(task_panic(payload)))
+    }
+    #[cfg(not(panic = "unwind"))]
+    {
+        work()
+    }
+}
+
+#[cfg(panic = "unwind")]
 fn task_panic(payload: Box<dyn Any + Send>) -> anyhow::Error {
     let message = payload
         .downcast_ref::<&str>()

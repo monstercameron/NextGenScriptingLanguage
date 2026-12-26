@@ -3,6 +3,11 @@
 //! each input's name, type, whether it is required or its default, and its
 //! source, and shows each input's `described as` text. `--format omarchy-metadata`
 //! prints the `# omarchy:` command-metadata lines that the declarations can supply.
+//! Leading `# omarchy:KEY=VALUE` headers in the first 80 lines are parsed, validated
+//! (including `summary`, `description`, `usage`, `args`, `group`, `category`, `alias`,
+//! `flags`, `example`/`examples`, `requires`, `hidden`, and `requires-sudo`), and
+//! surfaced in both text help and the optional `omarchy` JSON object (omitted when
+//! no `# omarchy:` headers are present to preserve `help.v1.schema.json` compatibility).
 //! A `# execute-description: TEXT` header in the leading comment block gives the
 //! program's purpose, shown above the usage line and in the `description` field.
 //! Indented continuation lines (`#   TEXT` or `#\tTEXT`) immediately following it are
@@ -35,6 +40,22 @@ const OMARCHY_PREFIX: &str = "omarchy:";
 const OMARCHY_METADATA: &str = "omarchy-metadata";
 /// Omarchy reads its metadata from the first 80 lines of a command file.
 const OMARCHY_WINDOW: usize = 80;
+/// Supported `# omarchy:KEY=VALUE` metadata keys, listed in diagnostics.
+const OMARCHY_KEYS: &[&str] = &[
+    "summary",
+    "description",
+    "usage",
+    "args",
+    "group",
+    "category",
+    "alias",
+    "flags",
+    "example",
+    "examples",
+    "requires",
+    "hidden",
+    "requires-sudo",
+];
 
 /// Program-level `# execute-description:` and `# execute-example:` metadata parsed from a
 /// leading comment block (either the file itself or a `define a program named` body).
@@ -42,6 +63,91 @@ const OMARCHY_WINDOW: usize = 80;
 pub struct ProgramHeaders {
     pub description: Option<String>,
     pub examples: Vec<String>,
+}
+
+/// Structured `# omarchy:` CLI metadata parsed from the first 80 lines of a command file
+/// or supplied to [`render_omarchy_headers`].
+///
+/// Supports upstream `bin/omarchy` keys (`summary`, `args`, `examples`, `group`, `alias`,
+/// `hidden`, `requires-sudo`) and extended CLI metadata keys (`description`, `usage`,
+/// `category`, `flags`, `example`, `requires`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OmarchyMetadata {
+    pub summary: Option<String>,
+    pub description: Option<String>,
+    pub usage: Option<String>,
+    pub args: Option<String>,
+    pub group: Option<String>,
+    pub category: Option<String>,
+    pub aliases: Vec<String>,
+    pub flags: Vec<String>,
+    pub examples: Vec<String>,
+    pub requires: Vec<String>,
+    pub hidden: Option<bool>,
+    pub requires_sudo: Option<bool>,
+}
+
+impl OmarchyMetadata {
+    /// True when no metadata field is populated.
+    pub fn is_empty(&self) -> bool {
+        self.summary.is_none()
+            && self.description.is_none()
+            && self.usage.is_none()
+            && self.args.is_none()
+            && self.group.is_none()
+            && self.category.is_none()
+            && self.aliases.is_empty()
+            && self.flags.is_empty()
+            && self.examples.is_empty()
+            && self.requires.is_empty()
+            && self.hidden.is_none()
+            && self.requires_sudo.is_none()
+    }
+
+    /// Serialize populated metadata fields to JSON. Unset fields are omitted.
+    ///
+    /// Field names: `summary`, `description`, `usage`, `args`, `group`, `category`,
+    /// `aliases`, `flags`, `examples`, `requires`, `hidden`, `requires_sudo`.
+    pub fn to_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        if let Some(value) = &self.summary {
+            map.insert("summary".to_owned(), json!(value));
+        }
+        if let Some(value) = &self.description {
+            map.insert("description".to_owned(), json!(value));
+        }
+        if let Some(value) = &self.usage {
+            map.insert("usage".to_owned(), json!(value));
+        }
+        if let Some(value) = &self.args {
+            map.insert("args".to_owned(), json!(value));
+        }
+        if let Some(value) = &self.group {
+            map.insert("group".to_owned(), json!(value));
+        }
+        if let Some(value) = &self.category {
+            map.insert("category".to_owned(), json!(value));
+        }
+        if !self.aliases.is_empty() {
+            map.insert("aliases".to_owned(), json!(self.aliases));
+        }
+        if !self.flags.is_empty() {
+            map.insert("flags".to_owned(), json!(self.flags));
+        }
+        if !self.examples.is_empty() {
+            map.insert("examples".to_owned(), json!(self.examples));
+        }
+        if !self.requires.is_empty() {
+            map.insert("requires".to_owned(), json!(self.requires));
+        }
+        if let Some(value) = self.hidden {
+            map.insert("hidden".to_owned(), json!(value));
+        }
+        if let Some(value) = self.requires_sudo {
+            map.insert("requires_sudo".to_owned(), json!(value));
+        }
+        Value::Object(map)
+    }
 }
 
 /// Run the `help` subcommand and return the process exit status.
@@ -126,12 +232,27 @@ pub fn cli_with_access(
 }
 
 /// The `--json` object for one program: `describe` plus the leading-comment `description`
-/// and `examples` fields, and any nested reusable-program headers under `programs`.
+/// and `examples` fields, any nested reusable-program headers under `programs`, and any
+/// parsed `# omarchy:` metadata under `omarchy`. When no `# omarchy:` headers are present,
+/// the `omarchy` key is omitted so the output stays compatible with `help.v1.schema.json`.
 pub fn describe_with_source(program: &Program, program_path: &str, source: &str) -> Result<Value> {
     let mut help = describe(program, program_path);
     let headers = parse_headers(source)?;
-    help["description"] = json!(headers.description);
-    help["examples"] = json!(headers.examples);
+    let omarchy = parse_omarchy_headers(source)?;
+    let description = headers
+        .description
+        .or_else(|| omarchy.description.clone())
+        .or_else(|| omarchy.summary.clone());
+    help["description"] = json!(description);
+    let examples = if headers.examples.is_empty() && !omarchy.examples.is_empty() {
+        omarchy.examples.clone()
+    } else {
+        headers.examples
+    };
+    help["examples"] = json!(examples);
+    if let Some(usage) = &omarchy.usage {
+        help["usage"] = json!(usage);
+    }
     let nested = nested_program_headers(source)?;
     if !nested.is_empty() {
         let mut programs = serde_json::Map::new();
@@ -146,6 +267,9 @@ pub fn describe_with_source(program: &Program, program_path: &str, source: &str)
         }
         help["programs"] = Value::Object(programs);
     }
+    if !omarchy.is_empty() {
+        help["omarchy"] = omarchy.to_json();
+    }
     Ok(help)
 }
 
@@ -156,6 +280,20 @@ fn help_object(program: &Program, program_path: &str, source: &str) -> Result<Va
 /// The same text `execute help FILE` prints, for a script's own `--help`.
 pub fn render_program_help(program: &Program, program_path: &str) -> String {
     render_text(&describe(program, program_path))
+}
+
+/// The same text `execute help FILE` prints, including leading-comment and `# omarchy:`
+/// metadata headers parsed from `source`.
+pub fn render_program_help_with_source(
+    program: &Program,
+    program_path: &str,
+    source: &str,
+) -> Result<String> {
+    Ok(render_text(&describe_with_source(
+        program,
+        program_path,
+        source,
+    )?))
 }
 
 /// The help object for one parsed program.
@@ -700,6 +838,98 @@ fn render_text(description: &Value) -> String {
             }
         }
     }
+    if let Some(omarchy) = description
+        .get("omarchy")
+        .and_then(Value::as_object)
+        .filter(|items| !items.is_empty())
+    {
+        let mut lines = Vec::new();
+        if let Some(summary) = omarchy.get("summary").and_then(Value::as_str) {
+            lines.push(format!("  summary: {}", escape_terminal_field(summary)));
+        }
+        if let Some(desc) = omarchy.get("description").and_then(Value::as_str) {
+            if description["description"].as_str() != Some(desc) {
+                lines.push(format!("  description: {}", escape_terminal_field(desc)));
+            }
+        }
+        if let Some(args) = omarchy.get("args").and_then(Value::as_str) {
+            lines.push(format!("  args: {}", escape_terminal_field(args)));
+        }
+        if let Some(group) = omarchy.get("group").and_then(Value::as_str) {
+            lines.push(format!("  group: {}", escape_terminal_field(group)));
+        }
+        if let Some(category) = omarchy.get("category").and_then(Value::as_str) {
+            lines.push(format!("  category: {}", escape_terminal_field(category)));
+        }
+        if let Some(aliases) = omarchy
+            .get("aliases")
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty())
+        {
+            let joined = aliases
+                .iter()
+                .filter_map(Value::as_str)
+                .map(escape_terminal_field)
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("  alias: {joined}"));
+        }
+        if let Some(flags) = omarchy
+            .get("flags")
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty())
+        {
+            let joined = flags
+                .iter()
+                .filter_map(Value::as_str)
+                .map(escape_terminal_field)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            lines.push(format!("  flags: {joined}"));
+        }
+        if let Some(examples) = omarchy
+            .get("examples")
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty())
+        {
+            let shown_examples = description.get("examples").and_then(Value::as_array);
+            if shown_examples != Some(examples) {
+                let joined = examples
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(escape_terminal_field)
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                lines.push(format!("  examples: {joined}"));
+            }
+        }
+        if let Some(requires) = omarchy
+            .get("requires")
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty())
+        {
+            let joined = requires
+                .iter()
+                .filter_map(Value::as_str)
+                .map(escape_terminal_field)
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("  requires: {joined}"));
+        }
+        if let Some(hidden) = omarchy.get("hidden").and_then(Value::as_bool) {
+            lines.push(format!("  hidden: {hidden}"));
+        }
+        if let Some(requires_sudo) = omarchy.get("requires_sudo").and_then(Value::as_bool) {
+            lines.push(format!("  requires-sudo: {requires_sudo}"));
+        }
+        if !lines.is_empty() {
+            text.push_str("\nOmarchy:\n");
+            for line in lines {
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+    }
     escape_controls(&text)
 }
 
@@ -721,13 +951,15 @@ fn push_description(text: &mut String, input: &Value) {
 /// The `# omarchy:` lines the declarations can supply, one per line. `summary` joins
 /// the `described as` texts, and `args` lists the positional inputs. Keys that need
 /// information the language does not declare (group, alias, hidden, requires-sudo)
-/// are not emitted.
+/// are not emitted. Use [`render_omarchy_headers`] to emit a full header block with
+/// explicit [`OmarchyMetadata`] values.
 pub fn render_omarchy_metadata(program: &Program) -> String {
     let mut lines = Vec::new();
     let summary: Vec<String> = program
         .inputs
         .iter()
         .filter_map(|input| input.description.as_deref().map(header_value))
+        .filter(|value| !value.is_empty())
         .collect();
     if !summary.is_empty() {
         lines.push(format!("# omarchy:summary={}", summary.join("; ")));
@@ -739,32 +971,433 @@ pub fn render_omarchy_metadata(program: &Program) -> String {
     lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
-/// Problems with `# omarchy:` lines already in a command file: a line past the first
-/// 80 lines, or a line that differs from what `render_omarchy_metadata` generates.
+/// Generate a canonical `# omarchy:` header comment block from a parsed program's
+/// declarations and explicit [`OmarchyMetadata`].
+///
+/// Explicit fields in `metadata` take precedence. Missing `summary`, `args`, and `flags`
+/// values are synthesized from the program's `accept` declarations when available. Every
+/// emitted value is sanitized with `header_value` so control characters and line
+/// separators cannot break out of the comment line.
+pub fn render_omarchy_headers(program: &Program, metadata: &OmarchyMetadata) -> String {
+    let mut lines = Vec::new();
+
+    let summary = metadata
+        .summary
+        .as_deref()
+        .map(header_value)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let parts: Vec<String> = program
+                .inputs
+                .iter()
+                .filter_map(|input| input.description.as_deref().map(header_value))
+                .filter(|value| !value.is_empty())
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("; "))
+        });
+    if let Some(value) = summary {
+        lines.push(format!("# omarchy:summary={value}"));
+    }
+
+    if let Some(value) = metadata
+        .description
+        .as_deref()
+        .map(header_value)
+        .filter(|value| !value.is_empty())
+    {
+        lines.push(format!("# omarchy:description={value}"));
+    }
+
+    if let Some(value) = metadata
+        .usage
+        .as_deref()
+        .map(header_value)
+        .filter(|value| !value.is_empty())
+    {
+        lines.push(format!("# omarchy:usage={value}"));
+    }
+
+    let args = metadata
+        .args
+        .as_deref()
+        .map(header_value)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let tokens: Vec<String> = program.inputs.iter().filter_map(argument_token).collect();
+            (!tokens.is_empty()).then(|| tokens.join(" "))
+        });
+    if let Some(value) = args {
+        lines.push(format!("# omarchy:args={value}"));
+    }
+
+    if let Some(value) = metadata
+        .group
+        .as_deref()
+        .map(header_value)
+        .filter(|value| !value.is_empty())
+    {
+        lines.push(format!("# omarchy:group={value}"));
+    }
+
+    if let Some(value) = metadata
+        .category
+        .as_deref()
+        .map(header_value)
+        .filter(|value| !value.is_empty())
+    {
+        lines.push(format!("# omarchy:category={value}"));
+    }
+
+    for alias in &metadata.aliases {
+        let value = header_value(alias);
+        if !value.is_empty() {
+            lines.push(format!("# omarchy:alias={value}"));
+        }
+    }
+
+    let flags: Vec<String> = if metadata.flags.is_empty() {
+        program
+            .inputs
+            .iter()
+            .filter_map(flag_spelling)
+            .map(|flag| header_value(&flag))
+            .filter(|value| !value.is_empty())
+            .collect()
+    } else {
+        metadata
+            .flags
+            .iter()
+            .map(|flag| header_value(flag))
+            .filter(|value| !value.is_empty())
+            .collect()
+    };
+    if !flags.is_empty() {
+        lines.push(format!("# omarchy:flags={}", flags.join(" | ")));
+    }
+
+    let examples: Vec<String> = metadata
+        .examples
+        .iter()
+        .map(|example| header_value(example))
+        .filter(|value| !value.is_empty())
+        .collect();
+    if !examples.is_empty() {
+        lines.push(format!("# omarchy:examples={}", examples.join(" | ")));
+    }
+
+    let requires: Vec<String> = metadata
+        .requires
+        .iter()
+        .map(|item| header_value(item))
+        .filter(|value| !value.is_empty())
+        .collect();
+    if !requires.is_empty() {
+        lines.push(format!("# omarchy:requires={}", requires.join(", ")));
+    }
+
+    if let Some(hidden) = metadata.hidden {
+        lines.push(format!("# omarchy:hidden={hidden}"));
+    }
+
+    if let Some(requires_sudo) = metadata.requires_sudo {
+        lines.push(format!("# omarchy:requires-sudo={requires_sudo}"));
+    }
+
+    lines.iter().map(|line| format!("{line}\n")).collect()
+}
+
+/// Parse and validate all `# omarchy:` CLI metadata headers in `source`.
+///
+/// Fails closed with line-numbered diagnostics if any `# omarchy:` header is malformed,
+/// uses an unknown key, has an empty or invalid value, repeats a single-value key, or
+/// sits past the first 80 lines.
+pub fn parse_omarchy_headers(source: &str) -> Result<OmarchyMetadata> {
+    let parsed = parse_omarchy_block(source);
+    if !parsed.problems.is_empty() {
+        bail!("{}", parsed.problems.join("\n"));
+    }
+    Ok(parsed.metadata)
+}
+
+/// Validation diagnostics for `# omarchy:` headers in `source`, without checking
+/// agreement against a parsed program's `accept` declarations.
+pub fn omarchy_header_warnings(source: &str) -> Vec<String> {
+    parse_omarchy_block(source).problems
+}
+
+/// Problems with `# omarchy:` lines already in a command file: malformed or unknown
+/// headers, duplicate single-value keys, invalid booleans, lines past the first 80
+/// lines, or declaration-derived keys (`summary`, `args`) that differ from what
+/// `render_omarchy_metadata` generates.
 pub fn omarchy_metadata_problems(source: &str, program: &Program) -> Vec<String> {
     let generated = render_omarchy_metadata(program);
     let expected: BTreeMap<&str, &str> = generated
         .lines()
         .filter_map(|line| Some((metadata_key(line)?, line)))
         .collect();
+    let parsed = parse_omarchy_block(source);
+    let mut problems = parsed.problems;
+    for (number, line, key) in parsed.declaration_lines {
+        if key == "summary" || key == "args" {
+            if expected.get(key.as_str()).copied() != Some(line.as_str()) {
+                problems.push(format!(
+                    "line {number}: `# omarchy:{key}` does not match the program's declarations"
+                ));
+            }
+        }
+    }
+    problems
+}
+
+struct ParsedOmarchyBlock {
+    metadata: OmarchyMetadata,
+    problems: Vec<String>,
+    declaration_lines: Vec<(usize, String, String)>,
+}
+
+fn parse_omarchy_block(source: &str) -> ParsedOmarchyBlock {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut metadata = OmarchyMetadata::default();
     let mut problems = Vec::new();
+    let mut declaration_lines = Vec::new();
+    let mut seen_single: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut in_raw_block = false;
+
     for (index, line) in source.lines().enumerate() {
-        let Some(key) = metadata_key(line) else {
+        let number = index + 1;
+        let trimmed = line.trim();
+        let is_comment = trimmed.starts_with('#');
+        if in_raw_block {
+            if line.matches("\"\"\"").count() % 2 == 1 {
+                in_raw_block = false;
+            }
+            continue;
+        }
+        if !is_comment && line.matches("\"\"\"").count() % 2 == 1 {
+            in_raw_block = true;
+            continue;
+        }
+        if !is_comment {
+            continue;
+        }
+        let Some(after_hashes) = trimmed
+            .strip_prefix('#')
+            .map(|rest| rest.trim_start_matches('#').trim_start())
+        else {
             continue;
         };
-        let number = index + 1;
+        let Some(body) = after_hashes.strip_prefix(OMARCHY_PREFIX) else {
+            continue;
+        };
+        let Some((raw_key, raw_value)) = body.split_once('=') else {
+            if index >= OMARCHY_WINDOW {
+                problems.push(format!(
+                    "line {number}: `# omarchy:` metadata must sit within the first {OMARCHY_WINDOW} lines"
+                ));
+            }
+            problems.push(format!(
+                "line {number}: malformed `# omarchy:` header (expected `# omarchy:KEY=VALUE`): {trimmed}"
+            ));
+            continue;
+        };
+        let key = raw_key.trim();
+        if key.is_empty() {
+            if index >= OMARCHY_WINDOW {
+                problems.push(format!(
+                    "line {number}: `# omarchy:` metadata must sit within the first {OMARCHY_WINDOW} lines"
+                ));
+            }
+            problems.push(format!(
+                "line {number}: malformed `# omarchy:` header (missing key): {trimmed}"
+            ));
+            continue;
+        }
+        if raw_key != key {
+            problems.push(format!(
+                "line {number}: malformed `# omarchy:` header (unexpected whitespace around key `{key}`): {trimmed}"
+            ));
+            continue;
+        }
         if index >= OMARCHY_WINDOW {
             problems.push(format!(
                 "line {number}: `# omarchy:` metadata must sit within the first {OMARCHY_WINDOW} lines"
             ));
         }
-        if expected.get(key).copied() != Some(line) {
+        let value = raw_value.trim();
+        if value.is_empty() {
             problems.push(format!(
-                "line {number}: `# omarchy:{key}` does not match the program's declarations"
+                "line {number}: `# omarchy:{key}` needs a value after '='"
             ));
+            continue;
+        }
+        match key {
+            "summary" => {
+                declaration_lines.push((number, line.to_owned(), key.to_owned()));
+                set_single_header(
+                    &mut metadata.summary,
+                    &mut seen_single,
+                    "summary",
+                    number,
+                    value.to_owned(),
+                    &mut problems,
+                );
+            }
+            "description" => {
+                set_single_header(
+                    &mut metadata.description,
+                    &mut seen_single,
+                    "description",
+                    number,
+                    value.to_owned(),
+                    &mut problems,
+                );
+            }
+            "usage" => {
+                set_single_header(
+                    &mut metadata.usage,
+                    &mut seen_single,
+                    "usage",
+                    number,
+                    value.to_owned(),
+                    &mut problems,
+                );
+            }
+            "args" => {
+                declaration_lines.push((number, line.to_owned(), key.to_owned()));
+                set_single_header(
+                    &mut metadata.args,
+                    &mut seen_single,
+                    "args",
+                    number,
+                    value.to_owned(),
+                    &mut problems,
+                );
+            }
+            "group" => {
+                set_single_header(
+                    &mut metadata.group,
+                    &mut seen_single,
+                    "group",
+                    number,
+                    value.to_owned(),
+                    &mut problems,
+                );
+            }
+            "category" => {
+                set_single_header(
+                    &mut metadata.category,
+                    &mut seen_single,
+                    "category",
+                    number,
+                    value.to_owned(),
+                    &mut problems,
+                );
+            }
+            "hidden" => {
+                match parse_omarchy_bool(value) {
+                    Some(flag) => set_single_header(
+                        &mut metadata.hidden,
+                        &mut seen_single,
+                        "hidden",
+                        number,
+                        flag,
+                        &mut problems,
+                    ),
+                    None => problems.push(format!(
+                        "line {number}: `# omarchy:hidden` expects `true` or `false`, got `{value}`"
+                    )),
+                }
+            }
+            "requires-sudo" => {
+                match parse_omarchy_bool(value) {
+                    Some(flag) => set_single_header(
+                        &mut metadata.requires_sudo,
+                        &mut seen_single,
+                        "requires-sudo",
+                        number,
+                        flag,
+                        &mut problems,
+                    ),
+                    None => problems.push(format!(
+                        "line {number}: `# omarchy:requires-sudo` expects `true` or `false`, got `{value}`"
+                    )),
+                }
+            }
+            "alias" => match split_non_empty_list(value, ',') {
+                Ok(items) => metadata.aliases.extend(items),
+                Err(message) => problems.push(format!(
+                    "line {number}: malformed `# omarchy:alias` header ({message})"
+                )),
+            },
+            "flags" => match split_non_empty_list(value, '|') {
+                Ok(items) => metadata.flags.extend(items),
+                Err(message) => problems.push(format!(
+                    "line {number}: malformed `# omarchy:flags` header ({message})"
+                )),
+            },
+            "example" => metadata.examples.push(value.to_owned()),
+            "examples" => match split_non_empty_list(value, '|') {
+                Ok(items) => metadata.examples.extend(items),
+                Err(message) => problems.push(format!(
+                    "line {number}: malformed `# omarchy:examples` header ({message})"
+                )),
+            },
+            "requires" => match split_non_empty_list(value, ',') {
+                Ok(items) => metadata.requires.extend(items),
+                Err(message) => problems.push(format!(
+                    "line {number}: malformed `# omarchy:requires` header ({message})"
+                )),
+            },
+            other => problems.push(format!(
+                "line {number}: unknown `# omarchy:` metadata key `{other}`; expected one of: {}",
+                OMARCHY_KEYS.join(", ")
+            )),
         }
     }
-    problems
+
+    ParsedOmarchyBlock {
+        metadata,
+        problems,
+        declaration_lines,
+    }
+}
+
+fn set_single_header<T>(
+    slot: &mut Option<T>,
+    seen: &mut BTreeMap<&'static str, usize>,
+    key: &'static str,
+    number: usize,
+    value: T,
+    problems: &mut Vec<String>,
+) {
+    if let Some(first_line) = seen.get(key) {
+        problems.push(format!(
+            "line {number}: duplicate `# omarchy:{key}` header (first seen on line {first_line})"
+        ));
+    } else {
+        seen.insert(key, number);
+        *slot = Some(value);
+    }
+}
+
+fn parse_omarchy_bool(value: &str) -> Option<bool> {
+    match value {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn split_non_empty_list(value: &str, separator: char) -> Result<Vec<String>, &'static str> {
+    let mut items = Vec::new();
+    for part in value.split(separator) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err("empty list entry");
+        }
+        items.push(trimmed.to_owned());
+    }
+    Ok(items)
 }
 
 /// The key of an `# omarchy:KEY=VALUE` line, or `None` for any other line.

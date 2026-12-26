@@ -46,8 +46,11 @@ const DEFAULT_POOL_CAPACITY: usize = 16;
 pub const MAX_POOL_CAPACITY: usize = 1024;
 #[cfg(any(unix, windows))]
 const MAX_POOL_WAIT: Duration = Duration::from_secs(30);
+/// Bounded fallback wait for observing an unnotified `cancelled` flag while
+/// blocked in a worker exchange or slot acquisition. Slot release/removal
+/// (`Condvar`), writer completion, and pipe readiness all wake immediately.
 #[cfg(any(unix, windows))]
-const IO_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const IO_POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(any(unix, windows))]
 const IO_CHUNK_BYTES: usize = 8192;
 

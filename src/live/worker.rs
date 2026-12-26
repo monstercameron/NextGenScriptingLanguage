@@ -3,7 +3,7 @@ use crate::ast::{ListenSource, Program, Trigger};
 use crate::runtime::{self, RunOptions};
 use crate::schedule::advance_cron_minute;
 use anyhow::{bail, Context, Result};
-use chrono::Local;
+use chrono::{Local, Timelike};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -14,11 +14,16 @@ use std::time::{Duration, Instant};
 struct Producer {
     epoch: u64,
     cancel: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     handle: Option<JoinHandle<()>>,
 }
 impl Drop for Producer {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        {
+            let _state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.cancel.store(true, Ordering::Relaxed);
+            self.shared.wake.notify_all();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -80,11 +85,7 @@ fn start_producer(shared: &Arc<Shared>, options: &RunOptions, epoch: u64) -> Res
                             return Ok(());
                         }
                     }
-                    state = control
-                        .wake
-                        .wait_timeout(state, Duration::from_millis(20))
-                        .unwrap()
-                        .0;
+                    state = control.wake.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
             },
         );
@@ -106,6 +107,7 @@ fn start_producer(shared: &Arc<Shared>, options: &RunOptions, epoch: u64) -> Res
     Ok(Producer {
         epoch,
         cancel,
+        shared: Arc::clone(shared),
         handle: Some(handle),
     })
 }
@@ -157,11 +159,7 @@ pub(super) fn run(shared: Arc<Shared>, options: RunOptions) {
                     && !state.running
                     && state.ui_epoch == epoch
                 {
-                    state = shared
-                        .wake
-                        .wait_timeout(state, Duration::from_millis(20))
-                        .unwrap()
-                        .0;
+                    state = shared.wake.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
             }
             continue;
@@ -209,12 +207,7 @@ pub(super) fn run(shared: Arc<Shared>, options: RunOptions) {
                 state.changed("paused");
                 shared.wake.notify_all();
             }
-            drop(
-                shared
-                    .wake
-                    .wait_timeout(state, Duration::from_millis(20))
-                    .unwrap(),
-            );
+            drop(shared.wake.wait(state).unwrap_or_else(|e| e.into_inner()));
             continue;
         }
         if let Some(stream) = state.plan.stream.clone() {
@@ -334,8 +327,22 @@ pub(super) fn run(shared: Arc<Shared>, options: RunOptions) {
                     state.changed("waiting");
                     shared.wake.notify_all();
                 }
-                let wait = trigger_wait(trigger.as_ref().unwrap(), next_tick, Instant::now());
-                drop(shared.wake.wait_timeout(state, wait).unwrap());
+                match trigger.as_ref().unwrap() {
+                    Trigger::Listen { .. } => {
+                        // Producer enqueue, exit, stop, pause, and source edits all
+                        // notify `shared.wake` under `shared.state`.
+                        drop(shared.wake.wait(state).unwrap_or_else(|e| e.into_inner()));
+                    }
+                    active => {
+                        let wait = trigger_wait(active, next_tick, Instant::now());
+                        drop(
+                            shared
+                                .wake
+                                .wait_timeout(state, wait)
+                                .unwrap_or_else(|e| e.into_inner()),
+                        );
+                    }
+                }
                 continue;
             }
             if let Some(Trigger::Listen { binding, .. }) = &trigger {
@@ -504,15 +511,26 @@ fn command_exit_status(error: &anyhow::Error) -> i32 {
 }
 
 fn trigger_wait(trigger: &Trigger, next_tick: Option<Instant>, now: Instant) -> Duration {
-    // Control/source edits notify this condvar, so a long interval need not poll
-    // at 50 Hz. Keep a bounded fallback while never sleeping past a due tick.
-    if matches!(trigger, Trigger::Every { .. }) {
-        next_tick.map_or(Duration::from_millis(20), |due| {
+    // Control/source edits notify this condvar, so idle intervals and cron
+    // triggers do not poll at 50 Hz. Keep a bounded fallback on interval ticks
+    // while never sleeping past a due tick; cron waits until the next minute.
+    match trigger {
+        Trigger::Every { .. } => next_tick.map_or(Duration::from_secs(1), |due| {
             due.saturating_duration_since(now)
                 .min(Duration::from_secs(1))
-        })
-    } else {
-        Duration::from_millis(20)
+        }),
+        Trigger::Cron { .. } => {
+            let wall = Local::now();
+            let elapsed_nanos =
+                u64::from(wall.second()) * 1_000_000_000 + u64::from(wall.nanosecond());
+            let wait_nanos = (60_000_000_000u64).saturating_sub(elapsed_nanos);
+            if wait_nanos == 0 {
+                Duration::from_millis(10)
+            } else {
+                Duration::from_nanos(wait_nanos)
+            }
+        }
+        Trigger::Listen { .. } => Duration::from_secs(60),
     }
 }
 
@@ -552,11 +570,7 @@ fn run_stream(
                     state.changed("paused");
                     shared.wake.notify_all();
                 }
-                state = shared
-                    .wake
-                    .wait_timeout(state, Duration::from_millis(20))
-                    .unwrap()
-                    .0;
+                state = shared.wake.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             let data = Data::from_bytes(bytes.to_vec());
             state.doc.replace_input(data.clone())?;

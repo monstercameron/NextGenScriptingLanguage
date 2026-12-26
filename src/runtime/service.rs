@@ -22,6 +22,7 @@ pub struct ServiceLimits {
 #[cfg(feature = "graph")]
 pub(crate) struct ProgramServiceContext {
     pub(crate) cancelled: Arc<AtomicBool>,
+    pub(crate) cancel_wake: Arc<crate::tasks::CancellationWake>,
     pub(crate) deadline: Option<Instant>,
     pub(crate) module_session: Arc<crate::modules::ProgramModuleSession>,
     pub(crate) additional_sensitivity: crate::security::SensitivitySet,
@@ -189,8 +190,7 @@ fn save_cron_progress(
     Ok(())
 }
 
-#[derive(Default)]
-#[derive(Debug)]
+#[derive(Default, Debug)]
 pub struct ServiceResult {
     pub runs: usize,
     pub cache_hits: usize,
@@ -490,6 +490,12 @@ fn fire(
     )?;
     Ok(())
 }
+/// Fallback poll interval only when a service's cancellation flag cannot
+/// signal a [`crate::tasks::CancellationWake`] descriptor (e.g. a raw external
+/// `Arc<AtomicBool>`). Notified services block until the exact deadline or
+/// cancellation without periodic polling (#556).
+const UNNOTIFIED_CANCEL_POLL: Duration = Duration::from_millis(25);
+
 fn wait_until(deadline: Instant, signals: &Signals) -> Result<()> {
     loop {
         stopped(signals)?;
@@ -497,8 +503,57 @@ fn wait_until(deadline: Instant, signals: &Signals) -> Result<()> {
         if now >= deadline {
             return Ok(());
         }
-        std::thread::sleep((deadline - now).min(Duration::from_millis(20)));
+        let remaining = deadline - now;
+        #[cfg(unix)]
+        if !signals.cancel_wakes.is_empty() {
+            let wait = if signals.unnotified_cancellation {
+                remaining.min(UNNOTIFIED_CANCEL_POLL)
+            } else {
+                remaining
+            };
+            let millis = wait.as_millis();
+            let timeout_ms = if millis == 0 && !wait.is_zero() {
+                1
+            } else {
+                millis.min(i32::MAX as u128) as libc::c_int
+            };
+            let mut fds: Vec<libc::pollfd> = signals
+                .cancel_wakes
+                .iter()
+                .map(|wake| libc::pollfd {
+                    fd: wake.raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+                .collect();
+            let ready = {
+                // SAFETY: `fds` is a live Vec of pollfd structs whose descriptors are owned by `signals.cancel_wakes` for this call; `poll` only writes `revents`.
+                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) }
+            };
+            if ready > 0 {
+                stopped(signals)?;
+                // A descriptor became readable without stopping this run (for
+                // instance an enclosing scope deadline that differs from ours);
+                // pause briefly instead of spinning on the persistently ready fd.
+                std::thread::sleep(remaining.min(UNNOTIFIED_CANCEL_POLL));
+            }
+            continue;
+        }
+        std::thread::sleep(remaining.min(UNNOTIFIED_CANCEL_POLL));
     }
+}
+
+fn next_cron_minute_deadline(now: Instant) -> Instant {
+    let wall = Local::now();
+    let elapsed_nanos = u64::from(wall.second()) * 1_000_000_000 + u64::from(wall.nanosecond());
+    let wait_nanos = (60_000_000_000u64).saturating_sub(elapsed_nanos);
+    // Avoid busy-spinning if called at the exact minute boundary or during a leap second.
+    let wait = if wait_nanos == 0 {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_nanos(wait_nanos)
+    };
+    now + wait
 }
 pub(crate) fn next_interval(due: Instant, now: Instant, interval: Duration) -> Result<Instant> {
     if interval.is_zero() {
@@ -1136,6 +1191,8 @@ pub(crate) fn run_program_module_service(
     }
     let deadline = context.deadline;
     let mut signals = Signals::with_cancellation_and_deadline(context.cancelled, false, deadline)?;
+    signals.cancel_wakes.push(context.cancel_wake);
+    signals.unnotified_cancellation = false;
     signals.graph_service_cancellation = true;
     let registry_pool = registry.host_state::<worker_backend::WorkerPool>();
     signals.worker_pool = Some(Arc::new(registry_pool.isolated_like()));
@@ -1611,7 +1668,7 @@ fn run_service_with_signals(
                     }
                     continue;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                wait_until(next_cron_minute_deadline(Instant::now()), &signals)?;
             }
         }
         Trigger::Listen {

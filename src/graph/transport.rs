@@ -20,13 +20,19 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const QUEUE_POLL: Duration = Duration::from_millis(10);
+/// Poll interval for [`ChannelStdinSource::next_record`]. Because
+/// `std::sync::mpsc::SyncSender` cannot notify a `Condvar` and the public
+/// [`GraphStdinSource`] trait receives an unnotified `&AtomicBool`, this wait
+/// uses a bounded timeout so cancellation is still observed promptly without
+/// spawning a background pump thread that could outlive the source.
+const STDIN_SOURCE_POLL: Duration = Duration::from_millis(50);
 /// Upper bound on any single blocking wait in this module. Wake-ups normally
-/// come from notifications (push, close, worker exit, cancellation). This bound
-/// only covers a cancellation stored directly into a flag by code outside this
-/// module (the Ctrl-C handler in src/main.rs and the TUI in src/desktop.rs) that
-/// cannot notify; without it such a store would go unseen by an idle wait.
-const WAIT_SAFETY: Duration = Duration::from_secs(1);
+/// come from notifications (push, close, worker exit, cancellation), and
+/// `ExternalCancelWatch` relays stores to the session's external cancel flag
+/// into `token.request_cancel()`. This bound is only a belt-and-suspenders cap
+/// against a hypothetical direct store into an internal flag that bypasses
+/// notification; keeping it long avoids waking idle persistent nodes (#556).
+const WAIT_SAFETY: Duration = Duration::from_secs(60);
 
 /// The instant a blocking wait must return by: the caller's own limit, capped
 /// by [`WAIT_SAFETY`].
@@ -196,10 +202,10 @@ impl GraphStdinSource for ChannelStdinSource {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 bail!("stdin source deadline exceeded");
             }
-            let timeout = deadline.map_or(QUEUE_POLL, |deadline| {
+            let timeout = deadline.map_or(STDIN_SOURCE_POLL, |deadline| {
                 deadline
                     .saturating_duration_since(Instant::now())
-                    .min(QUEUE_POLL)
+                    .min(STDIN_SOURCE_POLL)
             });
             let receiver = self
                 .receiver
@@ -1439,7 +1445,10 @@ pub struct GraphRunResult {
 }
 
 /// How often a session's watcher checks the externally owned cancel flag.
-const EXTERNAL_CANCEL_PERIOD: Duration = Duration::from_millis(25);
+/// Kept at 50 ms so one idle graph session wakes at most 20 times/s total
+/// (independent of node count) while still relaying external cancels well
+/// inside the 150 ms cancellation bound (#556).
+const EXTERNAL_CANCEL_PERIOD: Duration = Duration::from_millis(50);
 
 /// One thread per graph session. The signal handler in `src/main.rs` and the
 /// TUI in `src/desktop.rs` store into the session's external cancel flag and
@@ -2185,6 +2194,10 @@ impl GraphSession {
         let mut first_error = None;
         let mut remaining = self.tasks.iter().filter(|task| task.is_some()).count();
         while remaining > 0 {
+            // Read the epoch before checking cancellation, deadlines, terminals,
+            // and worker handles so any state change after this point makes the
+            // wait at the bottom return immediately instead of missing it (#556).
+            let observed = self.exits.epoch();
             let mut made_progress = false;
             if self.external_cancelled.load(Ordering::Acquire) {
                 self.scope.cancel();
@@ -2254,7 +2267,8 @@ impl GraphSession {
                 }
             }
             if remaining > 0 && !made_progress {
-                thread::sleep(Duration::from_millis(2));
+                self.exits
+                    .wait_past(observed, wake_deadline(self.context.deadline));
             }
         }
         for (_, queue) in &self.terminals {
@@ -2926,6 +2940,7 @@ impl RuntimeGraphExecutor {
         let process_observer: runtime::ProcessObserver =
             Arc::new(move |count| metrics.add_processes(count));
         let cancelled = io.cancellation_flag();
+        let cancel_wake = io.token.cancellation_wake();
         let deadline = context.deadline;
         crate::runtime::run_program_module_service(
             &loaded,
@@ -2933,6 +2948,7 @@ impl RuntimeGraphExecutor {
             &options,
             crate::runtime::ProgramServiceContext {
                 cancelled: Arc::clone(&cancelled),
+                cancel_wake,
                 deadline,
                 module_session: Arc::clone(session),
                 additional_sensitivity: invocation_sensitivities,
@@ -3445,13 +3461,20 @@ impl RuntimeGraphExecutor {
             return Ok(());
         }
         let port_count = ports.len();
-        let (sender, receiver) = std::sync::mpsc::sync_channel(port_count);
+        let (sender, receiver) = RemoteListenerChannel::new(port_count);
         let reader_cancelled = Arc::new(AtomicBool::new(false));
         let mut scope = TaskScope::new_with_cancellation(
             port_count,
             context.deadline,
             Arc::clone(&reader_cancelled),
         )?;
+        let parent_wake = Arc::clone(&receiver.channel);
+        io.token
+            .on_cancel(Arc::new(move || parent_wake.wake_waiters()));
+        let scope_wake = Arc::clone(&receiver.channel);
+        scope
+            .cancellation_token()
+            .on_cancel(Arc::new(move || scope_wake.wake_waiters()));
         for port in ports {
             let client = client.clone();
             let descriptor = descriptor.clone();
@@ -3494,8 +3517,8 @@ impl RuntimeGraphExecutor {
                 scope.cancel_and_join()?;
                 return Ok(());
             }
-            match receiver.recv_timeout(QUEUE_POLL) {
-                Ok(RemoteListenerMessage::Event { port, event }) => {
+            match receiver.recv(&io.token, context.deadline)? {
+                RemoteListenerRecv::Message(RemoteListenerMessage::Event { port, event }) => {
                     let payload = PortValue::Value(crate::structured::from_json(event.data));
                     io.emit_remote_event(
                         &port,
@@ -3507,7 +3530,7 @@ impl RuntimeGraphExecutor {
                         },
                     )?;
                 }
-                Ok(RemoteListenerMessage::Finished { port, error }) => {
+                RemoteListenerRecv::Message(RemoteListenerMessage::Finished { port, error }) => {
                     finished += 1;
                     if let Some(error) = error {
                         if !io.is_cancelled() {
@@ -3515,12 +3538,13 @@ impl RuntimeGraphExecutor {
                         }
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                RemoteListenerRecv::Disconnected => {
                     bail!("remote event readers stopped before reporting completion");
                 }
+                RemoteListenerRecv::Wake => {}
             }
         }
+        drop(receiver);
         scope.join_all()?;
         Ok(())
     }
@@ -3554,11 +3578,134 @@ enum RemoteListenerMessage {
 }
 
 #[cfg(feature = "remote")]
+struct RemoteListenerState {
+    items: VecDeque<RemoteListenerMessage>,
+    senders: usize,
+    receiver_dropped: bool,
+}
+
+#[cfg(feature = "remote")]
+struct RemoteListenerChannel {
+    capacity: usize,
+    state: Mutex<RemoteListenerState>,
+    changed: Condvar,
+}
+
+#[cfg(feature = "remote")]
+impl RemoteListenerChannel {
+    fn new(capacity: usize) -> (RemoteListenerSender, RemoteListenerReceiver) {
+        let channel = Arc::new(Self {
+            capacity: capacity.max(1),
+            state: Mutex::new(RemoteListenerState {
+                items: VecDeque::new(),
+                senders: 1,
+                receiver_dropped: false,
+            }),
+            changed: Condvar::new(),
+        });
+        (
+            RemoteListenerSender {
+                channel: Arc::clone(&channel),
+            },
+            RemoteListenerReceiver { channel },
+        )
+    }
+
+    fn wake_waiters(&self) {
+        let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.changed.notify_all();
+    }
+}
+
+#[cfg(feature = "remote")]
+struct RemoteListenerSender {
+    channel: Arc<RemoteListenerChannel>,
+}
+
+#[cfg(feature = "remote")]
+impl Clone for RemoteListenerSender {
+    fn clone(&self) -> Self {
+        let mut state = self.channel.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.senders = state.senders.saturating_add(1);
+        drop(state);
+        Self {
+            channel: Arc::clone(&self.channel),
+        }
+    }
+}
+
+#[cfg(feature = "remote")]
+impl Drop for RemoteListenerSender {
+    fn drop(&mut self) {
+        let mut state = self.channel.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.senders = state.senders.saturating_sub(1);
+        if state.senders == 0 {
+            self.channel.changed.notify_all();
+        }
+    }
+}
+
+#[cfg(feature = "remote")]
+enum RemoteListenerRecv {
+    Message(RemoteListenerMessage),
+    Disconnected,
+    Wake,
+}
+
+#[cfg(feature = "remote")]
+struct RemoteListenerReceiver {
+    channel: Arc<RemoteListenerChannel>,
+}
+
+#[cfg(feature = "remote")]
+impl RemoteListenerReceiver {
+    fn recv(
+        &self,
+        token: &CancellationToken,
+        deadline: Option<Instant>,
+    ) -> Result<RemoteListenerRecv> {
+        let mut state = self
+            .channel
+            .state
+            .lock()
+            .map_err(|_| anyhow!("remote listener channel lock poisoned"))?;
+        loop {
+            if token.is_cancelled() || deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(RemoteListenerRecv::Wake);
+            }
+            if let Some(message) = state.items.pop_front() {
+                self.channel.changed.notify_all();
+                return Ok(RemoteListenerRecv::Message(message));
+            }
+            if state.senders == 0 {
+                return Ok(RemoteListenerRecv::Disconnected);
+            }
+            let until = wake_deadline(earliest(deadline, token.deadline()));
+            let (next, _) = self
+                .channel
+                .changed
+                .wait_timeout(state, until.saturating_duration_since(Instant::now()))
+                .map_err(|_| anyhow!("remote listener channel lock poisoned"))?;
+            state = next;
+        }
+    }
+}
+
+#[cfg(feature = "remote")]
+impl Drop for RemoteListenerReceiver {
+    fn drop(&mut self) {
+        let mut state = self.channel.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.receiver_dropped = true;
+        self.channel.changed.notify_all();
+    }
+}
+
+#[cfg(feature = "remote")]
 fn pump_remote_event_port(
     client: &crate::remote::RemoteClient,
     descriptor: &crate::remote::RemoteAppletDescriptor,
     port: &str,
-    sender: &std::sync::mpsc::SyncSender<RemoteListenerMessage>,
+    sender: &RemoteListenerSender,
     cancelled: &Arc<AtomicBool>,
     deadline: Option<Instant>,
 ) -> Result<()> {
@@ -3599,23 +3746,33 @@ fn pump_remote_event_port(
 
 #[cfg(feature = "remote")]
 fn send_remote_listener_message(
-    sender: &std::sync::mpsc::SyncSender<RemoteListenerMessage>,
-    mut message: RemoteListenerMessage,
+    sender: &RemoteListenerSender,
+    message: RemoteListenerMessage,
     cancelled: &AtomicBool,
     deadline: Option<Instant>,
 ) -> Result<()> {
+    let mut state = sender
+        .channel
+        .state
+        .lock()
+        .map_err(|_| anyhow!("remote listener channel lock poisoned"))?;
     loop {
         check_remote_listener_budget(cancelled, deadline)?;
-        match sender.try_send(message) {
-            Ok(()) => return Ok(()),
-            Err(std::sync::mpsc::TrySendError::Full(returned)) => {
-                message = returned;
-                thread::sleep(QUEUE_POLL.min(Duration::from_millis(2)));
-            }
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                bail!("remote listener event receiver closed");
-            }
+        if state.receiver_dropped {
+            bail!("remote listener event receiver closed");
         }
+        if state.items.len() < sender.channel.capacity {
+            state.items.push_back(message);
+            sender.channel.changed.notify_all();
+            return Ok(());
+        }
+        let until = wake_deadline(deadline);
+        let (next, _) = sender
+            .channel
+            .changed
+            .wait_timeout(state, until.saturating_duration_since(Instant::now()))
+            .map_err(|_| anyhow!("remote listener channel lock poisoned"))?;
+        state = next;
     }
 }
 

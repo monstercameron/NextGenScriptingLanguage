@@ -646,10 +646,14 @@ impl GraphPlan {
     /// Validate node applet calls against their manifests after topology has
     /// supplied any required dynamic parameter ports.
     ///
-    /// The default run limits are applied first, before any per-node work, so `check`
-    /// refuses a graph over `max_nodes` or `max_edges` the way `run` does (#167).
-    /// Embedders that build a plan in code and admit it with larger
-    /// `GraphRunOptions` call [`GraphPlan::validate_with_registry_and_limits`] instead.
+    /// The default [`super::transport::GraphRunOptions`] admission limits
+    /// (`max_nodes: 64`, `max_edges: 4096`) are applied first, before any
+    /// per-node work, so `check` refuses a graph over `max_nodes` or
+    /// `max_edges` the way `run` does (#167). Embedders that build a plan in
+    /// code and admit 100–1,000+ persistent nodes pass raised
+    /// `GraphRunOptions` to [`GraphPlan::validate_with_registry_and_limits`]
+    /// instead. Executing that graph also requires raising `max_parallel` to at
+    /// least `plan.nodes().len()`.
     pub fn validate_with_registry(&self, registry: &Registry) -> Result<()> {
         self.validate_with_registry_and_limits(
             registry,
@@ -659,19 +663,25 @@ impl GraphPlan {
 
     /// Validate like [`GraphPlan::validate_with_registry`], but admit the node and
     /// edge counts against the supplied `limits` instead of the default run limits.
+    ///
+    /// Zero `max_nodes` or `max_edges` are refused to match runtime preflight
+    /// admission. Persistent nodes (timers, listeners, native streams, program
+    /// services, and renderers) share the `max_nodes` cap; there is no separate
+    /// persistent-node limit. `max_parallel` is an execution-time limit checked
+    /// by `start_session`/`run`, not by static plan validation.
     pub fn validate_with_registry_and_limits(
         &self,
         registry: &Registry,
         limits: &super::transport::GraphRunOptions,
     ) -> Result<()> {
-        if self.nodes.len() > limits.max_nodes {
+        if limits.max_nodes == 0 || self.nodes.len() > limits.max_nodes {
             bail!(
                 "graph node count {} exceeds max_nodes {}",
                 self.nodes.len(),
                 limits.max_nodes
             );
         }
-        if self.edges.len() > limits.max_edges {
+        if limits.max_edges == 0 || self.edges.len() > limits.max_edges {
             bail!(
                 "graph edge count {} exceeds max_edges {}",
                 self.edges.len(),
@@ -686,9 +696,25 @@ impl GraphPlan {
             .map(|input| (input.name.clone(), input.kind.value_kind()))
             .collect::<BTreeMap<_, _>>();
         let sensitivity_labels = self.effective_sensitivity_labels(registry)?;
+        let bound_inputs = self
+            .edges
+            .iter()
+            .map(|edge| (edge.to.node.as_str(), edge.to.port.as_str()))
+            .collect::<HashSet<_>>();
+        let mut incoming_by_target = BTreeMap::<&str, Vec<&EdgeSpec>>::new();
+        for edge in &self.edges {
+            incoming_by_target
+                .entry(edge.to.node.as_str())
+                .or_default()
+                .push(edge);
+        }
         for node in &self.nodes {
             if matches!(&node.kind, GraphNodeKind::Zip) {
-                validate_zip_node(node, &self.edges)?;
+                let incoming = incoming_by_target
+                    .get(node.id.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                validate_zip_node(node, incoming)?;
                 continue;
             }
             if matches!(&node.kind, GraphNodeKind::NativeStream { .. })
@@ -763,10 +789,7 @@ impl GraphPlan {
                         .iter()
                         .filter(|(name, port)| {
                             port.delivery != PortDelivery::Single
-                                && self.edges.iter().any(|edge| {
-                                    edge.to.node == node.id
-                                        && edge.to.port.as_str() == name.as_str()
-                                })
+                                && bound_inputs.contains(&(node.id.as_str(), name.as_str()))
                         })
                         .map(|(name, _)| name.as_str())
                         .collect::<Vec<_>>();
@@ -796,10 +819,7 @@ impl GraphPlan {
                         if name == "stdin" || call.parameters.contains_key(name) {
                             continue;
                         }
-                        let bound = self
-                            .edges
-                            .iter()
-                            .any(|edge| edge.to.node == node.id && edge.to.port == *name);
+                        let bound = bound_inputs.contains(&(node.id.as_str(), name.as_str()));
                         if bound {
                             call.parameters
                                 .insert(name.clone(), placeholder_value(&port.schema)?);
@@ -1013,7 +1033,12 @@ impl GraphPlan {
                         }
                     } else {
                         let mut incoming = None;
-                        for edge in self.edges.iter().filter(|edge| edge.to.node == node.id) {
+                        for edge in incoming_by_target
+                            .get(node.id.as_str())
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                        {
                             if let Some(labels) = sensitivity_labels
                                 .get(&(edge.from.node.clone(), edge.from.port.clone()))
                             {
@@ -1616,21 +1641,24 @@ impl GraphPlan {
         Ok(manifest.builtin.is_some() || manifest.cacheable_with_read_only_effects())
     }
 
+    /// Count nodes that run indefinitely (timer, listener, native stream,
+    /// program service, or renderer). Uses the same classification as
+    /// persistent checkpointing so admission, streaming, and checkpointing agree.
+    pub fn persistent_node_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|node| node.kind.persistent_checkpoint_kind().is_some())
+            .count()
+    }
+
     /// Whether any node runs indefinitely (timer, listener, native stream,
     /// program service, or renderer). Such graphs are long-lived services:
     /// their terminal events should stream as they arrive instead of being
     /// collected into one closing document.
     pub fn has_persistent_nodes(&self) -> bool {
-        self.nodes.iter().any(|node| {
-            matches!(
-                &node.kind,
-                GraphNodeKind::ProgramService { .. }
-                    | GraphNodeKind::Timer { .. }
-                    | GraphNodeKind::Listener { .. }
-                    | GraphNodeKind::NativeStream { .. }
-                    | GraphNodeKind::Renderer { .. }
-            )
-        })
+        self.nodes
+            .iter()
+            .any(|node| node.kind.persistent_checkpoint_kind().is_some())
     }
 
     pub fn output_terminals(&self) -> Vec<PortRef> {
@@ -2049,7 +2077,7 @@ fn validate_input_references(
 /// A zip node declares exactly the inputs `left` and `right` and the output
 /// `pairs`, all records, and each input has exactly one edge. More than one edge
 /// into an input would merge its records out of pairing order, so it is refused.
-fn validate_zip_node(node: &GraphNode, edges: &[EdgeSpec]) -> Result<()> {
+fn validate_zip_node(node: &GraphNode, edges: &[&EdgeSpec]) -> Result<()> {
     let inputs = node.inputs.keys().map(String::as_str).collect::<Vec<_>>();
     let outputs = node.outputs.keys().map(String::as_str).collect::<Vec<_>>();
     if inputs != ["left", "right"] || outputs != ["pairs"] || !node.events.is_empty() {

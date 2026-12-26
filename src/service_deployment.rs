@@ -178,7 +178,11 @@ fn render_for_workflow_with_launchd_home_and_catalog(
             continue;
         }
         if (crate::ast::is_sensitive(declaration)
-            || matches!(declaration.source, Some(InputSource::Environment(_))))
+            || declaration
+                .source
+                .as_ref()
+                .and_then(InputSource::environment_name)
+                .is_some())
             && request.inputs.contains_key(&declaration.name)
         {
             bail!(
@@ -363,7 +367,11 @@ fn validate_explicit_environment_inputs(
     explicit: &BTreeMap<String, String>,
 ) -> Result<()> {
     for declaration in declarations {
-        if matches!(declaration.source, Some(InputSource::Environment(_)))
+        if declaration
+            .source
+            .as_ref()
+            .and_then(InputSource::environment_name)
+            .is_some()
             && !explicit.contains_key(&declaration.name)
         {
             bail!(
@@ -386,7 +394,10 @@ fn validate_service_inputs(
             continue;
         }
         match declaration.source.as_ref() {
-            Some(InputSource::Environment(_)) => bail!(
+            Some(InputSource::Environment(_))
+            | Some(
+                InputSource::Flag { env: Some(_), .. } | InputSource::Option { env: Some(_), .. },
+            ) => bail!(
                 "workflow input {:?} is sourced from the caller environment; supply it explicitly with `--input {}=VALUE` so the generated service does not depend on an implicit login environment",
                 declaration.name,
                 declaration.name

@@ -52,6 +52,7 @@ pub(crate) fn parse_args(arguments: &[String]) -> Result<Option<Args>> {
     let mut single_instance = None;
     let mut github = false;
     let mut inputs = BTreeMap::new();
+    let mut input_pairs: Vec<(String, String)> = Vec::new();
     let mut answers: Option<PathBuf> = None;
     let mut program_arguments = Vec::new();
     let mut program_arguments_literal = false;
@@ -260,9 +261,8 @@ pub(crate) fn parse_args(arguments: &[String]) -> Result<Option<Args>> {
                 let (name, value) = pair
                     .split_once('=')
                     .context("--input requires NAME=VALUE")?;
-                if inputs.insert(name.to_owned(), value.to_owned()).is_some() {
-                    bail!("duplicate program input {name:?}");
-                }
+                input_pairs.push((name.to_owned(), value.to_owned()));
+                inputs.entry(name.to_owned()).or_insert_with(|| value.to_owned());
             }
             "--answers" => {
                 let path = take_option_value(arguments, &mut index, "--answers", "FILE")?;
@@ -718,6 +718,7 @@ pub(crate) fn parse_args(arguments: &[String]) -> Result<Option<Args>> {
     }
     Ok(Some(Args {
         inputs,
+        input_pairs,
         answers,
         program_arguments,
         program_arguments_literal,

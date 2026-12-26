@@ -6,6 +6,8 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub(crate) struct Args {
     pub(crate) inputs: BTreeMap<String, String>,
+    /// Ordered `--input NAME=VALUE` pairs (preserving repeats for list inputs).
+    pub(crate) input_pairs: Vec<(String, String)>,
     /// `--answers FILE`: a JSON object of answers for declared prompts and inputs.
     pub(crate) answers: Option<PathBuf>,
     pub(crate) program_arguments: Vec<String>,

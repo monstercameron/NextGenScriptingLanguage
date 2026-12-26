@@ -5611,7 +5611,11 @@ pub fn authorize_environment_inputs(
         return Err(error);
     }
     for declaration in declarations {
-        if let Some(crate::ast::InputSource::Environment(name)) = &declaration.source {
+        if let Some(name) = declaration
+            .source
+            .as_ref()
+            .and_then(crate::ast::InputSource::environment_name)
+        {
             let allowed = policy.host_environment.contains(name);
             record_policy_decision(
                 registry,

@@ -390,6 +390,18 @@ fn validated_specs(declarations: &[InputDeclaration]) -> Result<ValidatedSpecs<'
     Ok(ValidatedSpecs::Indexed(specs))
 }
 
+fn validate_environment_name(name: &str, line: usize) -> Result<()> {
+    let mut bytes = name.bytes();
+    if !bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        bail!("line {line}: environment name must be an ASCII identifier");
+    }
+    Ok(())
+}
+
 // Collect the lookup index during the existing duplicate-name check. Keep all
 // declaration checks in their original order, before inspecting supplied keys.
 fn validate_schema<'a>(
@@ -417,19 +429,12 @@ fn validate_schema<'a>(
         }
         match &input.source {
             Some(InputSource::Environment(name)) => {
-                let mut bytes = name.bytes();
-                if !bytes
-                    .next()
-                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-                    || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                {
-                    bail!(
-                        "line {}: environment name must be an ASCII identifier",
-                        input.line
-                    );
-                }
+                validate_environment_name(name, input.line)?;
             }
-            Some(InputSource::Flag { .. } | InputSource::Option { .. }) => {
+            Some(InputSource::Flag { env, .. } | InputSource::Option { env, .. }) => {
+                if let Some(name) = env {
+                    validate_environment_name(name, input.line)?;
+                }
                 validate_flag_spelling(input, &mut spellings)?;
             }
             Some(InputSource::Argument(position)) if !(1..=1_000_000).contains(position) => {
@@ -451,6 +456,21 @@ fn validate_schema<'a>(
                 );
             }
             _ => {}
+        }
+    }
+    for input in declarations {
+        if let Some(InputSource::Flag { name, .. }) = &input.source {
+            if let Some(rest) = name.strip_prefix("--") {
+                if !rest.starts_with("no-") {
+                    let negated = format!("--no-{rest}");
+                    if spellings.contains(negated.as_str()) {
+                        bail!(
+                            "line {}: flag {name:?} conflicts with explicit declaration {negated:?}",
+                            input.line
+                        );
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -491,7 +511,8 @@ pub fn resolve(
         .map(|input| {
             let environment = if supplied.contains_key(&input.name) {
                 None
-            } else if let Some(InputSource::Environment(name)) = &input.source {
+            } else if let Some(name) = input.source.as_ref().and_then(InputSource::environment_name)
+            {
                 match std::env::var_os(name) {
                     Some(value) => {
                         let text = value.into_string().map_err(|_| {
@@ -514,10 +535,14 @@ pub fn resolve(
                 matches!(input.source, Some(InputSource::Arguments))
                     .then(|| Value::List(Vec::new()))
             };
+            let implicit_flag = (matches!(input.source, Some(InputSource::Flag { .. }))
+                && input.default.is_none())
+            .then_some(Value::Bool(false));
             let value = supplied
                 .get(&input.name)
                 .or(environment.as_ref())
                 .or(input.default.as_ref())
+                .or(implicit_flag.as_ref())
                 .ok_or_else(|| match &input.source {
                     Some(InputSource::Prompt { question, .. }) => anyhow!(
                         "line {}: input {:?} needs an answer to the prompt {question:?}; answer it on a terminal or supply --input {}=VALUE",
@@ -557,6 +582,84 @@ pub fn parse_cli(
         .collect()
 }
 
+fn parse_list_item(spec: &InputDeclaration, text: &str) -> Result<Value> {
+    let item = match spec.kind {
+        InputType::TextList => Value::String(text.into()),
+        InputType::IntegerList => Value::Integer(
+            text.parse()
+                .with_context(|| format!("input {:?} requires an integer", spec.name))?,
+        ),
+        InputType::UnsignedIntegerList => Value::Number(
+            text.parse::<u64>()
+                .with_context(|| format!("input {:?} requires a nonnegative integer", spec.name))?
+                .into(),
+        ),
+        InputType::UsizeList => Value::Number(
+            (usize::try_from(
+                text.parse::<u64>()
+                    .with_context(|| format!("input {:?} requires an integer", spec.name))?,
+            )
+            .context("input does not fit in usize")? as u64)
+                .into(),
+        ),
+        InputType::JsonList => crate::structured::parse(text.as_bytes())
+            .with_context(|| format!("input {:?} requires JSON", spec.name))?,
+        _ => bail!("duplicate program input {:?}", spec.name),
+    };
+    Ok(item)
+}
+
+fn is_list_type(kind: InputType) -> bool {
+    matches!(
+        kind,
+        InputType::TextList
+            | InputType::IntegerList
+            | InputType::UnsignedIntegerList
+            | InputType::UsizeList
+            | InputType::JsonList
+    )
+}
+
+/// Like `parse_cli`, but accepts repeated `(name, value)` pairs for `list of ...`
+/// inputs in order. A single occurrence still parses JSON list syntax as before.
+pub fn parse_cli_pairs(
+    declarations: &[InputDeclaration],
+    supplied: &[(String, String)],
+) -> Result<BTreeMap<String, Value>> {
+    let specs = validated_specs(declarations)?;
+    let mut grouped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (name, text) in supplied {
+        let spec = specs
+            .get(name.as_str())
+            .ok_or_else(|| anyhow!("unknown program input {name:?}"))?;
+        let entries = grouped.entry(name.as_str()).or_default();
+        if !entries.is_empty() && !is_list_type(spec.kind) {
+            bail!("duplicate program input {name:?}");
+        }
+        entries.push(text.as_str());
+    }
+    grouped
+        .into_iter()
+        .map(|(name, entries)| {
+            let spec = specs
+                .get(name)
+                .ok_or_else(|| anyhow!("unknown program input {name:?}"))?;
+            let value = if entries.len() == 1 {
+                spec.parse_cli(entries[0])?
+            } else {
+                let items = entries
+                    .into_iter()
+                    .map(|text| parse_list_item(spec, text))
+                    .collect::<Result<Vec<_>>>()?;
+                let list = Value::List(items);
+                spec.validate_value(&list)?;
+                list
+            };
+            Ok((name.to_owned(), value))
+        })
+        .collect()
+}
+
 /// Bind the explicit Unix argv tail once at the process boundary. Named CLI
 /// values take precedence, and runtime/checkpoint APIs receive ordinary inputs.
 pub fn parse_cli_arguments(
@@ -564,15 +667,33 @@ pub fn parse_cli_arguments(
     supplied: &BTreeMap<String, String>,
     arguments: &[String],
 ) -> Result<BTreeMap<String, Value>> {
-    let mut values = parse_cli(declarations, supplied)?;
+    let values = parse_cli(declarations, supplied)?;
+    bind_cli_arguments(declarations, values, arguments)
+}
+
+/// Like `parse_cli_arguments`, but accepts repeated `--input name=value` pairs for
+/// `list of ...` inputs in order.
+pub fn parse_cli_arguments_pairs(
+    declarations: &[InputDeclaration],
+    supplied: &[(String, String)],
+    arguments: &[String],
+) -> Result<BTreeMap<String, Value>> {
+    let values = parse_cli_pairs(declarations, supplied)?;
+    bind_cli_arguments(declarations, values, arguments)
+}
+
+fn bind_cli_arguments(
+    declarations: &[InputDeclaration],
+    mut values: BTreeMap<String, Value>,
+    arguments: &[String],
+) -> Result<BTreeMap<String, Value>> {
     let SplitArguments {
         flagged,
         positional: arguments,
     } = split_flags(declarations, arguments)?;
+    // Precedence: explicit `--input NAME=VAL` wins over CLI flags and options.
     for (name, value) in flagged {
-        if values.insert(name.clone(), value).is_some() {
-            bail!("input {name:?} is given by --input and by a flag or option");
-        }
+        values.entry(name).or_insert(value);
     }
     let variadic = declarations
         .iter()
@@ -613,9 +734,10 @@ pub fn parse_cli_arguments(
             values.insert(input.name.clone(), value);
         }
     }
-    // An absent flag is false unless the program gives it a default.
+    // An absent flag is false unless the program gives it a default or a fallback
+    // environment variable (which `resolve` reads before falling back to false).
     for input in declarations {
-        if matches!(input.source, Some(InputSource::Flag { .. }))
+        if matches!(input.source, Some(InputSource::Flag { env: None, .. }))
             && input.default.is_none()
             && !values.contains_key(&input.name)
         {
@@ -648,9 +770,8 @@ fn validate_flag_spelling<'a>(
     spellings: &mut BTreeSet<&'a str>,
 ) -> Result<()> {
     let (name, alias) = match &input.source {
-        Some(InputSource::Flag { name, alias }) | Some(InputSource::Option { name, alias }) => {
-            (name.as_str(), alias.as_deref())
-        }
+        Some(InputSource::Flag { name, alias, .. })
+        | Some(InputSource::Option { name, alias, .. }) => (name.as_str(), alias.as_deref()),
         _ => return Ok(()),
     };
     match &input.source {
@@ -721,8 +842,8 @@ impl<'a> FlagTable<'a> {
     fn new(declarations: &'a [InputDeclaration]) -> Self {
         let mut by_spelling = BTreeMap::new();
         for input in declarations {
-            if let Some(InputSource::Flag { name, alias })
-            | Some(InputSource::Option { name, alias }) = &input.source
+            if let Some(InputSource::Flag { name, alias, .. })
+            | Some(InputSource::Option { name, alias, .. }) = &input.source
             {
                 by_spelling.insert(name.as_str(), input);
                 if let Some(alias) = alias {
@@ -766,8 +887,18 @@ fn expand_clusters(table: &FlagTable<'_>, arguments: &[String]) -> Result<Vec<St
     let is_flag = |input: &InputDeclaration| matches!(input.source, Some(InputSource::Flag { .. }));
     let mut expanded = Vec::with_capacity(arguments.len());
     let mut value_next = false;
+    let mut rest_positional = false;
     for argument in arguments {
+        if rest_positional {
+            expanded.push(argument.clone());
+            continue;
+        }
         if std::mem::take(&mut value_next) {
+            expanded.push(argument.clone());
+            continue;
+        }
+        if argument == "--" {
+            rest_positional = true;
             expanded.push(argument.clone());
             continue;
         }
@@ -813,17 +944,58 @@ fn split_flags(declarations: &[InputDeclaration], arguments: &[String]) -> Resul
         });
     }
     let expanded = expand_clusters(&table, arguments)?;
-    let mut found: Vec<(String, Value)> = Vec::new();
+    // Tracks (input name, value, flag polarity where Some(true) = --flag and Some(false) = --no-flag).
+    let mut found: Vec<(String, Value, Option<bool>)> = Vec::new();
     let mut positional = Vec::new();
     let mut remaining = expanded.iter();
     while let Some(argument) = remaining.next() {
+        if argument == "--" {
+            positional.extend(remaining.cloned());
+            break;
+        }
         // `--name=value` carries its value; a bare spelling takes the next argument.
         let (spelling, inline) = match argument.split_once('=') {
             Some((head, value)) if head.starts_with("--") => (head, Some(value)),
             _ => (argument.as_str(), None),
         };
         let Some(input) = table.find(spelling) else {
-            if argument.starts_with("--") && argument != "--" {
+            if let Some(base) = spelling.strip_prefix("--no-") {
+                let target_spelling = format!("--{base}");
+                if let Some(target) = table.find(&target_spelling) {
+                    match &target.source {
+                        Some(InputSource::Flag { .. }) if !target_spelling.starts_with("--no-") => {
+                            if inline.is_some() {
+                                bail!("{spelling} takes no value");
+                            }
+                            match found.iter_mut().find(|(name, _, _)| *name == target.name) {
+                                Some((_, _, Some(false))) => {
+                                    bail!("{spelling} is given more than once");
+                                }
+                                Some((_, value, polarity)) => {
+                                    // Last-flag-wins between `--flag` and `--no-flag`.
+                                    *value = Value::Bool(false);
+                                    *polarity = Some(false);
+                                }
+                                None => {
+                                    found.push((
+                                        target.name.clone(),
+                                        Value::Bool(false),
+                                        Some(false),
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
+                        Some(InputSource::Option { .. }) => {
+                            bail!(
+                                "cannot negate option {target_spelling:?} with {spelling:?}; negation applies only to boolean flags"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if argument.starts_with("--") {
                 bail!(
                     "unknown flag {spelling:?}; the program declares {}",
                     table.known()
@@ -832,19 +1004,29 @@ fn split_flags(declarations: &[InputDeclaration], arguments: &[String]) -> Resul
             positional.push(argument.clone());
             continue;
         };
-        // A `list of text` option repeats: each occurrence adds one item, in order.
-        let earlier = found.iter().position(|(name, _)| *name == input.name);
-        if earlier.is_some() && input.kind != InputType::TextList {
-            bail!("{spelling} is given more than once");
-        }
+        let earlier = found.iter().position(|(name, _, _)| *name == input.name);
         match &input.source {
             Some(InputSource::Flag { .. }) => {
                 if inline.is_some() {
                     bail!("{spelling} takes no value");
                 }
-                found.push((input.name.clone(), Value::Bool(true)));
+                match earlier.and_then(|index| found.get_mut(index)) {
+                    Some((_, _, Some(true))) => {
+                        bail!("{spelling} is given more than once");
+                    }
+                    Some((_, value, polarity)) => {
+                        // Last-flag-wins between `--no-flag` and `--flag`.
+                        *value = Value::Bool(true);
+                        *polarity = Some(true);
+                    }
+                    None => found.push((input.name.clone(), Value::Bool(true), Some(true))),
+                }
             }
             _ => {
+                // A `list of text` option repeats: each occurrence adds one item, in order.
+                if earlier.is_some() && input.kind != InputType::TextList {
+                    bail!("{spelling} is given more than once");
+                }
                 let text = match inline {
                     Some(text) => text.to_owned(),
                     None => remaining
@@ -858,17 +1040,20 @@ fn split_flags(declarations: &[InputDeclaration], arguments: &[String]) -> Resul
                     }
                     let item = Value::String(text);
                     match earlier.and_then(|index| found.get_mut(index)) {
-                        Some((_, Value::List(items))) => items.push(item),
-                        _ => found.push((input.name.clone(), Value::List(vec![item]))),
+                        Some((_, Value::List(items), _)) => items.push(item),
+                        _ => found.push((input.name.clone(), Value::List(vec![item]), None)),
                     }
                 } else {
-                    found.push((input.name.clone(), input.parse_cli(&text)?));
+                    found.push((input.name.clone(), input.parse_cli(&text)?, None));
                 }
             }
         }
     }
     Ok(SplitArguments {
-        flagged: found,
+        flagged: found
+            .into_iter()
+            .map(|(name, value, _)| (name, value))
+            .collect(),
         positional,
     })
 }
@@ -940,11 +1125,25 @@ pub fn describe_with_output(
                 spec["source"] =
                     serde_json::json!({"kind":"prompt", "question":question, "secret":secret});
             }
-            Some(InputSource::Flag { name, alias }) => {
-                spec["source"] = serde_json::json!({"kind":"flag", "name":name, "alias":alias});
+            Some(InputSource::Flag { name, alias, env }) => {
+                let mut source = serde_json::json!({"kind":"flag", "name":name, "alias":alias});
+                if let Some(env) = env {
+                    source["env"] = env.clone().into();
+                    if input.public {
+                        source["public"] = true.into();
+                    }
+                }
+                spec["source"] = source;
             }
-            Some(InputSource::Option { name, alias }) => {
-                spec["source"] = serde_json::json!({"kind":"option", "name":name, "alias":alias});
+            Some(InputSource::Option { name, alias, env }) => {
+                let mut source = serde_json::json!({"kind":"option", "name":name, "alias":alias});
+                if let Some(env) = env {
+                    source["env"] = env.clone().into();
+                    if input.public {
+                        source["public"] = true.into();
+                    }
+                }
+                spec["source"] = source;
             }
             None => {}
         }

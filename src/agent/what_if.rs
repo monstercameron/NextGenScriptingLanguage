@@ -196,7 +196,10 @@ fn input_covered(context: &RunSettings<'_>) -> Result<Value> {
             _ => literal,
         };
         let source = match &declaration.source {
-            Some(InputSource::Environment(_)) => "environment",
+            Some(InputSource::Environment(_))
+            | Some(
+                InputSource::Flag { env: Some(_), .. } | InputSource::Option { env: Some(_), .. },
+            ) => "environment",
             Some(InputSource::Prompt { secret: true, .. }) => "secret_prompt",
             _ => "other",
         };

@@ -2037,9 +2037,13 @@ fn mini_language_program_arguments(
 /// A same-named input from another source (default, argument, option, ...) does not
 /// hold the environment value, so it must never be substituted for `$variable`.
 fn environment_input_for<'a>(program: &'a Program, variable: &str) -> Option<&'a InputDeclaration> {
-    program.inputs.iter().find(
-        |input| matches!(&input.source, Some(InputSource::Environment(name)) if name == variable),
-    )
+    program.inputs.iter().find(|input| {
+        input
+            .source
+            .as_ref()
+            .and_then(InputSource::environment_name)
+            == Some(variable)
+    })
 }
 
 fn shell_expansion_argument_fix(

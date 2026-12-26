@@ -145,7 +145,7 @@ pub fn describe(program: &Program, program_path: &str) -> Value {
 }
 
 fn input_entry(input: &InputDeclaration) -> Value {
-    json!({
+    let mut entry = json!({
         "name": input.name,
         "type": type_label(input.kind),
         // A flag without a default is simply false when absent.
@@ -159,20 +159,37 @@ fn input_entry(input: &InputDeclaration) -> Value {
         "spelling": flag_spelling(input),
         "description": input.description,
         "line": input.line,
-    })
+    });
+    if let Some(env) = input.source.as_ref().and_then(|source| match source {
+        InputSource::Flag { env, .. } | InputSource::Option { env, .. } => env.as_deref(),
+        _ => None,
+    }) {
+        entry["env"] = json!(env);
+    }
+    entry
 }
 
 /// The command-line spelling of a flag or option, for example `--output VALUE, -o VALUE`.
+/// A default-true boolean flag whose name does not start with `--no-` also lists `--no-NAME`.
 fn flag_spelling(input: &InputDeclaration) -> Option<String> {
-    let (name, alias, value) = match &input.source {
-        Some(InputSource::Flag { name, alias }) => (name, alias, ""),
-        Some(InputSource::Option { name, alias }) => (name, alias, " VALUE"),
+    let (name, alias, value, negated) = match &input.source {
+        Some(InputSource::Flag { name, alias, .. }) => {
+            let negated = (input.default == Some(ProgramValue::Bool(true))
+                && !name.starts_with("--no-"))
+            .then(|| format!("--no-{}", &name[2..]));
+            (name, alias, "", negated)
+        }
+        Some(InputSource::Option { name, alias, .. }) => (name, alias, " VALUE", None),
         _ => return None,
     };
-    Some(match alias {
-        Some(alias) => format!("{name}{value}, {alias}{value}"),
-        None => format!("{name}{value}"),
-    })
+    let mut parts = vec![format!("{name}{value}")];
+    if let Some(alias) = alias {
+        parts.push(format!("{alias}{value}"));
+    }
+    if let Some(negated) = negated {
+        parts.push(negated);
+    }
+    Some(parts.join(", "))
 }
 
 /// A program default as plain JSON. The program's own serde form is tagged, so it
@@ -228,7 +245,27 @@ fn source_label(source: &InputSource, public: bool) -> String {
         InputSource::ProgramPath => "program path".to_owned(),
         InputSource::Prompt { secret: true, .. } => "secret prompt".to_owned(),
         InputSource::Prompt { secret: false, .. } => "prompt".to_owned(),
+        InputSource::Flag {
+            name,
+            env: Some(env),
+            ..
+        } if public => format!("flag {name} or public environment {env}"),
+        InputSource::Flag {
+            name,
+            env: Some(env),
+            ..
+        } => format!("flag {name} or environment {env}"),
         InputSource::Flag { name, .. } => format!("flag {name}"),
+        InputSource::Option {
+            name,
+            env: Some(env),
+            ..
+        } if public => format!("option {name} or public environment {env}"),
+        InputSource::Option {
+            name,
+            env: Some(env),
+            ..
+        } => format!("option {name} or environment {env}"),
         InputSource::Option { name, .. } => format!("option {name}"),
     }
 }
@@ -327,6 +364,9 @@ fn render_text(description: &Value) -> String {
                 option["type"].as_str().unwrap_or(""),
                 requirement(option)
             ));
+            if let Some(env) = option["env"].as_str() {
+                text.push_str(&format!("  [env: {}]", escape_terminal_field(env)));
+            }
             push_description(&mut text, option);
         }
         text.push_str("  -h, --help                      show this help\n");

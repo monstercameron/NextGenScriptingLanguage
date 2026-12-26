@@ -1265,6 +1265,32 @@ A loop over a pure in-process applet such as `text.upper` therefore writes no be
 records, while a loop over a native command writes one fsynced begin record per element
 before that element runs.
 
+### Declared input precedence and CLI options
+
+Declared inputs support four command-line features:
+
+- **Repeatable list options**: a `list of text` input with `from option "--name"` collects every occurrence in order (`--except a --except b` yields `["a", "b"]`). `--except=a,b` stays a single literal item. Scalar options still refuse duplicate occurrences.
+- **Short-flag clusters**: single-letter aliases for boolean flags combine (`-vq` sets both `-v` and `-q`). A cluster with an undeclared letter or an option alias is refused, and a dash-led argument whose first letter is not a declared flag stays positional (so `-1` stays a number). `--` ends flag and cluster parsing so all following arguments remain positional.
+- **`--no-NAME` negation**: for any declared boolean flag `--NAME` whose spelling does not already start with `--no-`, `--no-NAME` sets the binding to `false`. When both `--NAME` and `--no-NAME` are passed, the last one wins. Negating an option fails, and declaring both `--NAME` and `--no-NAME` explicitly is rejected at validation time. Generated `--help` displays `--no-NAME` for default-true boolean flags.
+- **Option/flag + environment + default chains**: add `or environment "ENV_VAR"` (or `or public environment "ENV_VAR"`) after `from option` or `from flag`:
+
+```text
+accept token as text from option "--token" alias "-t" or environment "API_TOKEN" with default "dev"
+accept color as boolean from flag "--color" or public environment "COLOR" with default true
+```
+
+Inputs backed by `or environment "ENV_VAR"` stay sensitive by default (even when the winning value comes from `--token` or `--input`), require the `environment.read` capability grant, and appear in generated `--help` with `[env: ENV_VAR]`. Use `or public environment "ENV_VAR"` to opt out of secret redaction.
+
+- **Repeatable `--input` for list inputs**: `parse_cli_pairs` / `parse_cli_arguments_pairs` accept repeated `--input name=a --input name=b` for `list of ...` inputs while keeping single `--input name=["a","b"]` JSON list syntax working.
+
+| Priority | Source | Notes |
+| --- | --- | --- |
+| 1 (highest) | Explicit `--input NAME=VALUE` | Overrides CLI flags/options, environment, and default |
+| 2 | CLI `--option`, `--flag`, or `--no-flag` | Last polarity wins between `--flag` and `--no-flag` |
+| 3 | Environment variable `ENV_VAR` | An empty set variable (`""`) counts as set for text inputs |
+| 4 | Declared `with default VALUE` | Used when no higher source provides a value |
+| 5 (lowest) | Implicit `false` | Applies only to boolean flags without a default |
+
 ## Operational reference links
 
 The following legacy section links point to their full descriptions in the

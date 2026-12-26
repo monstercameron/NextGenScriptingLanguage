@@ -717,7 +717,11 @@ impl Loader<'_> {
             matches!(
                 input.source,
                 Some(
-                    InputSource::Environment(_) | InputSource::Argument(_) | InputSource::Arguments
+                    InputSource::Environment(_)
+                        | InputSource::Argument(_)
+                        | InputSource::Arguments
+                        | InputSource::Flag { env: Some(_), .. }
+                        | InputSource::Option { env: Some(_), .. }
                 )
             )
         }) {

@@ -251,12 +251,12 @@ impl Row {
 /// One declared flag or option: the command-line spelling an agent must use, and the
 /// input it sets. Positional inputs are not listed here.
 fn flag_entry(input: &InputDeclaration) -> Option<Json> {
-    let (kind, name, alias) = match &input.source {
-        Some(InputSource::Flag { name, alias }) => ("flag", name, alias),
-        Some(InputSource::Option { name, alias }) => ("option", name, alias),
+    let (kind, name, alias, env) = match &input.source {
+        Some(InputSource::Flag { name, alias, env }) => ("flag", name, alias, env),
+        Some(InputSource::Option { name, alias, env }) => ("option", name, alias, env),
         _ => return None,
     };
-    Some(json!({
+    let mut entry = json!({
         "kind": kind,
         "name": name,
         "alias": alias,
@@ -267,7 +267,17 @@ fn flag_entry(input: &InputDeclaration) -> Option<Json> {
             .as_ref()
             .and_then(|value| crate::structured::to_json(value).ok()),
         "description": input.description,
-    }))
+    });
+    if let Some(env) = env {
+        entry["env"] = json!(env);
+        if input.public {
+            entry["public"] = json!(true);
+        }
+    }
+    if kind == "flag" && input.default == Some(Value::Bool(true)) && !name.starts_with("--no-") {
+        entry["negated"] = json!(format!("--no-{}", &name[2..]));
+    }
+    Some(entry)
 }
 
 /// Build the explain object for a parsed program. `program_path` is shown as
@@ -382,10 +392,11 @@ fn explain_json_version(
                 encode_literal(crate::inputs::literal_json(value)?)
             };
             let safe_for_path_analysis = !crate::ast::is_sensitive(declaration)
-                || matches!(
-                    &declaration.source,
-                    Some(InputSource::Environment(name)) if is_path_name(name)
-                );
+                || declaration
+                    .source
+                    .as_ref()
+                    .and_then(InputSource::environment_name)
+                    .is_some_and(is_path_name);
             if safe_for_path_analysis {
                 path_literals.insert(declaration.name.clone(), value.clone());
                 if crate::ast::is_sensitive(declaration) {
@@ -461,6 +472,12 @@ fn input_summary(input: &crate::ast::InputDeclaration) -> Json {
     // A prompt is listed with its question, so a reviewer sees what will be asked.
     if let Some(crate::ast::InputSource::Prompt { question, secret }) = &input.source {
         spec["prompt"] = json!({ "question": question, "secret": secret });
+    }
+    if let Some(env) = match &input.source {
+        Some(InputSource::Flag { env, .. } | InputSource::Option { env, .. }) => env.as_deref(),
+        _ => None,
+    } {
+        spec["env"] = json!(env);
     }
     spec
 }

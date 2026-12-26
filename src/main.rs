@@ -2505,14 +2505,19 @@ fn execute_workflow(
         enforce_policy_header(&source, &program, &registry, &canonical_file)?;
     }
     // Supplied answers win over the answers file, which wins over a terminal prompt.
-    let mut supplied = args.inputs.clone();
+    let mut supplied_pairs = args.input_pairs.clone();
     if let Some(path) = &args.answers {
         for (name, text) in flow::prompt::answers_from_file(path)? {
-            supplied.entry(name).or_insert(text);
+            if !supplied_pairs.iter().any(|(existing, _)| existing == &name) {
+                supplied_pairs.push((name, text));
+            }
         }
     }
-    let mut inputs =
-        flow::inputs::parse_cli_arguments(&program.inputs, &supplied, &args.program_arguments)?;
+    let mut inputs = flow::inputs::parse_cli_arguments_pairs(
+        &program.inputs,
+        &supplied_pairs,
+        &args.program_arguments,
+    )?;
     if args.command == "run" {
         flow::prompt::fill_missing(
             &program.inputs,

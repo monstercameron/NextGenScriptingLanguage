@@ -786,26 +786,45 @@ pub enum InputSource {
         question: String,
         secret: bool,
     },
-    /// `from flag "--name" [alias "-x"]`: a boolean switch, true when present on the
-    /// command line after `--`.
+    /// `from flag "--name" [alias "-x"] [or [public] environment "ENV"]`: a boolean
+    /// switch, true when present on the command line after `--`.
     Flag {
         name: String,
         alias: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env: Option<String>,
     },
-    /// `from option "--name" [alias "-x"]`: a value given as `--name VALUE` or
-    /// `--name=VALUE`.
+    /// `from option "--name" [alias "-x"] [or [public] environment "ENV"]`: a value
+    /// given as `--name VALUE` or `--name=VALUE`.
     Option {
         name: String,
         alias: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env: Option<String>,
     },
+}
+
+impl InputSource {
+    /// The environment variable read by this input source, whether directly or as a
+    /// fallback after a flag or option.
+    pub fn environment_name(&self) -> Option<&str> {
+        match self {
+            Self::Environment(name) => Some(name.as_str()),
+            Self::Flag { env, .. } | Self::Option { env, .. } => env.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// Whether an input's value is a candidate secret, and so is withheld from reviews,
 /// records, live state, journals and checkpoint signatures unless keyed. Every
 /// sensitivity decision goes through this function, so the sources cannot drift apart.
 pub fn is_sensitive(declaration: &InputDeclaration) -> bool {
-    match declaration.source {
+    match &declaration.source {
         Some(InputSource::Environment(_)) => !declaration.public,
+        Some(InputSource::Flag { env: Some(_), .. } | InputSource::Option { env: Some(_), .. }) => {
+            !declaration.public
+        }
         Some(InputSource::Prompt { secret: true, .. }) => true,
         _ => false,
     }

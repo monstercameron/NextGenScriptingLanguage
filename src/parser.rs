@@ -1892,6 +1892,33 @@ fn parse_flag_spelling(
     Ok((name.clone().into_owned(), alias))
 }
 
+/// An optional `or [public] environment "NAME"` fallback after a flag or option.
+fn parse_optional_env_fallback(
+    tokens: &[Token<'_>],
+    cursor: &mut usize,
+    public: &mut bool,
+) -> Result<Option<String>> {
+    if !word_is(tokens.get(*cursor), "or") {
+        return Ok(None);
+    }
+    *cursor += 1;
+    if word_is(tokens.get(*cursor), "public") && word_is(tokens.get(*cursor + 1), "environment") {
+        *public = true;
+        *cursor += 2;
+    } else if word_is(tokens.get(*cursor), "environment") {
+        *cursor += 1;
+    } else {
+        bail!(
+            "`or` after a flag or option must be followed by `environment \"NAME\"` or `public environment \"NAME\"`"
+        );
+    }
+    let value = parse_value(tokens, cursor).context("environment name")?;
+    let Value::String(name) = value else {
+        bail!("environment name must be a quoted literal");
+    };
+    Ok(Some(name))
+}
+
 fn parse_input(tokens: &[Token<'_>], line: usize) -> Result<InputDeclaration> {
     let name = parse_binding_identifier(tokens.get(1), "input name")?;
     if !word_is(tokens.get(2), "as") {
@@ -1999,12 +2026,14 @@ fn parse_input(tokens: &[Token<'_>], line: usize) -> Result<InputDeclaration> {
             Some(Token::Word("flag")) => {
                 cursor += 1;
                 let (name, alias) = parse_flag_spelling(tokens, &mut cursor)?;
-                InputSource::Flag { name, alias }
+                let env = parse_optional_env_fallback(tokens, &mut cursor, &mut public)?;
+                InputSource::Flag { name, alias, env }
             }
             Some(Token::Word("option")) => {
                 cursor += 1;
                 let (name, alias) = parse_flag_spelling(tokens, &mut cursor)?;
-                InputSource::Option { name, alias }
+                let env = parse_optional_env_fallback(tokens, &mut cursor, &mut public)?;
+                InputSource::Option { name, alias, env }
             }
             _ => bail!(
                 "input source must be environment, argument, arguments, program directory, program path, prompt, flag, or option"

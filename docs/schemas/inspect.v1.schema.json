@@ -99,7 +99,9 @@
                 "properties": {
                   "kind": { "const": "flag" },
                   "name": { "type": "string" },
-                  "alias": { "type": ["string", "null"] }
+                  "alias": { "type": ["string", "null"] },
+                  "env": { "type": "string" },
+                  "public": { "type": "boolean" }
                 }
               },
               {
@@ -109,7 +111,9 @@
                 "properties": {
                   "kind": { "const": "option" },
                   "name": { "type": "string" },
-                  "alias": { "type": ["string", "null"] }
+                  "alias": { "type": ["string", "null"] },
+                  "env": { "type": "string" },
+                  "public": { "type": "boolean" }
                 }
               }
             ]

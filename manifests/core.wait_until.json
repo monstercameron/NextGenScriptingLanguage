@@ -1,6 +1,6 @@
 {
   "name": "wait.until",
-  "description": "Polls a file or TCP readiness probe until it succeeds or the timeout expires, returning readiness and elapsed milliseconds.",
+  "description": "Polls a file, socket, TCP, or process readiness probe until it succeeds or the timeout expires, returning readiness and elapsed milliseconds.",
   "binary": "@execute-applet",
   "accepts_stdin": false,
   "parameters": {
@@ -10,10 +10,12 @@
       "enum": [
         "file_exists",
         "file_readable",
+        "file_changed",
         "socket_exists",
-        "tcp_port_open"
+        "tcp_port_open",
+        "process_exited"
       ],
-      "description": "Readiness check: file_exists, file_readable, socket_exists (a Unix domain socket at path; unsupported off Unix), or tcp_port_open."
+      "description": "Readiness check: file_exists, file_readable, file_changed, socket_exists (a Unix domain socket at path; unsupported off Unix), tcp_port_open, or process_exited."
     },
     "host": {
       "type": "string",
@@ -23,7 +25,17 @@
     "path": {
       "type": "string",
       "required": false,
-      "description": "Path checked by file_exists, file_readable or socket_exists, resolved relative to the program working directory."
+      "description": "Path checked by file_exists, file_readable, file_changed, or socket_exists, resolved relative to the program working directory."
+    },
+    "since_mtime_ms": {
+      "type": "integer",
+      "required": false,
+      "description": "Optional Unix epoch millisecond timestamp for file_changed. When given, matches once path exists with a modification time strictly greater than since_mtime_ms; when omitted, compares against the metadata baseline captured on entry."
+    },
+    "pid": {
+      "type": "integer",
+      "required": false,
+      "description": "Positive process ID checked by process_exited; required for that probe."
     },
     "interval_ms": {
       "type": "integer",
@@ -82,8 +94,10 @@
             "enum": [
               "file_exists",
               "file_readable",
+              "file_changed",
               "socket_exists",
-              "tcp_port_open"
+              "tcp_port_open",
+              "process_exited"
             ]
           },
           "delivery": "single"
@@ -97,6 +111,18 @@
         "path": {
           "schema": {
             "type": "text"
+          },
+          "delivery": "single"
+        },
+        "since_mtime_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "pid": {
+          "schema": {
+            "type": "integer"
           },
           "delivery": "single"
         },
@@ -243,6 +269,62 @@
           {
             "test": "present",
             "parameter": "path"
+          }
+        ]
+      ]
+    },
+    {
+      "message": "path is required when probe is file_changed",
+      "any_of": [
+        [
+          {
+            "test": "string_not_equals",
+            "parameter": "probe",
+            "value": "file_changed"
+          }
+        ],
+        [
+          {
+            "test": "present",
+            "parameter": "path"
+          }
+        ]
+      ]
+    },
+    {
+      "message": "pid is required when probe is process_exited",
+      "any_of": [
+        [
+          {
+            "test": "string_not_equals",
+            "parameter": "probe",
+            "value": "process_exited"
+          }
+        ],
+        [
+          {
+            "test": "present",
+            "parameter": "pid"
+          }
+        ]
+      ]
+    },
+    {
+      "message": "pid must be an integer from 1 through 2147483647 when probe is process_exited",
+      "any_of": [
+        [
+          {
+            "test": "string_not_equals",
+            "parameter": "probe",
+            "value": "process_exited"
+          }
+        ],
+        [
+          {
+            "test": "number_range",
+            "parameter": "pid",
+            "minimum": 1,
+            "maximum": 2147483647
           }
         ]
       ]

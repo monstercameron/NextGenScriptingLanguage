@@ -1,8 +1,9 @@
-# Wait for a readable artifact, then return its bytes.
+# Wait for a readable artifact with a deadline, then return its bytes.
 accept path as text
-accept interval as integer with default 1
-run "test" with arguments ["-r", path] and keep status as ready
-while ready is not 0
-  run "sleep" with arguments [interval]
-  run "test" with arguments ["-r", path] and keep status as ready
+accept timeout_ms as integer with default 30000
+accept interval_ms as integer with default 50
+run wait.until with probe "file_readable" and path path and interval_ms interval_ms and timeout_ms timeout_ms as result
+take boolean at "/ready" from result as ready
+if ready is false
+  fail with message "timed out waiting for readable file" and status 124
 run "cat" with arguments [path]

@@ -1,8 +1,10 @@
 name: Sanitizers
 # Nightly runs of the unit tests under Miri (pure modules only) and under AddressSanitizer
 # and ThreadSanitizer (Linux, nightly, -Zbuild-std). Miri cannot run file-system or
-# process code, so it runs only the modules that are pure: the parser, diagnostics,
-# contracts, and the env-file applet. Sanitizer jobs run the library's unit tests.
+# process code, so it runs only the pure modules: parser, contracts, env-file applet,
+# ast, structured, redact, inputs, compare, merge3, gsettings_value, desktop_entry,
+# ssrf (strict isolation), and diagnostics (cwd allowed). Sanitizer jobs run the
+# library's unit tests.
 on:
   schedule:
     - cron: '41 4 * * *'
@@ -32,7 +34,19 @@ jobs:
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
         run: |
-          for filter in parser:: contracts:: applets::env_file::; do
+          for filter in \
+            parser:: \
+            contracts:: \
+            applets::env_file:: \
+            ast:: \
+            structured:: \
+            redact:: \
+            inputs:: \
+            compare:: \
+            merge3:: \
+            gsettings_value:: \
+            desktop_entry:: \
+            ssrf::; do
             cargo +nightly miri test --locked --lib "$filter"
           done
       - name: Run diagnostics unit tests under Miri (cwd allowed)

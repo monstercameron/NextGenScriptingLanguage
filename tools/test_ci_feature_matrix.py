@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import pathlib
 import re
-import hashlib
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,24 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FEATURES = ("graph", "screens", "records", "tooling", "module-tools", "agent-advisory", "model",
             "tui", "desktop", "dap", "remote", "live", "lsp")
+NON_PRODUCT_FEATURES = frozenset({"default", "full", "failpoints", "fuzzing", "test-fixtures"})
+BUDGET_FILES = (
+    "tools/linux-binary-budget.json",
+    "tools/linux-minimal-binary-budget.json",
+    "tools/linux-min-musl-budget.json",
+)
+
+
+def parse_product_features(manifest_text: str) -> set[str]:
+    match = re.search(r"(?ms)^\[features\]\s*$\n(.*?)(?=^\[|\Z)", manifest_text)
+    if not match:
+        raise AssertionError("Cargo.toml is missing [features]")
+    features = set()
+    for line in match.group(1).splitlines():
+        entry = re.match(r"^([A-Za-z0-9_-]+)\s*=", line.strip())
+        if entry and entry.group(1) not in NON_PRODUCT_FEATURES:
+            features.add(entry.group(1))
+    return features
 
 
 class FeatureMatrixTests(unittest.TestCase):
@@ -25,13 +44,77 @@ class FeatureMatrixTests(unittest.TestCase):
         cls.workflow = ci_file.read_text(encoding="utf-8")
 
     def test_every_feature_combination_is_linted_on_linux_and_windows(self) -> None:
+        manifest_path = pathlib.Path(os.environ.get("FEATURE_MATRIX_MANIFEST", ROOT / "Cargo.toml"))
+        cargo_features = parse_product_features(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(cargo_features, set(FEATURES))
         self.assertIn("feature-matrix:", self.workflow)
         self.assertIn("os: [ubuntu-24.04, windows-2022]", self.workflow)
         self.assertIn('"--no-default-features" \\', self.workflow)
         self.assertIn("cargo clippy --locked $args --all-targets -- -D warnings", self.workflow)
-        for feature in FEATURES:
+        for feature in sorted(cargo_features):
             with self.subTest(feature=feature):
                 self.assertIn(f'"--no-default-features --features {feature}"', self.workflow)
+
+    def test_every_feature_is_tested_standalone_on_linux_and_windows(self) -> None:
+        manifest_path = pathlib.Path(os.environ.get("FEATURE_MATRIX_MANIFEST", ROOT / "Cargo.toml"))
+        cargo_features = parse_product_features(manifest_path.read_text(encoding="utf-8"))
+        matrix = self.workflow.split("  feature-matrix:\n", maxsplit=1)[1].split("  workflows:\n", maxsplit=1)[0]
+        self.assertIn("name: Test every optional feature standalone", matrix)
+        self.assertIn("cargo test --locked --no-default-features --features model --lib --tests", matrix)
+        self.assertIn('cargo test --locked --no-default-features --features "$feature" --lib', matrix)
+        self.assertIn('cargo test --locked --no-default-features --features "$feature" --test "$test_name"', matrix)
+
+        step = matrix.split("name: Test every optional feature standalone", maxsplit=1)[1]
+        step = step.split("- name:", maxsplit=1)[0]
+        lib_loop = step.split("for feature in ", maxsplit=1)[1].split("; do", maxsplit=1)[0]
+        lib_features = set(re.findall(r"[A-Za-z0-9_-]+", lib_loop.replace("\\", " ")))
+        spec_loop = step.split("for spec in ", maxsplit=1)[1].split("; do", maxsplit=1)[0]
+        targeted_features = {
+            item.split(":", maxsplit=1)[0]
+            for item in re.findall(r'"([^"]+:[^"]+)"', spec_loop)
+        }
+        for feature in sorted(cargo_features):
+            with self.subTest(feature=feature):
+                if feature == "model":
+                    self.assertIn("cargo test --locked --no-default-features --features model --test model_env_minimize", matrix)
+                else:
+                    self.assertIn(feature, lib_features, f"{feature} missing from standalone --lib test loop")
+                    self.assertIn(feature, targeted_features, f"{feature} missing from standalone targeted --test loop")
+
+    def test_binary_size_budgets_are_valid_and_enforced_in_ci(self) -> None:
+        budgets: dict[str, int] = {}
+        for rel_path in BUDGET_FILES:
+            budget_path = ROOT / rel_path
+            with self.subTest(budget=rel_path):
+                self.assertTrue(budget_path.is_file(), f"missing budget file {rel_path}")
+                data = json.loads(budget_path.read_text(encoding="utf-8"))
+                self.assertIsInstance(data, dict)
+                self.assertEqual(set(data.keys()), {"max_bytes", "note"})
+                max_bytes = data["max_bytes"]
+                self.assertIsInstance(max_bytes, int)
+                self.assertNotIsInstance(max_bytes, bool)
+                self.assertGreater(max_bytes, 0)
+                note = data["note"]
+                self.assertIsInstance(note, str)
+                self.assertTrue(note.strip())
+                budgets[rel_path] = max_bytes
+                self.assertRegex(
+                    self.workflow,
+                    rf"python3 tools/check_binary_size\.py \S+ {re.escape(rel_path)}",
+                )
+
+        self.assertLessEqual(
+            budgets["tools/linux-min-musl-budget.json"],
+            budgets["tools/linux-minimal-binary-budget.json"],
+        )
+        self.assertLessEqual(
+            budgets["tools/linux-minimal-binary-budget.json"],
+            budgets["tools/linux-binary-budget.json"],
+        )
+        self.assertIn(
+            'cargo build --locked --profile min --bin execute --no-default-features --target "$musl"',
+            self.workflow,
+        )
 
     def test_core_and_default_are_tested_on_both_platforms(self) -> None:
         self.assertIn("cargo test --locked --no-default-features --features test-fixtures --lib --tests", self.workflow)

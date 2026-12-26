@@ -14,9 +14,9 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   feature-matrix:
-    # Every optional feature alone, the core build and the default build, linted in one
-    # job per platform with one shared cache. Standalone model tests run here too. The
-    # full feature set is linted and tested by the Unix and Windows jobs below.
+    # Every optional feature alone, the core build and the default build, linted and
+    # tested in one job per platform with one shared cache. The full feature set is
+    # linted and tested by the Unix and Windows jobs below.
     name: Feature matrix (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -181,6 +181,53 @@ jobs:
       - name: Test standalone model feature
         working-directory: ${{ env.NGS_SRC || github.workspace }}
         run: cargo test --locked --no-default-features --features model --lib --tests
+      - name: Test every optional feature standalone
+        working-directory: ${{ env.NGS_SRC || github.workspace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # model is tested above with --lib --tests and --test model_env_minimize.
+          for feature in graph \
+                         screens \
+                         records \
+                         tooling \
+                         module-tools \
+                         agent-advisory \
+                         tui \
+                         live \
+                         lsp \
+                         remote \
+                         desktop \
+                         dap; do
+            echo "::group::cargo test --no-default-features --features $feature --lib"
+            cargo test --locked --no-default-features --features "$feature" --lib
+            echo "::endgroup::"
+          done
+          # Run targeted integration tests whose required-features are satisfied by each
+          # single feature alone (without test-fixtures or hidden cross-feature assumptions).
+          for spec in "graph:graph_contracts" \
+                      "screens:issue_759_events_non_graph" \
+                      "records:repl_json" \
+                      "tooling:child_env_minimize" \
+                      "tooling:child_env_minimize_windows" \
+                      "module-tools:contract_cli" \
+                      "agent-advisory:agent_gate_scope" \
+                      "agent-advisory:gate_effects" \
+                      "tui:ui" \
+                      "live:live" \
+                      "lsp:issue_484_document_link" \
+                      "lsp:issue_484_folding_range" \
+                      "lsp:issue_485_inlay_hints" \
+                      "lsp:issue_513_code_lens" \
+                      "remote:issue_323_http_get" \
+                      "desktop:desktop_protocol" \
+                      "dap:agent_dap"; do
+            feature="${spec%%:*}"
+            test_name="${spec#*:}"
+            echo "::group::cargo test --no-default-features --features $feature --test $test_name"
+            cargo test --locked --no-default-features --features "$feature" --test "$test_name"
+            echo "::endgroup::"
+          done
       - name: Verify daemon fallback across Linux namespaces
         if: runner.os == 'Linux'
         env:
@@ -458,6 +505,15 @@ jobs:
           cargo build --locked --release --bin execute --no-default-features
           python3 tools/check_binary_size.py target/release/execute tools/linux-minimal-binary-budget.json
           cargo test --locked --no-default-features --lib
+      - name: Check Linux core-musl-min build size
+        if: success() || failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          musl="$(uname -m)-unknown-linux-musl"
+          rustup target add "$musl"
+          cargo build --locked --profile min --bin execute --no-default-features --target "$musl"
+          python3 tools/check_binary_size.py "target/$musl/min/execute" tools/linux-min-musl-budget.json
   unix:
     name: Unix (${{ matrix.os }})
     strategy:

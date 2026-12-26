@@ -1,0 +1,4 @@
+{
+  "max_bytes": 4200000,
+  "note": "4.2 MB ceiling: 120% of the 3.50 MB x86_64 static core-musl-min (--no-default-features --profile min --target x86_64-unknown-linux-musl) binary recorded in docs/production-readiness.md."
+}

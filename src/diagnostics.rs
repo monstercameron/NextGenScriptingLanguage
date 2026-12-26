@@ -8185,11 +8185,50 @@ fn validate_static_construct_arguments(
     }
 }
 
-/// Check literal `take` pointers and types against the declared JSON output of the
-/// applet whose pipeline value is parsed (#477). `then parse json as NAME` reads the
-/// output of the most recent statement; when that statement is an applet call with
-/// a JSON-encoded output schema, the parsed NAME carries that schema. Open objects,
-/// unconstrained JSON, unknown producers and non-literal pointers are not checked.
+#[derive(Clone, Default)]
+struct TakeSchemaState {
+    pipeline_schema: Option<ValueSchema>,
+    parsed_schemas: BTreeMap<String, ValueSchema>,
+}
+
+impl TakeSchemaState {
+    fn invalidate(&mut self, name: &str) {
+        self.parsed_schemas.remove(name);
+    }
+
+    fn invalidate_step_bindings(&mut self, kind: &StepKind) {
+        for name in step_bound_names(kind) {
+            self.invalidate(name);
+        }
+        match kind {
+            StepKind::TempScope { binding, .. }
+            | StepKind::InspectJob { binding, .. }
+            | StepKind::TaskGroup { binding, .. } => {
+                self.invalidate(binding);
+            }
+            StepKind::AwaitJob {
+                status_binding,
+                result_binding,
+                ..
+            } => {
+                if let Some(name) = status_binding {
+                    self.invalidate(name);
+                }
+                if let Some(name) = result_binding {
+                    self.invalidate(name);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Check literal `take` pointers and types against declared JSON output schemas.
+/// Both direct JSON bindings (`run applet as NAME`) and parsed pipeline values
+/// (`then parse json as NAME`) carry their producer's declared output schema,
+/// and `use value` / container `take` statements propagate it. Open objects,
+/// unconstrained JSON subtrees, unknown producers, and non-literal pointers are
+/// not checked.
 fn collect_take_schema_diagnostics(
     source: &str,
     steps: &[Step],
@@ -8197,63 +8236,344 @@ fn collect_take_schema_diagnostics(
     line_starts: &LineStarts,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let mut pipeline_schema: Option<ValueSchema> = None;
-    let mut parsed_schemas = BTreeMap::<String, ValueSchema>::new();
-    for step in steps {
-        let kind = &step.kind;
-        if let StepKind::TakeJson {
-            pointer,
-            source: Value::Reference(name),
-            kind: take_kind,
-            ..
-        } = kind
-        {
-            if let Some(schema) = parsed_schemas.get(name) {
-                check_take_pointer_schema(
-                    source,
-                    step.line,
-                    pointer,
-                    *take_kind,
-                    name,
-                    schema,
-                    line_starts,
-                    diagnostics,
-                );
+    let mut state = TakeSchemaState::default();
+    collect_take_schema_steps(
+        source,
+        steps,
+        registry,
+        &mut state,
+        line_starts,
+        diagnostics,
+    );
+}
+
+fn collect_take_schema_steps(
+    source: &str,
+    steps: &[Step],
+    registry: &Registry,
+    state: &mut TakeSchemaState,
+    line_starts: &LineStarts,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut index = 0;
+    while index < steps.len() {
+        let step = &steps[index];
+        match &step.kind {
+            StepKind::If { otherwise, end, .. } => {
+                if *end > 1 && index + *end <= steps.len() {
+                    let has_else = *otherwise >= 2 && *otherwise < *end;
+                    let then_end = if has_else {
+                        index + *otherwise - 1
+                    } else {
+                        index + *end - 1
+                    };
+                    if index + 1 < then_end {
+                        let mut then_state = state.clone();
+                        collect_take_schema_steps(
+                            source,
+                            &steps[index + 1..then_end],
+                            registry,
+                            &mut then_state,
+                            line_starts,
+                            diagnostics,
+                        );
+                    }
+                    if has_else {
+                        let else_start = index + *otherwise;
+                        let else_end = index + *end - 1;
+                        if else_start < else_end {
+                            let mut else_state = state.clone();
+                            collect_take_schema_steps(
+                                source,
+                                &steps[else_start..else_end],
+                                registry,
+                                &mut else_state,
+                                line_starts,
+                                diagnostics,
+                            );
+                        }
+                    }
+                    for body_step in &steps[index + 1..index + *end - 1] {
+                        state.invalidate_step_bindings(&body_step.kind);
+                    }
+                    state.pipeline_schema = None;
+                    index += *end;
+                } else {
+                    index += 1;
+                }
             }
-        }
-        for name in step_bound_names(kind) {
-            parsed_schemas.remove(name);
-        }
-        match kind {
+            StepKind::IfCommand { otherwise, end, .. } => {
+                if *end > 1 && index + *end <= steps.len() {
+                    let has_else = *otherwise >= 2 && *otherwise < *end;
+                    let then_end = if has_else {
+                        index + *otherwise - 1
+                    } else {
+                        index + *end - 1
+                    };
+                    if index + 1 < then_end {
+                        let mut then_state = state.clone();
+                        collect_take_schema_steps(
+                            source,
+                            &steps[index + 1..then_end],
+                            registry,
+                            &mut then_state,
+                            line_starts,
+                            diagnostics,
+                        );
+                    }
+                    if has_else {
+                        let else_start = index + *otherwise;
+                        let else_end = index + *end - 1;
+                        if else_start < else_end {
+                            let mut else_state = state.clone();
+                            collect_take_schema_steps(
+                                source,
+                                &steps[else_start..else_end],
+                                registry,
+                                &mut else_state,
+                                line_starts,
+                                diagnostics,
+                            );
+                        }
+                    }
+                    for body_step in &steps[index + 1..index + *end - 1] {
+                        state.invalidate_step_bindings(&body_step.kind);
+                    }
+                    state.pipeline_schema = None;
+                    index += *end;
+                } else {
+                    index += 1;
+                }
+            }
+            StepKind::Loop { kind, end } => {
+                if *end > 1 && index + *end <= steps.len() {
+                    let body = &steps[index + 1..index + *end - 1];
+                    let mut body_state = state.clone();
+                    if let crate::ast::LoopKind::ForEach { binding, .. } = kind {
+                        body_state.invalidate(binding);
+                    }
+                    for body_step in body {
+                        body_state.invalidate_step_bindings(&body_step.kind);
+                    }
+                    collect_take_schema_steps(
+                        source,
+                        body,
+                        registry,
+                        &mut body_state,
+                        line_starts,
+                        diagnostics,
+                    );
+                    for body_step in body {
+                        state.invalidate_step_bindings(&body_step.kind);
+                    }
+                    state.pipeline_schema = None;
+                    index += *end;
+                } else {
+                    index += 1;
+                }
+            }
+            StepKind::CallProgram { end, .. } => {
+                if *end > 1 && index + *end <= steps.len() {
+                    let mut inner_state = TakeSchemaState::default();
+                    collect_take_schema_steps(
+                        source,
+                        &steps[index + 1..index + *end - 1],
+                        registry,
+                        &mut inner_state,
+                        line_starts,
+                        diagnostics,
+                    );
+                    state.invalidate_step_bindings(&step.kind);
+                    state.pipeline_schema = None;
+                    index += *end;
+                } else {
+                    state.invalidate_step_bindings(&step.kind);
+                    state.pipeline_schema = None;
+                    index += 1;
+                }
+            }
+            StepKind::Try {
+                catch,
+                finally,
+                end,
+            } => {
+                if *end > 1 && index + *end <= steps.len() {
+                    let finish = index + *end - 1;
+                    let try_end = (*catch)
+                        .into_iter()
+                        .chain(*finally)
+                        .filter(|offset| *offset < *end)
+                        .min()
+                        .map_or(finish, |offset| index + offset);
+                    if index + 1 < try_end {
+                        let mut try_state = state.clone();
+                        collect_take_schema_steps(
+                            source,
+                            &steps[index + 1..try_end],
+                            registry,
+                            &mut try_state,
+                            line_starts,
+                            diagnostics,
+                        );
+                    }
+                    if let Some(catch_offset) = (*catch).filter(|offset| *offset < *end) {
+                        let catch_start = index + catch_offset + 1;
+                        let catch_end = (*finally)
+                            .filter(|offset| *offset > catch_offset && *offset < *end)
+                            .map_or(finish, |offset| index + offset);
+                        let mut catch_state = state.clone();
+                        if let StepKind::Catch { binding, .. } = &steps[index + catch_offset].kind {
+                            catch_state.invalidate(binding);
+                        }
+                        if catch_start < catch_end {
+                            collect_take_schema_steps(
+                                source,
+                                &steps[catch_start..catch_end],
+                                registry,
+                                &mut catch_state,
+                                line_starts,
+                                diagnostics,
+                            );
+                        }
+                    }
+                    if let Some(finally_offset) = (*finally).filter(|offset| *offset < *end) {
+                        let finally_start = index + finally_offset + 1;
+                        if finally_start < finish {
+                            let mut finally_state = state.clone();
+                            collect_take_schema_steps(
+                                source,
+                                &steps[finally_start..finish],
+                                registry,
+                                &mut finally_state,
+                                line_starts,
+                                diagnostics,
+                            );
+                        }
+                    }
+                    for body_step in &steps[index + 1..finish] {
+                        state.invalidate_step_bindings(&body_step.kind);
+                    }
+                    state.pipeline_schema = None;
+                    index += *end;
+                } else {
+                    index += 1;
+                }
+            }
+            StepKind::TempScope { binding, end, .. } => {
+                if *end > 1 && index + *end <= steps.len() {
+                    let body = &steps[index + 1..index + *end - 1];
+                    let mut body_state = state.clone();
+                    body_state.invalidate(binding);
+                    collect_take_schema_steps(
+                        source,
+                        body,
+                        registry,
+                        &mut body_state,
+                        line_starts,
+                        diagnostics,
+                    );
+                    for body_step in body {
+                        state.invalidate_step_bindings(&body_step.kind);
+                    }
+                    state.invalidate(binding);
+                    state.pipeline_schema = None;
+                    index += *end;
+                } else {
+                    index += 1;
+                }
+            }
             StepKind::Invoke { call, .. } => {
-                pipeline_schema = registry
+                let schema = registry
                     .resolve_call(call)
                     .ok()
                     .and_then(json_output_schema);
+                state.invalidate_step_bindings(&step.kind);
+                if let (Some(binding), Some(schema)) = (&call.binding, &schema) {
+                    state.parsed_schemas.insert(binding.clone(), schema.clone());
+                }
+                state.pipeline_schema = schema;
+                index += 1;
             }
             StepKind::ParseJson { binding } => {
-                if let Some(schema) = pipeline_schema.take() {
-                    parsed_schemas.insert(binding.clone(), schema);
+                let taken = state.pipeline_schema.take();
+                state.invalidate(binding);
+                if let Some(schema) = taken {
+                    state.parsed_schemas.insert(binding.clone(), schema);
                 }
+                index += 1;
             }
-            // Control markers and takes leave the pipeline value unchanged.
-            StepKind::Loop { .. }
-            | StepKind::EndLoop { .. }
-            | StepKind::If { .. }
-            | StepKind::Otherwise { .. }
+            StepKind::TakeJson {
+                pointer,
+                source: Value::Reference(name),
+                kind: take_kind,
+                binding,
+            } => {
+                let mut derived_schema = None;
+                if let Some(schema) = state.parsed_schemas.get(name) {
+                    check_take_pointer_schema(
+                        source,
+                        step.line,
+                        pointer,
+                        *take_kind,
+                        name,
+                        schema,
+                        line_starts,
+                        diagnostics,
+                    );
+                    if take_kind_is_container(*take_kind) {
+                        derived_schema =
+                            crate::contracts::resolve_schema_at_pointer(schema, pointer)
+                                .ok()
+                                .flatten()
+                                .filter(|sub| sub.kind != OutputType::Json);
+                    }
+                }
+                state.invalidate(binding);
+                if let Some(sub) = derived_schema {
+                    state.parsed_schemas.insert(binding.clone(), sub);
+                }
+                index += 1;
+            }
+            StepKind::BindValue {
+                source: value_source,
+                binding,
+            } => {
+                let copied = match value_source {
+                    Value::Reference(source_name) => state.parsed_schemas.get(source_name).cloned(),
+                    _ => None,
+                };
+                state.invalidate(binding);
+                if let Some(schema) = copied {
+                    state.parsed_schemas.insert(binding.clone(), schema);
+                }
+                state.pipeline_schema = None;
+                index += 1;
+            }
+            StepKind::TakeJsonDynamic { binding, .. } => {
+                state.invalidate(binding);
+                index += 1;
+            }
+            StepKind::Otherwise { .. }
             | StepKind::EndIf
-            | StepKind::Try { .. }
+            | StepKind::EndLoop { .. }
+            | StepKind::EndCall
             | StepKind::Catch { .. }
             | StepKind::Finally
             | StepKind::EndTry
-            | StepKind::TakeJson { .. }
-            | StepKind::TakeJsonDynamic { .. } => {}
-            _ => pipeline_schema = None,
+            | StepKind::EndTempScope { .. } => {
+                index += 1;
+            }
+            _ => {
+                state.invalidate_step_bindings(&step.kind);
+                state.pipeline_schema = None;
+                index += 1;
+            }
         }
     }
 }
 
-/// The JSON-encoded output schema of a resolved applet, as seen by `parse json`.
+/// The JSON-encoded output schema of a resolved applet, as seen by `parse json`
+/// or a direct binding.
 fn json_output_schema(manifest: &Manifest) -> Option<ValueSchema> {
     let contract = manifest.execution_contract()?;
     let output = contract.output.as_ref()?;
@@ -8295,9 +8615,40 @@ fn step_bound_names(kind: &StepKind) -> Vec<&str> {
     }
 }
 
-/// Walk a literal JSON pointer through the declared schema. An undeclared field on a
-/// closed record is an error with a did-you-mean fix; a declared scalar must match
-/// the take type. Anything the schema does not constrain is left unchecked.
+/// Return the closest declared record field(s) to `segment` within the same
+/// length-relative edit-distance bound as `suggest::closest`, preserving ties
+/// so callers only emit a machine-applicable fix when the match is unambiguous.
+fn closest_field_candidates<'a>(segment: &str, declared_fields: &'a [String]) -> Vec<&'a str> {
+    let limit = (segment.chars().count() / 3).max(1);
+    let mut best_distance = limit + 1;
+    let mut best = Vec::new();
+    for candidate in declared_fields {
+        if candidate == segment {
+            continue;
+        }
+        let distance = suggest::distance(segment, candidate);
+        if distance > limit {
+            continue;
+        }
+        if distance < best_distance {
+            best_distance = distance;
+            best.clear();
+            best.push(candidate.as_str());
+        } else if distance == best_distance {
+            best.push(candidate.as_str());
+        }
+    }
+    best.sort_unstable();
+    best
+}
+
+/// Walk a literal JSON pointer through the declared schema using
+/// [`crate::contracts::resolve_schema_at_pointer`]. Undeclared fields on closed
+/// records, invalid list indices, and scalar traversals emit
+/// `check.pointer.unknown` (with a machine-applicable fix only when there is a
+/// single unambiguous closest field). Declared targets must satisfy the `take`
+/// type, including list item types. Unconstrained JSON subtrees are left
+/// unchecked.
 #[allow(clippy::too_many_arguments)]
 fn check_take_pointer_schema(
     source: &str,
@@ -8309,70 +8660,111 @@ fn check_take_pointer_schema(
     line_starts: &LineStarts,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let Ok(segments) = crate::contracts::json_pointer_segments(pointer) else {
-        return;
-    };
     let raw_parts = pointer.split('/').collect::<Vec<_>>();
-    let literal = format!("\"{pointer}\"");
-    let span = || {
-        find_phrase_span_at(source, line, &literal, line_starts)
-            .unwrap_or_else(|| line_starts.span(source, line))
-    };
-    let mut current = root;
-    for (index, segment) in segments.iter().enumerate() {
-        match current.kind {
-            OutputType::Json => return,
-            OutputType::Record => {
-                if let Some(next) = current
-                    .fields
-                    .get(segment)
-                    .or(current.additional_properties.as_deref())
-                {
-                    current = next;
-                    continue;
-                }
-                let fixes = suggest::closest(segment, current.fields.keys().map(String::as_str))
-                    .filter(|candidate| !candidate.contains(['/', '~']))
-                    .map(|candidate| {
-                        let mut parts = raw_parts.clone();
-                        if let Some(part) = parts.get_mut(index + 1) {
-                            *part = candidate;
-                        }
-                        SuggestedFix::replace(
-                            format!("use the declared field {candidate:?}"),
-                            span(),
-                            format!("\"{}\"", parts.join("/")),
-                        )
-                    })
-                    .into_iter()
-                    .collect();
-                diagnostics.push(Diagnostic {
-                    severity: DiagnosticSeverity::Error,
-                    code: "check.pointer.unknown".into(),
-                    message: format!(
-                        "take {pointer:?} from {producer:?} names field {segment:?}, which the producer's declared output does not have"
-                    ),
-                    span: span(),
-                    fixes,
-                    related: Vec::new(),
-                });
-                return;
-            }
-            OutputType::List => {
-                let Some(item) = current.items.as_deref() else {
+    let token_span = find_quoted_literal_span_at(source, line, pointer, line_starts);
+    let diag_span = token_span
+        .clone()
+        .unwrap_or_else(|| line_starts.span(source, line));
+
+    let current = match crate::contracts::resolve_schema_at_pointer(root, pointer) {
+        Ok(Some(schema)) => schema,
+        Ok(None) => return,
+        Err(error) => {
+            use crate::contracts::PointerSchemaError;
+            match error {
+                PointerSchemaError::InvalidPointer(_) | PointerSchemaError::MissingListItems => {
                     return;
-                };
-                current = item;
+                }
+                PointerSchemaError::UnknownField {
+                    segment_index,
+                    segment,
+                    declared_fields,
+                } => {
+                    let candidates = closest_field_candidates(&segment, &declared_fields);
+                    let mut fixes = Vec::new();
+                    let hint = match candidates.as_slice() {
+                        [candidate] => {
+                            if let Some(edit_span) = token_span {
+                                let escaped = json_pointer_escape(candidate);
+                                let mut parts = raw_parts
+                                    .iter()
+                                    .map(|part| (*part).to_owned())
+                                    .collect::<Vec<_>>();
+                                if let Some(part) = parts.get_mut(segment_index + 1) {
+                                    *part = escaped;
+                                }
+                                fixes.push(SuggestedFix::replace(
+                                    format!("use the declared field {candidate:?}"),
+                                    edit_span,
+                                    format!("\"{}\"", parts.join("/")),
+                                ));
+                            }
+                            format!("; did you mean {candidate:?}?")
+                        }
+                        [] => String::new(),
+                        many => {
+                            let listed = many
+                                .iter()
+                                .map(|candidate| format!("{candidate:?}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!(" (closest declared fields: {listed})")
+                        }
+                    };
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: "check.pointer.unknown".into(),
+                        message: format!(
+                            "take {pointer:?} from {producer:?} names field {segment:?}, which the producer's declared output does not have{hint}"
+                        ),
+                        span: diag_span,
+                        fixes,
+                        related: Vec::new(),
+                    });
+                }
+                PointerSchemaError::InvalidListIndex { segment, .. } => {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: "check.pointer.unknown".into(),
+                        message: format!(
+                            "take {pointer:?} from {producer:?} uses invalid list index {segment:?}; list segments must be canonical nonnegative integers"
+                        ),
+                        span: diag_span,
+                        fixes: Vec::new(),
+                        related: Vec::new(),
+                    });
+                }
+                PointerSchemaError::ListIndexOutOfRange { segment, .. } => {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: "check.pointer.unknown".into(),
+                        message: format!(
+                            "take {pointer:?} from {producer:?} uses list index {segment:?}, which is out of range"
+                        ),
+                        span: diag_span,
+                        fixes: Vec::new(),
+                        related: Vec::new(),
+                    });
+                }
+                PointerSchemaError::TraverseScalar { segment, kind, .. } => {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: "check.pointer.unknown".into(),
+                        message: format!(
+                            "take {pointer:?} from {producer:?} traverses segment {segment:?} through declared {} value",
+                            output_type_name(kind)
+                        ),
+                        span: diag_span,
+                        fixes: Vec::new(),
+                        related: Vec::new(),
+                    });
+                }
             }
-            _ => return,
+            return;
         }
-    }
-    let take_type = output_type_for_input(take_kind);
-    if matches!(take_type, OutputType::Bytes | OutputType::Json)
-        || take_type == current.kind
-        || (take_type == OutputType::Text && current.kind == OutputType::Path)
-        || (is_numeric_output_type(take_type) && is_numeric_output_type(current.kind))
-    {
+    };
+
+    if current.kind == OutputType::Json || take_type_compatible(take_kind, &current) {
         return;
     }
     diagnostics.push(Diagnostic {
@@ -8380,13 +8772,86 @@ fn check_take_pointer_schema(
         code: "check.type_mismatch".into(),
         message: format!(
             "take {} at {pointer:?} from {producer:?} conflicts with the producer's declared {} type",
-            output_type_name(take_type),
-            output_type_name(current.kind)
+            take_input_type_name(take_kind),
+            describe_schema_type(&current)
         ),
-        span: span(),
+        span: diag_span,
         fixes: Vec::new(),
         related: Vec::new(),
     });
+}
+
+fn take_kind_is_container(take_kind: crate::ast::InputType) -> bool {
+    matches!(
+        take_kind,
+        crate::ast::InputType::Json
+            | crate::ast::InputType::TextList
+            | crate::ast::InputType::IntegerList
+            | crate::ast::InputType::UnsignedIntegerList
+            | crate::ast::InputType::UsizeList
+            | crate::ast::InputType::JsonList
+    )
+}
+
+fn take_type_compatible(take_kind: crate::ast::InputType, schema: &ValueSchema) -> bool {
+    use crate::ast::InputType;
+    match take_kind {
+        InputType::Never | InputType::Bytes | InputType::Json => true,
+        InputType::Text | InputType::Path | InputType::File | InputType::Directory => {
+            matches!(schema.kind, OutputType::Text | OutputType::Path)
+        }
+        InputType::Boolean => schema.kind == OutputType::Boolean,
+        InputType::Integer | InputType::UnsignedInteger | InputType::Usize => {
+            is_numeric_output_type(schema.kind)
+        }
+        InputType::JsonList => schema.kind == OutputType::List,
+        InputType::TextList => {
+            schema.kind == OutputType::List
+                && schema.items.as_deref().is_none_or(|item| {
+                    matches!(
+                        item.kind,
+                        OutputType::Text | OutputType::Path | OutputType::Json
+                    )
+                })
+        }
+        InputType::IntegerList | InputType::UnsignedIntegerList | InputType::UsizeList => {
+            schema.kind == OutputType::List
+                && schema.items.as_deref().is_none_or(|item| {
+                    is_numeric_output_type(item.kind) || item.kind == OutputType::Json
+                })
+        }
+    }
+}
+
+fn take_input_type_name(kind: crate::ast::InputType) -> &'static str {
+    use crate::ast::InputType;
+    match kind {
+        InputType::Never => "never",
+        InputType::Text => "text",
+        InputType::Path => "path",
+        InputType::File => "file",
+        InputType::Directory => "directory",
+        InputType::Integer => "integer",
+        InputType::UnsignedInteger => "unsigned integer",
+        InputType::Usize => "usize",
+        InputType::Boolean => "boolean",
+        InputType::TextList => "list of text",
+        InputType::IntegerList => "list of integer",
+        InputType::UnsignedIntegerList => "list of unsigned integer",
+        InputType::UsizeList => "list of usize",
+        InputType::JsonList => "list of json",
+        InputType::Json => "json",
+        InputType::Bytes => "bytes",
+    }
+}
+
+fn describe_schema_type(schema: &ValueSchema) -> String {
+    if schema.kind == OutputType::List {
+        if let Some(item) = schema.items.as_deref() {
+            return format!("list of {}", describe_schema_type(item));
+        }
+    }
+    output_type_name(schema.kind).to_owned()
 }
 
 fn is_numeric_output_type(kind: OutputType) -> bool {
@@ -9118,6 +9583,22 @@ fn string_pattern_assignable(
             output_enum.is_some_and(|values| values.iter().all(|value| input.matches(value)))
         }
     }
+}
+
+fn find_quoted_literal_span_at(
+    source: &str,
+    line: usize,
+    value: &str,
+    line_starts: &LineStarts,
+) -> Option<SourceSpan> {
+    let words = line_words_from_start(source, line_starts.start(line));
+    words.into_iter().find_map(|(text, start, end, quoted)| {
+        if quoted && serde_json::from_str::<String>(&text).ok().as_deref() == Some(value) {
+            Some(line_starts.span_at(source, start, end, SpanPrecision::Token))
+        } else {
+            None
+        }
+    })
 }
 
 fn find_phrase_span_at(

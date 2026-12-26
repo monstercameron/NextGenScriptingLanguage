@@ -1599,13 +1599,65 @@ pub(crate) fn json_pointer_segments(pointer: &str) -> Result<Vec<String>> {
         .collect()
 }
 
-/// Infer a schema reached by a JSON Pointer. `None` means traversal entered
-/// an unconstrained JSON subtree; malformed or impossible static traversal is
-/// an error.
-pub(crate) fn schema_at_pointer(root: &ValueSchema, pointer: &str) -> Result<Option<ValueSchema>> {
-    let segments = json_pointer_segments(pointer)?;
+/// Structured failure returned by [`resolve_schema_at_pointer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PointerSchemaError {
+    InvalidPointer(String),
+    UnknownField {
+        segment_index: usize,
+        segment: String,
+        declared_fields: Vec<String>,
+    },
+    InvalidListIndex {
+        segment_index: usize,
+        segment: String,
+    },
+    ListIndexOutOfRange {
+        segment_index: usize,
+        segment: String,
+    },
+    MissingListItems,
+    TraverseScalar {
+        segment_index: usize,
+        segment: String,
+        kind: OutputType,
+    },
+}
+
+impl fmt::Display for PointerSchemaError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPointer(message) => formatter.write_str(message),
+            Self::UnknownField { segment, .. } => {
+                write!(
+                    formatter,
+                    "JSON pointer selects undeclared record field {segment:?}"
+                )
+            }
+            Self::InvalidListIndex { .. } => formatter
+                .write_str("JSON pointer list segment must be a canonical nonnegative index"),
+            Self::ListIndexOutOfRange { .. } => {
+                formatter.write_str("JSON pointer list index is out of range")
+            }
+            Self::MissingListItems => formatter.write_str("list schema is missing items"),
+            Self::TraverseScalar { .. } => {
+                formatter.write_str("JSON pointer cannot traverse through a scalar value")
+            }
+        }
+    }
+}
+
+/// Resolve a schema reached by a JSON Pointer, returning structured segment
+/// information on static traversal failure. `Ok(None)` means traversal entered
+/// an unconstrained JSON subtree.
+pub(crate) fn resolve_schema_at_pointer(
+    root: &ValueSchema,
+    pointer: &str,
+) -> std::result::Result<Option<ValueSchema>, PointerSchemaError> {
+    let segments = json_pointer_segments(pointer)
+        .map_err(|error| PointerSchemaError::InvalidPointer(format!("{error:#}")))?;
     let mut current = root.clone();
-    for segment in segments {
+    for (segment_index, segment) in segments.into_iter().enumerate() {
         match current.kind {
             OutputType::Json => return Ok(None),
             OutputType::Record => {
@@ -1614,7 +1666,11 @@ pub(crate) fn schema_at_pointer(root: &ValueSchema, pointer: &str) -> Result<Opt
                     .get(&segment)
                     .or(current.additional_properties.as_deref())
                 else {
-                    bail!("JSON pointer selects undeclared record field {segment:?}");
+                    return Err(PointerSchemaError::UnknownField {
+                        segment_index,
+                        segment,
+                        declared_fields: current.fields.keys().cloned().collect(),
+                    });
                 };
                 current = next.clone();
             }
@@ -1624,19 +1680,36 @@ pub(crate) fn schema_at_pointer(root: &ValueSchema, pointer: &str) -> Result<Opt
                     || (segment.len() > 1 && segment.starts_with('0'))
                     || !segment.bytes().all(|byte| byte.is_ascii_digit())
                 {
-                    bail!("JSON pointer list segment must be a canonical nonnegative index");
+                    return Err(PointerSchemaError::InvalidListIndex {
+                        segment_index,
+                        segment,
+                    });
                 }
-                segment
-                    .parse::<usize>()
-                    .context("JSON pointer list index is out of range")?;
-                current = *current
-                    .items
-                    .ok_or_else(|| anyhow!("list schema is missing items"))?;
+                if segment.parse::<usize>().is_err() {
+                    return Err(PointerSchemaError::ListIndexOutOfRange {
+                        segment_index,
+                        segment,
+                    });
+                }
+                current = *current.items.ok_or(PointerSchemaError::MissingListItems)?;
             }
-            _ => bail!("JSON pointer cannot traverse through a scalar value"),
+            kind => {
+                return Err(PointerSchemaError::TraverseScalar {
+                    segment_index,
+                    segment,
+                    kind,
+                });
+            }
         }
     }
     Ok(Some(current))
+}
+
+/// Infer a schema reached by a JSON Pointer. `None` means traversal entered
+/// an unconstrained JSON subtree; malformed or impossible static traversal is
+/// an error.
+pub(crate) fn schema_at_pointer(root: &ValueSchema, pointer: &str) -> Result<Option<ValueSchema>> {
+    resolve_schema_at_pointer(root, pointer).map_err(|error| anyhow!("{error}"))
 }
 
 impl OutputSchema {

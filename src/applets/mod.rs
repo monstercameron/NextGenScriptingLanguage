@@ -39,6 +39,7 @@ mod state;
 mod structured;
 mod sys_facts;
 mod system_restart;
+mod systemd;
 mod template;
 mod text;
 mod time;
@@ -443,6 +444,14 @@ pub fn execute_with_context(
         "sys.match" => sys_facts::sys_match(args, context),
         "system.restart_required" => system_restart::assess(args, context),
         "system.install_dropin" => dropin::install(args, cwd, context),
+        "systemd.unit_state" => systemd::unit_state(args, context),
+        "systemd.ensure" => systemd::ensure(args, context),
+        "systemd.reload" => systemd::reload(args, context),
+        "systemd.try_restart" => systemd::try_restart(args, context),
+        "systemd.reset_failed" => systemd::reset_failed(args, context),
+        "systemd.daemon_reload" => systemd::daemon_reload(args, context),
+        "systemd.list_failed" => systemd::list_failed(args, context),
+        "systemd.list_timers" => systemd::list_timers(args, context),
         "unix.request" => unix_socket::request(args, cwd, context),
         "hypr.request" => hypr::request(args, cwd, context),
         "hypr.events" => hypr::events(args, cwd, context),

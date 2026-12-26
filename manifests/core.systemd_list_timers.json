@@ -1,0 +1,295 @@
+{
+  "name": "systemd.list_timers",
+  "description": "Lists systemd timers in user or system scope as typed records, or parses pre-captured systemctl list-timers output.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "scope": {
+      "type": "string",
+      "enum": [
+        "user",
+        "system"
+      ],
+      "description": "Systemd manager scope (user or system); defaults to user. System scope marks privileged: true."
+    },
+    "all": {
+      "type": "boolean",
+      "description": "Include loaded but inactive timers (--all); defaults to false."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Optional pre-captured systemctl list-timers output to parse without spawning systemctl."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Return the computed systemctl argv without executing systemctl when raw is omitted; defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "systemd.list_timers"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "planned"
+          ]
+        },
+        "scope": {
+          "type": "text",
+          "enum": [
+            "user",
+            "system"
+          ]
+        },
+        "privileged": {
+          "type": "boolean"
+        },
+        "all": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "count": {
+          "type": "integer"
+        },
+        "timers": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "unit": {
+                "type": "text"
+              },
+              "activates": {
+                "type": "text",
+                "nullable": true
+              },
+              "next": {
+                "type": "text",
+                "nullable": true
+              },
+              "left": {
+                "type": "text",
+                "nullable": true
+              },
+              "last": {
+                "type": "text",
+                "nullable": true
+              },
+              "passed": {
+                "type": "text",
+                "nullable": true
+              }
+            },
+            "required": [
+              "unit",
+              "activates",
+              "next",
+              "left",
+              "last",
+              "passed"
+            ]
+          }
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "outcome",
+        "scope",
+        "privileged",
+        "all",
+        "dry_run",
+        "count",
+        "timers",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "systemd.inspect"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "scope": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "user",
+              "system"
+            ]
+          },
+          "delivery": "single"
+        },
+        "all": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "planned"
+                ]
+              },
+              "scope": {
+                "type": "text",
+                "enum": [
+                  "user",
+                  "system"
+                ]
+              },
+              "privileged": {
+                "type": "boolean"
+              },
+              "all": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "count": {
+                "type": "integer"
+              },
+              "timers": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "unit": {
+                      "type": "text"
+                    },
+                    "activates": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "next": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "left": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "last": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "passed": {
+                      "type": "text",
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "unit",
+                    "activates",
+                    "next",
+                    "left",
+                    "last",
+                    "passed"
+                  ]
+                }
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "outcome",
+              "scope",
+              "privileged",
+              "all",
+              "dry_run",
+              "count",
+              "timers",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "list systemd timers",
+    "systemctl list-timers"
+  ],
+  "examples": [
+    {
+      "program": "run systemd.list_timers with scope \"user\" and raw \"Mon 2026-10-19 00:00:00 UTC 5h 12min left Sun 2026-10-18 00:00:00 UTC 18h ago logrotate.timer logrotate.service\" as result",
+      "expected_output": {
+        "outcome": "ok",
+        "scope": "user",
+        "privileged": false,
+        "all": false,
+        "dry_run": false,
+        "count": 1,
+        "timers": [
+          {
+            "unit": "logrotate.timer",
+            "activates": "logrotate.service",
+            "next": "Mon 2026-10-19 00:00:00 UTC",
+            "left": "5h 12min left",
+            "last": "Sun 2026-10-18 00:00:00 UTC",
+            "passed": "18h ago"
+          }
+        ],
+        "argv": [
+          "systemctl",
+          "--user",
+          "list-timers",
+          "--no-legend",
+          "--no-pager"
+        ]
+      }
+    }
+  ]
+}

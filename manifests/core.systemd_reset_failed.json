@@ -1,0 +1,209 @@
+{
+  "name": "systemd.reset_failed",
+  "description": "Clears the failed state of a specific systemd unit or all failed units in user or system scope.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "uncertain_on_failure": true,
+  "parameters": {
+    "unit": {
+      "type": "string",
+      "description": "Optional validated systemd unit name; omitted resets all failed units in scope."
+    },
+    "scope": {
+      "type": "string",
+      "enum": [
+        "user",
+        "system"
+      ],
+      "description": "Systemd manager scope (user or system); defaults to user. System scope marks privileged: true."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Return the computed systemctl reset-failed argv without executing systemctl; defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "systemd.reset_failed"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "planned"
+          ]
+        },
+        "action": {
+          "type": "text"
+        },
+        "unit": {
+          "type": "text",
+          "nullable": true
+        },
+        "scope": {
+          "type": "text",
+          "enum": [
+            "user",
+            "system"
+          ]
+        },
+        "privileged": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "outcome",
+        "action",
+        "unit",
+        "scope",
+        "privileged",
+        "dry_run",
+        "changed",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "systemd.control"
+    ],
+    "effects": [
+      "systemd.control"
+    ],
+    "ports": {
+      "inputs": {
+        "unit": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "scope": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "user",
+              "system"
+            ]
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "planned"
+                ]
+              },
+              "action": {
+                "type": "text"
+              },
+              "unit": {
+                "type": "text",
+                "nullable": true
+              },
+              "scope": {
+                "type": "text",
+                "enum": [
+                  "user",
+                  "system"
+                ]
+              },
+              "privileged": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "outcome",
+              "action",
+              "unit",
+              "scope",
+              "privileged",
+              "dry_run",
+              "changed",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "reset failed systemd unit",
+    "systemctl reset-failed"
+  ],
+  "examples": [
+    {
+      "program": "run systemd.reset_failed with unit \"demo.service\" and scope \"user\" and dry_run true as result",
+      "expected_output": {
+        "outcome": "planned",
+        "action": "reset_failed",
+        "unit": "demo.service",
+        "scope": "user",
+        "privileged": false,
+        "dry_run": true,
+        "changed": true,
+        "argv": [
+          "systemctl",
+          "--user",
+          "reset-failed",
+          "--",
+          "demo.service"
+        ]
+      }
+    }
+  ]
+}

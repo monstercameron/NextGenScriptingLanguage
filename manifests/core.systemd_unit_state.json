@@ -1,0 +1,304 @@
+{
+  "name": "systemd.unit_state",
+  "description": "Inspects a systemd unit's typed state via a single systemctl show call or parses pre-captured raw output, mapping active, inactive, failed, masked, and missing units to distinct outcomes.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "unit": {
+      "type": "string",
+      "required": true,
+      "description": "Validated systemd unit name (for example nginx.service or fstrim.timer)."
+    },
+    "scope": {
+      "type": "string",
+      "enum": [
+        "user",
+        "system"
+      ],
+      "description": "Systemd manager scope (user or system); defaults to user. System scope marks privileged: true."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Optional pre-captured systemctl show output to decode without spawning systemctl."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Return the computed systemctl show argv without executing systemctl when raw is omitted; defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "systemd.unit_state"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "active",
+            "inactive",
+            "failed",
+            "masked",
+            "not_found",
+            "planned"
+          ]
+        },
+        "unit": {
+          "type": "text"
+        },
+        "scope": {
+          "type": "text",
+          "enum": [
+            "user",
+            "system"
+          ]
+        },
+        "privileged": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "load": {
+          "type": "text",
+          "nullable": true
+        },
+        "active": {
+          "type": "text",
+          "nullable": true
+        },
+        "sub": {
+          "type": "text",
+          "nullable": true
+        },
+        "enabled": {
+          "type": "text",
+          "nullable": true
+        },
+        "result": {
+          "type": "text",
+          "nullable": true
+        },
+        "main_pid": {
+          "type": "integer",
+          "nullable": true
+        },
+        "exec_main_status": {
+          "type": "integer",
+          "nullable": true
+        },
+        "since": {
+          "type": "text",
+          "nullable": true
+        },
+        "need_daemon_reload": {
+          "type": "boolean"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "outcome",
+        "unit",
+        "scope",
+        "privileged",
+        "dry_run",
+        "load",
+        "active",
+        "sub",
+        "enabled",
+        "result",
+        "main_pid",
+        "exec_main_status",
+        "since",
+        "need_daemon_reload",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "systemd.inspect"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "unit": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "scope": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "user",
+              "system"
+            ]
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "active",
+                  "inactive",
+                  "failed",
+                  "masked",
+                  "not_found",
+                  "planned"
+                ]
+              },
+              "unit": {
+                "type": "text"
+              },
+              "scope": {
+                "type": "text",
+                "enum": [
+                  "user",
+                  "system"
+                ]
+              },
+              "privileged": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "load": {
+                "type": "text",
+                "nullable": true
+              },
+              "active": {
+                "type": "text",
+                "nullable": true
+              },
+              "sub": {
+                "type": "text",
+                "nullable": true
+              },
+              "enabled": {
+                "type": "text",
+                "nullable": true
+              },
+              "result": {
+                "type": "text",
+                "nullable": true
+              },
+              "main_pid": {
+                "type": "integer",
+                "nullable": true
+              },
+              "exec_main_status": {
+                "type": "integer",
+                "nullable": true
+              },
+              "since": {
+                "type": "text",
+                "nullable": true
+              },
+              "need_daemon_reload": {
+                "type": "boolean"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "outcome",
+              "unit",
+              "scope",
+              "privileged",
+              "dry_run",
+              "load",
+              "active",
+              "sub",
+              "enabled",
+              "result",
+              "main_pid",
+              "exec_main_status",
+              "since",
+              "need_daemon_reload",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "systemd unit state",
+    "inspect systemd unit"
+  ],
+  "examples": [
+    {
+      "program": "run systemd.unit_state with unit \"nginx.service\" and scope \"user\" and raw \"Id=nginx.service\\nLoadState=loaded\\nActiveState=active\\nSubState=running\\nUnitFileState=enabled\\nResult=success\\nMainPID=1234\\nExecMainStatus=0\\nActiveEnterTimestamp=Sun 2026-10-18 12:00:00 UTC\\nNeedDaemonReload=no\" as result",
+      "expected_output": {
+        "outcome": "active",
+        "unit": "nginx.service",
+        "scope": "user",
+        "privileged": false,
+        "dry_run": false,
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "enabled": "enabled",
+        "result": "success",
+        "main_pid": 1234,
+        "exec_main_status": 0,
+        "since": "Sun 2026-10-18 12:00:00 UTC",
+        "need_daemon_reload": false,
+        "argv": [
+          "systemctl",
+          "--user",
+          "show",
+          "-p",
+          "Id,LoadState,ActiveState,SubState,UnitFileState,Result,MainPID,ExecMainStatus,ActiveEnterTimestamp,NeedDaemonReload",
+          "--",
+          "nginx.service"
+        ]
+      }
+    }
+  ]
+}

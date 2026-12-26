@@ -1,0 +1,209 @@
+{
+  "name": "systemd.reload",
+  "description": "Reloads configuration for the named systemd unit in user or system scope.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "uncertain_on_failure": true,
+  "parameters": {
+    "unit": {
+      "type": "string",
+      "required": true,
+      "description": "Validated systemd unit name to reload."
+    },
+    "scope": {
+      "type": "string",
+      "enum": [
+        "user",
+        "system"
+      ],
+      "description": "Systemd manager scope (user or system); defaults to user. System scope marks privileged: true."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Return the computed systemctl reload argv without executing systemctl; defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "systemd.reload"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "planned"
+          ]
+        },
+        "action": {
+          "type": "text"
+        },
+        "unit": {
+          "type": "text",
+          "nullable": true
+        },
+        "scope": {
+          "type": "text",
+          "enum": [
+            "user",
+            "system"
+          ]
+        },
+        "privileged": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "outcome",
+        "action",
+        "unit",
+        "scope",
+        "privileged",
+        "dry_run",
+        "changed",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "systemd.control"
+    ],
+    "effects": [
+      "systemd.control"
+    ],
+    "ports": {
+      "inputs": {
+        "unit": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "scope": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "user",
+              "system"
+            ]
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "planned"
+                ]
+              },
+              "action": {
+                "type": "text"
+              },
+              "unit": {
+                "type": "text",
+                "nullable": true
+              },
+              "scope": {
+                "type": "text",
+                "enum": [
+                  "user",
+                  "system"
+                ]
+              },
+              "privileged": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "outcome",
+              "action",
+              "unit",
+              "scope",
+              "privileged",
+              "dry_run",
+              "changed",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "reload systemd unit",
+    "systemctl reload"
+  ],
+  "examples": [
+    {
+      "program": "run systemd.reload with unit \"nginx.service\" and scope \"system\" and dry_run true as result",
+      "expected_output": {
+        "outcome": "planned",
+        "action": "reload",
+        "unit": "nginx.service",
+        "scope": "system",
+        "privileged": true,
+        "dry_run": true,
+        "changed": true,
+        "argv": [
+          "systemctl",
+          "reload",
+          "--",
+          "nginx.service"
+        ]
+      }
+    }
+  ]
+}

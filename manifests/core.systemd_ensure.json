@@ -1,0 +1,553 @@
+{
+  "name": "systemd.ensure",
+  "description": "Idempotently reconciles a systemd unit's enablement and active state, scheduling daemon-reload when NeedDaemonReload is set and reporting changed, actions, commands, and before/after states.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "uncertain_on_failure": true,
+  "parameters": {
+    "unit": {
+      "type": "string",
+      "required": true,
+      "description": "Validated systemd unit name to reconcile."
+    },
+    "scope": {
+      "type": "string",
+      "enum": [
+        "user",
+        "system"
+      ],
+      "description": "Systemd manager scope (user or system); defaults to user. System scope marks privileged: true."
+    },
+    "enabled": {
+      "type": "string",
+      "enum": [
+        "enabled",
+        "disabled",
+        "masked",
+        "unchanged"
+      ],
+      "description": "Desired unit enablement state; defaults to unchanged."
+    },
+    "active": {
+      "type": "string",
+      "enum": [
+        "active",
+        "inactive",
+        "unchanged"
+      ],
+      "description": "Desired unit activation state; defaults to unchanged."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Plan reconciliation actions without executing systemctl; defaults to true when raw is provided, otherwise false."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Optional pre-captured systemctl show output representing the before state; implies dry_run: true."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "systemd.ensure"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "unchanged",
+            "planned"
+          ]
+        },
+        "unit": {
+          "type": "text"
+        },
+        "scope": {
+          "type": "text",
+          "enum": [
+            "user",
+            "system"
+          ]
+        },
+        "privileged": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "daemon_reloaded": {
+          "type": "boolean"
+        },
+        "actions": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "commands": {
+          "type": "list",
+          "items": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          }
+        },
+        "before": {
+          "type": "record",
+          "nullable": true,
+          "fields": {
+            "outcome": {
+              "type": "text"
+            },
+            "unit": {
+              "type": "text"
+            },
+            "load": {
+              "type": "text"
+            },
+            "active": {
+              "type": "text"
+            },
+            "sub": {
+              "type": "text"
+            },
+            "enabled": {
+              "type": "text",
+              "nullable": true
+            },
+            "result": {
+              "type": "text",
+              "nullable": true
+            },
+            "main_pid": {
+              "type": "integer",
+              "nullable": true
+            },
+            "exec_main_status": {
+              "type": "integer",
+              "nullable": true
+            },
+            "since": {
+              "type": "text",
+              "nullable": true
+            },
+            "need_daemon_reload": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "outcome",
+            "unit",
+            "load",
+            "active",
+            "sub",
+            "enabled",
+            "result",
+            "main_pid",
+            "exec_main_status",
+            "since",
+            "need_daemon_reload"
+          ]
+        },
+        "after": {
+          "type": "record",
+          "nullable": true,
+          "fields": {
+            "outcome": {
+              "type": "text"
+            },
+            "unit": {
+              "type": "text"
+            },
+            "load": {
+              "type": "text"
+            },
+            "active": {
+              "type": "text"
+            },
+            "sub": {
+              "type": "text"
+            },
+            "enabled": {
+              "type": "text",
+              "nullable": true
+            },
+            "result": {
+              "type": "text",
+              "nullable": true
+            },
+            "main_pid": {
+              "type": "integer",
+              "nullable": true
+            },
+            "exec_main_status": {
+              "type": "integer",
+              "nullable": true
+            },
+            "since": {
+              "type": "text",
+              "nullable": true
+            },
+            "need_daemon_reload": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "outcome",
+            "unit",
+            "load",
+            "active",
+            "sub",
+            "enabled",
+            "result",
+            "main_pid",
+            "exec_main_status",
+            "since",
+            "need_daemon_reload"
+          ]
+        }
+      },
+      "required": [
+        "outcome",
+        "unit",
+        "scope",
+        "privileged",
+        "dry_run",
+        "changed",
+        "daemon_reloaded",
+        "actions",
+        "commands",
+        "before",
+        "after"
+      ]
+    },
+    "capabilities": [
+      "systemd.control"
+    ],
+    "effects": [
+      "systemd.control"
+    ],
+    "ports": {
+      "inputs": {
+        "unit": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "scope": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "user",
+              "system"
+            ]
+          },
+          "delivery": "single"
+        },
+        "enabled": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "enabled",
+              "disabled",
+              "masked",
+              "unchanged"
+            ]
+          },
+          "delivery": "single"
+        },
+        "active": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "active",
+              "inactive",
+              "unchanged"
+            ]
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "unchanged",
+                  "planned"
+                ]
+              },
+              "unit": {
+                "type": "text"
+              },
+              "scope": {
+                "type": "text",
+                "enum": [
+                  "user",
+                  "system"
+                ]
+              },
+              "privileged": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "daemon_reloaded": {
+                "type": "boolean"
+              },
+              "actions": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "commands": {
+                "type": "list",
+                "items": {
+                  "type": "list",
+                  "items": {
+                    "type": "text"
+                  }
+                }
+              },
+              "before": {
+                "type": "record",
+                "nullable": true,
+                "fields": {
+                  "outcome": {
+                    "type": "text"
+                  },
+                  "unit": {
+                    "type": "text"
+                  },
+                  "load": {
+                    "type": "text"
+                  },
+                  "active": {
+                    "type": "text"
+                  },
+                  "sub": {
+                    "type": "text"
+                  },
+                  "enabled": {
+                    "type": "text",
+                    "nullable": true
+                  },
+                  "result": {
+                    "type": "text",
+                    "nullable": true
+                  },
+                  "main_pid": {
+                    "type": "integer",
+                    "nullable": true
+                  },
+                  "exec_main_status": {
+                    "type": "integer",
+                    "nullable": true
+                  },
+                  "since": {
+                    "type": "text",
+                    "nullable": true
+                  },
+                  "need_daemon_reload": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "outcome",
+                  "unit",
+                  "load",
+                  "active",
+                  "sub",
+                  "enabled",
+                  "result",
+                  "main_pid",
+                  "exec_main_status",
+                  "since",
+                  "need_daemon_reload"
+                ]
+              },
+              "after": {
+                "type": "record",
+                "nullable": true,
+                "fields": {
+                  "outcome": {
+                    "type": "text"
+                  },
+                  "unit": {
+                    "type": "text"
+                  },
+                  "load": {
+                    "type": "text"
+                  },
+                  "active": {
+                    "type": "text"
+                  },
+                  "sub": {
+                    "type": "text"
+                  },
+                  "enabled": {
+                    "type": "text",
+                    "nullable": true
+                  },
+                  "result": {
+                    "type": "text",
+                    "nullable": true
+                  },
+                  "main_pid": {
+                    "type": "integer",
+                    "nullable": true
+                  },
+                  "exec_main_status": {
+                    "type": "integer",
+                    "nullable": true
+                  },
+                  "since": {
+                    "type": "text",
+                    "nullable": true
+                  },
+                  "need_daemon_reload": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "outcome",
+                  "unit",
+                  "load",
+                  "active",
+                  "sub",
+                  "enabled",
+                  "result",
+                  "main_pid",
+                  "exec_main_status",
+                  "since",
+                  "need_daemon_reload"
+                ]
+              }
+            },
+            "required": [
+              "outcome",
+              "unit",
+              "scope",
+              "privileged",
+              "dry_run",
+              "changed",
+              "daemon_reloaded",
+              "actions",
+              "commands",
+              "before",
+              "after"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "ensure systemd unit",
+    "reconcile systemd unit"
+  ],
+  "examples": [
+    {
+      "program": "run systemd.ensure with unit \"demo.service\" and scope \"user\" and enabled \"enabled\" and active \"active\" and dry_run true and raw \"Id=demo.service\\nLoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nUnitFileState=disabled\\nResult=success\\nMainPID=0\\nExecMainStatus=0\\nNeedDaemonReload=no\" as result",
+      "expected_output": {
+        "outcome": "planned",
+        "unit": "demo.service",
+        "scope": "user",
+        "privileged": false,
+        "dry_run": true,
+        "changed": true,
+        "daemon_reloaded": false,
+        "actions": [
+          "enable",
+          "start"
+        ],
+        "commands": [
+          [
+            "systemctl",
+            "--user",
+            "enable",
+            "--",
+            "demo.service"
+          ],
+          [
+            "systemctl",
+            "--user",
+            "start",
+            "--",
+            "demo.service"
+          ]
+        ],
+        "before": {
+          "outcome": "inactive",
+          "unit": "demo.service",
+          "load": "loaded",
+          "active": "inactive",
+          "sub": "dead",
+          "enabled": "disabled",
+          "result": "success",
+          "main_pid": null,
+          "exec_main_status": 0,
+          "since": null,
+          "need_daemon_reload": false
+        },
+        "after": {
+          "outcome": "active",
+          "unit": "demo.service",
+          "load": "loaded",
+          "active": "active",
+          "sub": "running",
+          "enabled": "enabled",
+          "result": "success",
+          "main_pid": null,
+          "exec_main_status": 0,
+          "since": null,
+          "need_daemon_reload": false
+        }
+      }
+    }
+  ]
+}

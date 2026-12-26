@@ -1,0 +1,258 @@
+{
+  "name": "systemd.list_failed",
+  "description": "Lists failed systemd units in user or system scope as typed records, or parses pre-captured systemctl list-units --failed output.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "scope": {
+      "type": "string",
+      "enum": [
+        "user",
+        "system"
+      ],
+      "description": "Systemd manager scope (user or system); defaults to user. System scope marks privileged: true."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Optional pre-captured systemctl list-units --failed output to parse without spawning systemctl."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Return the computed systemctl argv without executing systemctl when raw is omitted; defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "systemd.list_failed"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "planned"
+          ]
+        },
+        "scope": {
+          "type": "text",
+          "enum": [
+            "user",
+            "system"
+          ]
+        },
+        "privileged": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "count": {
+          "type": "integer"
+        },
+        "units": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "unit": {
+                "type": "text"
+              },
+              "load": {
+                "type": "text"
+              },
+              "active": {
+                "type": "text"
+              },
+              "sub": {
+                "type": "text"
+              },
+              "description": {
+                "type": "text"
+              }
+            },
+            "required": [
+              "unit",
+              "load",
+              "active",
+              "sub",
+              "description"
+            ]
+          }
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "outcome",
+        "scope",
+        "privileged",
+        "dry_run",
+        "count",
+        "units",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "systemd.inspect"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "scope": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "user",
+              "system"
+            ]
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "planned"
+                ]
+              },
+              "scope": {
+                "type": "text",
+                "enum": [
+                  "user",
+                  "system"
+                ]
+              },
+              "privileged": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "count": {
+                "type": "integer"
+              },
+              "units": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "unit": {
+                      "type": "text"
+                    },
+                    "load": {
+                      "type": "text"
+                    },
+                    "active": {
+                      "type": "text"
+                    },
+                    "sub": {
+                      "type": "text"
+                    },
+                    "description": {
+                      "type": "text"
+                    }
+                  },
+                  "required": [
+                    "unit",
+                    "load",
+                    "active",
+                    "sub",
+                    "description"
+                  ]
+                }
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "outcome",
+              "scope",
+              "privileged",
+              "dry_run",
+              "count",
+              "units",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "list failed systemd units",
+    "failed units"
+  ],
+  "examples": [
+    {
+      "program": "run systemd.list_failed with scope \"system\" and raw \"nginx.service loaded failed failed A high performance web server\\n\" as result",
+      "expected_output": {
+        "outcome": "ok",
+        "scope": "system",
+        "privileged": true,
+        "dry_run": false,
+        "count": 1,
+        "units": [
+          {
+            "unit": "nginx.service",
+            "load": "loaded",
+            "active": "failed",
+            "sub": "failed",
+            "description": "A high performance web server"
+          }
+        ],
+        "argv": [
+          "systemctl",
+          "list-units",
+          "--failed",
+          "--plain",
+          "--no-legend",
+          "--no-pager"
+        ]
+      }
+    }
+  ]
+}

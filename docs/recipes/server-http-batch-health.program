@@ -1,0 +1,18 @@
+# Task: check multiple HTTP endpoints concurrently and fail if any endpoint is down.
+# Program: this file.
+# Run: execute docs/recipes/server-http-batch-health.program --input 'urls=["https://example.com/healthz","https://example.org/healthz"]'
+# Test with fakes: put a fake `curl` earlier on PATH that exits 0 for healthy URLs and
+#   exits 22 for a failing URL. Expect a JSON summary with `succeeded` and `failed` counts.
+# Explain: `parallel for each` bounds concurrency to 4 in-flight checks and records each
+#   element's outcome without stopping siblings on the first failure.
+# Replaces (Bash): printf '%s\n' "$@" | xargs -P4 -I{} curl -fsS -o /dev/null --max-time 10 {}
+# Limit: requires `curl` on PATH and outbound network access to the target URLs.
+accept urls as list of text
+parallel for each url in urls at most 4 as results
+  run "curl" with arguments ["-fsS", "-o", "/dev/null", "--max-time", "10", url]
+take integer at "/failed" from results as failed_count
+if failed_count is 0
+  then encode results as json
+otherwise
+  then encode results as json
+  fail with message "one or more HTTP checks failed" and status 1

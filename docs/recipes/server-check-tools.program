@@ -1,0 +1,15 @@
+# Task: verify that required command-line tools are available on PATH.
+# Program: this file.
+# Run: execute docs/recipes/server-check-tools.program --input 'tools=["tar","curl","jq"]'
+# Test with fakes: pass `["sh"]` and expect the success line; pass `["no-such-tool-xyz"]`
+#   and expect a JSON report with `missing` and exit status 1.
+# Explain: `exec.require` searches PATH in-process without spawning `which` or a shell.
+# Replaces (Bash): for cmd in "$@"; do command -v "$cmd" >/dev/null || missing="$missing $cmd"; done
+accept tools as list of text
+run exec.require with names tools and fail_if_missing false as report
+take boolean at "/ok" from report as all_present
+if all_present is true
+  run "printf" with arguments ["all required tools found\n"]
+otherwise
+  then encode report as json
+  fail with message "one or more required tools are missing" and status 1

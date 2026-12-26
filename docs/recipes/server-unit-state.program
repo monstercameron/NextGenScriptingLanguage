@@ -1,0 +1,15 @@
+# Task: inspect a systemd unit's high-level outcome in system or user scope.
+# Program: this file.
+# Run: execute docs/recipes/server-unit-state.program --input unit=nginx.service
+#      execute docs/recipes/server-unit-state.program --input unit=app.service --input scope=user
+# Test with fakes: put a fake `systemctl` earlier on PATH that prints `systemctl show`
+#   key=value lines including `ActiveState=active`; expect `<unit> (<scope>): active`.
+# Explain: `systemd.unit_state` parses `systemctl show` into structured fields and emits a
+#   normalized `outcome` string.
+# Replaces (Bash): systemctl show -p ActiveState --value "$1"
+# Limit: read-only check; restarting or reloading a unit belongs in a separate program.
+accept unit as text
+accept scope as text one of ["system", "user"] with default "system"
+run systemd.unit_state with unit unit and scope scope as state
+take text at "/outcome" from state as outcome
+run "printf" with arguments ["%s (%s): %s\n", unit, scope, outcome]

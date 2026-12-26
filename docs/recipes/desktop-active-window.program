@@ -1,0 +1,14 @@
+# Task: print the focused Hyprland window's class and title.
+# Program: this file.
+# Run: execute docs/recipes/desktop-active-window.program
+# Test with fakes: put a fake `hyprctl` earlier on PATH that handles `-j activewindow`
+#   and prints `{"class":"firefox","title":"Docs"}`.
+# Explain: `hypr.activewindow` parses Hyprland's JSON response; `take text` reads the two
+#   fields without spawning jq.
+# Replaces (Bash): hyprctl -j activewindow | jq -r '"\(.class): \(.title)"'
+# Limit: requires a running Hyprland session with a focused window; an empty workspace
+#   returns `{}` without `class` or `title` fields.
+run hypr.activewindow as active
+take text at "/class" from active as window_class
+take text at "/title" from active as window_title
+run "printf" with arguments ["%s: %s\n", window_class, window_title]

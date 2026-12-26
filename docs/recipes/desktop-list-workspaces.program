@@ -1,0 +1,9 @@
+# Task: list active Hyprland workspaces as JSON.
+# Program: this file.
+# Run: execute docs/recipes/desktop-list-workspaces.program
+# Test with fakes: put a fake `hyprctl` earlier on PATH that handles `-j workspaces` and
+#   prints a JSON array of workspace records.
+# Explain: `hypr.workspaces` calls `hyprctl -j workspaces` through the bundled manifest.
+# Replaces (Bash): hyprctl -j workspaces
+# Limit: requires a running Hyprland session.
+run hypr.workspaces

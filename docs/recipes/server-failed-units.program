@@ -1,0 +1,17 @@
+# Task: report failed systemd units as structured JSON, or a short message when healthy.
+# Program: this file.
+# Run: execute docs/recipes/server-failed-units.program
+#      execute docs/recipes/server-failed-units.program --input scope=user
+# Test with fakes: put a fake `systemctl` earlier on PATH that emits empty stdout for no
+#   failures, or a failed-unit line to trigger the JSON report output.
+# Explain: `systemd.list_failed` parses `systemctl list-units --failed` into a typed
+#   record with `count` and `units`.
+# Replaces (Bash): systemctl list-units --failed --plain --no-legend --no-pager
+# Limit: reading system units may require appropriate permissions on locked-down hosts.
+accept scope as text one of ["system", "user"] with default "system"
+run systemd.list_failed with scope scope as report
+take integer at "/count" from report as failed_count
+if failed_count is 0
+  run "printf" with arguments ["no failed %s units\n", scope]
+otherwise
+  then encode report as json

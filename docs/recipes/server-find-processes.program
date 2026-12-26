@@ -1,0 +1,12 @@
+# Task: find running processes matching a process name and emit them as JSON.
+# Program: this file.
+# Run: execute docs/recipes/server-find-processes.program --input name=sshd
+# Test with fakes: run with a name that is not running and expect `[]`. On Linux,
+#   `proc.find` reads `/proc` directly in-process without spawning `pgrep` or `ps`.
+# Explain: each returned entry includes `pid`, `ppid`, `uid`, `comm`, `start_time`, `exe`,
+#   and `cmdline`.
+# Replaces (Bash): pgrep -a "$1"
+# Limit: process inspection depends on host permissions and `/proc` availability.
+accept name as text
+run proc.find with name name as matches
+then encode matches as json

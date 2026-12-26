@@ -1,0 +1,17 @@
+# Task: ask for interactive confirmation with gum and fail when declined or cancelled.
+# Program: this file.
+# Run: execute docs/recipes/desktop-confirm-action.program --input prompt="Restart audio?"
+# Test with fakes: put a fake `gum` earlier on PATH. Exit 0 for `confirmed`, or exit 1 for
+#   `declined` and expect the non-confirmed message with a failing exit status.
+# Explain: `menu.gum_confirm` separates `confirmed`, `declined`, `cancelled`, and
+#   `not_found` outcomes inside its result envelope.
+# Replaces (Bash): gum confirm "${1:-Continue?}"
+# Limit: requires `gum` and an interactive terminal.
+accept prompt as text with default "Continue?"
+run menu.gum_confirm with prompt prompt as reply and keep status as code
+take text at "/outcome" from reply as outcome
+if outcome is "confirmed"
+  run "printf" with arguments ["confirmed\n"]
+otherwise
+  run "printf" with arguments ["not confirmed (%s, status %s)\n", outcome, code]
+  run "false"

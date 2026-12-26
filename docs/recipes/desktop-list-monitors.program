@@ -1,0 +1,9 @@
+# Task: list connected Hyprland monitors as JSON.
+# Program: this file.
+# Run: execute docs/recipes/desktop-list-monitors.program
+# Test with fakes: put a fake `hyprctl` earlier on PATH that handles `-j monitors` and
+#   prints a JSON array of monitor records.
+# Explain: `hypr.monitors` returns Hyprland's monitor list directly without shell quoting.
+# Replaces (Bash): hyprctl -j monitors
+# Limit: requires a running Hyprland session.
+run hypr.monitors

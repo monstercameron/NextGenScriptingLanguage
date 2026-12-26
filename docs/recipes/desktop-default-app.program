@@ -1,0 +1,13 @@
+# Task: look up the default desktop application ID for a MIME type.
+# Program: this file.
+# Run: execute docs/recipes/desktop-default-app.program --input mime_type=x-scheme-handler/http
+# Test with fakes: set `XDG_CONFIG_HOME` to a temp directory containing a `mimeapps.list`
+#   with `[Default Applications]` and `text/plain=org.example.Editor.desktop`.
+# Explain: `desktop.default_for` reads XDG mimeapps files in-process without spawning
+#   `xdg-mime`. Selecting `/default` as `json` preserves `null` when no handler is set.
+# Replaces (Bash): xdg-mime query default "$1"
+# Limit: prints a JSON string or `null` when no default association is configured.
+accept mime_type as text
+run desktop.default_for with mime_type mime_type as result
+take json at "/default" from result as handler
+then encode handler as json

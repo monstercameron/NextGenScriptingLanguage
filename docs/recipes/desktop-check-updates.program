@@ -1,0 +1,16 @@
+# Task: check for pending Arch package updates using checkupdates.
+# Program: this file.
+# Run: execute docs/recipes/desktop-check-updates.program
+# Test with fakes: put a fake `checkupdates` earlier on PATH. Exit 0 with update lines to
+#   see the package list, or exit 2 to see `status: up_to_date (exit 2)`.
+# Explain: `package.check_updates` returns a typed result envelope, so exit 2 is reported
+#   as the `up_to_date` outcome rather than a failure.
+# Replaces (Bash): checkupdates || { test $? -eq 2 && echo "up to date"; }
+# Limit: requires `checkupdates` from `pacman-contrib` on Arch-based systems.
+run package.check_updates as reply and keep status as code
+take text at "/outcome" from reply as state
+if state is "updates"
+  take text at "/value" from reply as pending
+  run "printf" with arguments ["%s\n", pending]
+otherwise
+  run "printf" with arguments ["status: %s (exit %s)\n", state, code]

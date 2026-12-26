@@ -1,0 +1,16 @@
+# Task: report whether a systemd user unit is active.
+# Program: this file.
+# Run: execute docs/recipes/desktop-user-service-status.program --input unit=pipewire.service
+# Test with fakes: put a fake `systemctl` earlier on PATH. Exit 0 for `active` or exit 3
+#   for `inactive`; expect `<unit> is active` or `<unit> is inactive (exit 3)`.
+# Explain: `systemd.user.is_active` only reads state and distinguishes `active`,
+#   `inactive`, `unknown`, and `not_found` in its result envelope.
+# Replaces (Bash): systemctl --user is-active "$1"
+# Limit: read-only check; starting or restarting a unit belongs in a separate program.
+accept unit as text
+run systemd.user.is_active with unit unit as reply and keep status as code
+take text at "/outcome" from reply as state
+if state is "active"
+  run "printf" with arguments ["%s is active\n", unit]
+otherwise
+  run "printf" with arguments ["%s is %s (exit %s)\n", unit, state, code]

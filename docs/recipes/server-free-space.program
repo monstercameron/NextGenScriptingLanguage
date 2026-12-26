@@ -1,0 +1,17 @@
+# Task: print human-readable free and total disk space for a path using in-process applets.
+# Program: this file.
+# Run: execute docs/recipes/server-free-space.program
+#      execute docs/recipes/server-free-space.program --input path=/var
+# Test with fakes: pass any existing directory such as `/tmp` and expect a single line
+#   reporting IEC free and total sizes (for example `KiB`, `MiB`, or `GiB`).
+# Explain: `fs.free_space` queries the filesystem directly and `number.format_size`
+#   converts raw byte counts without spawning `df` or `awk`.
+# Replaces (Bash): df -h "${1:-/}" | awk 'NR==2 {print $4 " free of " $2}'
+# Limit: the path must already exist and be readable to query filesystem stats.
+accept path as text with default "/"
+run fs.free_space with path path as space
+take integer at "/available_bytes" from space as avail
+take integer at "/total_bytes" from space as total
+run number.format_size with value avail and system "iec" as avail_human
+run number.format_size with value total and system "iec" as total_human
+run "printf" with arguments ["%s: %s free of %s\n", path, avail_human, total_human]

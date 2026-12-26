@@ -1,0 +1,16 @@
+# Task: verify a file's SHA-256 checksum against an expected hex digest.
+# Program: this file.
+# Run: execute docs/recipes/server-verify-checksum.program --input path=release.tar.gz --input expected=<64-hex-chars>
+# Test with fakes: create a temp file with known content, compute its SHA-256 digest, and
+#   expect `ok: <path>`; change one character of `expected` and expect mismatch + exit 1.
+# Explain: `hash.sha256` computes the digest in-process without spawning `sha256sum`.
+# Replaces (Bash): echo "$2  $1" | sha256sum -c -
+# Limit: expects a lowercase 64-character hexadecimal SHA-256 string.
+accept path as text
+accept expected as text
+run hash.sha256 with path path as actual
+if actual is expected
+  run "printf" with arguments ["ok: %s\n", path]
+otherwise
+  run "printf" with arguments ["mismatch for %s: expected %s got %s\n", path, expected, actual]
+  run "false"

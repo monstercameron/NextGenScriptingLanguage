@@ -1,0 +1,14 @@
+# Task: list systemd timers as structured JSON in system or user scope.
+# Program: this file.
+# Run: execute docs/recipes/server-list-timers.program
+#      execute docs/recipes/server-list-timers.program --input scope=user --input show_all=true
+# Test with fakes: put a fake `systemctl` earlier on PATH that emits a `list-timers`
+#   line; expect a JSON record with `count` and `timers`.
+# Explain: `systemd.list_timers` parses `systemctl list-timers` into structured fields
+#   including `unit`, `activates`, `next`, `left`, `last`, and `passed`.
+# Replaces (Bash): systemctl list-timers --no-legend --no-pager
+# Limit: listing system timers may require appropriate permissions on locked-down hosts.
+accept scope as text one of ["system", "user"] with default "system"
+accept show_all as boolean with default false
+run systemd.list_timers with scope scope and all show_all as timers
+then encode timers as json

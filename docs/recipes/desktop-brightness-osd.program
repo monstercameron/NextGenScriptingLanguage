@@ -1,0 +1,11 @@
+# Task: raise or lower screen brightness and display the on-screen indicator.
+# Program: this file.
+# Run: execute docs/recipes/desktop-brightness-osd.program
+#      execute docs/recipes/desktop-brightness-osd.program --input action=lower
+# Test with fakes: point `swayosd-client` on PATH at a fake executable that prints its
+#   arguments; expect `--brightness` followed by `raise` or `lower`.
+# Explain: `one of` restricts the input at validation time before `swayosd-client` runs.
+# Replaces (Bash): swayosd-client --brightness "${1:-raise}"
+# Limit: requires `swayosd-client` (part of swayosd) in a running desktop session.
+accept action as text one of ["raise", "lower"] with default "raise"
+run osd.brightness with action action

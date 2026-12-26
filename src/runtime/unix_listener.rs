@@ -86,6 +86,63 @@ fn listen(
     let mut attempts: u32 = 0;
     'supervise: loop {
         stopped(signals)?;
+        if journal.as_deref().is_some_and(Journal::has_pending) {
+            fire_supervised(
+                FiniteRun {
+                    program: body,
+                    registry,
+                    options,
+                    signals,
+                },
+                None,
+                emit,
+                result,
+                journal.as_deref_mut(),
+                supervision,
+                health,
+            )?;
+            if finish_listener_at_limit(limits, result, None)? {
+                health.state = SupervisionState::Stopped;
+                supervision.notify(health);
+                return Ok(());
+            }
+        }
+        while let Some(pending) = journal
+            .as_deref()
+            .and_then(Journal::peek_pending_listener_record)
+        {
+            stopped(signals)?;
+            let count_before = journal
+                .as_deref()
+                .map_or(0, Journal::pending_listener_record_count);
+            if let Some(journal) = journal.as_deref_mut() {
+                journal.set_listener_stream_offset(pending.stream_offset);
+            }
+            fire_supervised(
+                FiniteRun {
+                    program: body,
+                    registry,
+                    options,
+                    signals,
+                },
+                Some((binding, pending.bytes)),
+                emit,
+                result,
+                journal.as_deref_mut(),
+                supervision,
+                health,
+            )?;
+            if let Some(journal) = journal.as_deref_mut() {
+                if journal.pending_listener_record_count() == count_before {
+                    journal.pop_pending_listener_record()?;
+                }
+            }
+            if finish_listener_at_limit(limits, result, None)? {
+                health.state = SupervisionState::Stopped;
+                supervision.notify(health);
+                return Ok(());
+            }
+        }
         let run_started = Instant::now();
         let mut children = Children::default();
         let mut source_manifest: Option<&Manifest> = None;
@@ -156,7 +213,7 @@ fn listen(
         ) {
             (Some(_), Some(journal)) => journal
                 .listener_event_cursor()
-                .map_or(0, |cursor| cursor.stream_offset),
+                .map_or(0, |cursor| cursor.durable_stream_offset()),
             _ => 0,
         };
         // Producer bytes read so far, including the discarded prefix.
@@ -222,6 +279,7 @@ fn listen(
                         let discarded = skip.min(count as u64) as usize;
                         skip -= discarded as u64;
                         let mut offset = discarded;
+                        let mut batch = Vec::new();
                         while offset < count {
                             let (length, terminated) = next_record_segment(
                                 &buffer[offset..count],
@@ -231,33 +289,68 @@ fn listen(
                             record.extend_from_slice(&buffer[offset..offset + length]);
                             offset += length;
                             if terminated {
+                                batch.push(checkpoint::PendingListenerRecord {
+                                    stream_offset: chunk_start + offset as u64,
+                                    bytes: std::mem::take(&mut record),
+                                });
+                            }
+                        }
+                        let mut first_in_queue = false;
+                        if batch.len() > 1 {
+                            if let Some(journal) = journal.as_deref_mut() {
+                                let batch_bytes = batch
+                                    .iter()
+                                    .fold(0usize, |acc, r| acc.saturating_add(r.bytes.len()));
+                                if batch_bytes <= checkpoint::MAX_PENDING_LISTENER_BYTES {
+                                    journal.enqueue_pending_listener_records(&batch)?;
+                                    first_in_queue = true;
+                                } else {
+                                    journal.enqueue_pending_listener_records(&batch[1..])?;
+                                }
+                            }
+                        }
+                        for (index, pending) in batch.into_iter().enumerate() {
+                            let in_queue = index > 0 || first_in_queue;
+                            let count_before = journal
+                                .as_deref()
+                                .map_or(0, Journal::pending_listener_record_count);
+                            if let Some(journal) = journal.as_deref_mut() {
+                                journal.set_listener_stream_offset(pending.stream_offset);
+                            }
+                            fire_supervised(
+                                FiniteRun {
+                                    program: body,
+                                    registry,
+                                    options,
+                                    signals,
+                                },
+                                Some((binding, pending.bytes)),
+                                emit,
+                                result,
+                                journal.as_deref_mut(),
+                                supervision,
+                                health,
+                            )?;
+                            if let Some(journal) = journal.as_deref_mut() {
+                                if in_queue
+                                    && count_before > 0
+                                    && journal.pending_listener_record_count() == count_before
+                                {
+                                    journal.pop_pending_listener_record()?;
+                                }
+                            }
+                            reap_listener_children(
+                                &mut children,
+                                source_manifest,
+                                &mut failure_status,
+                            )?;
+                            if finish_listener_at_limit(limits, result, failure_status)? {
                                 if let Some(journal) = journal.as_deref_mut() {
-                                    journal.set_listener_stream_offset(chunk_start + offset as u64);
+                                    journal.clear_pending_listener_records()?;
                                 }
-                                fire_supervised(
-                                    FiniteRun {
-                                        program: body,
-                                        registry,
-                                        options,
-                                        signals,
-                                    },
-                                    Some((binding, std::mem::take(&mut record))),
-                                    emit,
-                                    result,
-                                    journal.as_deref_mut(),
-                                    supervision,
-                                    health,
-                                )?;
-                                reap_listener_children(
-                                    &mut children,
-                                    source_manifest,
-                                    &mut failure_status,
-                                )?;
-                                if finish_listener_at_limit(limits, result, failure_status)? {
-                                    health.state = SupervisionState::Stopped;
-                                    supervision.notify(health);
-                                    return Ok(());
-                                }
+                                health.state = SupervisionState::Stopped;
+                                supervision.notify(health);
+                                return Ok(());
                             }
                         }
                         continue;

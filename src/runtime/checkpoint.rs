@@ -866,6 +866,349 @@ struct JournalData {
     failure_exit_code: Option<i32>,
 }
 
+/// Maximum byte length accepted for a journald `__CURSOR` string.
+#[allow(dead_code)]
+pub const MAX_JOURNALD_CURSOR_BYTES: usize = 4096;
+/// Maximum byte length accepted for a remote producer cursor string.
+#[allow(dead_code)]
+pub const MAX_REMOTE_CURSOR_BYTES: usize = 1024;
+/// Maximum number of unread records buffered in a checkpoint's read-ahead queue.
+pub const MAX_PENDING_LISTENER_RECORDS: usize = 1024;
+/// Maximum total raw payload bytes buffered in a checkpoint's read-ahead queue.
+pub const MAX_PENDING_LISTENER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Outcome of comparing a persisted [`FileTailCursor`] against the current file on disk.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTailResume {
+    /// Same `(device, inode)` and file is at least as large as `byte_offset`.
+    Resume { offset: u64 },
+    /// `(device, inode)` changed (log rotation or replacement); caller must reset to 0.
+    Rotated { reset_offset: u64 },
+    /// Same `(device, inode)` but file shrank below `byte_offset` (truncation); reset to 0.
+    Truncated { reset_offset: u64 },
+}
+
+/// Typed durable cursor for file-tailing listeners, detecting rotation via `(device, inode)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileTailCursor {
+    pub device: u64,
+    pub inode: u64,
+    pub byte_offset: u64,
+}
+
+#[allow(dead_code)]
+impl FileTailCursor {
+    pub const fn new(device: u64, inode: u64, byte_offset: u64) -> Self {
+        Self {
+            device,
+            inode,
+            byte_offset,
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn from_metadata(metadata: &fs::Metadata, byte_offset: u64) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            byte_offset,
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn from_path(path: &Path, byte_offset: u64) -> Result<Self> {
+        let metadata = fs::metadata(path)
+            .with_context(|| format!("reading file identity for {}", path.display()))?;
+        Ok(Self::from_metadata(&metadata, byte_offset))
+    }
+
+    /// True when the observed file identity matches this cursor's `(device, inode)`.
+    pub const fn matches_file(&self, device: u64, inode: u64) -> bool {
+        self.device == device && self.inode == inode
+    }
+
+    /// Decide whether to resume from `byte_offset` or reset to 0 on rotation or truncation.
+    pub const fn resume_offset(
+        &self,
+        device: u64,
+        inode: u64,
+        current_size: u64,
+    ) -> FileTailResume {
+        if !self.matches_file(device, inode) {
+            FileTailResume::Rotated { reset_offset: 0 }
+        } else if current_size < self.byte_offset {
+            FileTailResume::Truncated { reset_offset: 0 }
+        } else {
+            FileTailResume::Resume {
+                offset: self.byte_offset,
+            }
+        }
+    }
+
+    /// Advance the byte offset after durably consuming `bytes`.
+    pub fn advance(&mut self, bytes: u64) -> Result<()> {
+        self.byte_offset = self
+            .byte_offset
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow!("file tail cursor byte offset overflow"))?;
+        Ok(())
+    }
+
+    /// Reset this cursor to a rotated or replaced file identity and offset.
+    pub fn reset_to_file(&mut self, device: u64, inode: u64, byte_offset: u64) {
+        self.device = device;
+        self.inode = inode;
+        self.byte_offset = byte_offset;
+    }
+}
+
+/// Validated, bounded systemd journald `__CURSOR` token.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct JournaldCursor(String);
+
+impl std::fmt::Debug for JournaldCursor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("JournaldCursor")
+            .field(&"<redacted>")
+            .finish()
+    }
+}
+
+#[allow(dead_code)]
+impl JournaldCursor {
+    /// Validate and wrap a journald `__CURSOR` string.
+    /// Rejects empty/whitespace-only strings, strings exceeding
+    /// [`MAX_JOURNALD_CURSOR_BYTES`], and ASCII control characters.
+    pub fn new(raw: impl Into<String>) -> Result<Self> {
+        let value = raw.into();
+        validate_journald_cursor(&value)?;
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl TryFrom<String> for JournaldCursor {
+    type Error = anyhow::Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+impl<'de> Deserialize<'de> for JournaldCursor {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+fn validate_journald_cursor(value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        bail!("journald cursor must not be empty");
+    }
+    if value.len() > MAX_JOURNALD_CURSOR_BYTES {
+        bail!("journald cursor exceeds maximum length of {MAX_JOURNALD_CURSOR_BYTES} bytes");
+    }
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        bail!("journald cursor must not contain control characters");
+    }
+    Ok(())
+}
+
+fn validate_remote_cursor(value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("remote cursor must not be empty");
+    }
+    if value.len() > MAX_REMOTE_CURSOR_BYTES {
+        bail!("remote cursor exceeds maximum length of {MAX_REMOTE_CURSOR_BYTES} bytes");
+    }
+    if value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        bail!("remote cursor must not contain NUL, CR, or LF");
+    }
+    Ok(())
+}
+
+/// Typed producer cursor stored alongside the legacy byte `stream_offset`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ProducerCursor {
+    FileTail(FileTailCursor),
+    Journald(JournaldCursor),
+    Remote(String),
+}
+
+impl ProducerCursor {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::FileTail(_) => Ok(()),
+            Self::Journald(cursor) => validate_journald_cursor(cursor.as_str()),
+            Self::Remote(cursor) => validate_remote_cursor(cursor),
+        }
+    }
+}
+
+mod bytes_base64 {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&BASE64.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = String::deserialize(deserializer)?;
+        BASE64
+            .decode(encoded.as_bytes())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// One complete record already drained from a listener pipe but not yet admitted
+/// as the active handler event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingListenerRecord {
+    pub stream_offset: u64,
+    #[serde(with = "bytes_base64")]
+    pub bytes: Vec<u8>,
+}
+
+/// Bounded read-ahead queue of buffered multi-record pipe reads persisted before
+/// yielding so a crash mid-batch never loses unread records already drained.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingListenerRecords {
+    records: std::collections::VecDeque<PendingListenerRecord>,
+}
+
+#[allow(dead_code)]
+impl PendingListenerRecords {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.records
+            .iter()
+            .fold(0usize, |acc, r| acc.saturating_add(r.bytes.len()))
+    }
+
+    pub fn front(&self) -> Option<&PendingListenerRecord> {
+        self.records.front()
+    }
+
+    pub fn pop_front(&mut self) -> Option<PendingListenerRecord> {
+        self.records.pop_front()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &PendingListenerRecord> {
+        self.records.iter()
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+    }
+
+    pub fn push(&mut self, record: PendingListenerRecord) -> Result<()> {
+        if self.records.len() >= MAX_PENDING_LISTENER_RECORDS {
+            bail!(
+                "pending listener record queue exceeds maximum of {MAX_PENDING_LISTENER_RECORDS} records"
+            );
+        }
+        let next_bytes = self
+            .total_bytes()
+            .checked_add(record.bytes.len())
+            .ok_or_else(|| anyhow!("pending listener record queue byte count overflow"))?;
+        if next_bytes > MAX_PENDING_LISTENER_BYTES {
+            bail!(
+                "pending listener record queue exceeds maximum of {MAX_PENDING_LISTENER_BYTES} bytes"
+            );
+        }
+        self.records.push_back(record);
+        Ok(())
+    }
+
+    /// Atomically append a batch of read-ahead records, leaving the queue
+    /// untouched if the batch would exceed either bound.
+    pub fn push_batch(
+        &mut self,
+        batch: impl IntoIterator<Item = PendingListenerRecord>,
+    ) -> Result<()> {
+        let items: Vec<PendingListenerRecord> = batch.into_iter().collect();
+        let next_count = self
+            .records
+            .len()
+            .checked_add(items.len())
+            .ok_or_else(|| anyhow!("pending listener record queue length overflow"))?;
+        if next_count > MAX_PENDING_LISTENER_RECORDS {
+            bail!(
+                "pending listener record queue exceeds maximum of {MAX_PENDING_LISTENER_RECORDS} records"
+            );
+        }
+        let batch_bytes = items.iter().try_fold(0usize, |acc, r| {
+            acc.checked_add(r.bytes.len())
+                .ok_or_else(|| anyhow!("pending listener record queue byte count overflow"))
+        })?;
+        let next_bytes = self
+            .total_bytes()
+            .checked_add(batch_bytes)
+            .ok_or_else(|| anyhow!("pending listener record queue byte count overflow"))?;
+        if next_bytes > MAX_PENDING_LISTENER_BYTES {
+            bail!(
+                "pending listener record queue exceeds maximum of {MAX_PENDING_LISTENER_BYTES} bytes"
+            );
+        }
+        self.records.extend(items);
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.records.len() > MAX_PENDING_LISTENER_RECORDS {
+            bail!(
+                "pending listener record queue exceeds maximum of {MAX_PENDING_LISTENER_RECORDS} records"
+            );
+        }
+        let total = self.records.iter().try_fold(0usize, |acc, r| {
+            acc.checked_add(r.bytes.len())
+                .ok_or_else(|| anyhow!("pending listener record queue byte count overflow"))
+        })?;
+        if total > MAX_PENDING_LISTENER_BYTES {
+            bail!(
+                "pending listener record queue exceeds maximum of {MAX_PENDING_LISTENER_BYTES} bytes"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// A local cursor for listener records admitted to a checkpoint. `stream_offset`
 /// is the producer byte offset just past the newest admitted record, written in
 /// the same journal publish as that record's snapshot. It is recorded for every
@@ -873,6 +1216,8 @@ struct JournalData {
 /// `replayable_stream` restarts from byte 0, so only that producer has the
 /// committed prefix skipped. Live sources resume at their current position, and
 /// bytes they read before the event snapshot is published are not recovered.
+/// `pending_records` durably holds complete records drained ahead in the same
+/// read before their handlers run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ListenerEventCursor {
@@ -884,6 +1229,35 @@ pub(super) struct ListenerEventCursor {
     pub last_committed_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_offset")]
     pub stream_offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_cursor: Option<ProducerCursor>,
+    #[serde(default, skip_serializing_if = "PendingListenerRecords::is_empty")]
+    pub pending_records: PendingListenerRecords,
+}
+
+impl ListenerEventCursor {
+    fn empty() -> Self {
+        Self {
+            accepted_sequence: 0,
+            committed_sequence: 0,
+            pending_sha256: None,
+            last_committed_sha256: None,
+            stream_offset: 0,
+            producer_cursor: None,
+            pending_records: PendingListenerRecords::new(),
+        }
+    }
+
+    /// Highest producer stream offset already durably captured, covering both
+    /// the last admitted record and any unread records persisted ahead.
+    pub fn durable_stream_offset(&self) -> u64 {
+        self.pending_records
+            .iter()
+            .map(|record| record.stream_offset)
+            .max()
+            .unwrap_or(0)
+            .max(self.stream_offset)
+    }
 }
 
 fn is_zero_offset(value: &u64) -> bool {
@@ -1769,7 +2143,10 @@ impl Journal {
             .in_flight
             .as_mut()
             .ok_or_else(|| anyhow!("no checkpoint node is in flight"))?;
-        node.processes = processes;
+        node.processes = processes.clone();
+        if let Ok(mut recorder) = self.active_recorder.lock() {
+            recorder.processes = processes;
+        }
         self.persist()
     }
 
@@ -1993,6 +2370,112 @@ impl Journal {
         self.data.listener_cursor.clone()
     }
 
+    /// Durably record a typed producer cursor (file tail, journald, or remote).
+    #[allow(dead_code)]
+    pub fn set_producer_cursor(&mut self, cursor: ProducerCursor) -> Result<()> {
+        if !self.data.identity.mode.starts_with("service:") {
+            bail!("producer cursor is only valid for service checkpoints");
+        }
+        cursor.validate()?;
+        let previous = self.data.listener_cursor.clone();
+        let entry = self
+            .data
+            .listener_cursor
+            .get_or_insert_with(ListenerEventCursor::empty);
+        entry.producer_cursor = Some(cursor);
+        if let Err(error) = self.persist() {
+            self.data.listener_cursor = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Durably enqueue a batch of complete read-ahead records before any
+    /// handler in the batch executes.
+    pub fn enqueue_pending_listener_records(
+        &mut self,
+        records: &[PendingListenerRecord],
+    ) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        if !self.data.identity.mode.starts_with("service:") {
+            bail!("pending listener records are only valid for service checkpoints");
+        }
+        let previous = self.data.listener_cursor.clone();
+        let entry = self
+            .data
+            .listener_cursor
+            .get_or_insert_with(ListenerEventCursor::empty);
+        if let Err(error) = entry.pending_records.push_batch(records.iter().cloned()) {
+            self.data.listener_cursor = previous;
+            return Err(error);
+        }
+        if let Err(error) = self.persist() {
+            self.data.listener_cursor = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn peek_pending_listener_record(&self) -> Option<PendingListenerRecord> {
+        self.data
+            .listener_cursor
+            .as_ref()
+            .and_then(|cursor| cursor.pending_records.front())
+            .cloned()
+    }
+
+    pub fn pending_listener_record_count(&self) -> usize {
+        self.data
+            .listener_cursor
+            .as_ref()
+            .map_or(0, |cursor| cursor.pending_records.len())
+    }
+
+    /// Remove and persist removal of the front queued record (used when a
+    /// record is skipped without calling `begin_listener_event_parts`).
+    pub fn pop_pending_listener_record(&mut self) -> Result<Option<PendingListenerRecord>> {
+        let Some(has_front) = self
+            .data
+            .listener_cursor
+            .as_ref()
+            .map(|cursor| !cursor.pending_records.is_empty())
+        else {
+            return Ok(None);
+        };
+        if !has_front {
+            return Ok(None);
+        }
+        let previous = self.data.listener_cursor.clone();
+        let popped = self
+            .data
+            .listener_cursor
+            .as_mut()
+            .and_then(|cursor| cursor.pending_records.pop_front());
+        if let Err(error) = self.persist() {
+            self.data.listener_cursor = previous;
+            return Err(error);
+        }
+        Ok(popped)
+    }
+
+    /// Durably clear any remaining read-ahead records on a clean limit stop.
+    pub fn clear_pending_listener_records(&mut self) -> Result<()> {
+        if self.pending_listener_record_count() == 0 {
+            return Ok(());
+        }
+        let previous = self.data.listener_cursor.clone();
+        if let Some(cursor) = self.data.listener_cursor.as_mut() {
+            cursor.pending_records.clear();
+        }
+        if let Err(error) = self.persist() {
+            self.data.listener_cursor = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn begin_execution_parts_with_listener_event<'a>(
         &mut self,
         cwd: &Path,
@@ -2048,16 +2531,17 @@ impl Journal {
             let cursor = self
                 .data
                 .listener_cursor
-                .get_or_insert(ListenerEventCursor {
-                    accepted_sequence: 0,
-                    committed_sequence: 0,
-                    pending_sha256: None,
-                    last_committed_sha256: None,
-                    stream_offset: 0,
-                });
+                .get_or_insert_with(ListenerEventCursor::empty);
             cursor.accepted_sequence = next_listener_sequence.expect("listener sequence prepared");
             cursor.pending_sha256 = Some(event_digest);
             cursor.stream_offset = stream_offset;
+            if cursor
+                .pending_records
+                .front()
+                .is_some_and(|head| head.stream_offset == stream_offset && head.bytes == output)
+            {
+                cursor.pending_records.pop_front();
+            }
         }
         self.data.status = Status::Running;
         if let Err(error) = self.persist() {
@@ -3457,6 +3941,15 @@ fn read_journal_parts_file(
         {
             bail!("checkpoint journal contains an invalid listener event cursor");
         }
+        if let Some(producer_cursor) = &cursor.producer_cursor {
+            producer_cursor
+                .validate()
+                .context("checkpoint journal contains an invalid producer cursor")?;
+        }
+        cursor
+            .pending_records
+            .validate()
+            .context("checkpoint journal contains an invalid pending listener record queue")?;
     }
     if data.completed.iter().any(|node| node.start >= node.end) {
         bail!("checkpoint journal contains an invalid completed node range");
@@ -5594,15 +6087,157 @@ mod tests {
     fn listener_cursor_is_rejected_outside_service_checkpoints() {
         let (_temp, options, cwd) = setup();
         let mut journal = Journal::open(&options, &cwd, "finite", 1024).unwrap();
-        journal.data.listener_cursor = Some(ListenerEventCursor {
-            accepted_sequence: 0,
-            committed_sequence: 0,
-            pending_sha256: None,
-            last_committed_sha256: None,
-            stream_offset: 0,
-        });
+        journal.data.listener_cursor = Some(ListenerEventCursor::empty());
         journal.persist().unwrap();
         assert!(read_journal(&options.directory.join("journal.json")).is_err());
+    }
+
+    #[test]
+    fn file_tail_cursor_resumes_offset_and_resets_on_rotation_or_truncation() {
+        let mut cursor = FileTailCursor::new(10, 200, 128);
+        assert!(cursor.matches_file(10, 200));
+        assert_eq!(
+            cursor.resume_offset(10, 200, 256),
+            FileTailResume::Resume { offset: 128 }
+        );
+        assert_eq!(
+            cursor.resume_offset(10, 200, 128),
+            FileTailResume::Resume { offset: 128 }
+        );
+        assert_eq!(
+            cursor.resume_offset(10, 200, 64),
+            FileTailResume::Truncated { reset_offset: 0 }
+        );
+        assert_eq!(
+            cursor.resume_offset(10, 201, 256),
+            FileTailResume::Rotated { reset_offset: 0 }
+        );
+        assert_eq!(
+            cursor.resume_offset(11, 200, 256),
+            FileTailResume::Rotated { reset_offset: 0 }
+        );
+        cursor.advance(32).unwrap();
+        assert_eq!(cursor.byte_offset, 160);
+        cursor.reset_to_file(10, 201, 0);
+        assert_eq!(cursor, FileTailCursor::new(10, 201, 0));
+
+        // Persist and reload inside a service checkpoint journal.
+        let (_temp, mut options, cwd) = setup();
+        let mut journal = Journal::open(&options, &cwd, "service:filetail", 1024).unwrap();
+        journal
+            .set_producer_cursor(ProducerCursor::FileTail(FileTailCursor::new(10, 201, 42)))
+            .unwrap();
+        drop(journal);
+        options.resume = true;
+        let reopened = Journal::open(&options, &cwd, "service:filetail", 1024).unwrap();
+        assert_eq!(
+            reopened.listener_event_cursor().unwrap().producer_cursor,
+            Some(ProducerCursor::FileTail(FileTailCursor::new(10, 201, 42)))
+        );
+    }
+
+    #[test]
+    fn journald_cursor_validates_bounds_and_persists_with_redacted_debug() {
+        assert!(JournaldCursor::new("").is_err());
+        assert!(JournaldCursor::new("   ").is_err());
+        assert!(JournaldCursor::new("s=abc\ndef").is_err());
+        assert!(JournaldCursor::new("s=abc\rdef").is_err());
+        assert!(JournaldCursor::new("s=abc\0def").is_err());
+        assert!(JournaldCursor::new("a".repeat(MAX_JOURNALD_CURSOR_BYTES + 1)).is_err());
+
+        let token = "s=1234;i=56;b=7890;m=1;t=2;x=3";
+        let cursor = JournaldCursor::new(token).unwrap();
+        assert_eq!(cursor.as_str(), token);
+        let debug = format!("{cursor:?}");
+        assert!(debug.contains("<redacted>") && !debug.contains(token));
+
+        let encoded = serde_json::to_string(&cursor).unwrap();
+        let decoded: JournaldCursor = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, cursor);
+        assert!(serde_json::from_str::<JournaldCursor>("\"\"").is_err());
+
+        // Persist and reload inside a service checkpoint journal.
+        let (_temp, mut options, cwd) = setup();
+        let mut journal = Journal::open(&options, &cwd, "service:journald", 1024).unwrap();
+        journal
+            .set_producer_cursor(ProducerCursor::Journald(cursor.clone()))
+            .unwrap();
+        drop(journal);
+        options.resume = true;
+        let reopened = Journal::open(&options, &cwd, "service:journald", 1024).unwrap();
+        assert_eq!(
+            reopened.listener_event_cursor().unwrap().producer_cursor,
+            Some(ProducerCursor::Journald(cursor))
+        );
+    }
+
+    #[test]
+    fn pending_listener_records_persist_atomically_and_enforce_bounds() {
+        let mut queue = PendingListenerRecords::new();
+        let batch = vec![
+            PendingListenerRecord {
+                stream_offset: 6,
+                bytes: b"rec-1\n".to_vec(),
+            },
+            PendingListenerRecord {
+                stream_offset: 12,
+                bytes: b"rec-2\n".to_vec(),
+            },
+            PendingListenerRecord {
+                stream_offset: 18,
+                bytes: b"rec-3\n".to_vec(),
+            },
+        ];
+        queue.push_batch(batch.clone()).unwrap();
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue.total_bytes(), 18);
+
+        // Overflow batch leaves existing queue untouched.
+        let too_many = (0..=MAX_PENDING_LISTENER_RECORDS).map(|i| PendingListenerRecord {
+            stream_offset: i as u64,
+            bytes: b"x".to_vec(),
+        });
+        assert!(queue.push_batch(too_many).is_err());
+        assert_eq!(queue.len(), 3);
+
+        // Journal integration: persist batch, admit r1 (pops r1 atomically), reopen.
+        let (_temp, mut options, cwd) = setup();
+        let mut journal = Journal::open(&options, &cwd, "service:pipebatch", 1024).unwrap();
+        journal.enqueue_pending_listener_records(&batch).unwrap();
+        assert_eq!(
+            journal
+                .listener_event_cursor()
+                .unwrap()
+                .durable_stream_offset(),
+            18
+        );
+        let binding = Value::String("rec-1\n".to_owned());
+        journal.set_listener_stream_offset(6);
+        journal
+            .begin_listener_event_parts(&cwd, b"rec-1\n", [("event", &binding)])
+            .unwrap();
+        assert_eq!(journal.pending_listener_record_count(), 2);
+        drop(journal);
+
+        options.resume = true;
+        let resumed = Journal::open(&options, &cwd, "service:pipebatch", 1024).unwrap();
+        assert!(resumed.has_pending());
+        let cursor = resumed.listener_event_cursor().unwrap();
+        assert_eq!(cursor.durable_stream_offset(), 18);
+        assert_eq!(cursor.pending_records.len(), 2);
+        assert_eq!(cursor.pending_records.front().unwrap().bytes, b"rec-2\n");
+    }
+
+    #[test]
+    fn legacy_listener_cursor_json_without_new_fields_deserializes() {
+        let legacy = r#"{"accepted_sequence":1,"committed_sequence":1,"last_committed_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","stream_offset":9}"#;
+        let parsed: ListenerEventCursor = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.stream_offset, 9);
+        assert_eq!(parsed.producer_cursor, None);
+        assert!(parsed.pending_records.is_empty());
+        let reencoded = serde_json::to_string(&parsed).unwrap();
+        assert!(!reencoded.contains("producer_cursor"));
+        assert!(!reencoded.contains("pending_records"));
     }
 
     #[test]
@@ -6005,8 +6640,9 @@ mod tests {
             start_time: Some(918_273),
             step_id: None,
         };
-        journal.data.in_flight.as_mut().unwrap().processes = vec![record.clone()];
-        journal.persist().unwrap();
+        journal
+            .set_in_flight_processes_for_test(vec![record.clone()])
+            .unwrap();
         drop(journal);
 
         let durable = read_journal(&options.directory.join("journal.json")).unwrap();

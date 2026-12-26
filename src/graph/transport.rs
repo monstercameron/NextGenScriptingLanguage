@@ -3652,17 +3652,31 @@ impl RuntimeGraphExecutor {
         scope
             .cancellation_token()
             .on_cancel(Arc::new(move || scope_wake.wake_waiters()));
+        let resume_cursor = io
+            .persistent_resume_state()
+            .and_then(|state| state.last_cursor.clone());
+        let resumable_port_count = ports
+            .iter()
+            .filter(|name| {
+                descriptor
+                    .events
+                    .iter()
+                    .any(|event| event.port == **name && event.resumable)
+            })
+            .count();
         for port in ports {
             let client = client.clone();
             let descriptor = descriptor.clone();
             let sender = sender.clone();
             let cancelled = Arc::clone(&reader_cancelled);
             let deadline = context.deadline;
+            let port_resume_cursor = resume_cursor.clone().filter(|_| resumable_port_count == 1);
             scope.spawn(move |_| {
                 let result = pump_remote_event_port(
                     &client,
                     &descriptor,
                     &port,
+                    port_resume_cursor.as_deref(),
                     &sender,
                     &cancelled,
                     deadline,
@@ -3895,11 +3909,18 @@ fn pump_remote_event_port(
     client: &crate::remote::RemoteClient,
     descriptor: &crate::remote::RemoteAppletDescriptor,
     port: &str,
+    resume_cursor: Option<&str>,
     sender: &RemoteListenerSender,
     cancelled: &Arc<AtomicBool>,
     deadline: Option<Instant>,
 ) -> Result<()> {
-    let mut stream = client.open_events(descriptor, port, None, Arc::clone(cancelled))?;
+    let resumable = descriptor
+        .events
+        .iter()
+        .find(|event| event.port == port)
+        .is_some_and(|event| event.resumable);
+    let resume_after = if resumable { resume_cursor } else { None };
+    let mut stream = client.open_events(descriptor, port, resume_after, Arc::clone(cancelled))?;
     loop {
         if check_remote_listener_budget(cancelled, deadline).is_err() {
             if cancelled.load(Ordering::Acquire) {

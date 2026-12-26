@@ -247,6 +247,14 @@ fn manifest_identity(
         hash_field(hash, manifest.name.as_bytes());
         return Ok(());
     }
+    if manifest.execution_backend() == AppletBackend::Remote {
+        // The manifest's @remote-applet sentinel is metadata, not a local
+        // executable that should be resolved from PATH. Its endpoint and
+        // contract are already covered by `manifest.checkpoint_identity(call)`.
+        hash_field(hash, b"execute-remote-applet-v1");
+        hash_field(hash, manifest.name.as_bytes());
+        return Ok(());
+    }
     if manifest.builtin.is_none() {
         let binary_result = match path_override {
             Some(None) => bail!(

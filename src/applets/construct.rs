@@ -230,6 +230,15 @@ mod tests {
         (0..levels).fold(Value::Null, |inner, _| Value::Array(vec![inner]))
     }
 
+    /// `{"a":{"a":...null...}}` with `levels` objects.
+    fn nested_record(levels: usize) -> Value {
+        (0..levels).fold(Value::Null, |inner, _| {
+            let mut map = Map::new();
+            map.insert("a".to_owned(), inner);
+            Value::Object(map)
+        })
+    }
+
     #[test]
     fn record_make_sorts_keys_and_keeps_values() {
         let result = record_make(&args(serde_json::json!({
@@ -481,5 +490,172 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(text(&record_make(&input).expect("builds")), first);
         }
+    }
+
+    #[test]
+    fn empty_records_and_lists_build_and_extend_cleanly() {
+        let empty_rec =
+            record_make(&args(serde_json::json!({ "fields": {} }))).expect("empty record builds");
+        assert_eq!(text(&empty_rec), "{}");
+
+        let empty_list =
+            list_make(&args(serde_json::json!({ "items": [] }))).expect("empty list builds");
+        assert_eq!(text(&empty_list), "[]");
+
+        let with_one = list_append(&args(serde_json::json!({
+            "list": empty_list.clone(),
+            "item": empty_rec.clone()
+        })))
+        .expect("appends empty record");
+        assert_eq!(text(&with_one), "[{}]");
+
+        let still_empty = list_append(&args(serde_json::json!({
+            "list": empty_list,
+            "items": []
+        })))
+        .expect("appends empty list");
+        assert_eq!(text(&still_empty), "[]");
+
+        let populated = record_set(&args(serde_json::json!({
+            "record": empty_rec,
+            "key": "items",
+            "value": still_empty
+        })))
+        .expect("sets field on empty record");
+        assert_eq!(text(&populated), r#"{"items":[]}"#);
+    }
+
+    #[test]
+    fn record_set_refuses_all_non_string_and_missing_keys() {
+        for bad_key in [
+            serde_json::json!(5),
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::Value::Null,
+            serde_json::json!(["k"]),
+            serde_json::json!({"k": 1}),
+        ] {
+            let error = record_set(&args(serde_json::json!({
+                "record": {},
+                "key": bad_key,
+                "value": 1
+            })))
+            .expect_err("non-string key must be refused");
+            assert_eq!(error.message, "args.key must be a string");
+        }
+        let missing = record_set(&args(serde_json::json!({ "record": {}, "value": 1 })))
+            .expect_err("missing key must be refused");
+        assert_eq!(missing.message, "args.key is required");
+    }
+
+    #[test]
+    fn record_set_overwrites_across_types_without_duplicates() {
+        let initial = serde_json::json!({"": "empty-before", "a": {"nested": [1, 2]}, "b": true});
+        let replaced_obj = record_set(&args(serde_json::json!({
+            "record": initial.clone(),
+            "key": "a",
+            "value": 42
+        })))
+        .expect("replaces object with integer");
+        let replaced_again = record_set(&args(serde_json::json!({
+            "record": replaced_obj,
+            "key": "a",
+            "value": "now-text"
+        })))
+        .expect("replaces integer with text");
+        let replaced_empty = record_set(&args(serde_json::json!({
+            "record": replaced_again,
+            "key": "",
+            "value": []
+        })))
+        .expect("replaces empty-string key");
+
+        let obj = replaced_empty.as_object().expect("object");
+        assert_eq!(obj.len(), 3);
+        let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["", "a", "b"]);
+        assert_eq!(text(&replaced_empty), r#"{"":[],"a":"now-text","b":true}"#);
+        assert_eq!(initial["a"], serde_json::json!({"nested": [1, 2]}));
+    }
+
+    #[test]
+    fn typed_values_keep_exact_json_types_across_all_constructors() {
+        let fields = serde_json::json!({
+            "int": 42,
+            "neg": -7,
+            "min_i64": i64::MIN,
+            "max_u64": u64::MAX,
+            "float": 3.25,
+            "bool_t": true,
+            "bool_f": false,
+            "null_v": null,
+            "num_text": "42",
+            "bool_text": "true",
+            "json_text": "[1,2]",
+            "empty_str": "",
+            "empty_arr": [],
+            "empty_obj": {}
+        });
+        let built = record_make(&args(serde_json::json!({ "fields": fields.clone() })))
+            .expect("record builds");
+        for (key, expected) in fields.as_object().expect("fields object") {
+            assert_eq!(&built[key], expected, "type mismatch for key {key}");
+        }
+        let round_trip: Value = serde_json::from_str(&text(&built)).expect("valid JSON");
+        assert_eq!(round_trip, built);
+
+        let list = list_make(&args(serde_json::json!({
+            "items": [42, "42", true, "true", null, "null", 1.5, [], {}]
+        })))
+        .expect("list builds");
+        assert_eq!(list[0], serde_json::json!(42));
+        assert_eq!(list[1], serde_json::json!("42"));
+        assert_eq!(list[2], serde_json::json!(true));
+        assert_eq!(list[3], serde_json::json!("true"));
+        assert_eq!(list[4], Value::Null);
+        assert_eq!(list[5], serde_json::json!("null"));
+        assert_eq!(list[6], serde_json::json!(1.5));
+        assert_eq!(list[7], serde_json::json!([]));
+        assert_eq!(list[8], serde_json::json!({}));
+    }
+
+    #[test]
+    fn deeply_nested_records_and_mixed_containers_enforce_depth_limit() {
+        let rec_at_limit = record_make(&args(serde_json::json!({
+            "fields": { "k": nested_record(MAX_DEPTH - 2) }
+        })));
+        assert!(rec_at_limit.is_ok(), "{rec_at_limit:?}");
+        let rec_over = record_make(&args(serde_json::json!({
+            "fields": { "k": nested_record(MAX_DEPTH - 1) }
+        })))
+        .expect_err("one level past depth limit");
+        assert!(
+            rec_over.message.contains("128-level depth limit"),
+            "{rec_over}"
+        );
+
+        let list_at_limit = list_make(&args(serde_json::json!({
+            "items": [nested_record(MAX_DEPTH - 2)]
+        })));
+        assert!(list_at_limit.is_ok(), "{list_at_limit:?}");
+        let list_over = list_make(&args(serde_json::json!({
+            "items": [nested_record(MAX_DEPTH - 1)]
+        })))
+        .expect_err("mixed list/record past depth limit");
+        assert!(
+            list_over.message.contains("128-level depth limit"),
+            "{list_over}"
+        );
+
+        let append_over = list_append(&args(serde_json::json!({
+            "list": [],
+            "item": nested_record(MAX_DEPTH - 1)
+        })))
+        .expect_err("appended nested record past depth limit");
+        assert!(
+            append_over.message.contains("128-level depth limit"),
+            "{append_over}"
+        );
     }
 }

@@ -6443,6 +6443,114 @@ fn validate_call(
         line_starts,
         diagnostics,
     );
+    validate_static_construct_arguments(
+        source,
+        line,
+        call,
+        manifest,
+        known_types,
+        line_starts,
+        diagnostics,
+    );
+}
+
+/// Validate statically known container shapes and argument combinations for
+/// `record.make`, `record.set`, `list.make`, and `list.append`. These applets
+/// declare `json` parameters so typed bindings can pass through unchanged,
+/// while enforcing object/array and exclusivity rules at runtime.
+#[allow(clippy::too_many_arguments)]
+fn validate_static_construct_arguments(
+    source: &str,
+    line: usize,
+    call: &Invocation,
+    manifest: &Manifest,
+    known_types: &BTreeMap<String, OutputType>,
+    line_starts: &LineStarts,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let operation = if call.direct {
+        return;
+    } else if manifest.execution_backend() == AppletBackend::InProcess {
+        manifest.name_for(call)
+    } else if let Some(operation) = manifest.execute_applet_operation() {
+        operation
+    } else {
+        return;
+    };
+
+    let check_container = |parameter: &str,
+                           want_record: bool,
+                           diagnostics: &mut Vec<Diagnostic>| {
+        let Some(value) = call.parameters.get(parameter) else {
+            return;
+        };
+        let (expected_label, mismatch_reason) = if let Value::Reference(reference) = value {
+            let Some(&kind) = known_types.get(reference) else {
+                return;
+            };
+            let ok = if want_record {
+                matches!(kind, OutputType::Record | OutputType::Json)
+            } else {
+                matches!(kind, OutputType::List | OutputType::Json)
+            };
+            if ok {
+                return;
+            }
+            (
+                if want_record { "an object" } else { "an array" },
+                format!("result {reference:?} is {}", output_type_name(kind)),
+            )
+        } else {
+            let ok = if want_record {
+                matches!(value, Value::Record(_))
+            } else {
+                matches!(value, Value::List(_))
+            };
+            if ok {
+                return;
+            }
+            (
+                if want_record { "an object" } else { "an array" },
+                format!("this value has type {}", value_type(value)),
+            )
+        };
+        diagnostics.push(Diagnostic::error(
+                "applet.parameter.constraint",
+                format!(
+                    "parameter {parameter:?} of applet {operation:?} must be {expected_label}, but {mismatch_reason}"
+                ),
+                parameter_value_span_at(source, line, parameter, line_starts)
+                    .unwrap_or_else(|| line_starts.span(source, line)),
+            ));
+    };
+
+    match operation {
+        "record.make" => check_container("fields", true, diagnostics),
+        "record.set" => check_container("record", true, diagnostics),
+        "list.make" => check_container("items", false, diagnostics),
+        "list.append" => {
+            check_container("list", false, diagnostics);
+            check_container("items", false, diagnostics);
+            let has_item = call.parameters.contains_key("item");
+            let has_items = call.parameters.contains_key("items");
+            if has_item && has_items {
+                diagnostics.push(Diagnostic::error(
+                    "applet.parameter.constraint",
+                    format!("applet {operation:?} accepts either \"item\" or \"items\", not both"),
+                    find_phrase_span_at(source, line, &call.operation, line_starts)
+                        .unwrap_or_else(|| line_starts.span(source, line)),
+                ));
+            } else if !has_item && !has_items {
+                diagnostics.push(Diagnostic::error(
+                    "applet.parameter.constraint",
+                    format!("applet {operation:?} requires either \"item\" or \"items\""),
+                    find_phrase_span_at(source, line, &call.operation, line_starts)
+                        .unwrap_or_else(|| line_starts.span(source, line)),
+                ));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Check literal `take` pointers and types against the declared JSON output of the
@@ -9484,6 +9592,89 @@ mod tests {
         );
         let diagnostics = analyze_source(source, &registry);
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn construct_applet_static_checks_follow_effective_dispatch() {
+        let index = crate::bundled_manifests::index().unwrap();
+        let sources: Vec<String> = ["record.make", "record.set", "list.make", "list.append"]
+            .into_iter()
+            .map(|name| {
+                let pos = index
+                    .entries()
+                    .iter()
+                    .position(|entry| entry.name() == name)
+                    .unwrap();
+                index.body(pos).unwrap().to_owned()
+            })
+            .collect();
+        let registry = Registry::from_sources(&sources).unwrap();
+
+        let valid = concat!(
+            "accept name as text\n",
+            "accept items as list of text\n",
+            "run record.make with fields {\"name\": name} as rec\n",
+            "run record.set with record rec and key \"\" and value null as rec2\n",
+            "run list.make with items [] as empty\n",
+            "run list.append with list items and item name as extended\n",
+            "run list.append with list empty and items extended as merged\n",
+            "then encode merged as json\n",
+            "then encode rec2 as json\n",
+        );
+        assert!(analyze_source(valid, &registry).is_empty());
+
+        for bad in [
+            "run record.make with fields [1] as r\n",
+            "run record.set with record \"x\" and key \"k\" and value 1 as r\n",
+            "run list.make with items {} as l\n",
+            "run list.append with list {} and item 1 as l\n",
+            "run list.append with list [] and items 1 as l\n",
+            "run list.append with list [] and item 1 and items [2] as l\n",
+            "run list.append with list [] as l\n",
+            "accept flag as boolean\nrun record.make with fields flag as r\n",
+            "accept flag as boolean\nrun list.make with items flag as l\n",
+        ] {
+            let diagnostics = analyze_source(bad, &registry);
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == "applet.parameter.constraint"),
+                "expected applet.parameter.constraint for {bad:?}, got {diagnostics:#?}"
+            );
+        }
+
+        let helper = json!({
+            "name": "fixture.list_maker",
+            "binary": "@execute-applet",
+            "parameters": { "items": { "type": "json", "required": true } },
+            "arguments": [
+                { "literal": "list.make" },
+                { "literal": "--args" },
+                { "json_arguments": true }
+            ]
+        })
+        .to_string();
+        let helper_registry = Registry::from_sources(&[helper]).unwrap();
+        assert!(analyze_source(
+            "run fixture.list_maker with items {} as l\n",
+            &helper_registry
+        )
+        .iter()
+        .any(|diagnostic| diagnostic.code == "applet.parameter.constraint"));
+
+        let custom = json!({
+            "name": "record.make",
+            "binary": "custom-record",
+            "parameters": { "fields": { "type": "json", "required": true } },
+            "arguments": [{ "literal": "custom" }]
+        })
+        .to_string();
+        let custom_registry = Registry::from_sources(&[custom]).unwrap();
+        assert!(
+            analyze_source("run record.make with fields [1] as r\n", &custom_registry)
+                .iter()
+                .all(|diagnostic| diagnostic.code != "applet.parameter.constraint")
+        );
     }
 
     #[test]

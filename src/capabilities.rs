@@ -228,6 +228,37 @@ mod execution_tests {
         assert!(run_model_fixture_dir(&registry).is_none());
     }
 
+    #[test]
+    fn model_argv_names_fixture_skips_act_on_list_values() {
+        let argv = |parts: &[&str]| -> Vec<OsString> {
+            parts.iter().copied().map(OsString::from).collect()
+        };
+        assert!(model_argv_names_fixture(&argv(&[
+            "classify",
+            "--question",
+            "urgent?",
+            "--labels",
+            "urgent",
+            "other",
+            "--act-on",
+            "urgent",
+            "other",
+            "--fixture",
+            "call.json",
+        ])));
+        assert!(!model_argv_names_fixture(&argv(&[
+            "classify",
+            "--question",
+            "urgent?",
+            "--labels",
+            "urgent",
+            "other",
+            "--act-on",
+            "urgent",
+            "other",
+        ])));
+    }
+
     #[cfg(all(not(target_arch = "wasm32"), feature = "model"))]
     fn budgeted_registry(text: &str) -> Registry {
         let registry = Registry::default();
@@ -3173,21 +3204,20 @@ where
     // environment setup and the launch below share this lookup instead of
     // resolving (and cloning the manifest binary) again at each stage.
     let resolved_manifest = registry.resolve(applet_name);
-    // Under a run-level model fixture directory, a model call that names no
-    // fixture of its own replays from it. The directory gets the same applet
-    // read grant as a per-call `fixture` path, checked before any child spawns.
+    // Under a run-level model fixture policy or directory, enforce capture
+    // restrictions and replay from the configured directory when the call
+    // names no fixture of its own. The directory gets the same applet read
+    // grant as a per-call `fixture` path, checked before any child spawns.
     let arguments: Vec<OsString> = arguments
         .into_iter()
         .map(|argument| argument.as_ref().to_os_string())
         .collect();
-    let arguments = match run_model_fixture_dir(registry) {
-        Some(dir)
-            if resolved_manifest
-                .as_ref()
-                .ok()
-                .is_some_and(|manifest| manifest.binary == "@execute-model")
-                && !model_argv_names_fixture(&arguments) =>
-        {
+    let is_model_helper = resolved_manifest
+        .as_ref()
+        .ok()
+        .is_some_and(|manifest| manifest.binary == "@execute-model");
+    let arguments = if is_model_helper && !model_argv_names_fixture(&arguments) {
+        if let Some(dir) = run_model_fixture_dir(registry) {
             authorize_applet_host_path(
                 registry,
                 applet_name,
@@ -3196,8 +3226,14 @@ where
                 cwd.path(),
             )?;
             model_arguments_with_run_fixture(arguments, &dir)
+        } else if run_model_fixture_policy(registry).is_some() {
+            authorize_model_fixture_operation(registry, applet_name, cwd.path(), true)?;
+            arguments
+        } else {
+            arguments
         }
-        _ => arguments,
+    } else {
+        arguments
     };
     let names: Vec<&str> = resolved_manifest
         .as_ref()
@@ -4948,6 +4984,548 @@ fn authorize_default_model_sink(
 /// the helper, mirroring `EXECUTE_MODEL_ALLOW_LOOPBACK`.
 pub(crate) const MODEL_GRANTED_ORIGIN_ENV: &str = "EXECUTE_MODEL_GRANTED_ORIGIN";
 
+/// Maximum encoded byte size accepted for a single model fixture file.
+/// Matches `DEFAULT_MAX_BYTES * 4 + 4096` in `src/models.rs`.
+pub const MAX_MODEL_FIXTURE_BYTES: usize = 4 * 1024 * 1024 + 4096;
+
+/// Policy mode governing how model fixtures are used during a run (issue #374).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelFixtureMode {
+    /// Replay recorded `<request-hash>.json` fixtures only; live network
+    /// capture is always denied.
+    Replay,
+    /// Record fixtures once into the configured directory. Live network
+    /// capture still requires `allow_live_capture: true`.
+    Record,
+    /// Read-only validation of recorded fixtures; live network capture and
+    /// writes are always denied.
+    Lint,
+}
+
+impl ModelFixtureMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Replay => "replay",
+            Self::Record => "record",
+            Self::Lint => "lint",
+        }
+    }
+}
+
+/// Run-scoped policy controlling model fixture replay, capture, and linting.
+///
+/// Even in `Record` mode, live network capture is denied unless
+/// `allow_live_capture` is explicitly `true`, preventing accidental paid or
+/// leaking network calls during fixture workflows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelFixturePolicy {
+    pub mode: ModelFixtureMode,
+    pub dir: String,
+    #[serde(default)]
+    pub allow_live_capture: bool,
+}
+
+impl ModelFixturePolicy {
+    /// Construct a replay-only policy. Live network capture is always disabled.
+    pub fn replay(dir: &str) -> Result<Self> {
+        validate_fixture_dir(dir)?;
+        Ok(Self {
+            mode: ModelFixtureMode::Replay,
+            dir: dir.to_owned(),
+            allow_live_capture: false,
+        })
+    }
+
+    /// Construct a record policy. Pass `allow_live_capture: true` only when
+    /// live provider calls are explicitly authorized to capture fixtures.
+    pub fn record(dir: &str, allow_live_capture: bool) -> Result<Self> {
+        validate_fixture_dir(dir)?;
+        Ok(Self {
+            mode: ModelFixtureMode::Record,
+            dir: dir.to_owned(),
+            allow_live_capture,
+        })
+    }
+
+    /// Construct a read-only lint policy. Live network capture and writes are
+    /// always disabled.
+    pub fn lint(dir: &str) -> Result<Self> {
+        validate_fixture_dir(dir)?;
+        Ok(Self {
+            mode: ModelFixtureMode::Lint,
+            dir: dir.to_owned(),
+            allow_live_capture: false,
+        })
+    }
+}
+
+fn validate_fixture_dir(dir: &str) -> Result<()> {
+    if dir.is_empty() {
+        bail!("model fixture directory must not be empty");
+    }
+    if dir.contains('\0') {
+        bail!("model fixture directory must not contain NUL");
+    }
+    Ok(())
+}
+
+/// Install or clear the run-scoped model fixture policy.
+///
+/// Setting `Replay` also installs `RunModelFixtureDir` so model calls without
+/// their own `fixture` replay hermetically. Setting `Record` or `Lint` clears
+/// `RunModelFixtureDir` so live capture is never misclassified as hermetic.
+pub fn set_run_model_fixture_policy(
+    registry: &Registry,
+    policy: Option<ModelFixturePolicy>,
+) -> Result<()> {
+    if let Some(policy) = &policy {
+        validate_fixture_dir(&policy.dir)?;
+    }
+    match &policy {
+        Some(policy) if policy.mode == ModelFixtureMode::Replay => {
+            registry.set_host_state(Some(RunModelFixtureDir(policy.dir.clone())));
+        }
+        _ => {
+            registry.set_host_state::<Option<RunModelFixtureDir>>(None);
+        }
+    }
+    registry.set_host_state(policy);
+    Ok(())
+}
+
+/// Return the active run-scoped model fixture policy, if any.
+pub fn run_model_fixture_policy(registry: &Registry) -> Option<ModelFixturePolicy> {
+    registry
+        .host_state::<Option<ModelFixturePolicy>>()
+        .as_ref()
+        .clone()
+}
+
+/// Authorize a model fixture operation against the active fixture policy and
+/// applet filesystem grants.
+///
+/// Fails closed when `requires_live_network` is `true` and:
+/// - a replay-only fixture directory or `Replay` / `Lint` policy is active, or
+/// - a `Record` policy is active without `allow_live_capture: true`.
+pub fn authorize_model_fixture_operation(
+    registry: &Registry,
+    applet_name: &str,
+    cwd: &Path,
+    requires_live_network: bool,
+) -> Result<()> {
+    let Some(policy) = run_model_fixture_policy(registry) else {
+        if requires_live_network && run_model_fixture_dir(registry).is_some() {
+            record_preflight_denial(registry, applet_name, "model.fixture_capture");
+            bail!("model fixture replay directory is active; live network capture is denied");
+        }
+        return Ok(());
+    };
+    let dir = Path::new(&policy.dir);
+    match policy.mode {
+        ModelFixtureMode::Replay => {
+            if requires_live_network {
+                record_preflight_denial(registry, applet_name, "model.fixture_capture");
+                bail!("model fixture replay mode denies live network capture");
+            }
+            authorize_applet_host_path(registry, applet_name, dir, HostAccess::Read, cwd)
+        }
+        ModelFixtureMode::Lint => {
+            if requires_live_network {
+                record_preflight_denial(registry, applet_name, "model.fixture_capture");
+                bail!("model fixture lint mode denies live network capture");
+            }
+            authorize_applet_host_path(registry, applet_name, dir, HostAccess::Read, cwd)
+        }
+        ModelFixtureMode::Record => {
+            if requires_live_network && !policy.allow_live_capture {
+                record_preflight_denial(registry, applet_name, "model.fixture_capture");
+                bail!(
+                    "model fixture capture denies live network access unless explicitly permitted"
+                );
+            }
+            authorize_applet_host_path(registry, applet_name, dir, HostAccess::Read, cwd)?;
+            authorize_applet_host_path(registry, applet_name, dir, HostAccess::Write, cwd)?;
+            if requires_live_network {
+                record_policy_decision(
+                    registry,
+                    applet_name,
+                    "model.fixture_capture",
+                    None,
+                    PolicyRisk::Elevated,
+                    PolicyDecisionOutcome::Approved,
+                    PolicyDecisionReason::PolicyMatched,
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Authorize live model fixture capture, combining the fixture mode policy
+/// (`allow_live_capture: true` required under `Record`), applet filesystem
+/// grants, and `PersistenceKind::Record` data-flow checks (which always refuse
+/// plaintext `Sensitivity::Secret` persistence).
+pub fn authorize_model_fixture_capture(
+    registry: &Registry,
+    applet_name: &str,
+    cwd: &Path,
+    sensitivities: &SensitivitySet,
+) -> Result<()> {
+    authorize_model_fixture_operation(registry, applet_name, cwd, true)?;
+    authorize_model_persistence(
+        registry,
+        applet_name,
+        crate::security::PersistenceKind::Record,
+        sensitivities,
+    )
+}
+
+/// Canonical form of a semantic model request: every object's keys sorted
+/// recursively so hashing is independent of map insertion order. Matches
+/// `canonical_json` in `src/models.rs`.
+pub fn canonical_model_request_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<&str, serde_json::Value> = map
+                .iter()
+                .map(|(key, item)| (key.as_str(), canonical_model_request_json(item)))
+                .collect();
+            serde_json::Value::Object(
+                sorted
+                    .into_iter()
+                    .map(|(key, item)| (key.to_owned(), item))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonical_model_request_json).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Lowercase SHA-256 hex digest of the canonical JSON encoding of `request`.
+/// Matches `request_hash` in `src/models.rs` byte-for-byte.
+pub fn model_request_hash(request: &serde_json::Value) -> Result<String> {
+    let bytes = serde_json::to_vec(&canonical_model_request_json(request))
+        .context("encoding canonical model request")?;
+    Ok(Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// Deterministic `<dir>/<request-hash>.json` path for a model fixture.
+pub fn model_fixture_path(dir: &Path, request: &serde_json::Value) -> Result<PathBuf> {
+    let hash = model_request_hash(request)?;
+    Ok(dir.join(format!("{hash}.json")))
+}
+
+/// Structural failure classification returned by fixture linting. Never
+/// carries fixture file contents, request values, or response bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FixtureLintKind {
+    NotRegularFile,
+    NotJsonFile,
+    InvalidName,
+    Unreadable,
+    InvalidJson,
+    InvalidShape,
+    HashMismatch,
+}
+
+impl FixtureLintKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRegularFile => "not_regular_file",
+            Self::NotJsonFile => "not_json_file",
+            Self::InvalidName => "invalid_name",
+            Self::Unreadable => "unreadable",
+            Self::InvalidJson => "invalid_json",
+            Self::InvalidShape => "invalid_shape",
+            Self::HashMismatch => "hash_mismatch",
+        }
+    }
+}
+
+/// One lint finding for a single directory entry. Contains only the file name
+/// and failure class; file contents are never echoed.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FixtureLintIssue {
+    pub file_name: String,
+    pub kind: FixtureLintKind,
+}
+
+fn is_lowercase_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Validate one fixture entry's filename and raw JSON bytes without echoing
+/// contents. Checks `.json` extension, lowercase 64-hex SHA-256 stem, strict
+/// unique-key JSON parsing, envelope shape, and canonical request hash match.
+pub fn verify_model_fixture_bytes(
+    file_name: &str,
+    bytes: &[u8],
+) -> std::result::Result<(), FixtureLintKind> {
+    let Some(stem) = file_name.strip_suffix(".json") else {
+        return Err(FixtureLintKind::NotJsonFile);
+    };
+    if !is_lowercase_sha256_hex(stem) {
+        return Err(FixtureLintKind::InvalidName);
+    }
+    if bytes.len() > MAX_MODEL_FIXTURE_BYTES {
+        return Err(FixtureLintKind::Unreadable);
+    }
+    let parsed =
+        crate::model_schema::parse_unique_json(bytes).map_err(|_| FixtureLintKind::InvalidJson)?;
+    let Some(object) = parsed.as_object() else {
+        return Err(FixtureLintKind::InvalidShape);
+    };
+    if object.len() != 2
+        || !object.contains_key("expected_request")
+        || !object
+            .get("response")
+            .is_some_and(serde_json::Value::is_object)
+    {
+        return Err(FixtureLintKind::InvalidShape);
+    }
+    let Ok(actual_hash) = model_request_hash(&object["expected_request"]) else {
+        return Err(FixtureLintKind::InvalidShape);
+    };
+    if actual_hash != stem {
+        return Err(FixtureLintKind::HashMismatch);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_fixture_no_follow(path: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .context("opening model fixture")?;
+    if !file
+        .metadata()
+        .context("reading model fixture metadata")?
+        .is_file()
+    {
+        bail!("model fixture is not a regular file");
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_fixture_no_follow(path: &Path) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .context("opening model fixture")?;
+    let metadata = file.metadata().context("reading model fixture metadata")?;
+    if !metadata.is_file() || crate::platform::windows::is_reparse(&metadata) {
+        bail!("model fixture is not a regular file");
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_fixture_no_follow(path: &Path) -> Result<File> {
+    if std::fs::symlink_metadata(path)
+        .context("opening model fixture")?
+        .file_type()
+        .is_symlink()
+    {
+        bail!("model fixture is not a regular file");
+    }
+    let file = File::open(path).context("opening model fixture")?;
+    if !file
+        .metadata()
+        .context("reading model fixture metadata")?
+        .is_file()
+    {
+        bail!("model fixture is not a regular file");
+    }
+    Ok(file)
+}
+
+fn read_fixture_bounded(path: &Path) -> std::result::Result<Vec<u8>, FixtureLintKind> {
+    let file_type = std::fs::symlink_metadata(path)
+        .map_err(|_| FixtureLintKind::Unreadable)?
+        .file_type();
+    if !file_type.is_file() {
+        return Err(FixtureLintKind::NotRegularFile);
+    }
+    let mut file = open_fixture_no_follow(path).map_err(|_| FixtureLintKind::NotRegularFile)?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if bytes.len().saturating_add(read) > MAX_MODEL_FIXTURE_BYTES {
+                    return Err(FixtureLintKind::Unreadable);
+                }
+                bytes.extend_from_slice(&chunk[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(FixtureLintKind::Unreadable),
+        }
+    }
+    Ok(bytes)
+}
+
+/// Lint every entry in `dir` without contacting any provider or echoing file
+/// contents. Findings are sorted deterministically by file name and kind.
+pub fn lint_model_fixture_dir(dir: &Path) -> Result<Vec<FixtureLintIssue>> {
+    let mut issues = Vec::new();
+    for entry in std::fs::read_dir(dir).context("reading model fixture directory")? {
+        let entry = entry.context("reading model fixture directory entry")?;
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let file_type = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata.file_type(),
+            Err(_) => {
+                issues.push(FixtureLintIssue {
+                    file_name,
+                    kind: FixtureLintKind::Unreadable,
+                });
+                continue;
+            }
+        };
+        if !file_type.is_file() {
+            issues.push(FixtureLintIssue {
+                file_name,
+                kind: FixtureLintKind::NotRegularFile,
+            });
+            continue;
+        }
+        let result = match read_fixture_bounded(&path) {
+            Ok(bytes) => verify_model_fixture_bytes(&file_name, &bytes),
+            Err(kind) => Err(kind),
+        };
+        if let Err(kind) = result {
+            issues.push(FixtureLintIssue { file_name, kind });
+        }
+    }
+    issues.sort();
+    Ok(issues)
+}
+
+/// Record one model fixture strictly once under `<dir>/<request-hash>.json`.
+///
+/// Enforces:
+/// - `PersistenceKind::Record` data-flow authorization (plaintext
+///   `Sensitivity::Secret` is always refused),
+/// - active `ModelFixturePolicy` restrictions (refuses `Replay`, `Lint`, and
+///   `Record` with `allow_live_capture: false`, and confines writes to the
+///   policy's directory),
+/// - applet filesystem write authorization,
+/// - strict object envelope and byte limit, and
+/// - `create_new` write semantics so existing fixtures are never overwritten.
+pub fn record_model_fixture(
+    registry: &Registry,
+    applet_name: &str,
+    cwd: &Path,
+    dir: &Path,
+    request: &serde_json::Value,
+    response: &serde_json::Value,
+    sensitivities: &SensitivitySet,
+) -> Result<PathBuf> {
+    use std::io::Write;
+    if !request.is_object() {
+        bail!("model fixture expected_request must be a JSON object");
+    }
+    if !response.is_object() {
+        bail!("model fixture response must be a JSON object");
+    }
+    authorize_model_persistence(
+        registry,
+        applet_name,
+        crate::security::PersistenceKind::Record,
+        sensitivities,
+    )?;
+    if let Some(policy) = run_model_fixture_policy(registry) {
+        if policy.mode != ModelFixtureMode::Record || !policy.allow_live_capture {
+            record_preflight_denial(registry, applet_name, "model.fixture_record");
+            bail!("model fixture policy denies recording fixtures without explicit record mode and live capture permission");
+        }
+        let allowed_root = canonicalize_for_grant(Path::new(&policy.dir), cwd)?;
+        let target_dir = canonicalize_for_grant(dir, cwd)?;
+        if !grant_contains(&allowed_root, &target_dir) {
+            record_preflight_denial(registry, applet_name, "model.fixture_record");
+            bail!("model fixture write target is outside the configured fixture directory");
+        }
+    }
+    authorize_applet_host_path(registry, applet_name, dir, HostAccess::Write, cwd)?;
+    let canonical_request = canonical_model_request_json(request);
+    let hash = model_request_hash(&canonical_request)?;
+    let path = dir.join(format!("{hash}.json"));
+    let envelope = serde_json::json!({
+        "expected_request": canonical_request,
+        "response": response,
+    });
+    let encoded = serde_json::to_vec(&envelope).context("encoding model fixture")?;
+    if encoded.len() > MAX_MODEL_FIXTURE_BYTES {
+        bail!("encoded model fixture exceeds byte limit");
+    }
+    std::fs::create_dir_all(dir).context("creating model fixture directory")?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("model fixture already exists for request hash {hash}");
+        }
+        Err(error) => return Err(error).context("creating model fixture"),
+    };
+    if let Err(error) = file.write_all(&encoded).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(error).context("writing model fixture");
+    }
+    Ok(path)
+}
+
+/// Read and strictly validate a recorded model fixture for `request` from
+/// `dir` by canonical request hash. Never echoes fixture contents on error.
+pub fn replay_model_fixture_by_hash(
+    dir: &Path,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let hash = model_request_hash(request)?;
+    let file_name = format!("{hash}.json");
+    let path = dir.join(&file_name);
+    let bytes = read_fixture_bounded(&path)
+        .map_err(|kind| anyhow!("model fixture unavailable: {}", kind.as_str()))?;
+    verify_model_fixture_bytes(&file_name, &bytes)
+        .map_err(|kind| anyhow!("model fixture validation failed: {}", kind.as_str()))?;
+    let parsed = crate::model_schema::parse_unique_json(&bytes)
+        .map_err(|_| anyhow!("model fixture validation failed: invalid_json"))?;
+    if parsed.get("expected_request") != Some(request) {
+        bail!("model fixture validation failed: hash_mismatch");
+    }
+    let response = parsed
+        .get("response")
+        .filter(|value| value.is_object())
+        .cloned()
+        .ok_or_else(|| anyhow!("model fixture validation failed: invalid_shape"))?;
+    Ok(response)
+}
+
 /// Run-scoped model fixture directory, stored as registry host state.
 ///
 /// While it is set, every `@execute-model` call in the run that names no
@@ -4963,9 +5541,10 @@ pub struct RunModelFixtureDir(String);
 pub fn set_run_model_fixture_dir(registry: &Registry, dir: Option<&str>) -> Result<()> {
     let value = match dir {
         None => None,
-        Some("") => bail!("model fixture directory must not be empty"),
-        Some(dir) if dir.contains('\0') => bail!("model fixture directory must not contain NUL"),
-        Some(dir) => Some(RunModelFixtureDir(dir.to_owned())),
+        Some(dir) => {
+            validate_fixture_dir(dir)?;
+            Some(RunModelFixtureDir(dir.to_owned()))
+        }
     };
     registry.set_host_state(value);
     Ok(())
@@ -5229,7 +5808,7 @@ pub(crate) fn model_argv_names_fixture(arguments: &[OsString]) -> bool {
     let mut index = 1;
     while index < arguments.len() {
         let flag = arguments[index].to_str().unwrap_or("");
-        if flag == "--labels" || flag == "--levels" {
+        if flag == "--labels" || flag == "--levels" || flag == "--act-on" {
             index += 1;
             while index < arguments.len()
                 && !arguments[index].to_str().unwrap_or("").starts_with("--")

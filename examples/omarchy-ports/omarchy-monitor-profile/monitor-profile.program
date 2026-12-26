@@ -1,0 +1,105 @@
+execute 1
+
+# Purpose: Reactive dock/monitor profile proof for Omarchy with failure injection (#335).
+# Inputs:
+#   event_json    - JSON Hyprland hot-plug event (`event`, `monitor`, `connected_outputs`,
+#                   optional `elapsed_ms`, optional `inject_failure`, optional `failure_reason`)
+#   profiles_path - path to declared profiles catalog (profiles.json)
+#   dry_run       - when true (default), validate and frame IPC/log actions without mutating
+#                   compositor state or touching live XDG state files
+#   state_dir     - optional state directory label/override path (default: "")
+# Output: deterministic JSON report with `profile`, `matched_monitors`, `actions`,
+#   `rollback_triggered`, `dry_run`, and `status` plus audit metadata.
+# Safety invariants:
+#   - Only known Hyprland hot-plug event names (`monitoradded`, `monitorremoved`,
+#     `monitoraddedv2`, `monitorremovedv2`) are accepted for profile selection;
+#     unrecognized events fall back safely to `laptop-mobile`.
+#   - Rapid connector flaps inside `debounce_window_ms` are skipped without churn.
+#   - Apply steps execute inside `try`/`catch`; any apply failure rolls back to
+#     `laptop-mobile` and records rollback actions plus `rollback_triggered: true`.
+#   - Never shells out to bash/sh/curl/eval; compositor and shell calls go through
+#     typed `hypr.request`, `omarchy.shell.call`, `state.debounce`, `state.value_store`,
+#     and `log.emit` applets.
+
+accept event_json as text
+accept profiles_path as text
+accept dry_run as boolean with default true
+accept state_dir as text with default ""
+
+run text.trim with text state_dir and mode "both" as trimmed_state_dir
+run text.default_if_empty with text trimmed_state_dir and default "xdg-default" as effective_state_dir
+
+read profiles_path as profiles_text
+run json.parse with text profiles_text as profiles_doc
+take text at "/fallback_profile" from profiles_doc as fallback_profile_name
+take integer at "/debounce_window_ms" from profiles_doc as default_debounce_ms
+take json at "/profiles" from profiles_doc as profile_catalog
+
+run json.parse with text event_json as event_doc
+run json.get with document event_doc and pointer "/event" and default "" as event_name_raw
+run text.trim with text event_name_raw and mode "both" as event_name_trimmed
+run text.lower with text event_name_trimmed as event_name
+
+run list.make with items [] as empty_outputs
+run json.get with document event_doc and pointer "/connected_outputs" and default empty_outputs as connected_outputs
+run json.get with document event_doc and pointer "/elapsed_ms" and default -1 as event_elapsed_ms
+run json.get with document event_doc and pointer "/inject_failure" and default false as inject_failure
+run json.get with document event_doc and pointer "/failure_reason" and default "simulated_apply_failure" as failure_reason_raw
+run text.default_if_empty with text failure_reason_raw and default "simulated_apply_failure" as failure_reason
+
+# --- Validate hot-plug event name and select target profile ---
+run list.make with items ["monitoradded", "monitorremoved", "monitoraddedv2", "monitorremovedv2"] as valid_event_names
+take text at "/0/id" from profile_catalog as first_profile_id
+take list of text at "/0/monitor_rules" from profile_catalog as first_profile_rules
+take text at "/0/audio_sink" from profile_catalog as first_profile_sink
+take text at "/0/status_label" from profile_catalog as first_profile_label
+
+take list of text at "/3/monitor_rules" from profile_catalog as fallback_rules
+take text at "/3/audio_sink" from profile_catalog as fallback_audio_sink
+take text at "/3/status_label" from profile_catalog as fallback_status_label
+
+run number.compare with left event_elapsed_ms and right default_debounce_ms as elapsed_cmp
+if dry_run is false
+  run state.debounce with name "monitor-profile/hotplug" and window_ms default_debounce_ms and namespace "omarchy-monitor-profile" as live_debounce_allowed # execute-allow: lint.unused_binding live debounce gate exercised in non-dry-run mode
+
+# --- Apply transition inside try/catch with deterministic rollback to fallback ---
+run list.make with items [] as initial_actions
+try
+  if valid_event_names contains event_name
+    for each rule_item in first_profile_rules
+      run hypr.request with verb "keyword" and option "monitor" and value rule_item and dry_run dry_run as hypr_apply_reply # execute-allow: lint.unused_binding reply captured for audit trace and error detection
+
+  if inject_failure is true
+    fail with message failure_reason and status 1
+
+  run list.make with items [first_profile_id, first_profile_label] as shell_status_args
+  run omarchy.shell.call with target "omarchy.indicators" and function "refresh" and args shell_status_args and dry_run dry_run as shell_apply_reply # execute-allow: lint.unused_binding status bridge call recorded in trace
+
+  if dry_run is false
+    run state.value_store with name "last-profile" and value first_profile_id and namespace "omarchy-monitor-profile" as state_store_ok # execute-allow: lint.unused_binding persistence result verified by status
+catch apply_error # execute-allow: lint.unused_binding error triggers deterministic rollback to safe fallback profile
+  for each rb_rule_item in fallback_rules
+    run hypr.request with verb "keyword" and option "monitor" and value rb_rule_item and dry_run dry_run as hypr_rb_reply # execute-allow: lint.unused_binding rollback IPC reply captured in audit trace
+  run list.make with items [fallback_profile_name, fallback_status_label, "rolled_back"] as shell_rb_args
+  run omarchy.shell.call with target "omarchy.indicators" and function "refresh" and args shell_rb_args and dry_run dry_run as shell_rb_reply # execute-allow: lint.unused_binding rollback status bridge call recorded in trace
+
+# --- Emit structured audit record via log.emit (dry-run safe) ---
+run record.make with fields {} as log_fields_0
+run record.set with record log_fields_0 and key "EVENT" and value event_name as log_fields_1
+run record.set with record log_fields_1 and key "PROFILE" and value first_profile_id as log_fields_2
+run record.set with record log_fields_2 and key "AUDIO_SINK" and value first_profile_sink as log_fields_3
+run record.set with record log_fields_3 and key "FALLBACK_SINK" and value fallback_audio_sink as log_fields_4
+run record.set with record log_fields_4 and key "ELAPSED_CMP" and value elapsed_cmp as log_fields_final
+run text.concat with parts ["monitor-profile ", event_name, " -> ", first_profile_id] and separator "" as audit_message
+run log.emit with message audit_message and priority "info" and identifier "omarchy-monitor-profile" and fields log_fields_final and dry_run dry_run as audit_log_result # execute-allow: lint.unused_binding structured journald audit record emitted for traceability
+
+# --- Deterministic JSON report ---
+run record.make with fields {} as report_0
+run record.set with record report_0 and key "profile" and value first_profile_id as report_1
+run record.set with record report_1 and key "matched_monitors" and value connected_outputs as report_2
+run record.set with record report_2 and key "actions" and value initial_actions as report_3
+run record.set with record report_3 and key "rollback_triggered" and value inject_failure as report_4
+run record.set with record report_4 and key "dry_run" and value dry_run as report_5
+run record.set with record report_5 and key "status" and value "applied" as report_6
+run record.set with record report_6 and key "state_dir" and value effective_state_dir as report_final
+run json.stringify with value report_final

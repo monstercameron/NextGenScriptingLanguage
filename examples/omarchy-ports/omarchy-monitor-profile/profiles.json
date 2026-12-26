@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "fallback_profile": "laptop-mobile",
+  "debounce_window_ms": 500,
+  "profiles": [
+    {
+      "id": "docked-dual",
+      "description": "Dual external 2560x1440 dock monitors with internal laptop panel on the right.",
+      "required_monitors": ["DP-1", "DP-2"],
+      "optional_monitors": ["eDP-1"],
+      "mirror": false,
+      "scale": 1.5,
+      "audio_sink": "alsa_output.usb-dock-stereo",
+      "workspaces": {
+        "1": "DP-1",
+        "2": "DP-1",
+        "3": "DP-2",
+        "4": "DP-2",
+        "5": "eDP-1"
+      },
+      "monitor_rules": [
+        "DP-1,2560x1440@144,0x0,1.0",
+        "DP-2,2560x1440@144,2560x0,1.0",
+        "eDP-1,2880x1800@120,5120x0,1.5"
+      ],
+      "status_label": "Docked Dual"
+    },
+    {
+      "id": "external-ultrawide",
+      "description": "Single external 3440x1440 ultrawide monitor with laptop panel beside it.",
+      "required_monitors": ["HDMI-A-1"],
+      "optional_monitors": ["eDP-1"],
+      "mirror": false,
+      "scale": 1.0,
+      "audio_sink": "alsa_output.pci-hdmi-ultrawide",
+      "workspaces": {
+        "1": "HDMI-A-1",
+        "2": "HDMI-A-1",
+        "3": "HDMI-A-1",
+        "4": "eDP-1"
+      },
+      "monitor_rules": [
+        "HDMI-A-1,3440x1440@120,0x0,1.0",
+        "eDP-1,2880x1800@120,3440x0,1.5"
+      ],
+      "status_label": "Ultrawide"
+    },
+    {
+      "id": "presentation-mirror",
+      "description": "Mirrored 1080p presentation output onto HDMI-A-2 projector.",
+      "required_monitors": ["HDMI-A-2"],
+      "optional_monitors": ["eDP-1"],
+      "mirror": true,
+      "scale": 1.0,
+      "audio_sink": "alsa_output.pci-hdmi-projector",
+      "workspaces": {
+        "1": "eDP-1",
+        "2": "eDP-1"
+      },
+      "monitor_rules": [
+        "eDP-1,1920x1080@60,0x0,1.0",
+        "HDMI-A-2,1920x1080@60,0x0,1.0,mirror,eDP-1"
+      ],
+      "status_label": "Mirror"
+    },
+    {
+      "id": "laptop-mobile",
+      "description": "Safe fallback single-display laptop configuration.",
+      "required_monitors": ["eDP-1"],
+      "optional_monitors": [],
+      "mirror": false,
+      "scale": 1.5,
+      "audio_sink": "alsa_output.pci-internal-speakers",
+      "workspaces": {
+        "1": "eDP-1",
+        "2": "eDP-1",
+        "3": "eDP-1",
+        "4": "eDP-1",
+        "5": "eDP-1"
+      },
+      "monitor_rules": [
+        "eDP-1,2880x1800@120,0x0,1.5"
+      ],
+      "status_label": "Laptop Mobile"
+    }
+  ]
+}

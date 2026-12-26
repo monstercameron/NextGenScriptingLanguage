@@ -1,0 +1,296 @@
+{
+  "schema_version": 1,
+  "description": "Deterministic hot-plug and failure-injection corpus for issue #335 reactive dock/monitor profile proof.",
+  "cases": [
+    {
+      "id": "dock-attach-dual",
+      "kind": "attach",
+      "description": "Dock attached exposing DP-1 and DP-2 alongside internal eDP-1.",
+      "event": {
+        "event": "monitoradded",
+        "monitor": "DP-2",
+        "connected_outputs": ["eDP-1", "DP-1", "DP-2"],
+        "elapsed_ms": 2000,
+        "inject_failure": false
+      },
+      "expected": {
+        "profile": "docked-dual",
+        "matched_monitors": ["DP-1", "DP-2", "eDP-1"],
+        "rollback_triggered": false,
+        "fallback_used": false,
+        "debounce_skipped": false,
+        "dry_run": true,
+        "status": "applied",
+        "audio_sink": "alsa_output.usb-dock-stereo",
+        "scale": 1.5,
+        "min_actions": 4
+      }
+    },
+    {
+      "id": "attach-ultrawide",
+      "kind": "attach",
+      "description": "Single external ultrawide HDMI-A-1 connected with laptop panel.",
+      "event": {
+        "event": "monitoradded",
+        "monitor": "HDMI-A-1",
+        "connected_outputs": ["eDP-1", "HDMI-A-1"],
+        "elapsed_ms": 1500,
+        "inject_failure": false
+      },
+      "expected": {
+        "profile": "external-ultrawide",
+        "matched_monitors": ["HDMI-A-1", "eDP-1"],
+        "rollback_triggered": false,
+        "fallback_used": false,
+        "debounce_skipped": false,
+        "dry_run": true,
+        "status": "applied",
+        "audio_sink": "alsa_output.pci-hdmi-ultrawide",
+        "scale": 1.0,
+        "min_actions": 3
+      }
+    },
+    {
+      "id": "attach-presentation-mirror",
+      "kind": "attach",
+      "description": "Projector attached on HDMI-A-2 triggers mirrored 1080p presentation profile.",
+      "event": {
+        "event": "monitoradded",
+        "monitor": "HDMI-A-2",
+        "connected_outputs": ["eDP-1", "HDMI-A-2"],
+        "elapsed_ms": 1200,
+        "inject_failure": false
+      },
+      "expected": {
+        "profile": "presentation-mirror",
+        "matched_monitors": ["HDMI-A-2", "eDP-1"],
+        "rollback_triggered": false,
+        "fallback_used": false,
+        "debounce_skipped": false,
+        "dry_run": true,
+        "status": "applied",
+        "audio_sink": "alsa_output.pci-hdmi-projector",
+        "scale": 1.0,
+        "min_actions": 3
+      }
+    },
+    {
+      "id": "undock-to-laptop",
+      "kind": "undock",
+      "description": "Dock removed leaving only internal eDP-1 restores laptop-mobile profile.",
+      "event": {
+        "event": "monitorremoved",
+        "monitor": "DP-1",
+        "connected_outputs": ["eDP-1"],
+        "elapsed_ms": 1800,
+        "inject_failure": false
+      },
+      "expected": {
+        "profile": "laptop-mobile",
+        "matched_monitors": ["eDP-1"],
+        "rollback_triggered": false,
+        "fallback_used": false,
+        "debounce_skipped": false,
+        "dry_run": true,
+        "status": "applied",
+        "audio_sink": "alsa_output.pci-internal-speakers",
+        "scale": 1.5,
+        "min_actions": 2
+      }
+    },
+    {
+      "id": "partial-dock-removed-fallback",
+      "kind": "undock",
+      "description": "One dock display drops out leaving eDP-1 and DP-1; reverts cleanly to laptop-mobile.",
+      "event": {
+        "event": "monitorremoved",
+        "monitor": "DP-2",
+        "connected_outputs": ["eDP-1", "DP-1"],
+        "elapsed_ms": 900,
+        "inject_failure": false
+      },
+      "expected": {
+        "profile": "laptop-mobile",
+        "matched_monitors": ["eDP-1"],
+        "rollback_triggered": false,
+        "fallback_used": false,
+        "debounce_skipped": false,
+        "dry_run": true,
+        "status": "applied",
+        "audio_sink": "alsa_output.pci-internal-speakers",
+        "scale": 1.5,
+        "min_actions": 2
+      }
+    },
+    {
+      "id": "unknown-monitor-fallback",
+      "kind": "unknown_monitor",
+      "description": "Unrecognized display DP-9 with no internal panel falls back to laptop-mobile.",
+      "event": {
+        "event": "monitoradded",
+        "monitor": "DP-9",
+        "connected_outputs": ["DP-9"],
+        "elapsed_ms": 1000,
+        "inject_failure": false
+      },
+      "expected": {
+        "profile": "laptop-mobile",
+        "matched_monitors": [],
+        "rollback_triggered": false,
+        "fallback_used": true,
+        "debounce_skipped": false,
+        "dry_run": true,
+        "status": "fallback_applied",
+        "audio_sink": "alsa_output.pci-internal-speakers",
+        "scale": 1.5,
+        "min_actions": 2
+      }
+    },
+    {
+      "id": "unknown-monitor-with-laptop",
+      "kind": "unknown_monitor",
+      "description": "Unrecognized external display alongside eDP-1 keeps laptop-mobile safely.",
+      "event": {
+        "event": "monitoradded",
+        "monitor": "DP-9",
+        "connected_outputs": ["eDP-1", "DP-9"],
+        "elapsed_ms": 1000,
+        "inject_failure": false
+      },
+      "expected": {
+        "profile": "laptop-mobile",
+        "matched_monitors": ["eDP-1"],
+        "rollback_triggered": false,
+        "fallback_used": false,
+        "debounce_skipped": false,
+        "dry_run": true,
+        "status": "applied",
+        "audio_sink": "alsa_output.pci-internal-speakers",
+        "scale": 1.5,
+        "min_actions": 2
+      }
+    },
+    {
+      "id": "failed-apply-rollback",
+      "kind": "failure_injection",
+      "description": "Controller fails mid-apply during docked-dual transition; catch rolls back to laptop-mobile.",
+      "event": {
+        "event": "monitoradded",
+        "monitor": "DP-2",
+        "connected_outputs": ["eDP-1", "DP-1", "DP-2"],
+        "elapsed_ms": 2000,
+        "inject_failure": true,
+        "failure_reason": "simulated_hyprland_apply_error"
+      },
+      "expected": {
+        "profile": "laptop-mobile",
+        "matched_monitors": ["DP-1", "DP-2", "eDP-1"],
+        "rollback_triggered": true,
+        "fallback_used": true,
+        "debounce_skipped": false,
+        "dry_run": true,
+        "status": "rolled_back",
+        "audio_sink": "alsa_output.pci-internal-speakers",
+        "scale": 1.5,
+        "min_actions": 3
+      }
+    },
+    {
+      "id": "failed-ultrawide-rollback",
+      "kind": "failure_injection",
+      "description": "Compositor IPC disconnect mid-apply during ultrawide transition rolls back to laptop-mobile.",
+      "event": {
+        "event": "monitoradded",
+        "monitor": "HDMI-A-1",
+        "connected_outputs": ["eDP-1", "HDMI-A-1"],
+        "elapsed_ms": 1500,
+        "inject_failure": true,
+        "failure_reason": "hyprland_ipc_disconnect"
+      },
+      "expected": {
+        "profile": "laptop-mobile",
+        "matched_monitors": ["HDMI-A-1", "eDP-1"],
+        "rollback_triggered": true,
+        "fallback_used": true,
+        "debounce_skipped": false,
+        "dry_run": true,
+        "status": "rolled_back",
+        "audio_sink": "alsa_output.pci-internal-speakers",
+        "scale": 1.5,
+        "min_actions": 3
+      }
+    },
+    {
+      "id": "rapid-flap-debounce",
+      "kind": "debounce",
+      "description": "Rapid dock connector bounce within 500ms window is debounced without layout churn.",
+      "event": {
+        "event": "monitoradded",
+        "monitor": "DP-2",
+        "connected_outputs": ["eDP-1", "DP-1", "DP-2"],
+        "elapsed_ms": 120,
+        "inject_failure": false
+      },
+      "expected": {
+        "profile": "docked-dual",
+        "matched_monitors": ["DP-1", "DP-2", "eDP-1"],
+        "rollback_triggered": false,
+        "fallback_used": false,
+        "debounce_skipped": true,
+        "dry_run": true,
+        "status": "debounced",
+        "audio_sink": "alsa_output.usb-dock-stereo",
+        "scale": 1.5,
+        "min_actions": 0
+      }
+    },
+    {
+      "id": "after-debounce-window",
+      "kind": "debounce",
+      "description": "Event arriving after the 500ms debounce window applies docked-dual normally.",
+      "event": {
+        "event": "monitoradded",
+        "monitor": "DP-2",
+        "connected_outputs": ["eDP-1", "DP-1", "DP-2"],
+        "elapsed_ms": 650,
+        "inject_failure": false
+      },
+      "expected": {
+        "profile": "docked-dual",
+        "matched_monitors": ["DP-1", "DP-2", "eDP-1"],
+        "rollback_triggered": false,
+        "fallback_used": false,
+        "debounce_skipped": false,
+        "dry_run": true,
+        "status": "applied",
+        "audio_sink": "alsa_output.usb-dock-stereo",
+        "scale": 1.5,
+        "min_actions": 4
+      }
+    },
+    {
+      "id": "invalid-event-fallback",
+      "kind": "invalid_event",
+      "description": "Unexpected event name is refused and safely falls back to laptop-mobile.",
+      "event": {
+        "event": "bogus_event",
+        "monitor": "DP-2",
+        "connected_outputs": ["eDP-1", "DP-1", "DP-2"],
+        "elapsed_ms": 1000,
+        "inject_failure": false
+      },
+      "expected": {
+        "profile": "laptop-mobile",
+        "matched_monitors": [],
+        "rollback_triggered": false,
+        "fallback_used": true,
+        "debounce_skipped": false,
+        "dry_run": true,
+        "status": "fallback_applied",
+        "audio_sink": "alsa_output.pci-internal-speakers",
+        "scale": 1.5,
+        "min_actions": 2
+      }
+    }
+  ]
+}

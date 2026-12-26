@@ -128,13 +128,53 @@ fn parse_labelled_statement<'arena, 'source: 'arena>(
     depth: usize,
     scope: StatementScope,
 ) -> Result<()> {
-    let label = line_at(*cursor).and_then(|line| line.label);
+    parse_labelled_statement_with(line_at, cursor, indent, steps, depth, scope, None)
+}
+
+fn parse_labelled_statement_with<'arena, 'source: 'arena>(
+    line_at: &impl Fn(usize) -> Option<BlockLine<'arena, 'source>>,
+    cursor: &mut usize,
+    indent: usize,
+    steps: &mut Vec<Step>,
+    depth: usize,
+    scope: StatementScope,
+    mut recovery: Option<&mut Recovery>,
+) -> Result<()> {
+    let stmt_start = *cursor;
+    let line = line_at(stmt_start).expect("statement cursor");
+    let label = line.label;
     let start = steps.len();
-    parse_statement_in_scope(line_at, cursor, indent, steps, depth, scope)?;
-    if let (Some(label), Some(step)) = (label, steps.get_mut(start)) {
-        step.label = Some(label.to_owned());
+    let result = parse_statement_in_scope_with(
+        line_at,
+        cursor,
+        indent,
+        steps,
+        depth,
+        scope,
+        recovery.as_deref_mut(),
+    );
+    match result {
+        Ok(()) => {
+            if let (Some(label), Some(step)) = (label, steps.get_mut(start)) {
+                step.label = Some(label.to_owned());
+            }
+            Ok(())
+        }
+        Err(error) => match recovery.as_deref_mut() {
+            None => Err(error),
+            Some(recovery) => {
+                recovery.record(&error, line.number);
+                steps.truncate(start);
+                // Always advance past the failed statement (and lines strictly more indented
+                // than it) so enclosing block loops make progress without cascading into siblings.
+                let min_next = next_sibling_or_outer(line_at, stmt_start, line.indent);
+                if *cursor < min_next {
+                    *cursor = min_next;
+                }
+                Ok(())
+            }
+        },
     }
-    Ok(())
 }
 
 pub(super) fn parse_reusable_statement<'arena, 'source: 'arena>(
@@ -669,17 +709,24 @@ pub(crate) fn statement_label(tokens: &[Token<'_>], number: usize) -> Result<Opt
     Ok(Some(name.to_owned()))
 }
 
-fn parse_statement_in_scope<'arena, 'source: 'arena>(
+fn parse_statement_in_scope_with<'arena, 'source: 'arena>(
     line_at: &impl Fn(usize) -> Option<BlockLine<'arena, 'source>>,
     cursor: &mut usize,
     indent: usize,
     steps: &mut Vec<Step>,
     depth: usize,
     scope: StatementScope,
+    mut recovery: Option<&mut Recovery>,
 ) -> Result<()> {
     let line = line_at(*cursor).expect("statement cursor");
     if line.indent != indent {
-        bail!("line {}: inconsistent block indentation", line.number);
+        let error = anyhow!("line {}: inconsistent block indentation", line.number);
+        if let Some(recovery) = recovery.as_deref_mut() {
+            recovery.record(&error, line.number);
+            *cursor = next_sibling_or_outer(line_at, *cursor, line.indent);
+            return Ok(());
+        }
+        return Err(error);
     }
     if is_trigger_header(line.tokens) || is_listener_event_header(line.tokens) {
         bail!(
@@ -700,10 +747,32 @@ fn parse_statement_in_scope<'arena, 'source: 'arena>(
         );
     }
     if word_is(line.tokens.first(), "otherwise") {
-        bail!(
+        let error = anyhow!(
             "line {}: otherwise must follow a matching if body",
             line.number
         );
+        if let Some(recovery) = recovery.as_deref_mut() {
+            recovery.record(&error, line.number);
+            *cursor += 1;
+            if let Some(body_indent) = line_at(*cursor)
+                .filter(|child| child.indent > indent)
+                .map(|child| child.indent)
+            {
+                while line_at(*cursor).is_some_and(|child| child.indent > indent) {
+                    parse_labelled_statement_with(
+                        line_at,
+                        cursor,
+                        body_indent,
+                        steps,
+                        depth + 1,
+                        scope,
+                        Some(&mut *recovery),
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        return Err(error);
     }
     if let Some(kind) = control_flow::parse_transfer(line.tokens, scope, line.number)? {
         steps.push(Step {
@@ -715,25 +784,79 @@ fn parse_statement_in_scope<'arena, 'source: 'arena>(
         return Ok(());
     }
     if word_is(line.tokens.first(), "try") {
-        return control_flow::parse_try(line_at, cursor, indent, steps, depth, scope);
+        return match recovery {
+            None => control_flow::parse_try(line_at, cursor, indent, steps, depth, scope),
+            Some(recovery) => {
+                parse_try_recovering(line_at, cursor, indent, steps, depth, scope, recovery)
+            }
+        };
     }
     if matches!(line.tokens.first(), Some(Token::Word("catch" | "finally"))) {
-        bail!(
+        let error = anyhow!(
             "line {}: catch and finally must belong to a try block",
             line.number
         );
+        if let Some(recovery) = recovery.as_deref_mut() {
+            recovery.record(&error, line.number);
+            *cursor += 1;
+            if let Some(body_indent) = line_at(*cursor)
+                .filter(|child| child.indent > indent)
+                .map(|child| child.indent)
+            {
+                while line_at(*cursor).is_some_and(|child| child.indent > indent) {
+                    parse_labelled_statement_with(
+                        line_at,
+                        cursor,
+                        body_indent,
+                        steps,
+                        depth + 1,
+                        scope,
+                        Some(&mut *recovery),
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        return Err(error);
     }
     if word_is(line.tokens.first(), "with") && word_is(line.tokens.get(1), "temporary") {
-        return temp_scope::parse_temp_scope(line_at, cursor, indent, steps, depth, scope);
+        return match recovery {
+            None => temp_scope::parse_temp_scope(line_at, cursor, indent, steps, depth, scope),
+            Some(recovery) => {
+                parse_temp_scope_recovering(line_at, cursor, indent, steps, depth, scope, recovery)
+            }
+        };
     }
     if matches!(
         line.tokens.first(),
         Some(Token::Word("repeat" | "for" | "while"))
     ) {
-        return parse_loop(line_at, cursor, indent, steps, depth, scope);
+        return parse_loop_with(line_at, cursor, indent, steps, depth, scope, recovery);
     }
     if word_is(line.tokens.first(), "spawn") {
-        return jobs::parse_spawn(line_at, cursor, indent, steps);
+        let start = *cursor;
+        let steps_before = steps.len();
+        let result = jobs::parse_spawn(line_at, cursor, indent, steps);
+        return match (result, recovery) {
+            (Ok(()), _) => Ok(()),
+            (Err(error), None) => Err(error),
+            (Err(error), Some(recovery)) => {
+                recovery.record(&error, line.number);
+                steps.truncate(steps_before);
+                let next_after_error = next_sibling_or_outer(
+                    line_at,
+                    *cursor,
+                    line_at(*cursor).map_or(indent, |child| child.indent),
+                );
+                *cursor = if *cursor == start {
+                    start + 1
+                } else {
+                    next_after_error
+                };
+                recover_child_invocations(line_at, cursor, indent, recovery);
+                Ok(())
+            }
+        };
     }
     if matches!(
         line.tokens.first(),
@@ -751,12 +874,40 @@ fn parse_statement_in_scope<'arena, 'source: 'arena>(
     }
     if matches!(line.tokens.first(), Some(Token::Word("parallel" | "race"))) {
         if depth >= MAX_CONTROL_DEPTH {
-            bail!(
+            let error = anyhow!(
                 "line {}: control nesting exceeds {MAX_CONTROL_DEPTH} levels",
                 line.number
             );
+            if let Some(recovery) = recovery.as_deref_mut() {
+                recovery.record(&error, line.number);
+                *cursor = next_sibling_or_outer(line_at, *cursor, indent);
+                return Ok(());
+            }
+            return Err(error);
         }
-        return tasks::parse_group(line_at, cursor, indent, steps);
+        let start = *cursor;
+        let steps_before = steps.len();
+        let result = tasks::parse_group(line_at, cursor, indent, steps);
+        return match (result, recovery) {
+            (Ok(()), _) => Ok(()),
+            (Err(error), None) => Err(error),
+            (Err(error), Some(recovery)) => {
+                recovery.record(&error, line.number);
+                steps.truncate(steps_before);
+                let next_after_error = next_sibling_or_outer(
+                    line_at,
+                    *cursor,
+                    line_at(*cursor).map_or(indent, |child| child.indent),
+                );
+                *cursor = if *cursor == start {
+                    start + 1
+                } else {
+                    next_after_error
+                };
+                recover_child_invocations(line_at, cursor, indent, recovery);
+                Ok(())
+            }
+        };
     }
     if !word_is(line.tokens.first(), "if") {
         for kind in parse_simple_statement(line.tokens)
@@ -771,12 +922,410 @@ fn parse_statement_in_scope<'arena, 'source: 'arena>(
         *cursor += 1;
         return Ok(());
     }
-    parse_if_block(line_at, cursor, indent, steps, depth, scope, &line)
+    parse_if_block_with(
+        line_at, cursor, indent, steps, depth, scope, &line, recovery,
+    )
+}
+
+/// After a `spawn` or task-group error in recovery mode, keep syntax-checking
+/// remaining indented lines in that block so independent errors are not hidden.
+fn recover_child_invocations<'arena, 'source: 'arena>(
+    line_at: &impl Fn(usize) -> Option<BlockLine<'arena, 'source>>,
+    cursor: &mut usize,
+    parent_indent: usize,
+    recovery: &mut Recovery,
+) {
+    while let Some(child) = line_at(*cursor).filter(|child| child.indent > parent_indent) {
+        if let Err(error) =
+            parse_line(child.tokens).map_err(|error| anyhow!("line {}: {error:#}", child.number))
+        {
+            recovery.record(&error, child.number);
+        }
+        *cursor = next_sibling_or_outer(line_at, *cursor, child.indent);
+    }
+}
+
+/// Recovery-mode `try` / `catch` / `finally` parser that reports independent errors
+/// inside every clause instead of abandoning the entire block at the first bad line.
+fn parse_try_recovering<'arena, 'source: 'arena>(
+    line_at: &impl Fn(usize) -> Option<BlockLine<'arena, 'source>>,
+    cursor: &mut usize,
+    indent: usize,
+    steps: &mut Vec<Step>,
+    depth: usize,
+    scope: StatementScope,
+    recovery: &mut Recovery,
+) -> Result<()> {
+    let header = line_at(*cursor).expect("try header cursor");
+    if let Err(error) =
+        ensure_end(header.tokens, 1).map_err(|error| anyhow!("line {}: {error}", header.number))
+    {
+        recovery.record(&error, header.number);
+    }
+    if depth >= MAX_CONTROL_DEPTH {
+        recovery.record(
+            &anyhow!(
+                "line {}: control nesting exceeds {MAX_CONTROL_DEPTH} levels",
+                header.number
+            ),
+            header.number,
+        );
+        *cursor = next_sibling_or_outer(line_at, *cursor, indent);
+        return Ok(());
+    }
+    *cursor += 1;
+    recover_clause_body(
+        line_at,
+        cursor,
+        steps,
+        indent,
+        depth,
+        scope,
+        header.number,
+        "try",
+        recovery,
+    )?;
+
+    let mut has_clause = false;
+    if let Some(clause) = line_at(*cursor).filter(|line| {
+        line.indent == indent && matches!(line.tokens.first(), Some(Token::Word("catch")))
+    }) {
+        has_clause = true;
+        if let Err(error) = parse_binding_identifier(clause.tokens.get(1), "catch binding")
+            .and_then(|_| ensure_end(clause.tokens, 2))
+            .map_err(|error| anyhow!("line {}: {error}", clause.number))
+        {
+            recovery.record(&error, clause.number);
+        }
+        *cursor += 1;
+        recover_clause_body(
+            line_at,
+            cursor,
+            steps,
+            indent,
+            depth,
+            scope,
+            clause.number,
+            "catch",
+            recovery,
+        )?;
+    }
+    if let Some(clause) = line_at(*cursor).filter(|line| {
+        line.indent == indent && matches!(line.tokens.first(), Some(Token::Word("finally")))
+    }) {
+        has_clause = true;
+        if let Err(error) =
+            ensure_end(clause.tokens, 1).map_err(|error| anyhow!("line {}: {error}", clause.number))
+        {
+            recovery.record(&error, clause.number);
+        }
+        *cursor += 1;
+        recover_clause_body(
+            line_at,
+            cursor,
+            steps,
+            indent,
+            depth,
+            scope,
+            clause.number,
+            "finally",
+            recovery,
+        )?;
+    }
+    if !has_clause {
+        recovery.record(
+            &anyhow!(
+                "line {}: try requires a catch or finally clause",
+                header.number
+            ),
+            header.number,
+        );
+    }
+    while let Some(extra) = line_at(*cursor).filter(|line| {
+        line.indent == indent
+            && matches!(line.tokens.first(), Some(Token::Word("catch" | "finally")))
+    }) {
+        recovery.record(
+            &anyhow!(
+                "line {}: duplicate or out-of-order try clause",
+                extra.number
+            ),
+            extra.number,
+        );
+        let name = match extra.tokens.first() {
+            Some(Token::Word("catch")) => "catch",
+            _ => "finally",
+        };
+        *cursor += 1;
+        recover_clause_body(
+            line_at,
+            cursor,
+            steps,
+            indent,
+            depth,
+            scope,
+            extra.number,
+            name,
+            recovery,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_clause_body<'arena, 'source: 'arena>(
+    line_at: &impl Fn(usize) -> Option<BlockLine<'arena, 'source>>,
+    cursor: &mut usize,
+    steps: &mut Vec<Step>,
+    indent: usize,
+    depth: usize,
+    scope: StatementScope,
+    header_line: usize,
+    name: &str,
+    recovery: &mut Recovery,
+) -> Result<()> {
+    let body_indent = line_at(*cursor)
+        .filter(|child| child.indent > indent)
+        .map(|child| child.indent);
+    match body_indent {
+        Some(body_indent) => {
+            while line_at(*cursor).is_some_and(|child| child.indent > indent) {
+                parse_labelled_statement_with(
+                    line_at,
+                    cursor,
+                    body_indent,
+                    steps,
+                    depth + 1,
+                    scope,
+                    Some(&mut *recovery),
+                )?;
+            }
+        }
+        None => {
+            let next_line = line_at(*cursor).map(|child| child.number);
+            if !recovery.has_dropped_child(header_line, indent, next_line) {
+                recovery.record(
+                    &anyhow!("line {header_line}: {name} body must contain an indented statement"),
+                    header_line,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recovery-mode `with temporary file|directory as <name>` parser that keeps checking
+/// sibling statements inside the scoped body after a bad line.
+fn parse_temp_scope_recovering<'arena, 'source: 'arena>(
+    line_at: &impl Fn(usize) -> Option<BlockLine<'arena, 'source>>,
+    cursor: &mut usize,
+    indent: usize,
+    steps: &mut Vec<Step>,
+    depth: usize,
+    scope: StatementScope,
+    recovery: &mut Recovery,
+) -> Result<()> {
+    let line = line_at(*cursor).expect("temporary scope cursor");
+    if depth >= MAX_CONTROL_DEPTH {
+        recovery.record(
+            &anyhow!(
+                "line {}: control nesting exceeds {MAX_CONTROL_DEPTH} levels",
+                line.number
+            ),
+            line.number,
+        );
+        *cursor = next_sibling_or_outer(line_at, *cursor, indent);
+        return Ok(());
+    }
+    let header_result = (|| -> Result<()> {
+        if !word_is(line.tokens.get(1), "temporary") || !word_is(line.tokens.get(3), "as") {
+            bail!(
+                "expected `with temporary file as <name>` or `with temporary directory as <name>`"
+            );
+        }
+        if !word_is(line.tokens.get(2), "file") && !word_is(line.tokens.get(2), "directory") {
+            bail!("expected `file` or `directory` after `with temporary`");
+        }
+        parse_binding_identifier(line.tokens.get(4), "temporary binding")?;
+        ensure_end(line.tokens, 5)?;
+        Ok(())
+    })()
+    .map_err(|error| anyhow!("line {}: {error:#}", line.number));
+    let valid_header = header_result.is_ok();
+    if let Err(error) = header_result {
+        recovery.record(&error, line.number);
+    }
+    *cursor += 1;
+    let body_indent = line_at(*cursor)
+        .filter(|child| child.indent > indent)
+        .map(|child| child.indent);
+    match body_indent {
+        Some(body_indent) => {
+            while line_at(*cursor).is_some_and(|child| child.indent > indent) {
+                parse_labelled_statement_with(
+                    line_at,
+                    cursor,
+                    body_indent,
+                    steps,
+                    depth + 1,
+                    scope,
+                    Some(&mut *recovery),
+                )?;
+            }
+        }
+        None => {
+            let next_line = line_at(*cursor).map(|child| child.number);
+            if valid_header && !recovery.has_dropped_child(line.number, indent, next_line) {
+                recovery.record(
+                    &anyhow!(
+                        "line {}: temporary scope body must contain an indented statement",
+                        line.number
+                    ),
+                    line.number,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recovery-mode `define a program named <name>` parser that checks every `accept`
+/// and body statement independently, returning `Some` only when no error occurred
+/// inside the definition.
+fn parse_definition_recovering<'arena, 'source: 'arena>(
+    line_at: &impl Fn(usize) -> Option<BlockLine<'arena, 'source>>,
+    cursor: &mut usize,
+    recovery: &mut Recovery,
+) -> Result<Option<(String, crate::ast::ReusableProgram)>> {
+    let errors_before = recovery.errors.len();
+    let truncated_before = recovery.truncated;
+    let header = line_at(*cursor).expect("definition header");
+    let header_result = (|| -> Result<String> {
+        for (index, expected) in ["define", "a", "program", "named"].iter().enumerate() {
+            if !word_is(header.tokens.get(index), expected) {
+                bail!(
+                    "line {}: expected `define a program named <name>`",
+                    header.number
+                );
+            }
+        }
+        let name = parse_binding_identifier(header.tokens.get(4), "program name")?;
+        ensure_end(header.tokens, 5).with_context(|| format!("line {}", header.number))?;
+        Ok(name)
+    })();
+    let name = match header_result {
+        Ok(name) => Some(name),
+        Err(error) => {
+            recovery.record(&error, header.number);
+            None
+        }
+    };
+    *cursor += 1;
+    let mut inputs = Vec::new();
+    let mut steps = Vec::new();
+    let scope = StatementScope {
+        loop_depth: 0,
+        reusable_program: true,
+    };
+    while let Some(line) = line_at(*cursor).filter(|line| line.indent > 0) {
+        if line.indent != 2 {
+            recovery.record(
+                &anyhow!(
+                    "line {}: reusable program body needs two spaces",
+                    line.number
+                ),
+                line.number,
+            );
+            *cursor = next_sibling_or_outer(line_at, *cursor, line.indent);
+            continue;
+        }
+        if word_is(line.tokens.first(), "accept") {
+            if !steps.is_empty() {
+                recovery.record(
+                    &anyhow!(
+                        "line {}: program inputs must precede its executable statements",
+                        line.number
+                    ),
+                    line.number,
+                );
+            } else {
+                match parse_input(line.tokens, line.number)
+                    .with_context(|| format!("line {}", line.number))
+                {
+                    Ok(input) => inputs.push(input),
+                    Err(error) => recovery.record(&error, line.number),
+                }
+            }
+            *cursor += 1;
+        } else {
+            parse_labelled_statement_with(
+                line_at,
+                cursor,
+                2,
+                &mut steps,
+                0,
+                scope,
+                Some(&mut *recovery),
+            )?;
+        }
+    }
+    let had_errors =
+        recovery.errors.len() > errors_before || (recovery.truncated && !truncated_before);
+    let next_line = line_at(*cursor).map(|line| line.number);
+    if steps.is_empty() && !had_errors && !recovery.has_dropped_child(header.number, 0, next_line) {
+        recovery.record(
+            &anyhow!(
+                "line {}: reusable program body cannot be empty",
+                header.number
+            ),
+            header.number,
+        );
+        return Ok(None);
+    }
+    if let Some(step) = steps
+        .iter()
+        .skip(1)
+        .find(|step| matches!(step.kind, StepKind::ReadStdin { .. }))
+    {
+        recovery.record(
+            &anyhow!(
+                "line {}: reusable stdin must be read at the start of its body",
+                step.line
+            ),
+            step.line,
+        );
+    }
+    if let Err(error) = crate::inputs::validate(&inputs) {
+        recovery.record(&error, header.number);
+    }
+    if let Some(input) = inputs.iter().find(|input| input.source.is_some()) {
+        recovery.record(
+            &anyhow!(
+                "line {}: reusable inputs must be passed explicitly; read environment or arguments in the caller",
+                input.line
+            ),
+            input.line,
+        );
+    }
+    let still_clean =
+        recovery.errors.len() == errors_before && !(recovery.truncated && !truncated_before);
+    match (name, still_clean) {
+        (Some(name), true) => Ok(Some((
+            name,
+            crate::ast::ReusableProgram {
+                inputs,
+                steps,
+                line: header.number,
+            },
+        ))),
+        _ => Ok(None),
+    }
 }
 
 /// Parse one `if` block whose header is `line`, starting at `*cursor`. An
 /// `otherwise if` clause calls this again for the rest of its chain.
-fn parse_if_block<'arena, 'source: 'arena>(
+#[allow(clippy::too_many_arguments)]
+fn parse_if_block_with<'arena, 'source: 'arena>(
     line_at: &impl Fn(usize) -> Option<BlockLine<'arena, 'source>>,
     cursor: &mut usize,
     indent: usize,
@@ -784,115 +1333,196 @@ fn parse_if_block<'arena, 'source: 'arena>(
     depth: usize,
     scope: StatementScope,
     line: &BlockLine<'arena, 'source>,
+    mut recovery: Option<&mut Recovery>,
 ) -> Result<()> {
     if depth >= MAX_CONTROL_DEPTH {
-        bail!(
+        let error = anyhow!(
             "line {}: conditional nesting exceeds {MAX_CONTROL_DEPTH} levels",
             line.number
         );
+        if let Some(recovery) = recovery.as_deref_mut() {
+            recovery.record(&error, line.number);
+            *cursor = next_sibling_or_outer(line_at, *cursor, indent);
+            return Ok(());
+        }
+        return Err(error);
     }
-    let head = parse_condition_head(line.tokens, "if")
-        .map_err(|error| anyhow!("line {}: {error:#}", line.number))?;
-    let start = steps.len();
-    let kind = match head {
-        ConditionHead::Value(condition) => StepKind::If {
-            condition,
-            otherwise: 0,
-            end: 0,
-        },
-        ConditionHead::Command {
-            call,
-            expect_success,
-        } => StepKind::IfCommand {
-            call,
-            expect_success,
-            otherwise: 0,
-            end: 0,
+    let head = match parse_condition_head(line.tokens, "if")
+        .map_err(|error| anyhow!("line {}: {error:#}", line.number))
+    {
+        Ok(head) => Some(head),
+        Err(error) => match recovery.as_deref_mut() {
+            None => return Err(error),
+            Some(recovery) => {
+                recovery.record(&error, line.number);
+                None
+            }
         },
     };
-    steps.push(Step {
-        line: line.number,
-        label: None,
-        kind,
-    });
+    let start = steps.len();
+    let valid_header = head.is_some();
+    if let Some(head) = head {
+        let kind = match head {
+            ConditionHead::Value(condition) => StepKind::If {
+                condition,
+                otherwise: 0,
+                end: 0,
+            },
+            ConditionHead::Command {
+                call,
+                expect_success,
+            } => StepKind::IfCommand {
+                call,
+                expect_success,
+                otherwise: 0,
+                end: 0,
+            },
+        };
+        steps.push(Step {
+            line: line.number,
+            label: None,
+            kind,
+        });
+    }
     *cursor += 1;
     let body_indent = line_at(*cursor)
         .filter(|child| child.indent > indent)
-        .map(|child| child.indent)
-        .ok_or_else(|| {
-            anyhow!(
-                "line {}: if body must contain an indented statement",
-                line.number
-            )
-        })?;
-    while line_at(*cursor).is_some_and(|child| child.indent > indent) {
-        parse_labelled_statement(line_at, cursor, body_indent, steps, depth + 1, scope)?;
+        .map(|child| child.indent);
+    match body_indent {
+        Some(body_indent) => {
+            while line_at(*cursor).is_some_and(|child| child.indent > indent) {
+                parse_labelled_statement_with(
+                    line_at,
+                    cursor,
+                    body_indent,
+                    steps,
+                    depth + 1,
+                    scope,
+                    recovery.as_deref_mut(),
+                )?;
+            }
+        }
+        None => {
+            let next_line = line_at(*cursor).map(|child| child.number);
+            let suppressed = recovery
+                .as_deref()
+                .is_some_and(|recovery| recovery.has_dropped_child(line.number, indent, next_line));
+            if valid_header && !suppressed {
+                let error = anyhow!(
+                    "line {}: if body must contain an indented statement",
+                    line.number
+                );
+                match recovery.as_deref_mut() {
+                    None => return Err(error),
+                    Some(recovery) => recovery.record(&error, line.number),
+                }
+            }
+        }
     }
     let mut alternative = None;
     if let Some(otherwise) = line_at(*cursor)
         .filter(|child| child.indent == indent && word_is(child.tokens.first(), "otherwise"))
     {
-        alternative = Some(steps.len());
         if word_is(otherwise.tokens.get(1), "if") {
-            // `otherwise if` puts the rest of the chain in the else branch. The
-            // nested block consumes this line and its own EndIf.
-            steps.push(Step {
-                line: otherwise.number,
-                label: None,
-                kind: StepKind::Otherwise { end: 0 },
-            });
+            if valid_header {
+                alternative = Some(steps.len());
+                // `otherwise if` puts the rest of the chain in the else branch. The
+                // nested block consumes this line and its own EndIf.
+                steps.push(Step {
+                    line: otherwise.number,
+                    label: None,
+                    kind: StepKind::Otherwise { end: 0 },
+                });
+            }
             let nested = BlockLine {
                 number: otherwise.number,
                 indent: otherwise.indent,
                 tokens: &otherwise.tokens[1..],
                 label: None,
             };
-            parse_if_block(line_at, cursor, indent, steps, depth + 1, scope, &nested)?;
+            parse_if_block_with(
+                line_at,
+                cursor,
+                indent,
+                steps,
+                depth + 1,
+                scope,
+                &nested,
+                recovery.as_deref_mut(),
+            )?;
         } else {
-            ensure_end(otherwise.tokens, 1)
-                .map_err(|error| anyhow!("line {}: {error}", otherwise.number))?;
-            steps.push(Step {
-                line: otherwise.number,
-                label: None,
-                kind: StepKind::Otherwise { end: 0 },
-            });
+            if let Err(error) = ensure_end(otherwise.tokens, 1)
+                .map_err(|error| anyhow!("line {}: {error}", otherwise.number))
+            {
+                match recovery.as_deref_mut() {
+                    None => return Err(error),
+                    Some(recovery) => recovery.record(&error, otherwise.number),
+                }
+            }
+            if valid_header {
+                alternative = Some(steps.len());
+                steps.push(Step {
+                    line: otherwise.number,
+                    label: None,
+                    kind: StepKind::Otherwise { end: 0 },
+                });
+            }
             *cursor += 1;
-            if line_at(*cursor).is_none_or(|child| child.indent <= indent) {
-                bail!(
-                    "line {}: otherwise body must contain an indented statement",
-                    otherwise.number
-                );
-            }
-            let otherwise_body_indent = line_at(*cursor).expect("otherwise body").indent;
-            while line_at(*cursor).is_some_and(|child| child.indent > indent) {
-                parse_labelled_statement(
-                    line_at,
-                    cursor,
-                    otherwise_body_indent,
-                    steps,
-                    depth + 1,
-                    scope,
-                )?;
+            match line_at(*cursor)
+                .filter(|child| child.indent > indent)
+                .map(|child| child.indent)
+            {
+                Some(otherwise_body_indent) => {
+                    while line_at(*cursor).is_some_and(|child| child.indent > indent) {
+                        parse_labelled_statement_with(
+                            line_at,
+                            cursor,
+                            otherwise_body_indent,
+                            steps,
+                            depth + 1,
+                            scope,
+                            recovery.as_deref_mut(),
+                        )?;
+                    }
+                }
+                None => {
+                    let next_line = line_at(*cursor).map(|child| child.number);
+                    let suppressed = recovery.as_deref().is_some_and(|recovery| {
+                        recovery.has_dropped_child(otherwise.number, indent, next_line)
+                    });
+                    if !suppressed {
+                        let error = anyhow!(
+                            "line {}: otherwise body must contain an indented statement",
+                            otherwise.number
+                        );
+                        match recovery.as_deref_mut() {
+                            None => return Err(error),
+                            Some(recovery) => recovery.record(&error, otherwise.number),
+                        }
+                    }
+                }
             }
         }
     }
-    steps.push(Step {
-        line: line.number,
-        label: None,
-        kind: StepKind::EndIf,
-    });
-    let finish = steps.len();
-    match &mut steps[start].kind {
-        StepKind::If { otherwise, end, .. } | StepKind::IfCommand { otherwise, end, .. } => {
-            *otherwise = alternative.map_or(finish, |index| index + 1) - start;
-            *end = finish - start;
+    if valid_header {
+        steps.push(Step {
+            line: line.number,
+            label: None,
+            kind: StepKind::EndIf,
+        });
+        let finish = steps.len();
+        match &mut steps[start].kind {
+            StepKind::If { otherwise, end, .. } | StepKind::IfCommand { otherwise, end, .. } => {
+                *otherwise = alternative.map_or(finish, |index| index + 1) - start;
+                *end = finish - start;
+            }
+            _ => {}
         }
-        _ => {}
-    }
-    if let Some(index) = alternative {
-        steps[index].kind = StepKind::Otherwise {
-            end: finish - index,
-        };
+        if let Some(index) = alternative {
+            steps[index].kind = StepKind::Otherwise {
+                end: finish - index,
+            };
+        }
     }
     Ok(())
 }
@@ -974,22 +1604,29 @@ fn parse_condition_head(tokens: &[Token<'_>], keyword: &str) -> Result<Condition
     })
 }
 
-fn parse_loop<'arena, 'source: 'arena>(
+fn parse_loop_with<'arena, 'source: 'arena>(
     line_at: &impl Fn(usize) -> Option<BlockLine<'arena, 'source>>,
     cursor: &mut usize,
     indent: usize,
     steps: &mut Vec<Step>,
     depth: usize,
     scope: StatementScope,
+    mut recovery: Option<&mut Recovery>,
 ) -> Result<()> {
     let line = line_at(*cursor).expect("loop cursor");
     if depth >= MAX_CONTROL_DEPTH {
-        bail!(
+        let error = anyhow!(
             "line {}: control nesting exceeds {MAX_CONTROL_DEPTH} levels",
             line.number
         );
+        if let Some(recovery) = recovery.as_deref_mut() {
+            recovery.record(&error, line.number);
+            *cursor = next_sibling_or_outer(line_at, *cursor, indent);
+            return Ok(());
+        }
+        return Err(error);
     }
-    let kind = (|| -> Result<LoopKind> {
+    let kind_result = (|| -> Result<LoopKind> {
         if word_is(line.tokens.first(), "repeat") {
             let mut token = 1;
             let count = parse_value(line.tokens, &mut token)?;
@@ -1020,44 +1657,74 @@ fn parse_loop<'arena, 'source: 'arena>(
             }
         }
     })()
-    .map_err(|error| anyhow!("line {}: {error:#}", line.number))?;
+    .map_err(|error| anyhow!("line {}: {error:#}", line.number));
+    let kind = match kind_result {
+        Ok(kind) => Some(kind),
+        Err(error) => match recovery.as_deref_mut() {
+            None => return Err(error),
+            Some(recovery) => {
+                recovery.record(&error, line.number);
+                None
+            }
+        },
+    };
+    let valid_header = kind.is_some();
     let start = steps.len();
-    steps.push(Step {
-        line: line.number,
-        label: None,
-        kind: StepKind::Loop { kind, end: 0 },
-    });
+    if let Some(kind) = kind {
+        steps.push(Step {
+            line: line.number,
+            label: None,
+            kind: StepKind::Loop { kind, end: 0 },
+        });
+    }
     *cursor += 1;
     let body_indent = line_at(*cursor)
         .filter(|child| child.indent > indent)
-        .map(|child| child.indent)
-        .ok_or_else(|| {
-            anyhow!(
-                "line {}: loop body must contain an indented statement",
-                line.number
-            )
-        })?;
-    while line_at(*cursor).is_some_and(|child| child.indent > indent) {
-        parse_labelled_statement(
-            line_at,
-            cursor,
-            body_indent,
-            steps,
-            depth + 1,
-            StatementScope {
-                loop_depth: scope.loop_depth + 1,
-                ..scope
-            },
-        )?;
+        .map(|child| child.indent);
+    match body_indent {
+        Some(body_indent) => {
+            while line_at(*cursor).is_some_and(|child| child.indent > indent) {
+                parse_labelled_statement_with(
+                    line_at,
+                    cursor,
+                    body_indent,
+                    steps,
+                    depth + 1,
+                    StatementScope {
+                        loop_depth: scope.loop_depth + 1,
+                        ..scope
+                    },
+                    recovery.as_deref_mut(),
+                )?;
+            }
+        }
+        None => {
+            let next_line = line_at(*cursor).map(|child| child.number);
+            let suppressed = recovery
+                .as_deref()
+                .is_some_and(|recovery| recovery.has_dropped_child(line.number, indent, next_line));
+            if valid_header && !suppressed {
+                let error = anyhow!(
+                    "line {}: loop body must contain an indented statement",
+                    line.number
+                );
+                match recovery.as_deref_mut() {
+                    None => return Err(error),
+                    Some(recovery) => recovery.record(&error, line.number),
+                }
+            }
+        }
     }
-    let back = steps.len() - start;
-    steps.push(Step {
-        line: line.number,
-        label: None,
-        kind: StepKind::EndLoop { back },
-    });
-    if let StepKind::Loop { end, .. } = &mut steps[start].kind {
-        *end = back + 1;
+    if valid_header {
+        let back = steps.len() - start;
+        steps.push(Step {
+            line: line.number,
+            label: None,
+            kind: StepKind::EndLoop { back },
+        });
+        if let StepKind::Loop { end, .. } = &mut steps[start].kind {
+            *end = back + 1;
+        }
     }
     Ok(())
 }
@@ -1077,9 +1744,9 @@ pub(crate) fn logical_lines(source: &str) -> Result<Vec<LogicalLine>> {
     logical_lines_with(source, None)
 }
 
-/// `logical_lines`. With a `recovery` sink, a statement whose first piece does not tokenize
-/// is recorded there, and it and the lines indented under it are skipped. The quote is the
-/// only thing that can fail there, since a quoted string never spans physical lines.
+/// `logical_lines`. With a `recovery` sink, a statement whose indentation has tabs or
+/// whose text does not tokenize is recorded there and skipped (along with any lines
+/// strictly more indented than it), so siblings and later statements keep being checked.
 fn logical_lines_with(
     source: &str,
     mut recovery: Option<&mut Recovery>,
@@ -1096,14 +1763,40 @@ fn logical_lines_with(
             continue;
         }
         let mut indent = 0;
+        let mut saw_tab = false;
         for byte in first.bytes() {
             match byte {
                 b' ' => indent += 1,
-                b'\t' => bail!("line {number}: tabs are not allowed for indentation"),
+                b'\t' => {
+                    saw_tab = true;
+                    break;
+                }
                 _ => break,
             }
         }
-        let mut text = take_piece(first.trim_start_matches(' '), number, &physical, &mut index)?;
+        if saw_tab {
+            let error = anyhow!("line {number}: tabs are not allowed for indentation");
+            if let Some(recovery) = recovery.as_deref_mut() {
+                recovery.record(&error, number);
+                recovery.record_dropped(number, indent.max(1));
+                continue;
+            }
+            return Err(error);
+        }
+        let mut text =
+            match take_piece(first.trim_start_matches(' '), number, &physical, &mut index) {
+                Ok(text) => text,
+                Err(error) => {
+                    if let Some(recovery) = recovery.as_deref_mut() {
+                        recovery.record(&error, number);
+                        if indent > 0 {
+                            recovery.record_dropped(number, indent);
+                        }
+                        break;
+                    }
+                    return Err(error);
+                }
+            };
         let failure = if recovery.is_some() {
             first_piece_error(&text, number)
         } else {
@@ -1111,14 +1804,19 @@ fn logical_lines_with(
         };
         if let (Some(recovery), Some(error)) = (recovery.as_deref_mut(), failure) {
             recovery.record(&error, number);
-            skip_indented_block(&physical, &mut index);
+            if indent > 0 {
+                recovery.record_dropped(number, indent);
+            }
+            skip_indented_block(&physical, &mut index, indent);
             continue;
         }
+        let mut object_depth = 0usize;
         let mut depth = if text.contains(['[', ']', '{', '}']) {
-            bracket_delta(&text, number)?
+            bracket_delta_with_depth(&text, number, &mut object_depth)?
         } else {
             0
         };
+        let mut continuation_failed = false;
         while depth > 0 {
             // At end of file the statement goes to its own parser unchanged, which
             // names the unclosed bracket with the cause for that statement.
@@ -1131,10 +1829,40 @@ fn logical_lines_with(
                 continue;
             }
             let piece_number = index;
-            let piece = take_piece(next.trim(), piece_number, &physical, &mut index)?;
-            depth += bracket_delta(&piece, piece_number)?;
+            let piece = match take_piece(next.trim(), piece_number, &physical, &mut index) {
+                Ok(piece) => piece,
+                Err(error) => {
+                    if let Some(recovery) = recovery.as_deref_mut() {
+                        recovery.record(&error, piece_number);
+                        if indent > 0 {
+                            recovery.record_dropped(number, indent);
+                        }
+                        continuation_failed = true;
+                        break;
+                    }
+                    return Err(error);
+                }
+            };
+            match bracket_delta_with_depth(&piece, piece_number, &mut object_depth) {
+                Ok(delta) => depth += delta,
+                Err(error) => {
+                    if let Some(recovery) = recovery.as_deref_mut() {
+                        recovery.record(&error, piece_number);
+                        if indent > 0 {
+                            recovery.record_dropped(number, indent);
+                        }
+                        skip_indented_block(&physical, &mut index, indent);
+                        continuation_failed = true;
+                        break;
+                    }
+                    return Err(error);
+                }
+            }
             text.push(' ');
             text.push_str(&piece);
+        }
+        if continuation_failed {
+            continue;
         }
         statements.push(LogicalLine {
             number,
@@ -1158,12 +1886,15 @@ fn first_piece_error(text: &str, number: usize) -> Option<anyhow::Error> {
     }
 }
 
-/// Moves `index` past the non-blank physical lines indented under a skipped statement.
-fn skip_indented_block(physical: &[&str], index: &mut usize) {
+/// Moves `index` past the non-blank physical lines strictly more indented than `indent`.
+fn skip_indented_block(physical: &[&str], index: &mut usize, indent: usize) {
     while let Some(next) = physical.get(*index) {
         let next = strip_comment(next);
-        if !next.trim().is_empty() && !next.starts_with(' ') {
-            break;
+        if !next.trim().is_empty() {
+            let next_indent = next.bytes().take_while(|byte| *byte == b' ').count();
+            if next_indent <= indent {
+                break;
+            }
         }
         *index += 1;
     }
@@ -1192,8 +1923,16 @@ fn take_piece(piece: &str, number: usize, physical: &[&str], index: &mut usize) 
 
 /// Net count of open brackets and braces in a statement's tokens.
 fn bracket_delta(text: &str, number: usize) -> Result<i64> {
+    let mut object_depth = 0usize;
+    bracket_delta_with_depth(text, number, &mut object_depth)
+}
+
+/// Net count of open brackets and braces while preserving `object_depth` across
+/// continuation lines of a multi-line record literal.
+fn bracket_delta_with_depth(text: &str, number: usize, object_depth: &mut usize) -> Result<i64> {
     let mut tokens = Vec::new();
-    tokenize_into(text, &mut tokens).map_err(|error| anyhow!("line {number}: {error:#}"))?;
+    tokenize_with_ranges_and_depth(text, &mut tokens, None, object_depth)
+        .map_err(|error| anyhow!("line {number}: {error:#}"))?;
     Ok(tokens.iter().fold(0, |depth, token| match token {
         Token::LeftBracket | Token::LeftBrace => depth + 1,
         Token::RightBracket | Token::RightBrace => depth - 1,
@@ -1298,7 +2037,11 @@ impl HandlerOpeners {
     }
 }
 
-fn program_handlers(lines: &[SourceLine], arena: &[Token<'_>]) -> Result<Vec<HandlerBlock>> {
+fn program_handlers_with(
+    lines: &[SourceLine],
+    arena: &[Token<'_>],
+    mut recovery: Option<&mut Recovery>,
+) -> Result<Vec<HandlerBlock>> {
     let mut blocks: Vec<HandlerBlock> = Vec::new();
     let mut cursor = 0;
     while cursor < lines.len() {
@@ -1320,18 +2063,38 @@ fn program_handlers(lines: &[SourceLine], arena: &[Token<'_>]) -> Result<Vec<Han
             HandlerKind::Exit => "on exit",
             HandlerKind::Interrupt => "on interrupt",
         };
-        if blocks.iter().any(|block| block.kind == kind) {
-            bail!("line {}: duplicate {label} block", line.number);
-        }
         let mut body_end = cursor + 1;
         while body_end < lines.len() && lines[body_end].indent != 0 {
             body_end += 1;
         }
+        if blocks.iter().any(|block| block.kind == kind) {
+            let error = anyhow!("line {}: duplicate {label} block", line.number);
+            if let Some(recovery) = recovery.as_deref_mut() {
+                recovery.record(&error, line.number);
+                cursor = body_end;
+                continue;
+            }
+            return Err(error);
+        }
         if body_end == cursor + 1 {
-            bail!(
-                "line {}: {label} body must contain an indented statement",
-                line.number
-            );
+            let next_line = lines.get(cursor + 1).map(|next| next.number);
+            let suppressed = recovery
+                .as_deref()
+                .is_some_and(|recovery| recovery.has_dropped_child(line.number, 0, next_line));
+            if !suppressed {
+                let error = anyhow!(
+                    "line {}: {label} body must contain an indented statement",
+                    line.number
+                );
+                if let Some(recovery) = recovery.as_deref_mut() {
+                    recovery.record(&error, line.number);
+                    cursor = body_end;
+                    continue;
+                }
+                return Err(error);
+            }
+            cursor = body_end;
+            continue;
         }
         blocks.push(HandlerBlock {
             kind,
@@ -1346,11 +2109,12 @@ fn program_handlers(lines: &[SourceLine], arena: &[Token<'_>]) -> Result<Vec<Han
 
 /// Appends each handler after the statements: interrupt cleanup first (it sits inside the
 /// exit cleanup), then the exit cleanup. Indices are relative to each opening `try`.
-fn emit_handler_blocks<'arena, 'source: 'arena>(
+fn emit_handler_blocks_with<'arena, 'source: 'arena>(
     line_at: &impl Fn(usize) -> Option<BlockLine<'arena, 'source>>,
     blocks: &[HandlerBlock],
     openers: &HandlerOpeners,
     steps: &mut Vec<Step>,
+    mut recovery: Option<&mut Recovery>,
 ) -> Result<()> {
     for kind in [HandlerKind::Interrupt, HandlerKind::Exit] {
         let Some(block) = blocks.iter().find(|block| block.kind == kind) else {
@@ -1380,7 +2144,15 @@ fn emit_handler_blocks<'arena, 'source: 'arena>(
         let mut cursor = block.header + 1;
         let indent = line_at(cursor).map_or(0, |line| line.indent);
         while cursor < block.body_end {
-            parse_statement(line_at, &mut cursor, indent, steps, 0)?;
+            parse_labelled_statement_with(
+                line_at,
+                &mut cursor,
+                indent,
+                steps,
+                0,
+                StatementScope::default(),
+                recovery.as_deref_mut(),
+            )?;
         }
         if let Some(guard) = guard {
             let target = steps.len();
@@ -1470,6 +2242,10 @@ pub const MAX_COLLECTED_ERRORS: usize = 20_000;
 struct Recovery {
     errors: Vec<ParseError>,
     truncated: bool,
+    /// `(line_number, indent)` for lines dropped during lexing/label checks.
+    /// Prevents an enclosing block header from emitting a cascade "body must
+    /// contain an indented statement" error when its only child was dropped.
+    dropped_indented: Vec<(usize, usize)>,
 }
 
 impl Recovery {
@@ -1481,13 +2257,37 @@ impl Recovery {
                 .push(ParseError::from_error(error, Some(fallback_line)));
         }
     }
+
+    fn record_dropped(&mut self, line: usize, indent: usize) {
+        self.dropped_indented.push((line, indent));
+    }
+
+    fn has_dropped_child(
+        &self,
+        header_line: usize,
+        header_indent: usize,
+        next_line: Option<usize>,
+    ) -> bool {
+        let start = self
+            .dropped_indented
+            .partition_point(|&(line, _)| line <= header_line);
+        for &(line, indent) in &self.dropped_indented[start..] {
+            if next_line.is_some_and(|end| line >= end) {
+                break;
+            }
+            if indent > header_indent {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Whether no recovered error has been recorded (always true without recovery).
 fn no_recovered_errors(recovery: &Option<&mut Recovery>) -> bool {
     recovery
         .as_deref()
-        .is_none_or(|recovery| recovery.errors.is_empty())
+        .is_none_or(|recovery| recovery.errors.is_empty() && !recovery.truncated)
 }
 
 /// The first top-level line after `start`: where the failed statement's block ends.
@@ -1498,6 +2298,82 @@ fn next_top_level(lines: &[SourceLine], start: usize) -> usize {
         .skip(start + 1)
         .find(|(_, line)| line.indent == 0)
         .map_or(lines.len(), |(index, _)| index)
+}
+
+/// The first line strictly after `start` whose indentation is at most `indent`.
+fn next_sibling_or_outer<'arena, 'source: 'arena>(
+    line_at: &impl Fn(usize) -> Option<BlockLine<'arena, 'source>>,
+    start: usize,
+    indent: usize,
+) -> usize {
+    let mut index = start + 1;
+    while let Some(line) = line_at(index) {
+        if line.indent <= indent {
+            break;
+        }
+        index += 1;
+    }
+    index
+}
+
+fn push_collected(errors: &mut Vec<ParseError>, truncated: &mut bool, error: ParseError) {
+    if errors.len() >= MAX_COLLECTED_ERRORS {
+        *truncated = true;
+    } else {
+        errors.push(error);
+    }
+}
+
+/// Collect independent duplicate step labels and undefined program calls before
+/// `lower(raw)` consumes `raw`, so a failing `lower` still reports them all.
+fn collect_static_lower_errors(raw: &RawProgram) -> Vec<ParseError> {
+    let mut found = Vec::new();
+    let mut check_labels = |steps: &[Step]| {
+        let mut seen = std::collections::BTreeSet::new();
+        for step in steps {
+            if let Some(label) = &step.label {
+                if !seen.insert(label.as_str()) {
+                    found.push(ParseError {
+                        line: Some(step.line),
+                        message: format!("line {}: duplicate step label {label:?}", step.line),
+                    });
+                }
+            }
+        }
+    };
+    check_labels(&raw.steps);
+    for definition in raw.definitions.values() {
+        check_labels(&definition.steps);
+    }
+
+    let mut check_calls = |steps: &[Step]| {
+        for step in steps {
+            if let StepKind::CallProgram { call, .. } = &step.kind {
+                if !raw.definitions.contains_key(&call.operation) {
+                    let message =
+                        match crate::program_files::file_key_display_path(&call.operation) {
+                            Some(path) => format!(
+                                "line {}: `run program file {path:?}` needs the program loaded from its file",
+                                step.line
+                            ),
+                            None => format!(
+                                "line {}: undefined program {:?}",
+                                step.line, call.operation
+                            ),
+                        };
+                    found.push(ParseError {
+                        line: Some(step.line),
+                        message,
+                    });
+                }
+            }
+        }
+    };
+    check_calls(&raw.steps);
+    for definition in raw.definitions.values() {
+        check_calls(&definition.steps);
+    }
+    found
 }
 
 /// Result of `parse_collecting_errors`.
@@ -1511,29 +2387,48 @@ pub struct ParseReport {
     pub truncated: bool,
 }
 
-/// Parse and keep going after a bad top-level statement, so that several independent
-/// syntax errors are reported in one pass. A failed statement is recorded once, and
-/// parsing resumes at the next top-level line; the lines indented under it are skipped.
-/// Errors found before the statements are parsed (line splitting, tokenizing, the
-/// trigger and handler layout) still end the pass, as they do for `parse`.
+/// Parse and keep going after bad statements at top level and inside blocks
+/// (`if`/`otherwise`, loops, `try`/`catch`/`finally`, `with temporary`, `define`,
+/// handlers, triggers, `spawn`, and task groups), so that several independent
+/// syntax errors are reported in one pass. When lowering fails after a clean parse,
+/// independent duplicate step labels and undefined program calls are also reported.
 pub fn parse_collecting_errors(source: &str) -> ParseReport {
     let mut recovery = Recovery::default();
     let parsed = parse_raw_with(source, Some(&mut recovery));
     let Recovery {
         mut errors,
-        truncated,
+        mut truncated,
+        dropped_indented: _,
     } = recovery;
     let program = match parsed {
-        Ok(raw) if errors.is_empty() => match lower(raw) {
-            Ok(program) => Some(program),
-            Err(error) => {
-                errors.push(ParseError::from_error(&error, None));
-                None
+        Ok(raw) if errors.is_empty() && !truncated => {
+            let static_lower_errors = collect_static_lower_errors(&raw);
+            match lower(raw) {
+                Ok(program) => Some(program),
+                Err(error) => {
+                    let first = ParseError::from_error(&error, None);
+                    let first_message = first.message.clone();
+                    push_collected(&mut errors, &mut truncated, first);
+                    for extra in static_lower_errors {
+                        if extra.message != first_message {
+                            push_collected(&mut errors, &mut truncated, extra);
+                        }
+                    }
+                    return ParseReport {
+                        program: None,
+                        errors,
+                        truncated,
+                    };
+                }
             }
-        },
+        }
         Ok(_) => None,
         Err(error) => {
-            errors.push(ParseError::from_error(&error, None));
+            push_collected(
+                &mut errors,
+                &mut truncated,
+                ParseError::from_error(&error, None),
+            );
             None
         }
     };
@@ -1551,12 +2446,23 @@ pub(crate) fn parse_raw(source: &str) -> Result<RawProgram> {
     parse_raw_with(source, None)
 }
 
-/// Parse one source text without lowering it. With a `recovery` sink, a failing
-/// top-level statement is recorded there and skipped. The caller must then discard
-/// the returned program whenever the sink holds errors.
+/// Parse one source text without lowering it. With a `recovery` sink, failing
+/// statements (top-level and inside blocks) are recorded there and skipped. The
+/// caller must then discard the returned program whenever the sink holds errors.
 fn parse_raw_with(source: &str, mut recovery: Option<&mut Recovery>) -> Result<RawProgram> {
     let mut statements = logical_lines_with(source, recovery.as_deref_mut())?;
-    take_language_version(&mut statements)?;
+    if let Err(error) = take_language_version(&mut statements) {
+        match recovery.as_deref_mut() {
+            None => return Err(error),
+            Some(recovery) => {
+                let line = statements.first().map_or(1, |first| first.number);
+                recovery.record(&error, line);
+                if !statements.is_empty() {
+                    statements.remove(0);
+                }
+            }
+        }
+    }
     let mut definitions = BTreeMap::new();
     let mut inputs = Vec::new();
     let mut output: Option<OutputDeclaration> = None;
@@ -1565,13 +2471,38 @@ fn parse_raw_with(source: &str, mut recovery: Option<&mut Recovery>) -> Result<R
     let mut lines = Vec::new();
     for statement in &statements {
         let token_start = token_arena.len();
-        tokenize_into(&statement.text, &mut token_arena)
-            .with_context(|| format!("line {}", statement.number))?;
+        if let Err(error) = tokenize_into(&statement.text, &mut token_arena)
+            .with_context(|| format!("line {}", statement.number))
+        {
+            match recovery.as_deref_mut() {
+                None => return Err(error),
+                Some(recovery) => {
+                    recovery.record(&error, statement.number);
+                    if statement.indent > 0 {
+                        recovery.record_dropped(statement.number, statement.indent);
+                    }
+                    token_arena.truncate(token_start);
+                    continue;
+                }
+            }
+        }
         let mut token_range = token_start..token_arena.len();
         if token_range.is_empty() {
             continue;
         }
-        let label = statement_label(&token_arena[token_range.clone()], statement.number)?;
+        let label = match statement_label(&token_arena[token_range.clone()], statement.number) {
+            Ok(label) => label,
+            Err(error) => match recovery.as_deref_mut() {
+                None => return Err(error),
+                Some(recovery) => {
+                    recovery.record(&error, statement.number);
+                    if statement.indent > 0 {
+                        recovery.record_dropped(statement.number, statement.indent);
+                    }
+                    continue;
+                }
+            },
+        };
         if label.is_some() {
             token_range.start += 1;
             // Declarations, triggers and clauses are not steps, so they cannot be labelled.
@@ -1590,10 +2521,20 @@ fn parse_raw_with(source: &str, mut recovery: Option<&mut Recovery>) -> Result<R
             .iter()
             .any(|word| word_is(token_arena.get(token_range.start), word))
             {
-                bail!(
+                let error = anyhow!(
                     "line {}: a step label cannot precede a declaration, trigger, or clause",
                     statement.number
                 );
+                match recovery.as_deref_mut() {
+                    None => return Err(error),
+                    Some(recovery) => {
+                        recovery.record(&error, statement.number);
+                        if statement.indent > 0 {
+                            recovery.record_dropped(statement.number, statement.indent);
+                        }
+                        continue;
+                    }
+                }
             }
         }
         lines.push(SourceLine {
@@ -1602,6 +2543,9 @@ fn parse_raw_with(source: &str, mut recovery: Option<&mut Recovery>) -> Result<R
             token_range,
             label,
         });
+    }
+    if let Some(recovery) = recovery.as_deref_mut() {
+        recovery.dropped_indented.sort_unstable();
     }
 
     let block_line = |index| {
@@ -1612,14 +2556,18 @@ fn parse_raw_with(source: &str, mut recovery: Option<&mut Recovery>) -> Result<R
             label: line.label.as_deref(),
         })
     };
-    let handlers = program_handlers(&lines, &token_arena)?;
+    let handlers = program_handlers_with(&lines, &token_arena, recovery.as_deref_mut())?;
     if let Some(line) = lines.iter().find(|line| {
         line.indent == 0 && !handlers.is_empty() && is_trigger_header(line.tokens(&token_arena))
     }) {
-        bail!(
+        let error = anyhow!(
             "line {}: on exit and on interrupt apply to one-shot programs, not triggers",
             line.number
         );
+        match recovery.as_deref_mut() {
+            None => return Err(error),
+            Some(recovery) => recovery.record(&error, line.number),
+        }
     }
     let openers = HandlerOpeners::push(&mut steps, &handlers);
     let mut cursor = 0;
@@ -1668,20 +2616,29 @@ fn parse_raw_with(source: &str, mut recovery: Option<&mut Recovery>) -> Result<R
         }
         if word_is(line_tokens.first(), "define") {
             if steps.len() > openers.count {
-                skip_item!(
-                    start,
-                    steps_before,
-                    anyhow!(
-                        "line {}: program definitions must precede executable statements",
-                        line.number
-                    )
+                let error = anyhow!(
+                    "line {}: program definitions must precede executable statements",
+                    line.number
                 );
+                match recovery.as_deref_mut() {
+                    None => return Err(error),
+                    Some(recovery) => {
+                        recovery.record(&error, line.number);
+                        let _ = parse_definition_recovering(&block_line, &mut cursor, recovery);
+                        continue;
+                    }
+                }
             }
-            let (name, definition) = recover_item!(
-                start,
-                steps_before,
-                reusable::parse_definition(&block_line, &mut cursor)
-            );
+            let parsed = match recovery.as_deref_mut() {
+                None => reusable::parse_definition(&block_line, &mut cursor).map(Some),
+                Some(recovery) => parse_definition_recovering(&block_line, &mut cursor, recovery),
+            };
+            let Some((name, definition)) = (match parsed {
+                Ok(value) => value,
+                Err(error) => skip_item!(start, steps_before, error),
+            }) else {
+                continue;
+            };
             if definitions.insert(name.clone(), definition).is_some() {
                 skip_item!(
                     start,
@@ -1759,17 +2716,34 @@ fn parse_raw_with(source: &str, mut recovery: Option<&mut Recovery>) -> Result<R
                 steps_before,
                 parse_trigger_header(&lines, &token_arena, cursor)
             );
-            let first_body = recover_item!(
-                start,
-                steps_before,
-                lines.get(body_start).ok_or_else(|| {
-                    anyhow!(
-                        "line {}: trigger body must contain at least one indented statement",
-                        line.number
-                    )
-                })
-            );
+            let first_body = match lines.get(body_start) {
+                Some(body) => body,
+                None => {
+                    let suppressed = recovery
+                        .as_deref()
+                        .is_some_and(|recovery| recovery.has_dropped_child(line.number, 0, None));
+                    if suppressed {
+                        cursor = body_start;
+                        continue;
+                    }
+                    skip_item!(
+                        start,
+                        steps_before,
+                        anyhow!(
+                            "line {}: trigger body must contain at least one indented statement",
+                            line.number
+                        )
+                    );
+                }
+            };
             if first_body.indent == 0 {
+                let suppressed = recovery.as_deref().is_some_and(|recovery| {
+                    recovery.has_dropped_child(line.number, 0, Some(first_body.number))
+                });
+                if suppressed {
+                    cursor = body_start;
+                    continue;
+                }
                 skip_item!(
                     start,
                     steps_before,
@@ -1778,27 +2752,45 @@ fn parse_raw_with(source: &str, mut recovery: Option<&mut Recovery>) -> Result<R
             }
             let body_indent = first_body.indent;
             cursor = body_start;
+            let errors_before_body = recovery.as_deref().map_or(0, |r| r.errors.len());
+            let truncated_before_body = recovery.as_deref().is_some_and(|r| r.truncated);
             let mut body_steps = Vec::new();
-            let body = (|| -> Result<()> {
-                while let Some(body_line) = lines.get(cursor) {
-                    if body_line.indent == 0 {
-                        break;
-                    }
-                    let body_tokens = body_line.tokens(&token_arena);
-                    if is_trigger_header(body_tokens) || is_listener_event_header(body_tokens) {
-                        bail!(
-                            "line {}: nested trigger blocks are unsupported",
-                            body_line.number
-                        );
-                    }
-                    parse_statement(&block_line, &mut cursor, body_indent, &mut body_steps, 0)?;
+            while let Some(body_line) = lines.get(cursor) {
+                if body_line.indent == 0 {
+                    break;
                 }
-                Ok(())
-            })();
-            if let Err(error) = body {
-                skip_item!(start, steps_before, error);
+                let body_tokens = body_line.tokens(&token_arena);
+                if is_trigger_header(body_tokens) || is_listener_event_header(body_tokens) {
+                    let error = anyhow!(
+                        "line {}: nested trigger blocks are unsupported",
+                        body_line.number
+                    );
+                    match recovery.as_deref_mut() {
+                        None => return Err(error),
+                        Some(recovery) => {
+                            recovery.record(&error, body_line.number);
+                            cursor = next_sibling_or_outer(&block_line, cursor, body_line.indent);
+                            continue;
+                        }
+                    }
+                }
+                let result = parse_labelled_statement_with(
+                    &block_line,
+                    &mut cursor,
+                    body_indent,
+                    &mut body_steps,
+                    0,
+                    StatementScope::default(),
+                    recovery.as_deref_mut(),
+                );
+                if let Err(error) = result {
+                    skip_item!(start, steps_before, error);
+                }
             }
-            if body_steps.is_empty() {
+            let body_had_errors = recovery.as_deref().is_some_and(|r| {
+                r.errors.len() > errors_before_body || (r.truncated && !truncated_before_body)
+            });
+            if body_steps.is_empty() && !body_had_errors {
                 skip_item!(
                     start,
                     steps_before,
@@ -1810,14 +2802,20 @@ fn parse_raw_with(source: &str, mut recovery: Option<&mut Recovery>) -> Result<R
             }
             steps.extend(body_steps);
             if let Some(extra) = lines.get(cursor) {
-                skip_item!(
-                    start,
-                    steps_before,
-                    anyhow!(
-                        "line {}: statements after the trigger body are unsupported",
-                        extra.number
-                    )
+                let error = anyhow!(
+                    "line {}: statements after the trigger body are unsupported",
+                    extra.number
                 );
+                match recovery.as_deref_mut() {
+                    None => return Err(error),
+                    Some(recovery) => {
+                        recovery.record(&error, extra.number);
+                        continue;
+                    }
+                }
+            }
+            if !no_recovered_errors(&recovery) {
+                break;
             }
             crate::inputs::validate(&inputs)?;
             return Ok(RawProgram {
@@ -1841,8 +2839,35 @@ fn parse_raw_with(source: &str, mut recovery: Option<&mut Recovery>) -> Result<R
         recover_item!(
             start,
             steps_before,
-            parse_statement(&block_line, &mut cursor, 0, &mut steps, 0)
+            parse_labelled_statement_with(
+                &block_line,
+                &mut cursor,
+                0,
+                &mut steps,
+                0,
+                StatementScope::default(),
+                recovery.as_deref_mut(),
+            )
         );
+    }
+    if let Some(first) = handlers.first() {
+        if steps.len() == openers.count && no_recovered_errors(&recovery) {
+            let error = anyhow!(
+                "line {}: on exit and on interrupt need at least one statement to wrap",
+                first.number
+            );
+            match recovery.as_deref_mut() {
+                None => return Err(error),
+                Some(recovery) => recovery.record(&error, first.number),
+            }
+        }
+        emit_handler_blocks_with(
+            &block_line,
+            &handlers,
+            &openers,
+            &mut steps,
+            recovery.as_deref_mut(),
+        )?;
     }
     if !no_recovered_errors(&recovery) {
         return Ok(RawProgram {
@@ -1852,15 +2877,6 @@ fn parse_raw_with(source: &str, mut recovery: Option<&mut Recovery>) -> Result<R
             trigger: None,
             definitions,
         });
-    }
-    if let Some(first) = handlers.first() {
-        if steps.len() == openers.count {
-            bail!(
-                "line {}: on exit and on interrupt need at least one statement to wrap",
-                first.number
-            );
-        }
-        emit_handler_blocks(&block_line, &handlers, &openers, &mut steps)?;
     }
 
     crate::inputs::validate(&inputs)?;
@@ -2472,11 +3488,20 @@ fn tokenize_into<'source>(line: &'source str, tokens: &mut Vec<Token<'source>>) 
 fn tokenize_with_ranges_into<'source>(
     line: &'source str,
     tokens: &mut Vec<Token<'source>>,
+    ranges: Option<&mut Vec<Range<usize>>>,
+) -> Result<()> {
+    let mut object_depth = 0usize;
+    tokenize_with_ranges_and_depth(line, tokens, ranges, &mut object_depth)
+}
+
+fn tokenize_with_ranges_and_depth<'source>(
+    line: &'source str,
+    tokens: &mut Vec<Token<'source>>,
     mut ranges: Option<&mut Vec<Range<usize>>>,
+    object_depth: &mut usize,
 ) -> Result<()> {
     let bytes = line.as_bytes();
     let mut i = 0;
-    let mut object_depth = 0usize;
     while i < bytes.len() {
         let token_start = i;
         let token_count = tokens.len();
@@ -2494,20 +3519,20 @@ fn tokenize_with_ranges_into<'source>(
                 tokens.push(Token::Comma);
                 i += 1;
             }
-            b'{' if object_depth > 0
+            b'{' if *object_depth > 0
                 || i == 0
                 || matches!(bytes[i - 1], b' ' | b'\t' | b'\r' | b'[' | b',') =>
             {
-                object_depth += 1;
+                *object_depth += 1;
                 tokens.push(Token::LeftBrace);
                 i += 1;
             }
-            b'}' if object_depth > 0 => {
-                object_depth -= 1;
+            b'}' if *object_depth > 0 => {
+                *object_depth -= 1;
                 tokens.push(Token::RightBrace);
                 i += 1;
             }
-            b':' if object_depth > 0 => {
+            b':' if *object_depth > 0 => {
                 tokens.push(Token::Colon);
                 i += 1;
             }
@@ -2556,7 +3581,7 @@ fn tokenize_with_ranges_into<'source>(
                 let start = i;
                 while i < bytes.len()
                     && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'[' | b']' | b',' | b'"')
-                    && !(object_depth > 0 && matches!(bytes[i], b'{' | b'}' | b':'))
+                    && !(*object_depth > 0 && matches!(bytes[i], b'{' | b'}' | b':'))
                 {
                     // Every delimiter is ASCII. Advancing byte-by-byte is safe
                     // for UTF-8 here because a delimiter cannot occur inside a
@@ -4725,7 +5750,10 @@ mod tests {
             ("produce bytes\n", "output type must be"),
             ("produce list of integer\n", "output type must be"),
             ("produce list of json\n", "output type must be"),
-            ("produce text one of [\"a\", \"b\"]\n", "stray token `one`"),
+            (
+                "produce integer one of [\"a\", \"b\"]\n",
+                "applies only to text outputs",
+            ),
             ("produce schema.json\n", "output type must be"),
             ("produce text\nproduce json\n", "already declares it"),
             (

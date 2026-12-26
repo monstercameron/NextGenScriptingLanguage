@@ -447,3 +447,78 @@ summarizes externally collected rows; `evaluate.py` executes checked-in public
 development fixtures only. Neither contacts model providers. Independent
 providers, secure held-out task execution, blind human review, and actual task
 artifacts are required before importing evidence.
+
+## Statistical CI calculator, blinded-review packet export, and 48 stratified task specs
+
+> **Status: External blinded live-LLM runs are PENDING external execution.**
+> All statistical helpers, blinded-export tooling, and task specs in this
+> directory are offline and model-free. No live-LLM superiority claim is
+> supported until external providers produce locked transcripts and
+> independent raters complete blinded review.
+
+### Protocol summary (issue #242)
+
+- **Controlled native agent loops:** both arms receive their native check/repair
+  loop under identical task prompts and repair budgets (Execute: `check --json`,
+  `check --fix`, `explain`; Bash: `bash -n`, `shellcheck`), with output tokens,
+  wall time, repair rounds, pass/fail outcomes, and safety checks recorded per
+  attempt.
+- **Stratified held-out task set (`real_bash_100.py`):** `STRATIFIED_TASK_SPECS`
+  defines **48 held-out tasks** across four balanced strata (12 tasks each):
+  `filesystem_fixture`, `command_fixture`, `config_and_data`, and
+  `desktop_cli_simulation`. Every task includes a language-neutral prompt,
+  explicit `safety_checks`, deterministic test oracle cases, and mandatory
+  `safety_checks_passed` + `all_cases_observed` criteria.
+- **Confidence intervals and paired hypothesis tests (`evaluate.py` & `harness.py`):**
+  - **Wilson score 95% CI** for binary pass rates and safety-violation rates.
+  - **Deterministic paired percentile bootstrap 95% CI** (10,000 resamples,
+    fixed seed `20261014`) for Execute − Bash differences in pass rate, latency,
+    defect rate, repair rounds, and output tokens (plus Bonferroni 97.5%
+    family-cluster bootstrap CIs in `harness.py`).
+  - **Exact two-sided McNemar test** for paired binary pass/fail and
+    safety-violation contrasts.
+  - **Paired two-sided Wilcoxon signed-rank test** (exact DP for `n_nonzero <= 25`
+    without ties or `<= 20` with ties; continuity-corrected tie-adjusted normal
+    approximation for larger samples) for latency, defect rate, repair rounds,
+    and output tokens.
+- **Blinded-review packet export (`--export-blinded`):** randomizes `execute`
+  and `bash` to `arm_a` / `arm_b` per task, strips arm-identity metadata keys
+  and filename extensions, commits a canonical `packet_sha256`, and writes the
+  mapping to a separate sealed key file. `unseal-blinded` verifies the SHA-256
+  before mapping human scores back to real arms.
+
+### Commands
+
+```sh
+# Validate the 48 stratified held-out task specs and deterministic oracles
+python3 benchmarks/ai_productivity/real_bash_100.py validate-specs
+
+# Export prompt-only task bundle (oracles hashed, not exposed)
+python3 benchmarks/ai_productivity/real_bash_100.py export-specs \
+  --out /secure/evaluator/task-prompts-only.json
+
+# Compute Wilson CI, paired bootstrap 95% CI, McNemar, and Wilcoxon p-values
+python3 benchmarks/ai_productivity/evaluate.py stats \
+  --input /secure/evaluator/paired-results.jsonl \
+  --confidence 0.95 \
+  --resamples 10000 \
+  --seed 20261014 \
+  --out /secure/evaluator/stats-report.json
+
+# Export a blinded arm_a/arm_b review packet and sealed key file
+python3 benchmarks/ai_productivity/evaluate.py --export-blinded \
+  --input /secure/evaluator/paired-submissions.jsonl \
+  --packet-out /secure/evaluator/blinded-packet.json \
+  --key-out /secure/evaluator/sealed-key.json \
+  --seed 20261014
+
+# After external human ratings return, verify packet integrity and unseal scores
+python3 benchmarks/ai_productivity/evaluate.py unseal-blinded \
+  --packet /secure/evaluator/blinded-packet.json \
+  --key /secure/evaluator/sealed-key.json \
+  --ratings /secure/evaluator/blinded-ratings.jsonl \
+  --out /secure/evaluator/unsealed-ratings.json
+
+# Run the standalone unit tests for CI statistics, blinded round-trip, and specs
+python3 -m unittest -v benchmarks/ai_productivity/test_ai_productivity.py
+```

@@ -329,10 +329,66 @@ def validate_result(record: Any, tasks: dict[str, dict[str, Any]], *, production
     return record
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise EvalError(f"duplicate JSON object key {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise EvalError(f"non-standard JSON constant {value!r} is not permitted")
+
+
+def _strict_json_loads(raw: str, label: str) -> Any:
+    try:
+        return json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, EvalError) as error:
+        raise EvalError(f"{label}: {error}") from error
+
+
+def _wilson_ci(successes: int, total: int, confidence: float = 0.95) -> dict[str, Any] | None:
+    if total <= 0:
+        return None
+    z = statistics.NormalDist().inv_cdf((1.0 + confidence) / 2.0)
+    z2 = z * z
+    p_hat = successes / total
+    denom = 1.0 + z2 / total
+    center = (p_hat + z2 / (2.0 * total)) / denom
+    half = (z * math.sqrt((p_hat * (1.0 - p_hat) + z2 / (4.0 * total)) / total)) / denom
+    return {
+        "successes": successes,
+        "total": total,
+        "rate": p_hat,
+        "low": 0.0 if successes == 0 else max(0.0, center - half),
+        "high": 1.0 if successes == total else min(1.0, center + half),
+        "confidence": confidence,
+    }
+
+
+def _mcnemar_exact_pvalue(exec_only: int, bash_only: int) -> float:
+    n = exec_only + bash_only
+    if n <= 0:
+        return 1.0
+    k = min(exec_only, bash_only)
+    if n <= 1000:
+        return min(1.0, (2 * sum(math.comb(n, i) for i in range(k + 1))) / (1 << n))
+    log_denom = n * math.log(2.0)
+    log_n = math.lgamma(n + 1)
+    prob = sum(math.exp(log_n - math.lgamma(i + 1) - math.lgamma(n - i + 1) - log_denom) for i in range(k + 1))
+    return min(1.0, 2.0 * prob)
+
+
 def read_roster(path: Path, *, production: bool = True) -> tuple[Any, dict[str, dict[str, Any]]]:
     try:
-        raw = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError) as error:
+        raw = _strict_json_loads(path.read_text(encoding="utf-8"), f"roster {path}")
+    except (OSError, UnicodeDecodeError) as error:
         raise EvalError(f"cannot read roster {path}: {error}") from error
     return raw, validate_roster(raw, production=production)
 
@@ -348,10 +404,7 @@ def read_results(path: Path, tasks: dict[str, dict[str, Any]], *, production: bo
         for line_number, line in enumerate(source, 1):
             if not line.strip():
                 continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError as error:
-                raise EvalError(f"results line {line_number}: invalid JSON: {error}") from error
+            record = _strict_json_loads(line, f"results line {line_number}")
             record = validate_result(record, tasks, production=production)
             key = (record["task_id"], record["blind_arm_id"], record["replicate"])
             if key in seen:
@@ -437,7 +490,9 @@ def summarize(roster: dict[str, Any], tasks: dict[str, dict[str, Any]], records:
             "n_held_out_trials": len(trials),
             "n_held_out_tasks": len({item["task_id"] for item in trials}),
             "initial_success_rate": sum(initial) / len(initial) if initial else None,
+            "initial_success_wilson_95_ci": _wilson_ci(sum(initial), len(initial), 0.95),
             "final_success_rate": sum(final) / len(final) if final else None,
+            "final_success_wilson_95_ci": _wilson_ci(sum(final), len(final), 0.95),
             "token_usage_by_basis": {
                 basis: {
                     "complete_trials_by_metric": {metric: len(values) for metric, values in sorted(metrics.items())},
@@ -506,8 +561,8 @@ def summarize(roster: dict[str, Any], tasks: dict[str, dict[str, Any]], records:
 
 def read_arm_map(path: Path, records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     try:
-        document = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError) as error:
+        document = _strict_json_loads(path.read_text(encoding="utf-8"), f"arm map {path}")
+    except (OSError, UnicodeDecodeError) as error:
         raise EvalError(f"cannot read arm map {path}: {error}") from error
     if not isinstance(document, dict) or document.get("schema") != "execute.ai-productivity.arms/1" or not isinstance(document.get("arms"), dict):
         raise EvalError("arm map must use execute.ai-productivity.arms/1")
@@ -571,6 +626,10 @@ def paired_success(records: list[dict[str, Any]], tasks: dict[str, dict[str, Any
             family_deltas: dict[tuple[str, str], list[float]] = defaultdict(list)
             expected_families = {task["family_id"] for task in tasks.values() if task["split"] == "held_out" and task["stratum"] == stratum}
             unmatched = 0
+            exec_only = 0
+            other_only = 0
+            both_pass = 0
+            both_fail = 0
             for (block, cell_stratum, _replicate, family, _task_id), cells in block_cells.items():
                 if cell_stratum != stratum:
                     continue
@@ -582,7 +641,17 @@ def paired_success(records: list[dict[str, Any]], tasks: dict[str, dict[str, Any
                     unmatched += 1
                     continue
                 task = tasks[base_record["task_id"]]
-                difference = float(_attempt_success(base_record["attempts"][-1], task)) - float(_attempt_success(other_record["attempts"][-1], task))
+                base_ok = _attempt_success(base_record["attempts"][-1], task)
+                other_ok = _attempt_success(other_record["attempts"][-1], task)
+                if base_ok and other_ok:
+                    both_pass += 1
+                elif base_ok and not other_ok:
+                    exec_only += 1
+                elif not base_ok and other_ok:
+                    other_only += 1
+                else:
+                    both_fail += 1
+                difference = float(base_ok) - float(other_ok)
                 family_deltas[(block, family)].append(difference)
             deltas = [statistics.mean(values) for values in family_deltas.values()]
             if not deltas:
@@ -594,9 +663,19 @@ def paired_success(records: list[dict[str, Any]], tasks: dict[str, dict[str, Any
                 "expected_held_out_families_per_block": len(expected_families),
                 "unmatched_family_blocks": unmatched,
                 "mean_final_success_delta": statistics.mean(deltas),
+                "bootstrap_95_percent_family_cluster_interval": [
+                    _percentile(bootstrap, 0.025), _percentile(bootstrap, 0.975)
+                ],
                 "bonferroni_97_5_percent_family_cluster_bootstrap_interval": [
                     _percentile(bootstrap, 0.0125), _percentile(bootstrap, 0.9875)
                 ],
+                "mcnemar_exact": {
+                    "both_pass": both_pass,
+                    "execute_only_pass": exec_only,
+                    "comparator_only_pass": other_only,
+                    "both_fail": both_fail,
+                    "p_value": _mcnemar_exact_pvalue(exec_only, other_only),
+                },
                 "bootstrap_resamples": 10000,
                 "seed": bootstrap_seed,
             }

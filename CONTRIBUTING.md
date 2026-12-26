@@ -194,31 +194,75 @@ ignored directories that may contain a contributor's data.
 
 ## Starting points
 
-Two issue forms cover the most common first contributions. The
-[port form](.github/ISSUE_TEMPLATE/port-command.yml) is for one Omarchy Bash command.
-Each port lives in `examples/omarchy-ports/<script>/` as the Bash original, a
-`port.program` and a `case.json` of fake-backend cases, and
-`python3 tools/port_compare.py --binary target/release/execute` compares the two.
-The [applet form](.github/ISSUE_TEMPLATE/new-applet.yml) is for a new manifest in
-`manifests/`. Read the [applet contracts](docs/applet-contracts.md) first; new
-capabilities belong in applets, not in grammar. The bundled index in
-`src/bundled_manifests/` is generated from `manifests/`, and its staleness test fails
-until you regenerate it with `EXECUTE_UPDATE_BUNDLED_INDEX=1 cargo test`.
+The issue chooser in [`.github/ISSUE_TEMPLATE/config.yml`](.github/ISSUE_TEMPLATE/config.yml)
+routes questions, show-and-tell posts and larger design proposals (RFCs) to
+[GitHub Discussions](https://github.com/monstercameron/NextGenScriptingLanguage/discussions)
+and links to issues labelled `good first issue`. Three issue forms cover the most common
+first contributions:
+
+- The [port form](.github/ISSUE_TEMPLATE/port-command.yml) is for one Omarchy Bash
+  command. Each port lives in `examples/omarchy-ports/<script>/` as `original.sh`,
+  `port.program` and a `case.json` of fake-backend cases (see
+  [Omarchy ports](examples/omarchy-ports/README.md)). Run
+  `python3 tools/port_compare.py --binary target/release/execute` to compare the two.
+- The [applet form](.github/ISSUE_TEMPLATE/new-applet.yml) is for a new manifest in
+  `manifests/`. Read the [applet contracts](docs/applet-contracts.md) first; new
+  capabilities belong in applets, not in grammar. The bundled index in
+  `src/bundled_manifests/` is generated from `manifests/`, and its staleness test fails
+  until you regenerate it with `EXECUTE_UPDATE_BUNDLED_INDEX=1 cargo test`.
+- The [documentation gap form](.github/ISSUE_TEMPLATE/docs-gap.yml) is for missing
+  guides, stale claims, broken links or outdated examples.
+
+All participation follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Review and merge
 
-- Every pull request runs the `ci.yml` (Native checks) workflow, which includes
-  `make check` on Ubuntu and macOS, the native Windows jobs and the Linux budget jobs.
-  The workflow table above lists the other checks that run on pull requests.
-- [`.github/CODEOWNERS`](.github/CODEOWNERS) names the maintainer for each area.
-  GitHub requests a review from the owners of the paths a pull request changes.
-  The repository files do not say whether an owner's approval is required before a
-  merge; that is a branch-protection setting, and it is not recorded here.
-- The pull-request template asks for the security checklist whenever a change touches
-  a path, process, terminal, secret or resource limit. Answer it in the description.
-- Changes to the language contract ([language reference](docs/language.md)) or to the
-  [threat model](docs/threat-model.md) are reviewed against those documents, and the
-  matching guide is updated in the same pull request.
+### Maintainers and merge authority
+
+- `@monstercameron` is the current maintainer and merges pull requests.
+- [`.github/CODEOWNERS`](.github/CODEOWNERS) maps every repository area to its
+  reviewer so GitHub requests review automatically for touched paths. Whether an
+  owner's approval is enforced before merge is a branch-protection setting
+  outside this repository.
+- Proposals that change language semantics, grammar, applet contract schemas or
+  platform support tiers should start as an issue or RFC Discussion before
+  implementation. Changes to the [language reference](docs/language.md) or
+  [threat model](docs/threat-model.md) must update the matching guide in the
+  same pull request.
+
+### Review expectations (best-effort targets)
+
+Because Execute currently has a single maintainer, review windows are
+best-effort targets rather than guaranteed SLAs:
+
+- **Initial triage** (issues and pull requests): within **3 business days**.
+- **Small focused PRs** (docs, ports, applet descriptions, targeted fixes):
+  first substantive review within **5 business days**.
+- **Larger or contract/security PRs**: initial direction within **5 business
+  days**, with deeper review scheduled as maintainer capacity allows.
+- **Security reports**: see [SECURITY.md](SECURITY.md) for private disclosure;
+  do not open public issues for active vulnerabilities.
+
+If a PR waits longer than a week without response, a polite ping on the thread
+is welcome.
+
+### Checks expected before merge
+
+- Every pull request runs `ci.yml` (Native checks) on `main`-targeting changes,
+  including `make check` on Ubuntu and macOS, the native Windows jobs, the
+  feature matrix and the Linux budget jobs (inert docs-only PRs run only the
+  fast `workflows` contract/lint check via the path filter).
+- Pull requests also run `security.yml` (dependency audit, deny checks, secret
+  scan, advisory CodeQL) and `fuzz.yml` seed/crash replay; PRs touching
+  playground inputs additionally run `pages.yml`.
+- Platform fix priority follows the tiers in [docs/platforms.md](docs/platforms.md):
+  Tier 1 (Linux) failures block releases; Tier 2 (macOS) and Tier 3 (Windows)
+  changes must keep Tier 1 compiling.
+- The pull-request template asks for the security checklist whenever a change
+  touches a path, process, terminal, secret or resource limit. Answer it in the
+  description.
+- Documentation-only PRs should run `make docs-check` (or
+  `python3 tools/check_docs.py <files>`) and `git diff --check`.
 
 ## Security checklist
 

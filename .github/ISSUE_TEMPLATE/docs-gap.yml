@@ -1,0 +1,52 @@
+name: Documentation gap
+description: Report missing, stale, unclear or inaccurate documentation, recipes or examples.
+title: "Docs: "
+labels: ["documentation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for missing guides, outdated claims, broken links, or examples that
+        no longer match the current source. Do not paste credentials or personal data.
+  - type: input
+    id: location
+    attributes:
+      label: Document or path
+      description: Repository-relative path and section heading, or URL on the docs site.
+      placeholder: docs/language.md#cli-and-manifests
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Type of gap
+      description: Choose the option that best describes the problem.
+      options:
+        - Missing guide or recipe
+        - Stale or inaccurate claim
+        - Broken link or example
+        - Unclear wording or structure
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is missing or wrong
+      description: Quote the confusing or stale text when applicable and explain what a reader needs instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Optional. Include execute --version or the commit you checked so we can confirm the behavior.
+      placeholder: 0.9.0-rc.5, source build
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I checked that the issue does not expose credentials or private data.
+          required: true
+        - label: I would like to open a pull request to fix this (optional).
+          required: false

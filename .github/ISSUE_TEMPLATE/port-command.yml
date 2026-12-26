@@ -6,8 +6,10 @@ body:
   - type: markdown
     attributes:
       value: |
-        A port keeps the Bash original and the Execute program side by side under
-        `examples/omarchy-ports/<script>/` with a `case.json` of fake-backend cases.
+        A port keeps the Bash original (`original.sh`) and the Execute program (`port.program`)
+        side by side under `examples/omarchy-ports/<script>/` with a `case.json` of fake-backend
+        cases. See `examples/omarchy-ports/README.md` for conventions and existing ports.
+        Small, self-contained commands are good candidates for the `good first issue` label.
         Use only fake binaries and files in your cases. Do not paste credentials, personal
         paths or the contents of a real Omarchy configuration.
   - type: input
@@ -57,6 +59,8 @@ body:
       label: Acceptance
       description: The port is done when the command below ends with a line like "N/N cases identical" and prints no FAIL line for this script. Add any extra check you ran.
       value: |
+        target/release/execute check examples/omarchy-ports/<script>/port.program
+        target/release/execute explain examples/omarchy-ports/<script>/port.program
         python3 tools/port_compare.py --binary target/release/execute
     validations:
       required: true

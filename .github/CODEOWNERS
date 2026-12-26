@@ -16,18 +16,31 @@
 /tests/ @monstercameron
 /fuzz/ @monstercameron
 
-# Omarchy ports, the port comparison tool and the other tools.
+# Examples, Omarchy ports, the port comparison tool and the other tools.
+/examples/ @monstercameron
 /examples/omarchy-ports/ @monstercameron
 /tools/ @monstercameron
+
+# Browser playground, WASM host and editor extension.
+/browser/ @monstercameron
+/web/ @monstercameron
+/editors/ @monstercameron
 
 # Workflows, templates and repository configuration.
 /.github/ @monstercameron
 /Cargo.toml @monstercameron
 /Cargo.lock @monstercameron
+/browser/Cargo.toml @monstercameron
+/browser/Cargo.lock @monstercameron
 /deny.toml @monstercameron
 
-# Language and security documentation.
+# Documentation and community governance files.
+/docs/ @monstercameron
+/README.md @monstercameron
+/CHANGELOG.md @monstercameron
+/DESIGN.md @monstercameron
 /docs/language.md @monstercameron
 /docs/threat-model.md @monstercameron
 /SECURITY.md @monstercameron
 /CONTRIBUTING.md @monstercameron
+/CODE_OF_CONDUCT.md @monstercameron

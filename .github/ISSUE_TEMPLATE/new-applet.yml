@@ -7,8 +7,10 @@ body:
     attributes:
       value: |
         An applet is a manifest in `manifests/` that maps a stable name to one native
-        binary, its literal argument vector and its declared parameters. Applets are where new
-        capabilities go; the grammar does not grow for them. Read docs/applet-contracts.md first.
+        binary (or in-process / worker backend), its literal argument vector, declared
+        parameters, description and searchable phrases. Applets are where new capabilities
+        go; the grammar does not grow for them. Read `docs/applet-contracts.md` first.
+        If the applet requires an optional Cargo feature, declare `build_feature`.
   - type: input
     id: name
     attributes:
@@ -36,8 +38,8 @@ body:
   - type: textarea
     id: contract
     attributes:
-      label: Parameters, arguments and stdin
-      description: List each parameter with its type, the literal argv it produces, and whether the applet accepts standard input. Name any value that must never reach a shell.
+      label: Parameters, phrases, effects and stdin
+      description: List each parameter with its type, the literal argv it produces, searchable phrases, declared effects/capabilities, any required build_feature, and whether the applet accepts standard input. Name any value that must never reach a shell.
     validations:
       required: true
   - type: textarea
@@ -58,10 +60,11 @@ body:
     id: verification
     attributes:
       label: Verification
-      description: Commands you ran and their results. At minimum, inspect the applet after building the release binary.
+      description: Commands you ran and their results. At minimum, inspect the applet after building the release binary, and regenerate the bundled manifest index when adding a file under manifests/.
       value: |
         make build
         target/release/execute applets inspect <name>
+        EXECUTE_UPDATE_BUNDLED_INDEX=1 cargo test
     validations:
       required: true
   - type: checkboxes

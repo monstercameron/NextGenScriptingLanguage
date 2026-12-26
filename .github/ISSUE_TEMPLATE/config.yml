@@ -1,8 +1,17 @@
 blank_issues_enabled: true
 contact_links:
+  - name: GitHub Discussions (Q&A, show-and-tell, RFCs)
+    url: https://github.com/monstercameron/NextGenScriptingLanguage/discussions
+    about: Ask questions, share .program scripts and applets, or propose larger changes before opening an issue.
+  - name: Good first issues
+    url: https://github.com/monstercameron/NextGenScriptingLanguage/labels/good%20first%20issue
+    about: Browse self-contained ports, applet metadata updates and docs fixes suited for first contributions.
   - name: Documentation and examples
     url: https://github.com/monstercameron/NextGenScriptingLanguage/blob/main/docs/README.md
     about: Start with installation, language contracts, examples and known limits.
+  - name: Contributing guide
+    url: https://github.com/monstercameron/NextGenScriptingLanguage/blob/main/CONTRIBUTING.md
+    about: Local setup, checks, review expectations and the security checklist.
   - name: Browser playground
     url: https://monstercameron.github.io/NextGenScriptingLanguage/playground/
     about: Try the language with virtual files and bounded browser applets.

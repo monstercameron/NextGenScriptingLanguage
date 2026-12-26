@@ -5,12 +5,86 @@ _execute_first() {
     'subcommands:subcommand:(check explain inspect run resume test run-parts show-run replay repl repair compile checkpoint help attach dap daemon applets modules service live model lsp)' \
     'programs:program:_files -g "*.program"'
 }
+_execute_program_file() {
+  local i word skip=0
+  for ((i = 2; i < CURRENT; i++)); do
+    word="${words[i]}"
+    if ((skip)); then
+      skip=0
+      continue
+    fi
+    case "$word" in
+      --) break ;;
+      check|explain|inspect|run|resume|help) continue ;;
+      --input|--manifest-dir|--manifest-catalog|--capability-policy|--data-flow-policy|--cache-dir|--checkpoint|--from-record|--answers|--record|--confirm|--confirm-report|--model-budget|--model-fixtures|--execution-mode|--allow|--format|--explain|--explain-version|--single-instance|--break-at|--max-output-bytes|--max-loop-iterations|--max-runs|--missed-ticks|--max-catch-up|--calendar-dedup|--command-timeout-ms|--drain-timeout-ms|--total-timeout-ms|--kill-grace-ms|--max-record-bytes|--to|--out)
+        skip=1 ;;
+      -*) continue ;;
+      *)
+        if [[ -f "$word" ]]; then
+          REPLY="$word"
+          return 0
+        fi ;;
+    esac
+  done
+  return 1
+}
+_execute_input_value() {
+  local REPLY prog name kind
+  if _execute_program_file && (( $+commands[execute] )) && (( $+commands[python3] )); then
+    prog="$REPLY"
+    if [[ "$PREFIX" == *=* ]]; then
+      name="${PREFIX%%=*}"
+      compset -P '*='
+      kind="$(execute help --json "$prog" 2>/dev/null | python3 -c '
+import json, sys
+target = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+for item in data.get("inputs") or []:
+    if item.get("name") == target:
+        print(item.get("type") or "")
+        break
+' "$name" 2>/dev/null)"
+      case "$kind" in
+        directory) _directories && return 0 ;;
+        file|path) _files && return 0 ;;
+        boolean) _values 'boolean' true false && return 0 ;;
+      esac
+    else
+      local -a names
+      names=("${(@f)$(execute help --json "$prog" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+for item in data.get("inputs") or []:
+    name = item.get("name")
+    if name:
+        print(name)
+' 2>/dev/null)}")
+      if (( ${#names} > 0 && ${#names[1]} > 0 )); then
+        compadd -S '=' -- "${names[@]}" && return 0
+      fi
+    fi
+  fi
+  _message 'NAME=VALUE'
+}
 _arguments -s \
   '1:command or program:_execute_first' \
-  '--input[supply a declared program input]:NAME=VALUE' \
-  '--json[structured result for check and explain]' \
+  '*--input[supply a declared program input]:NAME=VALUE:_execute_input_value' \
+  '--json[structured result for check, explain, and help]' \
+  '--json=compact[compact JSON result for check]' \
+  '--explain[explain a diagnostic code]:code:' \
+  '--deny-warnings[treat warnings as errors in check]' \
+  '--resolve[resolve inputs during check]' \
+  '--fix[apply safe fixes during check]' \
+  '--explain-version[explain schema version]:version:(1 2)' \
   '--manifest-dir[applet manifest directory]:directory:_directories' \
   '--manifest-catalog[packed manifest catalog]:file:_files' \
+  '--execution-mode[execution trust mode]:mode:(trusted untrusted)' \
   '--capability-policy[versioned applet policy]:file:_files' \
   '--data-flow-policy[origin and persistence grants]:file:_files' \
   '--cache-dir[cache directory]:directory:_directories' \
@@ -21,9 +95,14 @@ _arguments -s \
   '--record[record run]:directory:_directories' \
   '--what-if[print plan without running]' \
   '--confirm[confirm plan fingerprint]:fingerprint:' \
+  '--confirm-report[what-if report file]:file:_files' \
+  '--model-budget[model usage budget]:budget:' \
+  '--model-fixtures[model fixtures directory]:directory:_directories' \
   '--allow[grant capability]:capability:' \
   '--policy-header[include capability policy header in explain output]' \
-  '--format[output format]:format:(github json)' \
+  '--format[output format]:format:(github json omarchy-metadata)' \
+  '--to[compile target]:target:' \
+  '--out[compile output file]:file:_files' \
   '--single-instance[prevent concurrent run]:file:_files' \
   '--control[enable live control socket]' \
   '--break-at[pause at source line]:line:' \

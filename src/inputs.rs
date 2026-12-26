@@ -173,6 +173,21 @@ impl InputDeclaration {
         let Value::String(text) = value else {
             return Ok(());
         };
+        if text.is_empty() {
+            bail!(
+                "line {}: input {:?} must be a nonempty {}",
+                self.line,
+                self.name,
+                self.kind
+            );
+        }
+        if text.contains('\0') {
+            bail!(
+                "line {}: input {:?} contains a NUL byte",
+                self.line,
+                self.name
+            );
+        }
         let problem = match std::fs::metadata(text) {
             Ok(metadata) => {
                 let found = if self.kind == InputType::File {
@@ -183,10 +198,23 @@ impl InputDeclaration {
                 if found {
                     return Ok(());
                 }
-                format!("is not {wanted}")
+                if self.kind == InputType::File && metadata.is_dir() {
+                    format!("is not {wanted} (found a directory)")
+                } else if self.kind == InputType::Directory && metadata.is_file() {
+                    format!("is not {wanted} (found a regular file)")
+                } else {
+                    format!("is not {wanted}")
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                "does not exist".to_owned()
+                if std::fs::symlink_metadata(text).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    "is a broken symlink (target does not exist)".to_owned()
+                } else {
+                    "does not exist".to_owned()
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                "has a parent component that is not a directory".to_owned()
             }
             Err(error) => format!("could not be inspected ({})", error.kind()),
         };
@@ -402,6 +430,374 @@ fn validate_environment_name(name: &str, line: usize) -> Result<()> {
     Ok(())
 }
 
+/// Validate syntactic path text (nonempty and NUL-free) without touching the filesystem.
+pub fn validate_path_text(value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("path must be nonempty");
+    }
+    if value.contains('\0') {
+        bail!("path must not contain a NUL byte");
+    }
+    Ok(())
+}
+
+/// Validate a safe single path component (no separators, traversal, or control characters).
+pub fn validate_basename(value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("basename must be nonempty");
+    }
+    if value.len() > 255 {
+        bail!("basename must be at most 255 bytes");
+    }
+    if value == "." || value == ".." {
+        bail!("basename must not be '.' or '..'");
+    }
+    if value.chars().any(char::is_control) {
+        bail!("basename must not contain control characters");
+    }
+    if value.contains('/') || value.contains('\\') {
+        bail!("basename must not contain path separators");
+    }
+    Ok(())
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
+    bytes.iter().try_fold(0u32, |acc, &b| {
+        b.is_ascii_digit().then_some(acc * 10 + u32::from(b - b'0'))
+    })
+}
+
+fn is_leap_year(year: u32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn validate_domain_label(label: &str, kind: &str) -> Result<()> {
+    if label.is_empty() || label.len() > 63 {
+        bail!("{kind} label length must be between 1 and 63 bytes");
+    }
+    let bytes = label.as_bytes();
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        bail!("{kind} label must not start or end with '-'");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    {
+        bail!("{kind} label must contain only ASCII letters, digits, or '-'");
+    }
+    Ok(())
+}
+
+fn has_valid_percent_encoding(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if !bytes.get(index + 1).is_some_and(u8::is_ascii_hexdigit)
+                || !bytes.get(index + 2).is_some_and(u8::is_ascii_hexdigit)
+            {
+                return false;
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    true
+}
+
+/// Validate a strict dotted-quad IPv4 address without leading zeros or whitespace.
+pub fn validate_ipv4(value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("ipv4 address must be nonempty");
+    }
+    let mut count = 0usize;
+    for part in value.split('.') {
+        count += 1;
+        if count > 4 {
+            bail!("ipv4 address must have exactly four octets");
+        }
+        if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("ipv4 octet must be 1 to 3 ASCII digits");
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            bail!("ipv4 octet must not have leading zeros");
+        }
+        if part.parse::<u8>().is_err() {
+            bail!("ipv4 octet must be between 0 and 255");
+        }
+    }
+    if count != 4 {
+        bail!("ipv4 address must have exactly four octets");
+    }
+    Ok(())
+}
+
+/// Validate a canonical hyphenated UUID (`8-4-4-4-12` ASCII hex digits).
+pub fn validate_uuid(value: &str) -> Result<()> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        bail!("uuid must be 36 characters in 8-4-4-4-12 form");
+    }
+    for (index, &byte) in bytes.iter().enumerate() {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            if byte != b'-' {
+                bail!("uuid must use '-' separators in 8-4-4-4-12 form");
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            bail!("uuid must contain only ASCII hex digits and '-' separators");
+        }
+    }
+    Ok(())
+}
+
+/// Validate a strict ISO 8601 calendar date (`YYYY-MM-DD`, years `0001..=9999`).
+pub fn validate_date(value: &str) -> Result<()> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        bail!("date must be in YYYY-MM-DD format");
+    }
+    let year =
+        parse_ascii_digits(&bytes[0..4]).ok_or_else(|| anyhow!("date year must be 4 digits"))?;
+    let month =
+        parse_ascii_digits(&bytes[5..7]).ok_or_else(|| anyhow!("date month must be 2 digits"))?;
+    let day =
+        parse_ascii_digits(&bytes[8..10]).ok_or_else(|| anyhow!("date day must be 2 digits"))?;
+    if !(1..=9999).contains(&year) {
+        bail!("date year must be between 0001 and 9999");
+    }
+    if !(1..=12).contains(&month) {
+        bail!("date month must be between 01 and 12");
+    }
+    let max_day = days_in_month(year, month);
+    if !(1..=max_day).contains(&day) {
+        bail!("date day is out of range for the given month and year");
+    }
+    Ok(())
+}
+
+/// Validate an RFC 3339 timestamp with explicit timezone offset (`Z` or `(+|-)HH:MM`).
+pub fn validate_datetime(value: &str) -> Result<()> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20 || !value.is_ascii() {
+        bail!("datetime must be in RFC 3339 format (YYYY-MM-DDTHH:MM:SSZ)");
+    }
+    validate_date(&value[..10])?;
+    if !matches!(bytes[10], b'T' | b't') {
+        bail!("datetime must separate date and time with 'T'");
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        bail!("datetime time must be in HH:MM:SS format");
+    }
+    let hour = parse_ascii_digits(&bytes[11..13])
+        .ok_or_else(|| anyhow!("datetime hour must be 2 digits"))?;
+    let minute = parse_ascii_digits(&bytes[14..16])
+        .ok_or_else(|| anyhow!("datetime minute must be 2 digits"))?;
+    let second = parse_ascii_digits(&bytes[17..19])
+        .ok_or_else(|| anyhow!("datetime second must be 2 digits"))?;
+    if hour > 23 {
+        bail!("datetime hour must be between 00 and 23");
+    }
+    if minute > 59 {
+        bail!("datetime minute must be between 00 and 59");
+    }
+    if second > 59 {
+        bail!("datetime second must be between 00 and 59");
+    }
+    let mut rest = &bytes[19..];
+    if let Some(after_dot) = rest.strip_prefix(b".") {
+        let digits = after_dot.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 || digits > 9 {
+            bail!("datetime fractional seconds must contain 1 to 9 digits");
+        }
+        rest = &after_dot[digits..];
+    }
+    match rest {
+        [b'Z' | b'z'] => Ok(()),
+        [b'+' | b'-', h1, h2, b':', m1, m2] => {
+            let offset_hour = parse_ascii_digits(&[*h1, *h2])
+                .ok_or_else(|| anyhow!("datetime timezone hour must be 2 digits"))?;
+            let offset_minute = parse_ascii_digits(&[*m1, *m2])
+                .ok_or_else(|| anyhow!("datetime timezone minute must be 2 digits"))?;
+            if offset_hour > 23 || offset_minute > 59 {
+                bail!("datetime timezone offset is out of range");
+            }
+            Ok(())
+        }
+        _ => bail!("datetime must end with 'Z' or a timezone offset (+HH:MM or -HH:MM)"),
+    }
+}
+
+/// Validate a practical single email address (`local@domain.tld`).
+pub fn validate_email(value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("email address must be nonempty");
+    }
+    if value.len() > 254 {
+        bail!("email address must be at most 254 bytes");
+    }
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("email address must not contain whitespace or control characters");
+    }
+    let (local, domain) = value
+        .split_once('@')
+        .ok_or_else(|| anyhow!("email address must contain exactly one '@'"))?;
+    if domain.contains('@') {
+        bail!("email address must contain exactly one '@'");
+    }
+    if local.is_empty() || local.len() > 64 {
+        bail!("email local part length must be between 1 and 64 bytes");
+    }
+    if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+        bail!("email local part must not start or end with '.' or contain '..'");
+    }
+    if !local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+/=?^_`{|}~-".contains(&b))
+    {
+        bail!("email local part contains an invalid character");
+    }
+    if domain.is_empty() || domain.len() > 253 {
+        bail!("email domain length must be between 1 and 253 bytes");
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        bail!("email domain must include a dot");
+    }
+    for label in &labels {
+        validate_domain_label(label, "email domain")?;
+    }
+    if let Some(tld) = labels.last() {
+        if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+            bail!("email domain must end with a valid top-level domain");
+        }
+    }
+    Ok(())
+}
+
+/// Validate an HTTP or HTTPS URL with a valid host, optional port, and safe syntax.
+pub fn validate_url(value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("url must be nonempty");
+    }
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("url must not contain whitespace or control characters");
+    }
+    let (scheme, rest) = value
+        .split_once("://")
+        .ok_or_else(|| anyhow!("url must include a scheme separated by \"://\""))?;
+    let mut scheme_bytes = scheme.bytes();
+    if !scheme_bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !scheme_bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        bail!("url contains an invalid scheme");
+    }
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        bail!("url must use http:// or https:// scheme");
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, remainder) = rest.split_at(authority_end);
+    if authority.is_empty() {
+        bail!("url must include a host");
+    }
+    if authority.contains('\\') {
+        bail!("url authority must not contain backslashes");
+    }
+    let host_port = if let Some((userinfo, host_port)) = authority.rsplit_once('@') {
+        if userinfo.is_empty() || userinfo.contains('@') {
+            bail!("url userinfo is invalid");
+        }
+        if !has_valid_percent_encoding(userinfo) {
+            bail!("url userinfo contains invalid percent-encoding");
+        }
+        host_port
+    } else {
+        authority
+    };
+    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let (addr, after_close) = after_open
+            .split_once(']')
+            .ok_or_else(|| anyhow!("url IPv6 host is missing closing ']'"))?;
+        addr.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| anyhow!("url contains an invalid IPv6 host"))?;
+        let port = if after_close.is_empty() {
+            None
+        } else if let Some(port_text) = after_close.strip_prefix(':') {
+            Some(port_text)
+        } else {
+            bail!("url contains unexpected characters after IPv6 host");
+        };
+        (addr, port)
+    } else if let Some((host, port_text)) = host_port.split_once(':') {
+        if port_text.contains(':') {
+            bail!("url host contains multiple ':' characters");
+        }
+        (host, Some(port_text))
+    } else {
+        (host_port, None)
+    };
+    if !host_port.starts_with('[') {
+        if host.is_empty() {
+            bail!("url host must be nonempty");
+        }
+        if host.contains('%') {
+            bail!("url host must not contain percent-encoding");
+        }
+        if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            validate_ipv4(host).context("url contains an invalid IPv4 host")?;
+        } else {
+            let trimmed = host.strip_suffix('.').unwrap_or(host);
+            if trimmed.is_empty() || trimmed.len() > 253 {
+                bail!("url host length must be between 1 and 253 bytes");
+            }
+            for label in trimmed.split('.') {
+                validate_domain_label(label, "url host")?;
+            }
+        }
+    }
+    if let Some(port_text) = port {
+        if port_text.is_empty() || !port_text.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("url port must be ASCII digits");
+        }
+        let number: u16 = port_text
+            .parse()
+            .map_err(|_| anyhow!("url port must be between 1 and 65535"))?;
+        if number == 0 {
+            bail!("url port must be between 1 and 65535");
+        }
+    }
+    if !has_valid_percent_encoding(remainder) {
+        bail!("url contains invalid percent-encoding");
+    }
+    Ok(())
+}
+
+/// Validate a text value against a named input format (`path`, `basename`,
+/// `url`, `email`, `uuid`, `ipv4`, `date`, or `datetime`).
+pub fn validate_text_format(format: &str, value: &str) -> Result<()> {
+    match format {
+        "path" => validate_path_text(value),
+        "basename" => validate_basename(value),
+        "url" => validate_url(value),
+        "email" => validate_email(value),
+        "uuid" => validate_uuid(value),
+        "ipv4" => validate_ipv4(value),
+        "date" => validate_date(value),
+        "datetime" => validate_datetime(value),
+        other => bail!("unknown input format {other:?}"),
+    }
+}
+
 // Collect the lookup index during the existing duplicate-name check. Keep all
 // declaration checks in their original order, before inspecting supplied keys.
 fn validate_schema<'a>(
@@ -423,6 +819,13 @@ fn validate_schema<'a>(
         }
         if !insert(input) {
             bail!("line {}: duplicate input {:?}", input.line, input.name);
+        }
+        if input.choices.is_some() && input.kind != InputType::Text {
+            bail!(
+                "line {}: `one of` requires a text input, not {}",
+                input.line,
+                input.kind
+            );
         }
         if let Some(default) = &input.default {
             input.validate_value(default)?;

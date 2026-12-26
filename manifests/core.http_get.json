@@ -1,0 +1,368 @@
+{
+  "name": "http.get",
+  "description": "Fetches an HTTP(S) resource with bounded response size, per-hop origin authorization, SSRF pinning, secret-header redaction, optional Retry-After retries, and offline dry_run or fixture_response modes.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "url": {
+      "type": "string",
+      "required": true,
+      "description": "Absolute https URL without embedded credentials or fragments; plain http is allowed only for loopback hosts when allow_loopback_http is true."
+    },
+    "headers": {
+      "type": "json",
+      "required": false,
+      "description": "Object mapping HTTP header names to string values. Credential-bearing headers are redacted in returned metadata."
+    },
+    "secret_headers": {
+      "type": "list",
+      "items": "string",
+      "required": false,
+      "description": "Additional header names treated as secrets for redaction, data-flow promotion, and cross-origin redirect stripping."
+    },
+    "parse_json": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true, strictly parse the response body as JSON and expose it in the json output field."
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "required": false,
+      "minimum": 1,
+      "maximum": 300000,
+      "description": "Global request timeout in milliseconds (1 through 300000; defaults to 30000)."
+    },
+    "max_bytes": {
+      "type": "integer",
+      "required": false,
+      "minimum": 1,
+      "maximum": 1048576,
+      "description": "Maximum response body size in bytes (1 through 1048576; defaults to 1048576)."
+    },
+    "max_redirects": {
+      "type": "integer",
+      "required": false,
+      "minimum": 0,
+      "maximum": 10,
+      "description": "Maximum redirect hops to follow (0 through 10; defaults to 5). Every hop is re-authorized."
+    },
+    "max_retries": {
+      "type": "integer",
+      "required": false,
+      "minimum": 0,
+      "maximum": 5,
+      "description": "Maximum retries on 429 or retryable 5xx/timeout responses (0 through 5; defaults to 0)."
+    },
+    "honor_retry_after": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true, honor numeric delta-seconds Retry-After headers up to max_retry_after_ms; defaults to true."
+    },
+    "max_retry_after_ms": {
+      "type": "integer",
+      "required": false,
+      "minimum": 0,
+      "maximum": 30000,
+      "description": "Upper bound in milliseconds on any single retry wait (0 through 30000; defaults to 30000)."
+    },
+    "allow_loopback_http": {
+      "type": "boolean",
+      "required": false,
+      "description": "Opt-in switch permitting plain http requests solely to loopback hosts for local fixtures; defaults to false."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true, validate the request and return planned metadata with redacted headers without opening a socket."
+    },
+    "fixture_response": {
+      "type": "json",
+      "required": false,
+      "description": "Offline replay object containing status, optional headers, and optional body string; never opens a socket."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "http.get"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "dry_run": {
+          "type": "boolean"
+        },
+        "method": {
+          "type": "text"
+        },
+        "url": {
+          "type": "text"
+        },
+        "origin": {
+          "type": "text"
+        },
+        "status": {
+          "type": "integer",
+          "nullable": true
+        },
+        "status_class": {
+          "type": "text",
+          "nullable": true
+        },
+        "error_code": {
+          "type": "text",
+          "nullable": true
+        },
+        "ok": {
+          "type": "boolean",
+          "nullable": true
+        },
+        "headers": {
+          "type": "json"
+        },
+        "request_headers": {
+          "type": "json"
+        },
+        "body": {
+          "type": "text",
+          "nullable": true
+        },
+        "json": {
+          "type": "json"
+        },
+        "byte_length": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "dry_run",
+        "method",
+        "url",
+        "origin",
+        "status",
+        "status_class",
+        "error_code",
+        "ok",
+        "headers",
+        "request_headers",
+        "body",
+        "json",
+        "byte_length",
+        "truncated"
+      ]
+    },
+    "capabilities": [
+      "network.connect"
+    ],
+    "effects": [
+      "network.connect"
+    ],
+    "ports": {
+      "inputs": {
+        "url": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "headers": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        },
+        "secret_headers": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "parse_json": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "timeout_ms": {
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "delivery": "single"
+        },
+        "max_bytes": {
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "delivery": "single"
+        },
+        "max_redirects": {
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "delivery": "single"
+        },
+        "max_retries": {
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "delivery": "single"
+        },
+        "honor_retry_after": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "max_retry_after_ms": {
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "delivery": "single"
+        },
+        "allow_loopback_http": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "fixture_response": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "dry_run": {
+                "type": "boolean"
+              },
+              "method": {
+                "type": "text"
+              },
+              "url": {
+                "type": "text"
+              },
+              "origin": {
+                "type": "text"
+              },
+              "status": {
+                "type": "integer",
+                "nullable": true
+              },
+              "status_class": {
+                "type": "text",
+                "nullable": true
+              },
+              "error_code": {
+                "type": "text",
+                "nullable": true
+              },
+              "ok": {
+                "type": "boolean",
+                "nullable": true
+              },
+              "headers": {
+                "type": "json"
+              },
+              "request_headers": {
+                "type": "json"
+              },
+              "body": {
+                "type": "text",
+                "nullable": true
+              },
+              "json": {
+                "type": "json"
+              },
+              "byte_length": {
+                "type": "integer"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "dry_run",
+              "method",
+              "url",
+              "origin",
+              "status",
+              "status_class",
+              "error_code",
+              "ok",
+              "headers",
+              "request_headers",
+              "body",
+              "json",
+              "byte_length",
+              "truncated"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "http get",
+    "fetch url"
+  ],
+  "examples": [
+    {
+      "program": "run http.get with url \"https://api.example.test/status\" and headers {\"Authorization\":\"Bearer demo-token\"} and dry_run true as result",
+      "expected_output": {
+        "dry_run": true,
+        "method": "GET",
+        "url": "https://api.example.test/status",
+        "origin": "https://api.example.test",
+        "status": null,
+        "status_class": null,
+        "error_code": null,
+        "ok": null,
+        "headers": {},
+        "request_headers": {
+          "authorization": "[REDACTED]"
+        },
+        "body": null,
+        "json": null,
+        "byte_length": 0,
+        "truncated": false
+      }
+    }
+  ]
+}

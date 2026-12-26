@@ -1539,14 +1539,179 @@ impl Default for HttpGetOptions {
 
 pub const DEFAULT_HTTP_REDIRECTS: u8 = 5;
 pub const MAX_HTTP_REDIRECTS: u8 = 10;
+pub const MAX_HTTP_RETRIES: u8 = 5;
+pub const DEFAULT_MAX_RETRY_AFTER_MS: u64 = 30_000;
+pub const MAX_DOWNLOAD_BYTES: usize = 64 * 1_048_576;
 
-/// A typed `http.get` result. Status codes other than redirects are returned
-/// as data; the caller decides what a 4xx or 5xx means.
+/// HTTP methods supported by the in-process `http.request` applet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+    Options,
+}
+
+impl HttpMethod {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_uppercase().as_str() {
+            "GET" => Some(Self::Get),
+            "POST" => Some(Self::Post),
+            "PUT" => Some(Self::Put),
+            "PATCH" => Some(Self::Patch),
+            "DELETE" => Some(Self::Delete),
+            "HEAD" => Some(Self::Head),
+            "OPTIONS" => Some(Self::Options),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+            Self::Head => "HEAD",
+            Self::Options => "OPTIONS",
+        }
+    }
+
+    pub const fn is_idempotent(self) -> bool {
+        matches!(
+            self,
+            Self::Get | Self::Put | Self::Delete | Self::Head | Self::Options
+        )
+    }
+
+    pub const fn accepts_body(self) -> bool {
+        matches!(self, Self::Post | Self::Put | Self::Patch)
+    }
+}
+
+/// Options for the in-process `http.request` and `http.download` clients.
+#[derive(Clone)]
+pub struct HttpRequestOptions {
+    pub method: HttpMethod,
+    pub headers: Vec<(String, String)>,
+    /// Extra header names (case-insensitive) treated as secret for redaction
+    /// and stripped on cross-origin redirects.
+    pub secret_headers: Vec<String>,
+    pub body: Option<Vec<u8>>,
+    pub timeout_ms: u64,
+    /// Response body limit (`DEFAULT_MAX_RESPONSE_BYTES` for `http_request`,
+    /// `MAX_DOWNLOAD_BYTES` for `http_download_bytes`).
+    pub max_bytes: usize,
+    /// Redirect hops followed before failing; clamped to `MAX_HTTP_REDIRECTS`.
+    /// Each hop is re-authorized and cross-origin sensitive headers are stripped.
+    pub max_redirects: u8,
+    /// Bounded retry count for retryable statuses (429, 502, 503, 504) and,
+    /// for idempotent methods (or when `retry_non_idempotent` is true),
+    /// transport timeouts. Clamped to `MAX_HTTP_RETRIES`.
+    pub max_retries: u8,
+    /// Honor numeric delta-seconds `Retry-After` headers when retrying.
+    pub honor_retry_after: bool,
+    /// Upper bound on any single retry wait, clamped to `DEFAULT_MAX_RETRY_AFTER_MS`.
+    pub max_retry_after_ms: u64,
+    /// Allow retrying non-idempotent methods on 502/503/504 or timeout.
+    pub retry_non_idempotent: bool,
+    /// The loopback-fixture switch. Without it only `https` URLs are sent;
+    /// with it, plain `http` is also allowed, but only to a loopback host.
+    pub allow_loopback_http_fixture: bool,
+    /// Helper executable for hostname resolution (the CLI itself).
+    pub resolver_helper: Option<PathBuf>,
+}
+
+impl fmt::Debug for HttpRequestOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HttpRequestOptions")
+            .field("method", &self.method)
+            .field(
+                "headers",
+                &crate::capabilities::redact_http_headers(&self.headers, &self.secret_headers),
+            )
+            .field("secret_headers", &self.secret_headers)
+            .field(
+                "body",
+                &self
+                    .body
+                    .as_ref()
+                    .map(|bytes| format!("<redacted:{}-bytes>", bytes.len())),
+            )
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_bytes", &self.max_bytes)
+            .field("max_redirects", &self.max_redirects)
+            .field("max_retries", &self.max_retries)
+            .field("honor_retry_after", &self.honor_retry_after)
+            .field("max_retry_after_ms", &self.max_retry_after_ms)
+            .field("retry_non_idempotent", &self.retry_non_idempotent)
+            .field(
+                "allow_loopback_http_fixture",
+                &self.allow_loopback_http_fixture,
+            )
+            .field("resolver_helper", &self.resolver_helper)
+            .finish()
+    }
+}
+
+impl Default for HttpRequestOptions {
+    fn default() -> Self {
+        Self {
+            method: HttpMethod::Get,
+            headers: Vec::new(),
+            secret_headers: Vec::new(),
+            body: None,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            max_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_redirects: DEFAULT_HTTP_REDIRECTS,
+            max_retries: 0,
+            honor_retry_after: true,
+            max_retry_after_ms: DEFAULT_MAX_RETRY_AFTER_MS,
+            retry_non_idempotent: false,
+            allow_loopback_http_fixture: false,
+            resolver_helper: None,
+        }
+    }
+}
+
+/// A typed `http.get` / `http.request` result. Status codes other than
+/// followed redirects are returned as data; the caller decides what a 4xx or
+/// 5xx means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+/// Metadata returned by [`http_download_bytes`] after streaming a response
+/// through the caller's chunk sink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpDownloadOutcome {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub resumed_from: u64,
+    pub bytes_received: u64,
+    pub retries: u8,
+}
+
+/// Parse a `Retry-After` response header expressed as delta-seconds into
+/// milliseconds. HTTP-date values and malformed strings return `None`.
+pub fn parse_retry_after_ms(headers: &[(String, String)]) -> Option<u64> {
+    let raw = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .map(|(_, value)| value.trim())?;
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let seconds = raw.parse::<u64>().ok()?;
+    Some(seconds.saturating_mul(1000))
 }
 
 /// Send a GET request to `url`. `authorize` runs before any connection to a
@@ -1559,21 +1724,94 @@ pub fn http_get(
     options: &HttpGetOptions,
     authorize: &dyn Fn(&str) -> Result<bool, RemoteError>,
 ) -> Result<HttpResponse, RemoteError> {
+    let request_options = HttpRequestOptions {
+        method: HttpMethod::Get,
+        headers: vec![("Accept".to_owned(), "*/*".to_owned())],
+        timeout_ms: options.timeout_ms,
+        max_bytes: options.max_bytes,
+        max_redirects: options.max_redirects,
+        allow_loopback_http_fixture: options.allow_loopback_http_fixture,
+        resolver_helper: options.resolver_helper.clone(),
+        ..HttpRequestOptions::default()
+    };
+    http_request(url, &request_options, authorize)
+}
+
+/// Send an HTTP request using `options`, enforcing URL validation, header
+/// validation, per-hop origin authorization, cross-origin sensitive-header
+/// stripping, bounded `Retry-After` retries, and bounded response reading.
+pub fn http_request(
+    url: &str,
+    options: &HttpRequestOptions,
+    authorize: &dyn Fn(&str) -> Result<bool, RemoteError>,
+) -> Result<HttpResponse, RemoteError> {
     let cancelled = Arc::new(AtomicBool::new(false));
+    http_request_with_cancel(url, options, authorize, &cancelled)
+}
+
+/// Like [`http_request`], with an explicit cooperative cancellation flag.
+pub fn http_request_with_cancel(
+    url: &str,
+    options: &HttpRequestOptions,
+    authorize: &dyn Fn(&str) -> Result<bool, RemoteError>,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<HttpResponse, RemoteError> {
+    validate_http_headers(&options.headers)?;
     let timeout_ms = options.timeout_ms.clamp(1, MAX_TIMEOUT_MS);
     let max_bytes = options.max_bytes.min(DEFAULT_MAX_RESPONSE_BYTES);
     let max_redirects = options.max_redirects.min(MAX_HTTP_REDIRECTS);
+    let max_retries = options.max_retries.min(MAX_HTTP_RETRIES);
+    let max_retry_after_ms = options.max_retry_after_ms.min(DEFAULT_MAX_RETRY_AFTER_MS);
     let mut current = parse_http_get_url(url, options.allow_loopback_http_fixture)?;
+    let mut method = options.method;
+    let mut body = options.body.clone();
+    let mut headers = options.headers.clone();
     let mut hops = 0_u8;
+    let mut retries = 0_u8;
     loop {
         let granted = authorize(current.as_str())?;
-        let response = send_http_get(&current, &cancelled, timeout_ms, options, granted)?;
+        let response = match send_http_request(
+            &current,
+            method,
+            &headers,
+            body.as_deref(),
+            cancelled,
+            timeout_ms,
+            options.allow_loopback_http_fixture,
+            options.resolver_helper.clone(),
+            granted,
+        ) {
+            Ok(response) => response,
+            Err(error)
+                if error.kind == RemoteErrorKind::Timeout
+                    && retries < max_retries
+                    && (method.is_idempotent() || options.retry_non_idempotent) =>
+            {
+                let delay_ms = retry_backoff_ms(retries, max_retry_after_ms);
+                retries += 1;
+                sleep_cancellable(delay_ms, cancelled, EffectCertainty::NotStarted)?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let status = response.status().as_u16();
-        let location = response
-            .headers()
-            .get("location")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+        let response_headers = collect_response_headers(response.headers());
+        if let Some(delay_ms) = retry_delay_for_status(
+            status,
+            &response_headers,
+            method,
+            retries,
+            max_retries,
+            options.honor_retry_after,
+            max_retry_after_ms,
+            options.retry_non_idempotent,
+        ) {
+            retries += 1;
+            drop(response);
+            sleep_cancellable(delay_ms, cancelled, EffectCertainty::NotStarted)?;
+            continue;
+        }
+        let location = header_value(&response_headers, "location").map(str::to_owned);
         let redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
         if let (true, Some(location)) = (redirect, location) {
             if hops >= max_redirects {
@@ -1583,47 +1821,231 @@ pub fn http_get(
                 ));
             }
             hops += 1;
+            let previous_origin = origin_key(&current);
             let next = current.join(&location).map_err(|_| {
                 RemoteError::new(
                     RemoteErrorKind::InvalidResponse,
                     EffectCertainty::NotStarted,
                 )
             })?;
-            current = parse_http_get_url(next.as_str(), options.allow_loopback_http_fixture)?;
+            let next = parse_http_get_url(next.as_str(), options.allow_loopback_http_fixture)?;
+            if origin_key(&next) != previous_origin {
+                strip_sensitive_headers(&mut headers, &options.secret_headers);
+            }
+            match status {
+                303 if !matches!(method, HttpMethod::Get | HttpMethod::Head) => {
+                    method = HttpMethod::Get;
+                    body = None;
+                    remove_content_headers(&mut headers);
+                }
+                301 | 302 if method == HttpMethod::Post => {
+                    method = HttpMethod::Get;
+                    body = None;
+                    remove_content_headers(&mut headers);
+                }
+                _ => {}
+            }
+            current = next;
             continue;
         }
-        let headers = response
-            .headers()
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_owned(),
-                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                )
-            })
-            .collect();
-        let mut body = response.into_body();
-        let bytes = read_bounded(
-            body.as_reader(),
-            max_bytes,
-            &cancelled,
-            EffectCertainty::NotStarted,
-        )?;
+        let bytes = if method == HttpMethod::Head {
+            Vec::new()
+        } else {
+            let mut body_reader = response.into_body();
+            read_bounded(
+                body_reader.as_reader(),
+                max_bytes,
+                cancelled,
+                EffectCertainty::NotStarted,
+            )?
+        };
         return Ok(HttpResponse {
             status,
-            headers,
+            headers: response_headers,
             body: bytes,
         });
     }
 }
 
-/// Validate an `http.get` URL before any policy or network step: no embedded
-/// credentials, and `https` unless the loopback-fixture switch is set and the
-/// host is loopback.
+/// Stream a GET download to `on_chunk(reset_part, bytes)`. When
+/// `resume_from > 0`, sends `Range: bytes=<resume_from>-`:
+/// - `206 Partial Content` validates `Content-Range` starts at `resume_from`
+///   and calls `on_chunk(false, ...)` so the caller appends.
+/// - `200 OK` resets `resumed_from` to `0` and signals `on_chunk(true, ...)`
+///   on the first chunk so the caller truncates before writing.
+/// - Non-2xx statuses never invoke `on_chunk`, so error bodies cannot corrupt
+///   a partial download file.
+pub fn http_download_bytes(
+    url: &str,
+    options: &HttpRequestOptions,
+    resume_from: u64,
+    authorize: &dyn Fn(&str) -> Result<bool, RemoteError>,
+    cancelled: &Arc<AtomicBool>,
+    on_chunk: &mut dyn FnMut(bool, &[u8]) -> Result<(), RemoteError>,
+) -> Result<HttpDownloadOutcome, RemoteError> {
+    validate_http_headers(&options.headers)?;
+    let timeout_ms = options.timeout_ms.clamp(1, MAX_TIMEOUT_MS);
+    let max_bytes = options.max_bytes.min(MAX_DOWNLOAD_BYTES) as u64;
+    let max_redirects = options.max_redirects.min(MAX_HTTP_REDIRECTS);
+    let max_retries = options.max_retries.min(MAX_HTTP_RETRIES);
+    let max_retry_after_ms = options.max_retry_after_ms.min(DEFAULT_MAX_RETRY_AFTER_MS);
+    if resume_from > max_bytes {
+        return Err(RemoteError::new(
+            RemoteErrorKind::ResponseTooLarge,
+            EffectCertainty::NotStarted,
+        ));
+    }
+    let mut current = parse_http_get_url(url, options.allow_loopback_http_fixture)?;
+    let mut headers = options.headers.clone();
+    if resume_from > 0 && header_value(&headers, "range").is_none() {
+        headers.push(("Range".to_owned(), format!("bytes={resume_from}-")));
+    }
+    let mut hops = 0_u8;
+    let mut retries = 0_u8;
+    loop {
+        let granted = authorize(current.as_str())?;
+        let response = match send_http_request(
+            &current,
+            HttpMethod::Get,
+            &headers,
+            None,
+            cancelled,
+            timeout_ms,
+            options.allow_loopback_http_fixture,
+            options.resolver_helper.clone(),
+            granted,
+        ) {
+            Ok(response) => response,
+            Err(error) if error.kind == RemoteErrorKind::Timeout && retries < max_retries => {
+                let delay_ms = retry_backoff_ms(retries, max_retry_after_ms);
+                retries += 1;
+                sleep_cancellable(delay_ms, cancelled, EffectCertainty::NotStarted)?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let status = response.status().as_u16();
+        let response_headers = collect_response_headers(response.headers());
+        if let Some(delay_ms) = retry_delay_for_status(
+            status,
+            &response_headers,
+            HttpMethod::Get,
+            retries,
+            max_retries,
+            options.honor_retry_after,
+            max_retry_after_ms,
+            true,
+        ) {
+            retries += 1;
+            drop(response);
+            sleep_cancellable(delay_ms, cancelled, EffectCertainty::NotStarted)?;
+            continue;
+        }
+        let location = header_value(&response_headers, "location").map(str::to_owned);
+        let redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
+        if let (true, Some(location)) = (redirect, location) {
+            if hops >= max_redirects {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::InvalidResponse,
+                    EffectCertainty::NotStarted,
+                ));
+            }
+            hops += 1;
+            let previous_origin = origin_key(&current);
+            let next = current.join(&location).map_err(|_| {
+                RemoteError::new(
+                    RemoteErrorKind::InvalidResponse,
+                    EffectCertainty::NotStarted,
+                )
+            })?;
+            let next = parse_http_get_url(next.as_str(), options.allow_loopback_http_fixture)?;
+            if origin_key(&next) != previous_origin {
+                strip_sensitive_headers(&mut headers, &options.secret_headers);
+            }
+            current = next;
+            continue;
+        }
+        if !(200..=299).contains(&status) {
+            return Ok(HttpDownloadOutcome {
+                status,
+                headers: response_headers,
+                resumed_from: resume_from,
+                bytes_received: 0,
+                retries,
+            });
+        }
+        let (effective_resume, mut reset_pending) = if resume_from > 0 && status == 206 {
+            let content_range = header_value(&response_headers, "content-range");
+            if !content_range_starts_at(content_range, resume_from) {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::InvalidResponse,
+                    EffectCertainty::NotStarted,
+                ));
+            }
+            (resume_from, false)
+        } else if resume_from > 0 && status == 200 {
+            (0_u64, true)
+        } else {
+            (0_u64, resume_from > 0)
+        };
+        let mut received = 0_u64;
+        let mut body_reader = response.into_body();
+        let mut reader = body_reader.as_reader();
+        let mut buffer = [0_u8; 8192];
+        loop {
+            check_cancel(cancelled, EffectCertainty::NotStarted)?;
+            let count = reader.read(&mut buffer).map_err(|error| {
+                if cancelled.load(Ordering::Relaxed) {
+                    RemoteError::new(RemoteErrorKind::Cancelled, EffectCertainty::NotStarted)
+                } else if is_timeout(&error) {
+                    RemoteError::new(RemoteErrorKind::Timeout, EffectCertainty::NotStarted)
+                } else {
+                    RemoteError::new(RemoteErrorKind::Transport, EffectCertainty::NotStarted)
+                }
+            })?;
+            if count == 0 {
+                if reset_pending {
+                    on_chunk(true, &[])?;
+                }
+                break;
+            }
+            received = received.saturating_add(count as u64);
+            if effective_resume.saturating_add(received) > max_bytes {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::ResponseTooLarge,
+                    EffectCertainty::NotStarted,
+                ));
+            }
+            on_chunk(reset_pending, &buffer[..count])?;
+            reset_pending = false;
+        }
+        return Ok(HttpDownloadOutcome {
+            status,
+            headers: response_headers,
+            resumed_from: effective_resume,
+            bytes_received: received,
+            retries,
+        });
+    }
+}
+
+/// Validate an `http.get` / `http.request` / `http.download` URL before any
+/// policy or network step: no embedded credentials, and `https` unless the
+/// loopback-fixture switch is set and the host is loopback.
 fn parse_http_get_url(value: &str, allow_loopback_http: bool) -> Result<Url, RemoteError> {
     let invalid = || RemoteError::new(RemoteErrorKind::InvalidRequest, EffectCertainty::NotStarted);
+    if value
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte == b'\\')
+    {
+        return Err(invalid());
+    }
     let parsed = Url::parse(value).map_err(|_| invalid())?;
-    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.host().is_none() {
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host().is_none()
+        || parsed.fragment().is_some()
+    {
         return Err(invalid());
     }
     let loopback_http =
@@ -1634,29 +2056,237 @@ fn parse_http_get_url(value: &str, allow_loopback_http: bool) -> Result<Url, Rem
     Ok(parsed)
 }
 
-fn send_http_get(
+fn validate_http_headers(headers: &[(String, String)]) -> Result<(), RemoteError> {
+    let invalid = || RemoteError::new(RemoteErrorKind::InvalidRequest, EffectCertainty::NotStarted);
+    for (name, value) in headers {
+        if name.is_empty()
+            || !name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            })
+        {
+            return Err(invalid());
+        }
+        if value
+            .bytes()
+            .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n')
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+fn collect_response_headers(headers: &ureq::http::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], target: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(target))
+        .map(|(_, value)| value.as_str())
+}
+
+fn origin_key(url: &Url) -> (String, String, Option<u16>) {
+    (
+        url.scheme().to_ascii_lowercase(),
+        url.host_str().unwrap_or_default().to_ascii_lowercase(),
+        url.port_or_known_default(),
+    )
+}
+
+fn strip_sensitive_headers(headers: &mut Vec<(String, String)>, extra_secret_headers: &[String]) {
+    headers.retain(|(name, _)| {
+        !crate::capabilities::is_sensitive_http_header_with_extra(name, extra_secret_headers)
+    });
+}
+
+fn remove_content_headers(headers: &mut Vec<(String, String)>) {
+    headers.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case("content-length")
+            && !name.eq_ignore_ascii_case("content-type")
+            && !name.eq_ignore_ascii_case("content-encoding")
+            && !name.eq_ignore_ascii_case("transfer-encoding")
+    });
+}
+
+fn content_range_starts_at(header: Option<&str>, expected_start: u64) -> bool {
+    let Some(header) = header else {
+        return false;
+    };
+    let Some(rest) = header.trim().strip_prefix("bytes ") else {
+        return false;
+    };
+    let Some((start_str, _)) = rest.split_once('-') else {
+        return false;
+    };
+    start_str.trim().parse::<u64>().ok() == Some(expected_start)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retry_delay_for_status(
+    status: u16,
+    headers: &[(String, String)],
+    method: HttpMethod,
+    retries: u8,
+    max_retries: u8,
+    honor_retry_after: bool,
+    max_retry_after_ms: u64,
+    retry_non_idempotent: bool,
+) -> Option<u64> {
+    if retries >= max_retries {
+        return None;
+    }
+    let retryable_status = match status {
+        429 => true,
+        502 | 503 | 504 => method.is_idempotent() || retry_non_idempotent,
+        _ => false,
+    };
+    if !retryable_status {
+        return None;
+    }
+    if honor_retry_after {
+        if let Some(delay_ms) = parse_retry_after_ms(headers) {
+            return Some(delay_ms.min(max_retry_after_ms));
+        }
+    }
+    Some(retry_backoff_ms(retries, max_retry_after_ms))
+}
+
+fn retry_backoff_ms(attempt: u8, max_wait_ms: u64) -> u64 {
+    (50_u64.saturating_mul(1_u64 << attempt.min(5)))
+        .min(1_000)
+        .min(max_wait_ms)
+}
+
+fn sleep_cancellable(
+    delay_ms: u64,
+    cancelled: &AtomicBool,
+    certainty: EffectCertainty,
+) -> Result<(), RemoteError> {
+    let delay = Duration::from_millis(delay_ms);
+    let started = Instant::now();
+    while started.elapsed() < delay {
+        check_cancel(cancelled, certainty)?;
+        let remaining = delay.saturating_sub(started.elapsed());
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+    check_cancel(cancelled, certainty)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_http_request(
     url: &Url,
+    method: HttpMethod,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
     cancelled: &Arc<AtomicBool>,
     timeout_ms: u64,
-    options: &HttpGetOptions,
+    allow_loopback: bool,
+    resolver_helper: Option<PathBuf>,
     granted_origin: bool,
 ) -> Result<ureq::http::Response<ureq::Body>, RemoteError> {
     let agent = http_agent(
         timeout_ms,
         Arc::clone(cancelled),
         HttpAgentPolicy {
-            helper: options.resolver_helper.clone(),
+            helper: resolver_helper,
             process_observer: None,
-            allow_loopback: options.allow_loopback_http_fixture,
+            allow_loopback,
             granted_origin,
         },
     );
     check_cancel(cancelled, EffectCertainty::NotStarted)?;
-    agent
-        .get(url.as_str())
-        .header("Accept", "*/*")
-        .call()
-        .map_err(|error| map_ureq_error(error, EffectCertainty::NotStarted, cancelled))
+    let has_accept = header_value(headers, "accept").is_some();
+    let result = match method {
+        HttpMethod::Get => {
+            let mut request = agent.get(url.as_str());
+            if !has_accept {
+                request = request.header("Accept", "*/*");
+            }
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            request.call()
+        }
+        HttpMethod::Delete => {
+            let mut request = agent.delete(url.as_str());
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            request.call()
+        }
+        HttpMethod::Head => {
+            let mut request = agent.head(url.as_str());
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            request.call()
+        }
+        HttpMethod::Options => {
+            let mut request = agent.options(url.as_str());
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            request.call()
+        }
+        HttpMethod::Post => {
+            let mut request = agent.post(url.as_str());
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            match body {
+                Some(bytes) => request.send(bytes),
+                None => request.send_empty(),
+            }
+        }
+        HttpMethod::Put => {
+            let mut request = agent.put(url.as_str());
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            match body {
+                Some(bytes) => request.send(bytes),
+                None => request.send_empty(),
+            }
+        }
+        HttpMethod::Patch => {
+            let mut request = agent.patch(url.as_str());
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            match body {
+                Some(bytes) => request.send(bytes),
+                None => request.send_empty(),
+            }
+        }
+    };
+    result.map_err(|error| map_ureq_error(error, EffectCertainty::NotStarted, cancelled))
 }
 
 /// One decoded event from a remote event port. Delivery is at-least-once:

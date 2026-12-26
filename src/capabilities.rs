@@ -4118,12 +4118,74 @@ pub fn authorize_network_endpoint(
     Ok(())
 }
 
+/// Canonical names of the in-process HTTP applets governed by network
+/// capability grants, origin allowlists, and data-flow policies.
+pub const HTTP_APPLET_NAMES: &[&str] = &["http.request", "http.get", "http.download"];
+
+/// Standard HTTP header names whose values carry credentials or session state.
+/// Matched case-insensitively for redaction, data-flow promotion, and
+/// cross-origin redirect stripping.
+const SENSITIVE_HTTP_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+    "x-secret",
+    "x-session-token",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "private-token",
+    "www-authenticate",
+    "proxy-authenticate",
+];
+
+/// Canonical placeholder used when redacting sensitive HTTP header values.
+pub const REDACTED_HEADER_VALUE: &str = "[REDACTED]";
+
+/// Whether `name` is a standard credential-bearing HTTP header (case-insensitive).
+pub fn is_sensitive_http_header(name: &str) -> bool {
+    SENSITIVE_HTTP_HEADERS
+        .iter()
+        .any(|header| header.eq_ignore_ascii_case(name))
+}
+
+/// Whether `name` is a standard credential-bearing HTTP header or explicitly
+/// listed in `extra_secret_headers` (case-insensitive).
+pub fn is_sensitive_http_header_with_extra(name: &str, extra_secret_headers: &[String]) -> bool {
+    is_sensitive_http_header(name)
+        || extra_secret_headers
+            .iter()
+            .any(|header| header.eq_ignore_ascii_case(name))
+}
+
+/// Return a copy of `headers` with every sensitive header value replaced by
+/// [`REDACTED_HEADER_VALUE`]. Header names and order are preserved.
+pub fn redact_http_headers(
+    headers: &[(String, String)],
+    extra_secret_headers: &[String],
+) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            if is_sensitive_http_header_with_extra(name, extra_secret_headers) {
+                (name.clone(), REDACTED_HEADER_VALUE.to_owned())
+            } else {
+                (name.clone(), value.clone())
+            }
+        })
+        .collect()
+}
+
 /// Authorize one HTTP(S) request URL made by an in-process HTTP applet
-/// (`http.get`), before any connection to its origin. The rules match
-/// `authorize_network_endpoint` (grant, origin allowlist, by-name SSRF check,
-/// data-flow sink), but the applet has no remote-backend manifest, so the
-/// grant is looked up by `applet_name` alone. The caller runs this once for
-/// the request and once per redirect hop.
+/// (`http.request`, `http.get`, `http.download`), before any connection to its
+/// origin. The rules match `authorize_network_endpoint` (grant, origin
+/// allowlist, by-name SSRF check, data-flow sink), but the applet has no
+/// remote-backend manifest, so the grant is looked up by `applet_name` alone.
+/// The caller runs this once for the request and once per redirect hop.
 ///
 /// `allow_loopback` is true only for the loopback fixture switch. Returns
 /// whether this origin is listed explicitly in `network_origins`: only a
@@ -4226,6 +4288,28 @@ pub fn authorize_http_origin(
     }
     crate::security::authorize_data_flow_set(registry, applet_name, url, sensitivities)?;
     Ok(listed)
+}
+
+/// Authorize one HTTP(S) request URL while automatically promoting the
+/// data-flow sensitivity set to include [`Sensitivity::Secret`] whenever any
+/// outgoing header is credential-bearing or listed in `extra_secret_headers`.
+pub fn authorize_http_origin_with_headers(
+    registry: &Registry,
+    applet_name: &str,
+    url: &str,
+    allow_loopback: bool,
+    sensitivities: &SensitivitySet,
+    request_headers: &[(String, String)],
+    extra_secret_headers: &[String],
+) -> Result<bool> {
+    let mut effective = sensitivities.clone();
+    if request_headers
+        .iter()
+        .any(|(name, _)| is_sensitive_http_header_with_extra(name, extra_secret_headers))
+    {
+        effective.insert(Sensitivity::Secret);
+    }
+    authorize_http_origin(registry, applet_name, url, allow_loopback, &effective)
 }
 
 /// Authorize a custom `@execute-model` endpoint against the same policy grants

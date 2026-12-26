@@ -127,10 +127,38 @@ separate integration steps; `src/capabilities.rs` exposes `LocalSinkGrant`,
 `authorize_model_sink` for both.
 
 A data-flow policy does not inspect or mediate network traffic opened directly by
-an arbitrary native child process. The in-process HTTP GET request (`http.get`,
-in progress under #323) is checked through the same origin and label rules
-before each connection, including each redirect hop. It is not yet callable
-from a `.program`: its applet dispatch and manifest are still pending. Without a data-flow policy, legacy
+an arbitrary native child process. The in-process HTTP applets (`http.request`,
+`http.get`, and `http.download`, under #323) are governed by the same origin
+allowlist and data-flow label rules before each connection, including every
+redirect hop (`capabilities::authorize_http_origin` and
+`capabilities::authorize_http_origin_with_headers`):
+
+- **Origin authorization and SSRF guard:** URLs must be `https://` without
+  embedded credentials or fragments; plain `http://` is permitted only to
+  loopback hosts when `allow_loopback_http` is explicitly enabled for local
+  testing/fixtures. Redirects re-authorize every hop and strip sensitive headers
+  on cross-origin redirects. Proxies are always disabled.
+- **Secret-header redaction and sensitivity promotion:** Standard
+  credential-bearing headers (`Authorization`, `Proxy-Authorization`, `Cookie`,
+  `Set-Cookie`, `X-Api-Key`, `Api-Key`, `X-Auth-Token`, `X-Access-Token`,
+  `X-Secret`, `X-Session-Token`, `X-CSRF-Token`, `X-XSRF-Token`,
+  `Private-Token`, `WWW-Authenticate`, `Proxy-Authenticate`) plus any header
+  names supplied in `secret_headers` are matched case-insensitively, replaced
+  with `[REDACTED]` in returned `request_headers`/`headers` metadata and `Debug`
+  formatting (`capabilities::redact_http_headers`), stripped on cross-origin
+  redirects, and promote the request's data-flow sensitivity set to include
+  `secret` when checked through `authorize_http_origin_with_headers`.
+- **Offline deterministic mode:** `dry_run: true` and `fixture_response` never
+  open a socket and work across both lean and `--features remote` builds.
+  `http.download` writes to a sibling `.part` file (with `Range` resume when
+  enabled), verifies `expected_sha256` before publishing, removes `.part` on
+  checksum mismatch, and atomically replaces the destination file.
+
+Note: runtime wiring in `src/applets/mod.rs` (dispatch arms) and
+`src/runtime.rs` (passing the active `Registry` into
+`authorize_http_origin_with_headers`) is tracked separately; direct calls to
+`execute_with_context` still enforce URL validation, plain-HTTP loopback gating,
+and connect-time SSRF protection. Without a data-flow policy, legacy
 host-managed remote behavior is preserved. A capability policy alone does not
 authorize or constrain remote data labels; the CLI warns that remote egress
 and persistence are outside data-flow grants when only the capability policy

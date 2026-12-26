@@ -21,6 +21,7 @@ mod formats;
 mod glob;
 mod gsettings;
 mod hash;
+mod http;
 mod hypr;
 mod i18n;
 mod ini;
@@ -508,6 +509,9 @@ pub fn execute_with_context(
         "fs.unlink_checked" => filesystem::unlink_checked(args, cwd, context),
         "jsonc.set" => jsonc::set(args, cwd, context),
         "jsonc.remove" => jsonc::remove(args, cwd, context),
+        "http.request" => http::request(args, input, context),
+        "http.get" => http::get(args, context),
+        "http.download" => http::download(args, cwd, context),
         _ => Err(AppletError::failed(
             "unknown_operation",
             format!("unknown operation {operation:?}"),

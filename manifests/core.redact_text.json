@@ -1,6 +1,6 @@
 {
   "name": "redact.text",
-  "description": "Replaces credential-shaped tokens, email addresses, IPv4 addresses and caller-supplied literal values in text with numbered placeholders such as <email-1>, and returns the redacted text with a count per category. Reads and writes nothing; matched values are never returned.",
+  "description": "Redacts PEM private keys, URL credentials, credential-shaped tokens, email addresses, IPv4/IPv6 addresses, MAC addresses and caller-supplied literal values in text. Supports mask (numbered placeholders), drop-line, and keyed-hash modes. Reads and writes nothing; matched values are omitted unless include_map is true.",
   "binary": "@execute-applet",
   "accepts_stdin": false,
   "parameters": {
@@ -14,9 +14,30 @@
       "items": "string",
       "description": "Exact values to redact wherever they occur, such as a known password or account name. Empty values are ignored. At most 256 literals of up to 65536 bytes each."
     },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "mask",
+        "placeholder",
+        "drop_line",
+        "drop-line",
+        "keyed_hash",
+        "keyed-hash",
+        "hash"
+      ],
+      "description": "Redaction mode: mask/placeholder (default numbered placeholders such as <email-1>), drop_line/drop-line (remove lines containing any match), or keyed_hash/keyed-hash/hash (deterministic HMAC-SHA256 tags requiring hash_key)."
+    },
+    "hash_key": {
+      "type": "string",
+      "description": "Non-empty secret key required when mode is keyed_hash, keyed-hash, or hash."
+    },
+    "include_map": {
+      "type": "boolean",
+      "description": "Include the replacement-tag-to-original map in the output for local use with redact.restore. Defaults to false so matched values are never returned unless explicitly requested."
+    },
     "require_clean": {
       "type": "boolean",
-      "description": "Fail with not_clean when a detectable value survives masking; the failure never echoes the input. Omitted or false returns the masked text as usual."
+      "description": "Fail with not_clean when a detectable value survives redaction; the failure never echoes the input. Omitted or false returns the redacted text as usual."
     }
   },
   "arguments": [
@@ -57,19 +78,51 @@
             },
             "ipv4": {
               "type": "integer"
+            },
+            "url_credential": {
+              "type": "integer"
+            },
+            "pem_key": {
+              "type": "integer"
+            },
+            "pem_unterminated": {
+              "type": "integer"
+            },
+            "ipv6": {
+              "type": "integer"
+            },
+            "mac": {
+              "type": "integer"
             }
           },
           "required": [
             "literal",
             "token",
             "email",
-            "ipv4"
+            "ipv4",
+            "url_credential",
+            "pem_key",
+            "pem_unterminated",
+            "ipv6",
+            "mac"
           ]
+        },
+        "dropped_lines": {
+          "type": "integer"
+        },
+        "map": {
+          "type": "record",
+          "fields": {},
+          "additionalProperties": {
+            "type": "text"
+          }
         }
       },
       "required": [
         "text",
-        "counts"
+        "counts",
+        "dropped_lines",
+        "map"
       ]
     },
     "capabilities": [
@@ -90,6 +143,33 @@
             "items": {
               "type": "text"
             }
+          },
+          "delivery": "single"
+        },
+        "mode": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "mask",
+              "placeholder",
+              "drop_line",
+              "drop-line",
+              "keyed_hash",
+              "keyed-hash",
+              "hash"
+            ]
+          },
+          "delivery": "single"
+        },
+        "hash_key": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "include_map": {
+          "schema": {
+            "type": "boolean"
           },
           "delivery": "single"
         },
@@ -122,19 +202,51 @@
                   },
                   "ipv4": {
                     "type": "integer"
+                  },
+                  "url_credential": {
+                    "type": "integer"
+                  },
+                  "pem_key": {
+                    "type": "integer"
+                  },
+                  "pem_unterminated": {
+                    "type": "integer"
+                  },
+                  "ipv6": {
+                    "type": "integer"
+                  },
+                  "mac": {
+                    "type": "integer"
                   }
                 },
                 "required": [
                   "literal",
                   "token",
                   "email",
-                  "ipv4"
+                  "ipv4",
+                  "url_credential",
+                  "pem_key",
+                  "pem_unterminated",
+                  "ipv6",
+                  "mac"
                 ]
+              },
+              "dropped_lines": {
+                "type": "integer"
+              },
+              "map": {
+                "type": "record",
+                "fields": {},
+                "additionalProperties": {
+                  "type": "text"
+                }
               }
             },
             "required": [
               "text",
-              "counts"
+              "counts",
+              "dropped_lines",
+              "map"
             ]
           },
           "delivery": "single"
@@ -154,8 +266,15 @@
           "literal": 0,
           "token": 0,
           "email": 1,
-          "ipv4": 1
-        }
+          "ipv4": 1,
+          "url_credential": 0,
+          "pem_key": 0,
+          "pem_unterminated": 0,
+          "ipv6": 0,
+          "mac": 0
+        },
+        "dropped_lines": 0,
+        "map": {}
       }
     }
   ]

@@ -316,6 +316,8 @@ pub fn execute_with_context(
         "text.render" => template::render(args, cwd, context),
         "text.format" => template::format(args, context),
         "redact.text" => redact::text(args),
+        "redact.json" => redact::json(args),
+        "redact.restore" => redact::restore(args),
         "i18n.t" => i18n::translate(args, cwd, context),
         "desktop.entry_get" => desktop_entry::entry_get(args, context),
         "desktop.entry_set" => desktop_entry::entry_set(args, context),
@@ -787,8 +789,20 @@ mod tests {
         );
         assert_eq!(
             output["counts"],
-            json!({"literal": 1, "token": 1, "email": 1, "ipv4": 1})
+            json!({
+                "literal": 1,
+                "token": 1,
+                "email": 1,
+                "ipv4": 1,
+                "url_credential": 0,
+                "pem_key": 0,
+                "pem_unterminated": 0,
+                "ipv6": 0,
+                "mac": 0,
+            })
         );
+        assert_eq!(output["dropped_lines"], json!(0));
+        assert_eq!(output["map"], json!({}));
     }
 
     #[test]
@@ -798,8 +812,20 @@ mod tests {
         assert_eq!(output["text"], "nothing here");
         assert_eq!(
             output["counts"],
-            json!({"literal": 0, "token": 0, "email": 0, "ipv4": 0})
+            json!({
+                "literal": 0,
+                "token": 0,
+                "email": 0,
+                "ipv4": 0,
+                "url_credential": 0,
+                "pem_key": 0,
+                "pem_unterminated": 0,
+                "ipv6": 0,
+                "mac": 0,
+            })
         );
+        assert_eq!(output["dropped_lines"], json!(0));
+        assert_eq!(output["map"], json!({}));
     }
 
     #[test]

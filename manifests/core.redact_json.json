@@ -1,0 +1,315 @@
+{
+  "name": "redact.json",
+  "description": "Redacts structured JSON documents while preserving valid JSON structure. Values matching supplied RFC 6901 pointers or object keys (ASCII case-insensitive) are force-redacted in full; all other string values are scanned with the deterministic detectors and optional literals. Returns counts, dropped_lines, and the replacement map for redact.restore unless include_map is false.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "document": {
+      "type": "json",
+      "required": true,
+      "description": "JSON value to redact."
+    },
+    "pointers": {
+      "type": "list",
+      "items": "string",
+      "description": "RFC 6901 JSON pointers whose targeted values (and descendants) are force-redacted in full."
+    },
+    "keys": {
+      "type": "list",
+      "items": "string",
+      "description": "Object key names (matched ASCII case-insensitively) whose values are force-redacted in full wherever they appear."
+    },
+    "literals": {
+      "type": "list",
+      "items": "string",
+      "description": "Exact values to redact wherever they occur in string values. Empty values are ignored. At most 256 literals of up to 65536 bytes each."
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "mask",
+        "placeholder",
+        "drop_line",
+        "drop-line",
+        "keyed_hash",
+        "keyed-hash",
+        "hash"
+      ],
+      "description": "Redaction mode: mask/placeholder (default numbered placeholders), drop_line/drop-line (remove matching lines inside strings, blank force-redacted strings, null force-redacted scalars), or keyed_hash/keyed-hash/hash (deterministic HMAC-SHA256 tags requiring hash_key)."
+    },
+    "hash_key": {
+      "type": "string",
+      "description": "Non-empty secret key required when mode is keyed_hash, keyed-hash, or hash."
+    },
+    "include_map": {
+      "type": "boolean",
+      "description": "Include the replacement-tag-to-original map in the output for local use with redact.restore. Defaults to true."
+    },
+    "require_clean": {
+      "type": "boolean",
+      "description": "Fail with not_clean when any string value in the redacted JSON still contains a detectable value; the failure never echoes the input."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "redact.json"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "document": {
+          "type": "json"
+        },
+        "counts": {
+          "type": "record",
+          "fields": {
+            "literal": {
+              "type": "integer"
+            },
+            "token": {
+              "type": "integer"
+            },
+            "email": {
+              "type": "integer"
+            },
+            "ipv4": {
+              "type": "integer"
+            },
+            "url_credential": {
+              "type": "integer"
+            },
+            "pem_key": {
+              "type": "integer"
+            },
+            "pem_unterminated": {
+              "type": "integer"
+            },
+            "ipv6": {
+              "type": "integer"
+            },
+            "mac": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "literal",
+            "token",
+            "email",
+            "ipv4",
+            "url_credential",
+            "pem_key",
+            "pem_unterminated",
+            "ipv6",
+            "mac"
+          ]
+        },
+        "dropped_lines": {
+          "type": "integer"
+        },
+        "map": {
+          "type": "record",
+          "fields": {},
+          "additionalProperties": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "document",
+        "counts",
+        "dropped_lines",
+        "map"
+      ]
+    },
+    "capabilities": [
+      "json.transform"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "document": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        },
+        "pointers": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "keys": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "literals": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "mode": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "mask",
+              "placeholder",
+              "drop_line",
+              "drop-line",
+              "keyed_hash",
+              "keyed-hash",
+              "hash"
+            ]
+          },
+          "delivery": "single"
+        },
+        "hash_key": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "include_map": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "require_clean": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "document": {
+                "type": "json"
+              },
+              "counts": {
+                "type": "record",
+                "fields": {
+                  "literal": {
+                    "type": "integer"
+                  },
+                  "token": {
+                    "type": "integer"
+                  },
+                  "email": {
+                    "type": "integer"
+                  },
+                  "ipv4": {
+                    "type": "integer"
+                  },
+                  "url_credential": {
+                    "type": "integer"
+                  },
+                  "pem_key": {
+                    "type": "integer"
+                  },
+                  "pem_unterminated": {
+                    "type": "integer"
+                  },
+                  "ipv6": {
+                    "type": "integer"
+                  },
+                  "mac": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "literal",
+                  "token",
+                  "email",
+                  "ipv4",
+                  "url_credential",
+                  "pem_key",
+                  "pem_unterminated",
+                  "ipv6",
+                  "mac"
+                ]
+              },
+              "dropped_lines": {
+                "type": "integer"
+              },
+              "map": {
+                "type": "record",
+                "fields": {},
+                "additionalProperties": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "document",
+              "counts",
+              "dropped_lines",
+              "map"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "redact JSON"
+  ],
+  "examples": [
+    {
+      "program": "run redact.json with document {\"email\":\"ops@example.com\",\"secret\":\"pw\"} and keys [\"secret\"] as result",
+      "expected_output": {
+        "document": {
+          "email": "<email-1>",
+          "secret": "<literal-1>"
+        },
+        "counts": {
+          "literal": 1,
+          "token": 0,
+          "email": 1,
+          "ipv4": 0,
+          "url_credential": 0,
+          "pem_key": 0,
+          "pem_unterminated": 0,
+          "ipv6": 0,
+          "mac": 0
+        },
+        "dropped_lines": 0,
+        "map": {
+          "<email-1>": "ops@example.com",
+          "<literal-1>": "pw"
+        }
+      }
+    }
+  ]
+}

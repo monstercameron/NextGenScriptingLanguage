@@ -12,12 +12,15 @@
 //! `<email-1>`, numbered by first occurrence, so one secret always gets one
 //! placeholder within a call and the text stays readable.
 //!
-//! Covered: PEM private-key blocks, caller literals, URL userinfo credentials,
-//! token shapes, email addresses, IPv6 addresses, IPv4 addresses and MAC
-//! addresses. Not covered yet: hostnames, usernames, home paths, serials, UUIDs,
-//! Wi-Fi SSID and BSSID names, token query parameters, JWTs, entropy, OpenPGP
-//! blocks, non-ASCII domains, and allowlists.
+//! Covered: PEM private-key blocks (including OpenSSH private keys), caller
+//! literals, URL userinfo credentials, token shapes, email addresses, IPv6
+//! addresses, IPv4 addresses and MAC addresses. Modes: `mask` (numbered
+//! placeholders), `drop_line`/`drop-line` (remove lines with matches), and
+//! `keyed_hash`/`keyed-hash` (deterministic HMAC-SHA256 tags). Also supports
+//! structured JSON redaction (`redact_json`) and deterministic single-pass
+//! restoration (`redact_restore`).
 
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -25,6 +28,12 @@ use std::fmt;
 pub const MAX_LITERALS: usize = 256;
 /// Longest accepted literal value, in bytes.
 pub const MAX_LITERAL_BYTES: usize = 64 * 1024;
+/// Most JSON pointers accepted by one `redact_json` call.
+pub const MAX_JSON_POINTERS: usize = 256;
+/// Maximum JSON nesting depth traversed by `redact_json` and `require_clean_json`.
+pub const MAX_JSON_DEPTH: usize = 128;
+/// Most distinct entries allowed in a redaction or restoration map.
+pub const MAX_MAP_ENTRIES: usize = 65_536;
 
 /// Shortest body accepted after a token prefix or a `Bearer` keyword.
 const MIN_TOKEN_BODY: usize = 16;
@@ -147,11 +156,83 @@ impl Counts {
     }
 }
 
+/// How matched spans are transformed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// Replace each distinct value with a numbered placeholder such as `<email-1>`.
+    #[default]
+    Mask,
+    /// Remove every line that contains at least one matched span.
+    DropLine,
+    /// Replace each distinct value with a deterministic keyed HMAC-SHA256 tag
+    /// such as `<email:h:0123456789abcdef>`.
+    KeyedHash,
+}
+
+impl Mode {
+    /// Parse a mode name accepted by the redaction applets.
+    pub fn parse(raw: &str) -> Result<Self, RedactError> {
+        match raw {
+            "mask" | "placeholder" => Ok(Self::Mask),
+            "drop_line" | "drop-line" => Ok(Self::DropLine),
+            "keyed_hash" | "keyed-hash" | "hash" => Ok(Self::KeyedHash),
+            _ => Err(RedactError::InvalidMode),
+        }
+    }
+
+    /// Canonical mode name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mask => "mask",
+            Self::DropLine => "drop-line",
+            Self::KeyedHash => "keyed-hash",
+        }
+    }
+}
+
+/// Options shared by [`redact_text_with_options`] and [`redact_json`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RedactOptions<'a> {
+    pub literals: &'a [&'a str],
+    pub mode: Mode,
+    /// Secret key required when `mode` is [`Mode::KeyedHash`].
+    pub hash_key: Option<&'a str>,
+}
+
 /// The result of one redaction pass. It holds no matched values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Redaction {
     pub text: String,
     pub counts: Counts,
+}
+
+/// The result of a redaction pass that supports modes and optional map capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailedRedaction {
+    pub text: String,
+    pub counts: Counts,
+    pub dropped_lines: usize,
+    /// Maps each emitted replacement tag back to its original matched value.
+    /// Empty in [`Mode::DropLine`].
+    pub map: BTreeMap<String, String>,
+}
+
+/// The result of [`redact_json`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonRedaction {
+    pub document: Value,
+    pub counts: Counts,
+    pub dropped_lines: usize,
+    /// Maps each emitted replacement tag back to its original matched value.
+    /// Empty in [`Mode::DropLine`].
+    pub map: BTreeMap<String, String>,
+}
+
+/// The result of [`redact_restore`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restoration {
+    pub text: String,
+    pub replacements: usize,
 }
 
 /// Why a redaction pass refused its input. Each error fails closed: the caller
@@ -162,6 +243,12 @@ pub enum RedactError {
     LiteralTooLong,
     /// Internal invariant violation: a span was not on a character boundary.
     SpanOutOfRange,
+    InvalidMode,
+    MissingHashKey,
+    InvalidPointer,
+    TooManyPointers,
+    JsonDepthExceeded,
+    TooManyMapEntries,
 }
 
 impl fmt::Display for RedactError {
@@ -170,6 +257,12 @@ impl fmt::Display for RedactError {
             Self::TooManyLiterals => "too many redaction literals",
             Self::LiteralTooLong => "a redaction literal is too long",
             Self::SpanOutOfRange => "redaction span was not on a character boundary",
+            Self::InvalidMode => "redaction mode must be mask, drop-line, or keyed-hash",
+            Self::MissingHashKey => "keyed-hash mode requires a non-empty hash_key",
+            Self::InvalidPointer => "invalid RFC 6901 JSON pointer",
+            Self::TooManyPointers => "too many redaction JSON pointers",
+            Self::JsonDepthExceeded => "JSON nesting depth limit exceeded",
+            Self::TooManyMapEntries => "redaction map entry limit exceeded",
         })
     }
 }
@@ -229,6 +322,547 @@ pub fn redact_text(input: &str, literals: &[&str]) -> Result<Redaction, RedactEr
 /// clean: the caller must not send it.
 pub fn require_clean(input: &str, literals: &[&str]) -> bool {
     check_literals(literals).is_ok() && detect(input.as_bytes(), literals).is_empty()
+}
+
+/// Whether every string value inside `value` is clean according to
+/// [`require_clean`]. Exceeding [`MAX_JSON_DEPTH`] or literal limits returns
+/// `false` (fail closed).
+pub fn require_clean_json(value: &Value, literals: &[&str]) -> bool {
+    check_literals(literals).is_ok() && check_json_clean(value, literals, 0)
+}
+
+fn check_json_clean(value: &Value, literals: &[&str], depth: usize) -> bool {
+    if depth > MAX_JSON_DEPTH {
+        return false;
+    }
+    match value {
+        Value::String(text) => detect(text.as_bytes(), literals).is_empty(),
+        Value::Array(items) => items
+            .iter()
+            .all(|item| check_json_clean(item, literals, depth + 1)),
+        Value::Object(map) => map
+            .values()
+            .all(|item| check_json_clean(item, literals, depth + 1)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+/// Redact `input` according to `options`. Returns counts, dropped-line tally,
+/// and (when `record_map` is `true` and the mode is not [`Mode::DropLine`])
+/// the deterministic replacement map for [`redact_restore`].
+pub fn redact_text_with_options(
+    input: &str,
+    options: &RedactOptions<'_>,
+    record_map: bool,
+) -> Result<DetailedRedaction, RedactError> {
+    check_literals(options.literals)?;
+    let hash_key = validate_hash_key(options.mode, options.hash_key)?;
+    let mut state = RedactionState::new(options.mode, hash_key, record_map);
+    let text = state.redact_str(input, options.literals)?;
+    Ok(DetailedRedaction {
+        text,
+        counts: state.counts,
+        dropped_lines: state.dropped_lines,
+        map: state.map,
+    })
+}
+
+/// Redact a JSON document while preserving valid JSON structure.
+///
+/// Values matching any RFC 6901 pointer in `pointers` or sitting under any
+/// object key matching `keys` (ASCII case-insensitive) are force-redacted in
+/// full so opaque secrets (such as custom passwords) are scrubbed even without
+/// a pattern match. All other string values are scanned with the standard
+/// detectors and `options.literals`. One shared replacement table is used
+/// across the whole document so repeated secrets receive one stable tag.
+pub fn redact_json(
+    document: &Value,
+    options: &RedactOptions<'_>,
+    pointers: &[&str],
+    keys: &[&str],
+    record_map: bool,
+) -> Result<JsonRedaction, RedactError> {
+    check_literals(options.literals)?;
+    let hash_key = validate_hash_key(options.mode, options.hash_key)?;
+    let parsed_pointers = parse_pointers(pointers)?;
+    let normalized_keys: Vec<String> = keys
+        .iter()
+        .filter(|key| !key.is_empty())
+        .map(|key| key.to_ascii_lowercase())
+        .collect();
+    let active_pointers: Vec<usize> = (0..parsed_pointers.len()).collect();
+    let mut state = RedactionState::new(options.mode, hash_key, record_map);
+    let redacted = redact_json_value(
+        document,
+        options.literals,
+        &parsed_pointers,
+        &active_pointers,
+        &normalized_keys,
+        0,
+        false,
+        &mut state,
+    )?;
+    Ok(JsonRedaction {
+        document: redacted,
+        counts: state.counts,
+        dropped_lines: state.dropped_lines,
+        map: state.map,
+    })
+}
+
+/// Deterministically restore redacted tokens in `input` using `map`.
+///
+/// Runs a single forward scan (longest matching key first) so substituted
+/// values are never re-scanned or double-replaced.
+pub fn redact_restore(
+    input: &str,
+    map: &BTreeMap<String, String>,
+) -> Result<Restoration, RedactError> {
+    if map.len() > MAX_MAP_ENTRIES {
+        return Err(RedactError::TooManyMapEntries);
+    }
+    let matcher = RestoreMatcher::new(map);
+    Ok(matcher.restore_str(input))
+}
+
+/// Deterministically restore redacted tokens in every string value of a JSON
+/// document while preserving JSON structure and validity.
+pub fn redact_restore_json(
+    document: &Value,
+    map: &BTreeMap<String, String>,
+) -> Result<(Value, usize), RedactError> {
+    if map.len() > MAX_MAP_ENTRIES {
+        return Err(RedactError::TooManyMapEntries);
+    }
+    let matcher = RestoreMatcher::new(map);
+    let mut total = 0usize;
+    let restored = restore_json_value(document, &matcher, 0, &mut total)?;
+    Ok((restored, total))
+}
+
+fn restore_json_value(
+    value: &Value,
+    matcher: &RestoreMatcher<'_>,
+    depth: usize,
+    total: &mut usize,
+) -> Result<Value, RedactError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(RedactError::JsonDepthExceeded);
+    }
+    Ok(match value {
+        Value::String(text) => {
+            let restored = matcher.restore_str(text);
+            *total = total.saturating_add(restored.replacements);
+            Value::String(restored.text)
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(restore_json_value(item, matcher, depth + 1, total)?);
+            }
+            Value::Array(out)
+        }
+        Value::Object(entries) => {
+            let mut out = Map::new();
+            for (key, item) in entries {
+                out.insert(
+                    key.clone(),
+                    restore_json_value(item, matcher, depth + 1, total)?,
+                );
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    })
+}
+
+struct RestoreMatcher<'a> {
+    buckets: Vec<Option<Vec<(&'a str, &'a str)>>>,
+}
+
+impl<'a> RestoreMatcher<'a> {
+    fn new(map: &'a BTreeMap<String, String>) -> Self {
+        let mut buckets: Vec<Option<Vec<(&'a str, &'a str)>>> = vec![None; 256];
+        for (key, value) in map {
+            let Some(&first) = key.as_bytes().first() else {
+                continue;
+            };
+            buckets[first as usize]
+                .get_or_insert_with(Vec::new)
+                .push((key.as_str(), value.as_str()));
+        }
+        for bucket in buckets.iter_mut().flatten() {
+            // Longest key first so prefixes cannot shadow longer tokens.
+            bucket.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+        }
+        Self { buckets }
+    }
+
+    fn restore_str(&self, input: &str) -> Restoration {
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        let mut pos = 0usize;
+        let mut replacements = 0usize;
+        while pos < bytes.len() {
+            if let Some(candidates) = &self.buckets[bytes[pos] as usize] {
+                if let Some((key, value)) = candidates
+                    .iter()
+                    .find(|(key, _)| bytes[pos..].starts_with(key.as_bytes()))
+                {
+                    out.push_str(&input[cursor..pos]);
+                    out.push_str(value);
+                    pos += key.len();
+                    cursor = pos;
+                    replacements = replacements.saturating_add(1);
+                    continue;
+                }
+            }
+            pos += 1;
+        }
+        if replacements == 0 {
+            return Restoration {
+                text: input.to_owned(),
+                replacements: 0,
+            };
+        }
+        out.push_str(&input[cursor..]);
+        Restoration {
+            text: out,
+            replacements,
+        }
+    }
+}
+
+fn validate_hash_key(mode: Mode, hash_key: Option<&str>) -> Result<Option<&[u8]>, RedactError> {
+    match mode {
+        Mode::KeyedHash => match hash_key {
+            Some(key) if !key.is_empty() => Ok(Some(key.as_bytes())),
+            _ => Err(RedactError::MissingHashKey),
+        },
+        Mode::Mask | Mode::DropLine => Ok(None),
+    }
+}
+
+fn parse_pointers(pointers: &[&str]) -> Result<Vec<Vec<String>>, RedactError> {
+    if pointers.len() > MAX_JSON_POINTERS {
+        return Err(RedactError::TooManyPointers);
+    }
+    pointers.iter().map(|raw| parse_pointer(raw)).collect()
+}
+
+fn parse_pointer(pointer: &str) -> Result<Vec<String>, RedactError> {
+    if pointer.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(rest) = pointer.strip_prefix('/') else {
+        return Err(RedactError::InvalidPointer);
+    };
+    let mut segments = Vec::new();
+    for segment in rest.split('/') {
+        let mut decoded = String::with_capacity(segment.len());
+        let mut chars = segment.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '~' {
+                match chars.next() {
+                    Some('0') => decoded.push('~'),
+                    Some('1') => decoded.push('/'),
+                    _ => return Err(RedactError::InvalidPointer),
+                }
+            } else {
+                decoded.push(ch);
+            }
+        }
+        segments.push(decoded);
+    }
+    Ok(segments)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn redact_json_value(
+    value: &Value,
+    literals: &[&str],
+    parsed_pointers: &[Vec<String>],
+    active_pointers: &[usize],
+    normalized_keys: &[String],
+    depth: usize,
+    force_redact: bool,
+    state: &mut RedactionState<'_>,
+) -> Result<Value, RedactError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(RedactError::JsonDepthExceeded);
+    }
+    let matched_here = force_redact
+        || active_pointers
+            .iter()
+            .any(|&idx| parsed_pointers[idx].len() == depth);
+    match value {
+        Value::String(text) => {
+            if matched_here {
+                if text.is_empty() {
+                    return Ok(Value::String(String::new()));
+                }
+                if state.mode == Mode::DropLine {
+                    state.counts.bump(Category::Literal);
+                    state.dropped_lines = state
+                        .dropped_lines
+                        .saturating_add(text.bytes().filter(|&b| b == b'\n').count() + 1);
+                    return Ok(Value::String(String::new()));
+                }
+                let tag = state.tag_for(Category::Literal, text)?;
+                state.counts.bump(Category::Literal);
+                Ok(Value::String(tag))
+            } else {
+                Ok(Value::String(state.redact_str(text, literals)?))
+            }
+        }
+        Value::Number(num) if matched_here => {
+            if state.mode == Mode::DropLine {
+                state.counts.bump(Category::Literal);
+                state.dropped_lines = state.dropped_lines.saturating_add(1);
+                return Ok(Value::Null);
+            }
+            let rendered = num.to_string();
+            let tag = state.tag_for(Category::Literal, &rendered)?;
+            state.counts.bump(Category::Literal);
+            Ok(Value::String(tag))
+        }
+        Value::Bool(flag) if matched_here => {
+            if state.mode == Mode::DropLine {
+                state.counts.bump(Category::Literal);
+                state.dropped_lines = state.dropped_lines.saturating_add(1);
+                return Ok(Value::Null);
+            }
+            let rendered = flag.to_string();
+            let tag = state.tag_for(Category::Literal, &rendered)?;
+            state.counts.bump(Category::Literal);
+            Ok(Value::String(tag))
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let child_pointers = if matched_here || active_pointers.is_empty() {
+                    Vec::new()
+                } else {
+                    let index_text = index.to_string();
+                    active_pointers
+                        .iter()
+                        .copied()
+                        .filter(|&idx| {
+                            parsed_pointers[idx]
+                                .get(depth)
+                                .is_some_and(|seg| seg == &index_text)
+                        })
+                        .collect()
+                };
+                out.push(redact_json_value(
+                    item,
+                    literals,
+                    parsed_pointers,
+                    &child_pointers,
+                    normalized_keys,
+                    depth + 1,
+                    matched_here,
+                    state,
+                )?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(entries) => {
+            let mut out = Map::new();
+            for (key, item) in entries {
+                let key_force = matched_here
+                    || (!normalized_keys.is_empty()
+                        && normalized_keys
+                            .iter()
+                            .any(|candidate| candidate == &key.to_ascii_lowercase()));
+                let child_pointers = if key_force || active_pointers.is_empty() {
+                    Vec::new()
+                } else {
+                    active_pointers
+                        .iter()
+                        .copied()
+                        .filter(|&idx| {
+                            parsed_pointers[idx]
+                                .get(depth)
+                                .is_some_and(|seg| seg == key)
+                        })
+                        .collect()
+                };
+                out.insert(
+                    key.clone(),
+                    redact_json_value(
+                        item,
+                        literals,
+                        parsed_pointers,
+                        &child_pointers,
+                        normalized_keys,
+                        depth + 1,
+                        key_force,
+                        state,
+                    )?,
+                );
+            }
+            Ok(Value::Object(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+struct RedactionState<'a> {
+    mode: Mode,
+    hash_key: Option<&'a [u8]>,
+    record_map: bool,
+    counts: Counts,
+    dropped_lines: usize,
+    distinct: BTreeMap<Category, usize>,
+    tags: BTreeMap<(Category, String), String>,
+    map: BTreeMap<String, String>,
+}
+
+impl<'a> RedactionState<'a> {
+    fn new(mode: Mode, hash_key: Option<&'a [u8]>, record_map: bool) -> Self {
+        Self {
+            mode,
+            hash_key,
+            record_map: record_map && mode != Mode::DropLine,
+            counts: Counts::default(),
+            dropped_lines: 0,
+            distinct: BTreeMap::new(),
+            tags: BTreeMap::new(),
+            map: BTreeMap::new(),
+        }
+    }
+
+    fn tag_for(&mut self, category: Category, value: &str) -> Result<String, RedactError> {
+        let key = (category, value.to_owned());
+        if let Some(existing) = self.tags.get(&key) {
+            return Ok(existing.clone());
+        }
+        let tag = match self.mode {
+            Mode::Mask => {
+                let seen = self.distinct.entry(category).or_insert(0);
+                *seen += 1;
+                format!("<{}-{seen}>", category.label())
+            }
+            Mode::KeyedHash => {
+                let secret_key = self.hash_key.ok_or(RedactError::MissingHashKey)?;
+                let digest = keyed_digest_hex(secret_key, category, value.as_bytes());
+                format!("<{}:h:{digest}>", category.label())
+            }
+            Mode::DropLine => String::new(),
+        };
+        if self.record_map {
+            if self.map.len() >= MAX_MAP_ENTRIES {
+                return Err(RedactError::TooManyMapEntries);
+            }
+            self.map.insert(tag.clone(), value.to_owned());
+        }
+        self.tags.insert(key, tag.clone());
+        Ok(tag)
+    }
+
+    fn redact_str(&mut self, input: &str, literals: &[&str]) -> Result<String, RedactError> {
+        let groups = merge_spans(detect(input.as_bytes(), literals));
+        if groups.is_empty() {
+            return Ok(input.to_owned());
+        }
+        if self.mode == Mode::DropLine {
+            let (text, dropped) = drop_matching_lines(input, &groups, &mut self.counts);
+            self.dropped_lines = self.dropped_lines.saturating_add(dropped);
+            return Ok(text);
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        for group in groups {
+            let value = input
+                .get(group.start..group.end)
+                .ok_or(RedactError::SpanOutOfRange)?;
+            out.push_str(
+                input
+                    .get(cursor..group.start)
+                    .ok_or(RedactError::SpanOutOfRange)?,
+            );
+            let tag = self.tag_for(group.category, value)?;
+            out.push_str(&tag);
+            self.counts.bump(group.category);
+            cursor = group.end;
+        }
+        out.push_str(input.get(cursor..).ok_or(RedactError::SpanOutOfRange)?);
+        Ok(out)
+    }
+}
+
+/// Drop every line overlapped by at least one merged span. Preserves line
+/// endings of surviving lines. Runs in O(input + spans).
+fn drop_matching_lines(input: &str, groups: &[Span], counts: &mut Counts) -> (String, usize) {
+    for group in groups {
+        counts.bump(group.category);
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut dropped_lines = 0usize;
+    let mut group_idx = 0usize;
+    let mut line_start = 0usize;
+    while line_start < bytes.len() {
+        let line_end = match memchr::memchr(b'\n', &bytes[line_start..]) {
+            Some(offset) => line_start + offset + 1,
+            None => bytes.len(),
+        };
+        while group_idx < groups.len() && groups[group_idx].end <= line_start {
+            group_idx += 1;
+        }
+        let overlaps = group_idx < groups.len()
+            && groups[group_idx].start < line_end
+            && groups[group_idx].end > line_start;
+        if overlaps {
+            dropped_lines = dropped_lines.saturating_add(1);
+        } else {
+            out.push_str(&input[line_start..line_end]);
+        }
+        line_start = line_end;
+    }
+    (out, dropped_lines)
+}
+
+/// RFC 2104 HMAC-SHA256 truncated to 16 lowercase hex chars, domain-separated
+/// by category label. Pure Rust over `sha2::Sha256`.
+fn keyed_digest_hex(key: &[u8], category: Category, value: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    const BLOCK_SIZE: usize = 64;
+    let mut padded_key = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(key);
+        padded_key[..digest.len()].copy_from_slice(&digest);
+    } else {
+        padded_key[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= padded_key[i];
+        opad[i] ^= padded_key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(category.label().as_bytes());
+    inner.update([0]);
+    inner.update(value);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let digest = outer.finalize();
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(16);
+    for &byte in &digest[..8] {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn check_literals(literals: &[&str]) -> Result<(), RedactError> {

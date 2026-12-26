@@ -1,0 +1,133 @@
+{
+  "name": "redact.restore",
+  "description": "Deterministically restores redacted placeholders or keyed-hash tags in text or JSON string values using a redaction map produced by redact.text or redact.json. Uses a single forward pass (longest key first) so substituted values are never re-scanned or double-replaced.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "text": {
+      "type": "string",
+      "description": "Redacted text to restore. Provide exactly one of text or document."
+    },
+    "document": {
+      "type": "json",
+      "description": "Redacted JSON value whose string values should be restored. Provide exactly one of text or document."
+    },
+    "map": {
+      "type": "record",
+      "required": true,
+      "fields": {},
+      "additional_properties": {
+        "type": "string"
+      },
+      "description": "Record mapping replacement tags to their original string values."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "redact.restore"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "text": {
+          "type": "text",
+          "nullable": true
+        },
+        "document": {
+          "type": "json"
+        },
+        "replacements": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "text",
+        "document",
+        "replacements"
+      ]
+    },
+    "capabilities": [
+      "text.transform"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "text": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "document": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        },
+        "map": {
+          "schema": {
+            "type": "record",
+            "fields": {},
+            "additionalProperties": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "text": {
+                "type": "text",
+                "nullable": true
+              },
+              "document": {
+                "type": "json"
+              },
+              "replacements": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "text",
+              "document",
+              "replacements"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "restore redacted text",
+    "restore redacted JSON"
+  ],
+  "examples": [
+    {
+      "program": "run redact.restore with text \"mail <email-1>\" and map {\"<email-1>\":\"ops@example.com\"} as result",
+      "expected_output": {
+        "text": "mail ops@example.com",
+        "document": null,
+        "replacements": 1
+      }
+    }
+  ]
+}

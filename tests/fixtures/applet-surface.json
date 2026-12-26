@@ -778,8 +778,26 @@
     "record": "json",
     "value": "json"
   },
-  "redact.text": {
+  "redact.json": {
+    "document": "json",
+    "hash_key": "string",
+    "include_map": "boolean",
+    "keys": "list<string>",
     "literals": "list<string>",
+    "mode": "string",
+    "pointers": "list<string>",
+    "require_clean": "boolean"
+  },
+  "redact.restore": {
+    "document": "json",
+    "map": "record",
+    "text": "string"
+  },
+  "redact.text": {
+    "hash_key": "string",
+    "include_map": "boolean",
+    "literals": "list<string>",
+    "mode": "string",
     "require_clean": "boolean",
     "text": "string"
   },

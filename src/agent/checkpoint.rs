@@ -667,6 +667,11 @@ pub fn summarize(directory: &Path) -> Result<Value> {
     if !still_running.is_empty() {
         summary["still_running"] = Value::Array(still_running);
     }
+    // Omit `resolutions_count` when empty so status objects without resolutions
+    // keep conforming to `docs/schemas/checkpoint-status.v1.schema.json`.
+    if !resolutions.is_empty() {
+        summary["resolutions_count"] = json!(resolutions.len());
+    }
     Ok(summary)
 }
 
@@ -1078,7 +1083,7 @@ fn render_text(summary: &Value) -> String {
         text.push_str(&format!(
             "  {} node={}{} actor={} at={} reason={}\n",
             record["decision"].as_str().unwrap_or("?"),
-            record["node"].as_str().unwrap_or("?"),
+            escape_controls(record["node"].as_str().unwrap_or("?")),
             element,
             escape_controls(record["actor"].as_str().unwrap_or("?")),
             record["at"].as_u64().unwrap_or(0),

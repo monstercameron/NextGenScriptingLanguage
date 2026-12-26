@@ -52,7 +52,10 @@ pub(crate) enum ResolutionDecision {
 }
 
 impl ResolutionDecision {
-    #[cfg(all(feature = "agent-advisory", not(target_arch = "wasm32")))]
+    #[cfg(any(
+        all(feature = "agent-advisory", not(target_arch = "wasm32")),
+        all(feature = "records", not(target_arch = "wasm32")),
+    ))]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Committed => "committed",
@@ -138,6 +141,23 @@ impl ResolutionRecord {
             "actor": self.actor,
             "at": self.at,
         })
+    }
+
+    /// Structured trace event view of this resolution for `execute.record/1`
+    /// (#536). Output and bindings stay in the 0600 checkpoint; only the
+    /// decision metadata is emitted to `trace.jsonl`, and `Recorder` redacts
+    /// registered secrets before persisting.
+    #[cfg(all(feature = "records", not(target_arch = "wasm32")))]
+    pub(crate) fn trace_event_value(&self) -> Result<serde_json::Value> {
+        crate::record::resolution_event(
+            &self.node,
+            self.element,
+            self.decision.as_str(),
+            &self.reason,
+            &self.actor,
+            self.at,
+            self.fingerprint.as_deref(),
+        )
     }
 }
 

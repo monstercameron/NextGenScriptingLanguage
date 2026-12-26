@@ -2161,6 +2161,17 @@ impl StoredRecord {
     /// Read the `log` events in the trace, in order, as written. They are not
     /// steps: they never count toward `steps` or the step-count checks.
     pub fn log_events(&self) -> Result<Vec<Json>> {
+        self.trace_events_of_kind(LOG_EVENT)
+    }
+
+    /// Read the `resolution` events in the trace, in order, as written (#536).
+    /// They are not steps: they never count toward `steps` or the step-count
+    /// checks.
+    pub fn resolution_events(&self) -> Result<Vec<Json>> {
+        self.trace_events_of_kind(RESOLUTION_EVENT)
+    }
+
+    fn trace_events_of_kind(&self, kind: &str) -> Result<Vec<Json>> {
         #[cfg(unix)]
         let trace_bytes = read_regular_no_follow_at(&self._directory_handle, TRACE_FILE)
             .context("reading trace.jsonl")?;
@@ -2185,7 +2196,7 @@ impl StoredRecord {
                     return Err(error).with_context(|| format!("trace.jsonl line {}", number + 1));
                 }
             };
-            if value["event"] == LOG_EVENT {
+            if value["event"] == kind {
                 events.push(value);
             }
         }
@@ -2689,6 +2700,7 @@ pub fn show_run_with_key(directory: &Path, as_json: bool, seal_key: SealKey<'_>)
         .get("checkpoint")
         .and_then(Json::as_str)
         .map(str::to_owned);
+    let resolutions = record.resolution_events()?;
     if as_json {
         let mut document = json!({
             "protocol": "execute.show-run/1",
@@ -2720,6 +2732,11 @@ pub fn show_run_with_key(directory: &Path, as_json: bool, seal_key: SealKey<'_>)
         });
         if let Some(digest) = &checkpoint {
             document["checkpoint"] = json!(digest);
+        }
+        // Omit `resolutions` when empty so records without resolutions keep
+        // conforming to `docs/schemas/show-run.v1.schema.json`.
+        if !resolutions.is_empty() {
+            document["resolutions"] = Json::Array(resolutions);
         }
         return Ok(
             crate::terminal_text::escape_json_for_terminal(&serde_json::to_string_pretty(
@@ -2766,6 +2783,7 @@ pub fn show_run_with_key(directory: &Path, as_json: bool, seal_key: SealKey<'_>)
         ));
     }
     text.push_str(&model_decisions_text(&record.model_decisions));
+    text.push_str(&resolutions_text(&resolutions));
     text.push_str(&policy_summary_text(&record.run));
     // The record warning comes first: it qualifies the whole record,
     // including the audit below it.
@@ -3168,6 +3186,9 @@ pub const MODEL_DECISION_EVENT: &str = "model_decision";
 /// The trace event kind a structured log entry is written under (#357).
 /// Readers that count steps skip it.
 pub const LOG_EVENT: &str = "log";
+/// The trace event kind an operator checkpoint resolution is written under
+/// (#536). Readers that count steps skip it, and `show-run` lists it.
+pub const RESOLUTION_EVENT: &str = "resolution";
 /// Domain string for the model request hash. Changing it retires old hashes.
 const MODEL_REQUEST_DOMAIN: &str = "execute.model-request/1";
 /// Longest returned model id a decision event keeps.
@@ -3458,6 +3479,92 @@ impl Recorder {
         state.trace.flush()?;
         Ok(())
     }
+
+    /// Append one structured `resolution` event to the trace, in order with the
+    /// steps (#536). It is not a step: it never moves the step count, and the
+    /// record seal covers its bytes with the rest of the trace. `node_id`,
+    /// `reason`, `operator`, and `fingerprint` go through the same redactor as
+    /// argv before they are written. Bounds match step lines: past the trace
+    /// limit the event is dropped and the record is marked truncated.
+    pub fn record_resolution(&self, event: &Json) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if event.get("event").and_then(Json::as_str) != Some(RESOLUTION_EVENT) {
+            bail!("only a resolution event can be recorded as one");
+        }
+        let mut redacted = event.clone();
+        for field in ["node_id", "reason", "operator", "fingerprint"] {
+            if let Some(text) = event.get(field).and_then(Json::as_str) {
+                redacted[field] = Json::String(self.redactor.redact_text(text));
+            }
+        }
+        let mut line = serde_json::to_vec(&redacted)?;
+        line.push(b'\n');
+        if state.trace_truncated || state.trace_bytes.saturating_add(line.len()) > MAX_TRACE_BYTES {
+            state.trace_truncated = true;
+            state.truncated = true;
+            return Ok(());
+        }
+        state.trace.write_all(&line)?;
+        state.trace_bytes += line.len();
+        state.trace.flush()?;
+        Ok(())
+    }
+
+    /// Read any operator resolution records from a checkpoint directory and
+    /// append each one to the trace as a structured `resolution` event (#536).
+    /// Returns the number of records read from the checkpoint.
+    pub fn record_checkpoint_resolutions(
+        &self,
+        checkpoint_dir: &Path,
+        max_output_bytes: usize,
+    ) -> Result<usize> {
+        let records = crate::runtime::checkpoint::resolutions::read_resolutions(
+            checkpoint_dir,
+            max_output_bytes,
+        )?;
+        for record in &records {
+            let event = record.trace_event_value()?;
+            self.record_resolution(&event)?;
+        }
+        Ok(records.len())
+    }
+}
+
+/// Build a structured `resolution` trace event (#536) for one operator
+/// checkpoint decision. Callers pass the result to
+/// [`Recorder::record_resolution`], which redacts `node_id`, `reason`,
+/// `operator`, and `fingerprint` before writing to `trace.jsonl`.
+pub fn resolution_event(
+    node_id: &str,
+    element: Option<usize>,
+    outcome: &str,
+    reason: &str,
+    operator: &str,
+    timestamp: u64,
+    fingerprint: Option<&str>,
+) -> Result<Json> {
+    if node_id.is_empty() {
+        bail!("resolution event requires a non-empty node_id");
+    }
+    if !matches!(outcome, "committed" | "retry") {
+        bail!("invalid resolution event outcome {outcome:?}");
+    }
+    if operator.trim().is_empty() {
+        bail!("resolution event requires a non-empty operator");
+    }
+    let mut event = json!({
+        "event": RESOLUTION_EVENT,
+        "node_id": node_id,
+        "outcome": outcome,
+        "reason": reason,
+        "operator": operator,
+        "timestamp": timestamp,
+        "fingerprint": fingerprint,
+    });
+    if let Some(index) = element {
+        event["element"] = json!(index);
+    }
+    Ok(event)
 }
 
 /// Build a structured `log` trace event (#357) with level, message, optional
@@ -3530,6 +3637,50 @@ fn model_decisions_text(decisions: &[Json]) -> String {
             field(decision.get("model")),
             field(decision.get("usage").and_then(|usage| usage.get("total_tokens"))),
             field(decision.get("request_sha256")),
+        ));
+    }
+    text
+}
+
+/// The operator resolutions section of `show-run`, one line per resolution.
+/// Empty for a record that holds none, so records without resolutions print as
+/// before.
+fn resolutions_text(resolutions: &[Json]) -> String {
+    if resolutions.is_empty() {
+        return String::new();
+    }
+    fn field(value: Option<&Json>) -> String {
+        match value {
+            Some(Json::String(text)) => crate::terminal_text::escape_terminal_field(text),
+            Some(other) => other.to_string(),
+            None => "unknown".to_owned(),
+        }
+    }
+    let mut text = format!("resolutions: {}\n", resolutions.len());
+    for resolution in resolutions {
+        let element = resolution
+            .get("element")
+            .and_then(Json::as_u64)
+            .map_or(String::new(), |index| format!(" element={index}"));
+        let fingerprint =
+            resolution
+                .get("fingerprint")
+                .and_then(Json::as_str)
+                .map_or(String::new(), |fp| {
+                    format!(
+                        " fingerprint={}",
+                        crate::terminal_text::escape_terminal_field(fp)
+                    )
+                });
+        text.push_str(&format!(
+            "  {} node={}{} operator={} timestamp={}{} reason={}\n",
+            field(resolution.get("outcome")),
+            field(resolution.get("node_id")),
+            element,
+            field(resolution.get("operator")),
+            field(resolution.get("timestamp")),
+            fingerprint,
+            field(resolution.get("reason")),
         ));
     }
     text

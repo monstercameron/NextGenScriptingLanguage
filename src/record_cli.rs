@@ -70,6 +70,14 @@ pub fn run_recorded_checkpointed(
     let guard = runtime::observe::install(recorder.clone())?;
     let result = runtime::with_streamed_stdout(|| {
         record::with_checkpoint_sink(sink, || {
+            // Capture resolutions before running so `retry` records consumed at
+            // attempt start are still preserved in this run's trace (#536).
+            if checkpoint.resume {
+                recorder.record_checkpoint_resolutions(
+                    &checkpoint.directory,
+                    options.max_output_bytes,
+                )?;
+            }
             runtime::run_checkpointed(program, registry, options, checkpoint)
         })
     });

@@ -2149,9 +2149,9 @@ fn parse_description(tokens: &[Token<'_>], cursor: &mut usize) -> Result<String>
     Ok(text.clone().into_owned())
 }
 
-/// `produce TYPE [described as "TEXT"]`. The types are the subset of the shared type
-/// words this release accepts for a result, plus `none`. Lists of integers or JSON,
-/// one-of choices, bytes and schema or field-list forms are refused here.
+/// `produce TYPE [matching "PATH"] [one of [...]] [described as "TEXT"]`. The types
+/// are the subset of the shared type words this release accepts for a result, plus
+/// `none`. Lists of integers or JSON, bytes, and field-list forms are refused here.
 fn parse_output(tokens: &[Token<'_>], line: usize) -> Result<OutputDeclaration> {
     let refused =
         || anyhow!("output type must be text, integer, boolean, list of text, json, or none");
@@ -2171,16 +2171,51 @@ fn parse_output(tokens: &[Token<'_>], line: usize) -> Result<OutputDeclaration> 
         };
         (kind, cursor)
     };
-    let description =
-        if word_is(tokens.get(cursor), "described") && word_is(tokens.get(cursor + 1), "as") {
-            Some(parse_description(tokens, &mut cursor)?)
+    let mut schema_path = None;
+    let mut choices = None;
+    let mut description = None;
+    while cursor < tokens.len() {
+        if word_is(tokens.get(cursor), "matching") {
+            if schema_path.is_some() {
+                bail!("output declares `matching` more than once");
+            }
+            if kind != OutputType::Json {
+                bail!("`matching` applies only to json outputs");
+            }
+            cursor += 1;
+            let Some(Token::String(path)) = tokens.get(cursor) else {
+                bail!("`matching` must be followed by a quoted schema path");
+            };
+            if path.is_empty() || path.contains('\0') {
+                bail!("the schema path must be nonempty and contain no NUL bytes");
+            }
+            cursor += 1;
+            schema_path = Some(path.clone().into_owned());
+        } else if word_is(tokens.get(cursor), "one") && word_is(tokens.get(cursor + 1), "of") {
+            if choices.is_some() {
+                bail!("output declares `one of` more than once");
+            }
+            if kind != OutputType::Text {
+                bail!("`one of` applies only to text outputs");
+            }
+            cursor += 2;
+            choices = Some(parse_choices(tokens, &mut cursor)?);
+        } else if word_is(tokens.get(cursor), "described") && word_is(tokens.get(cursor + 1), "as")
+        {
+            if description.is_some() {
+                bail!("output declares its description more than once");
+            }
+            description = Some(parse_description(tokens, &mut cursor)?);
         } else {
-            None
-        };
+            break;
+        }
+    }
     ensure_end(tokens, cursor)?;
     Ok(OutputDeclaration {
         kind,
         description,
+        choices,
+        schema_path,
         line,
     })
 }

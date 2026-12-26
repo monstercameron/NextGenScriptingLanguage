@@ -130,13 +130,15 @@
     "inputs_complete": { "type": "boolean" },
     "missing_inputs": { "type": "array", "items": { "type": "string" } },
     "output": {
-      "description": "The result the program declares with `produce`. Present only when the program has a produce declaration. Declaration only: the final value is not checked against it yet.",
+      "description": "The result the program declares with `produce`. Present only when the program has a produce declaration. Validated at program-module boundaries.",
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "line"],
       "properties": {
         "type": { "enum": ["text", "integer", "boolean", "list of text", "json", "none"] },
         "description": { "type": "string" },
+        "choices": { "type": "array", "items": { "type": "string" } },
+        "schema": { "type": "string" },
         "line": { "type": "integer", "minimum": 1 }
       }
     }

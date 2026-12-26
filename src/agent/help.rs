@@ -306,12 +306,21 @@ pub fn describe(program: &Program, program_path: &str) -> Value {
         "inputs": inputs,
     });
     // Only a program that declares its result (`produce`) gets an output entry.
+    // Optional `choices` and `schema` keys are omitted when absent so plain
+    // declarations remain compatible with help.v1.schema.json.
     if let Some(output) = &program.output {
-        help["output"] = json!({
+        let mut entry = json!({
             "type": output.kind.label(),
             "description": output.description,
             "line": output.line,
         });
+        if let Some(choices) = &output.choices {
+            entry["choices"] = json!(choices);
+        }
+        if let Some(schema_path) = &output.schema_path {
+            entry["schema"] = json!(schema_path);
+        }
+        help["output"] = entry;
     }
     help
 }
@@ -762,6 +771,25 @@ fn render_text(description: &Value) -> String {
             "\nOutput: {}",
             escape_terminal_field(output["type"].as_str().unwrap_or(""))
         ));
+        if let Some(choices) = output
+            .get("choices")
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty())
+        {
+            let formatted = choices
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|choice| escape_terminal_field(&format!("{choice:?}")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!("  one of [{formatted}]"));
+        }
+        if let Some(schema) = output.get("schema").and_then(Value::as_str) {
+            text.push_str(&format!(
+                "  matching {}",
+                escape_terminal_field(&format!("{schema:?}"))
+            ));
+        }
         push_description(&mut text, output);
     }
     let inputs = description["inputs"]
@@ -1470,6 +1498,50 @@ mod tests {
         let description = describe(&plain, "plain.program");
         assert!(description.get("output").is_none(), "{description}");
         assert!(!render_text(&description).contains("Output:"));
+    }
+
+    #[test]
+    fn declared_output_choices_and_schema_are_reported_safely() {
+        let with_choices = crate::parser::parse(
+            "produce text one of [\"ok\", \"degraded\"] described as \"Health status\"\nrun \"true\"\n",
+        )
+        .unwrap();
+        let description = describe(&with_choices, "health.program");
+        assert_eq!(description["output"]["choices"], json!(["ok", "degraded"]));
+        assert!(description["output"].get("schema").is_none());
+        let text = render_text(&description);
+        assert!(
+            text.contains("\nOutput: text  one of [\"ok\", \"degraded\"]  Health status\n"),
+            "{text}"
+        );
+
+        let with_schema = crate::parser::parse(
+            "produce json matching \"report.schema.json\" described as \"Report\"\nrun \"true\"\n",
+        )
+        .unwrap();
+        let description = describe(&with_schema, "report.program");
+        assert_eq!(description["output"]["schema"], json!("report.schema.json"));
+        assert!(description["output"].get("choices").is_none());
+        let text = render_text(&description);
+        assert!(
+            text.contains("\nOutput: json  matching \"report.schema.json\"  Report\n"),
+            "{text}"
+        );
+
+        let escaped = json!({
+            "usage": "execute tool",
+            "inputs": [],
+            "output": {
+                "type": "text",
+                "choices": ["ok\u{202e}"],
+                "schema": "s\u{001b}.json",
+                "description": null,
+                "line": 1
+            }
+        });
+        let rendered = render_text(&escaped);
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(!rendered.contains('\u{001b}'));
     }
 
     #[test]

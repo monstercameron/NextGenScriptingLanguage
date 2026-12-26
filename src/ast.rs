@@ -838,14 +838,21 @@ pub struct Program {
     pub trigger: Option<Trigger>,
 }
 
-/// The declared result of a program, from `produce TYPE [described as "TEXT"]`.
-/// Declaration only: the final value is not checked against it yet.
+/// The declared result of a program, from
+/// `produce TYPE [matching "PATH"] [one of [...]] [described as "TEXT"]`.
+/// Shown by inspect and help, and validated at program-module boundaries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputDeclaration {
     pub kind: OutputType,
     /// Human-readable text from `described as "TEXT"`, shown by inspect and help.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Allowed values from `one of [...]` on `produce text`, in declaration order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<String>>,
+    /// Schema path from `matching "PATH"` on `produce json`, as written in the program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_path: Option<String>,
     pub line: usize,
 }
 

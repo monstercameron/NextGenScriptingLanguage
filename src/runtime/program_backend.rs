@@ -184,14 +184,27 @@ fn check_declared_output(declared: Option<&OutputDeclaration>, output: &[u8]) ->
     let Some(declaration) = declared else {
         return Ok(());
     };
-    if output_matches_type(declaration.kind, output) {
-        return Ok(());
+    if !output_matches_type(declaration.kind, output) {
+        bail!(
+            "output_type_mismatch: program declares produce {} but its final value is {}",
+            declaration.kind.label(),
+            actual_output_label(output)
+        );
     }
-    bail!(
-        "output_type_mismatch: program declares produce {} but its final value is {}",
-        declaration.kind.label(),
-        actual_output_label(output)
-    )
+    if let (Some(choices), Ok(text)) = (&declaration.choices, std::str::from_utf8(output)) {
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if !choices
+            .iter()
+            .any(|choice| choice == text || choice == trimmed)
+        {
+            bail!(
+                "output_choice_mismatch: program declares produce text one of {} but its final value is {:?}",
+                crate::parser::quoted_list(choices),
+                trimmed
+            );
+        }
+    }
+    Ok(())
 }
 
 fn output_matches_type(kind: OutputType, output: &[u8]) -> bool {
@@ -221,6 +234,10 @@ fn actual_output_label(output: &[u8]) -> &'static str {
         OutputType::Integer.label()
     } else if matches!(trimmed, "true" | "false") {
         OutputType::Boolean.label()
+    } else if serde_json::from_str::<Vec<String>>(trimmed).is_ok() {
+        OutputType::TextList.label()
+    } else if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+        OutputType::Json.label()
     } else {
         OutputType::Text.label()
     }
@@ -234,6 +251,8 @@ mod tests {
         OutputDeclaration {
             kind,
             description: None,
+            choices: None,
+            schema_path: None,
             line: 1,
         }
     }
@@ -268,5 +287,68 @@ mod tests {
         let error = check_declared_output(Some(&declared(OutputType::Text)), &[0xff, 0xfe])
             .expect_err("invalid UTF-8 is not text");
         assert!(format!("{error:#}").contains("final value is bytes"));
+    }
+
+    #[test]
+    fn actual_output_label_distinguishes_text_list_and_json() {
+        assert_eq!(actual_output_label(b"[\"a\", \"b\"]\n"), "list of text");
+        assert_eq!(actual_output_label(b"{\"ok\": true}\n"), "json");
+        assert_eq!(actual_output_label(b"[1, 2]\n"), "json");
+        assert_eq!(actual_output_label(b"42\n"), "integer");
+        assert_eq!(actual_output_label(b"false\n"), "boolean");
+        assert_eq!(actual_output_label(b"   \n"), "none");
+        assert_eq!(actual_output_label(b"plain text\n"), "text");
+        assert_eq!(actual_output_label(&[0xff]), "bytes");
+
+        let error =
+            check_declared_output(Some(&declared(OutputType::Integer)), b"[\"a\", \"b\"]\n")
+                .expect_err("list of text is not an integer");
+        let message = format!("{error:#}");
+        assert!(message.contains("produce integer"), "{message}");
+        assert!(message.contains("final value is list of text"), "{message}");
+
+        let error = check_declared_output(Some(&declared(OutputType::Boolean)), b"{\"k\":1}\n")
+            .expect_err("json object is not a boolean");
+        let message = format!("{error:#}");
+        assert!(message.contains("produce boolean"), "{message}");
+        assert!(message.contains("final value is json"), "{message}");
+    }
+
+    #[test]
+    fn declared_text_choices_accept_listed_values_and_reject_others() {
+        let mut decl = declared(OutputType::Text);
+        decl.choices = Some(vec!["ok".into(), "degraded".into()]);
+        assert!(check_declared_output(Some(&decl), b"ok\n").is_ok());
+        assert!(check_declared_output(Some(&decl), b"degraded").is_ok());
+        assert!(check_declared_output(Some(&decl), b"ok\r\n").is_ok());
+
+        let error = check_declared_output(Some(&decl), b"failed\n")
+            .expect_err("unlisted choice must be rejected");
+        let message = format!("{error:#}");
+        assert!(message.contains("output_choice_mismatch"), "{message}");
+        assert!(message.contains("\"ok\", \"degraded\""), "{message}");
+        assert!(message.contains("\"failed\""), "{message}");
+    }
+
+    #[test]
+    fn declared_types_reject_mismatches_with_clear_labels() {
+        let cases: &[(OutputType, &[u8], &str)] = &[
+            (OutputType::Boolean, b"yes\n", "text"),
+            (OutputType::TextList, b"{\"a\":1}\n", "json"),
+            (OutputType::Json, b"not json\n", "text"),
+            (OutputType::None, b"42\n", "integer"),
+            (OutputType::Integer, b"\n", "none"),
+        ];
+        for (kind, bytes, expected_actual) in cases {
+            let error = check_declared_output(Some(&declared(*kind)), bytes)
+                .expect_err("mismatched output must fail");
+            let message = format!("{error:#}");
+            assert!(message.contains("output_type_mismatch"), "{message}");
+            assert!(message.contains(kind.label()), "{message}");
+            assert!(
+                message.contains(&format!("final value is {expected_actual}")),
+                "{message}"
+            );
+        }
     }
 }

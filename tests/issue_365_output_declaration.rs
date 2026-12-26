@@ -1,7 +1,7 @@
-//! Issue #365: a program's `produce TYPE [described as "TEXT"]` declaration parses, is
-//! reported by inspect (`inputs::describe_with_output`) and by help, validates against the
-//! published inspect schema, and survives the formatter. A program without the declaration
-//! reports no `output` at all.
+//! Issue #365: a program's `produce TYPE [matching "PATH"] [one of [...]] [described as "TEXT"]`
+//! declaration parses, is reported by inspect (`inputs::describe_with_output`) and by help,
+//! validates against the published inspect schema, and survives the formatter. A program without
+//! the declaration reports no `output` at all.
 
 use flow::ast::OutputType;
 use flow::parser::parse;
@@ -128,8 +128,14 @@ fn every_output_type_parses_with_and_without_a_description() {
         let plain = parse(&format!("produce {word}\n")).unwrap();
         let output = plain.output.expect(word);
         assert_eq!(
-            (output.kind, output.description, output.line),
-            (kind, None, 1)
+            (
+                output.kind,
+                output.description,
+                output.choices,
+                output.schema_path,
+                output.line
+            ),
+            (kind, None, None, None, 1)
         );
 
         let described = parse(&format!("produce {word} described as \"Result\"\n")).unwrap();
@@ -142,13 +148,76 @@ fn every_output_type_parses_with_and_without_a_description() {
 }
 
 #[test]
+fn produce_text_one_of_and_produce_json_matching_parse_in_any_order() {
+    let choices_only = parse("produce text one of [\"ok\", \"degraded\"]\n").unwrap();
+    let output = choices_only.output.unwrap();
+    assert_eq!(output.kind, OutputType::Text);
+    assert_eq!(
+        output.choices,
+        Some(vec!["ok".to_owned(), "degraded".to_owned()])
+    );
+    assert_eq!(output.schema_path, None);
+    assert_eq!(output.description, None);
+
+    let choices_after_desc =
+        parse("produce text described as \"Status\" one of [\"ok\", \"degraded\"]\n").unwrap();
+    let output = choices_after_desc.output.unwrap();
+    assert_eq!(output.description.as_deref(), Some("Status"));
+    assert_eq!(
+        output.choices,
+        Some(vec!["ok".to_owned(), "degraded".to_owned()])
+    );
+
+    let schema_first =
+        parse("produce json matching \"report.schema.json\" described as \"Report\"\n").unwrap();
+    let output = schema_first.output.unwrap();
+    assert_eq!(output.kind, OutputType::Json);
+    assert_eq!(output.schema_path.as_deref(), Some("report.schema.json"));
+    assert_eq!(output.description.as_deref(), Some("Report"));
+    assert_eq!(output.choices, None);
+
+    let schema_after_desc =
+        parse("produce json described as \"Report\" matching \"report.schema.json\"\n").unwrap();
+    let output = schema_after_desc.output.unwrap();
+    assert_eq!(output.schema_path.as_deref(), Some("report.schema.json"));
+    assert_eq!(output.description.as_deref(), Some("Report"));
+}
+
+#[test]
 fn near_misses_are_parse_errors_that_name_their_line() {
     let cases = [
         ("produce\n", "line 1: output type must be"),
         ("produce bytes\n", "line 1: output type must be"),
         ("produce list of integer\n", "line 1: output type must be"),
         ("produce list of json\n", "line 1: output type must be"),
-        ("produce text one of [\"a\"]\n", "stray token `one`"),
+        (
+            "produce integer one of [\"a\"]\n",
+            "`one of` applies only to text outputs",
+        ),
+        (
+            "produce text one of []\n",
+            "`one of` needs at least one choice",
+        ),
+        (
+            "produce text one of [\"a\"] one of [\"b\"]\n",
+            "output declares `one of` more than once",
+        ),
+        (
+            "produce text matching \"report.schema.json\"\n",
+            "`matching` applies only to json outputs",
+        ),
+        (
+            "produce json matching\n",
+            "`matching` must be followed by a quoted schema path",
+        ),
+        (
+            "produce json matching \"\"\n",
+            "the schema path must be nonempty and contain no NUL bytes",
+        ),
+        (
+            "produce json matching \"a.json\" matching \"b.json\"\n",
+            "output declares `matching` more than once",
+        ),
         (
             "produce text described \"Result\"\n",
             "stray token `described`",
@@ -226,6 +295,29 @@ fn inspect_schema_accepts_programs_with_and_without_the_declaration() {
     let mut damaged = declared.clone();
     damaged["output"]["type"] = json!("list of integer");
     assert!(!inspect_errors(&damaged).is_empty(), "{damaged}");
+    let mut with_choices = declared.clone();
+    with_choices["output"]["choices"] = json!(["ok", "degraded"]);
+    assert_eq!(
+        inspect_errors(&with_choices),
+        Vec::<String>::new(),
+        "{with_choices}"
+    );
+    let mut bad_choices = with_choices;
+    bad_choices["output"]["choices"] = json!("ok");
+    assert!(!inspect_errors(&bad_choices).is_empty(), "{bad_choices}");
+
+    let mut with_schema = declared.clone();
+    with_schema["output"]["type"] = json!("json");
+    with_schema["output"]["schema"] = json!("report.schema.json");
+    assert_eq!(
+        inspect_errors(&with_schema),
+        Vec::<String>::new(),
+        "{with_schema}"
+    );
+    let mut bad_schema = with_schema;
+    bad_schema["output"]["schema"] = json!(42);
+    assert!(!inspect_errors(&bad_schema).is_empty(), "{bad_schema}");
+
     let mut extra = declared;
     extra["output"]["shape"] = json!("record");
     assert!(!inspect_errors(&extra).is_empty(), "{extra}");
@@ -251,6 +343,32 @@ fn help_reports_the_declared_output_before_the_inputs() {
 }
 
 #[test]
+fn help_reports_output_choices_and_schema_when_declared() {
+    let choices_program =
+        parse("produce text one of [\"ok\", \"degraded\"] described as \"Health\"\nrun \"true\"\n")
+            .unwrap();
+    let choices_help = flow::agent::help::describe(&choices_program, "health.program");
+    assert_eq!(choices_help["output"]["choices"], json!(["ok", "degraded"]));
+    let choices_text = flow::agent::help::render_program_help(&choices_program, "health.program");
+    assert!(
+        choices_text.contains("Output: text  one of [\"ok\", \"degraded\"]  Health"),
+        "{choices_text}"
+    );
+
+    let schema_program = parse(
+        "produce json matching \"report.schema.json\" described as \"Report\"\nrun \"true\"\n",
+    )
+    .unwrap();
+    let schema_help = flow::agent::help::describe(&schema_program, "report.program");
+    assert_eq!(schema_help["output"]["schema"], json!("report.schema.json"));
+    let schema_text = flow::agent::help::render_program_help(&schema_program, "report.program");
+    assert!(
+        schema_text.contains("Output: json  matching \"report.schema.json\"  Report"),
+        "{schema_text}"
+    );
+}
+
+#[test]
 fn formatter_keeps_the_declaration_when_blank_lines_move_it() {
     // The blank lines move `produce` from line 4 to line 3 after formatting. The formatter
     // compares programs with line numbers cleared, so this must still format.
@@ -261,4 +379,17 @@ fn formatter_keeps_the_declaration_when_blank_lines_move_it() {
         "{formatted}"
     );
     assert_eq!(flow::format::format_program(&formatted).unwrap(), formatted);
+
+    let choices_source =
+        "accept name as text\n\nproduce text one of [\"ok\", \"degraded\"] described as \"Health\"\nrun \"true\"\n";
+    let formatted_choices = flow::format::format_program(choices_source).unwrap();
+    assert!(
+        formatted_choices
+            .contains("produce text one of [\"ok\", \"degraded\"] described as \"Health\"\n"),
+        "{formatted_choices}"
+    );
+    assert_eq!(
+        flow::format::format_program(&formatted_choices).unwrap(),
+        formatted_choices
+    );
 }

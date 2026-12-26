@@ -1333,6 +1333,1550 @@ fn enabled_features() -> Vec<&'static str> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Extended injectable probe environment and full #424 diagnostics
+// ---------------------------------------------------------------------------
+
+pub const HELPER_APPLET_SIDECAR_ID: &str = "helpers.execute-applet.sha256";
+pub const HELPER_MODEL_SIDECAR_ID: &str = "helpers.execute-model.sha256";
+pub const MANIFEST_DIR_TRUST_ID: &str = "manifests.directory.trust";
+pub const STATE_PERMS_ID: &str = "dirs.state.permissions";
+pub const CACHE_PERMS_ID: &str = "dirs.cache.permissions";
+pub const HYPRLAND_SOCKET_ID: &str = "desktop.hyprland-socket";
+pub const SYSTEMD_USER_ID: &str = "desktop.systemd-user";
+pub const QUICKSHELL_ID: &str = "desktop.quickshell";
+pub const PRIVILEGE_TOOLS_ID: &str = "session.privilege-tools";
+pub const DAEMON_SOCKET_ID: &str = "daemon.socket";
+pub const MODEL_RUNTIME_ID: &str = "model.runtime";
+
+/// Aggregate status of a doctor report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverallStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+impl OverallStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            OverallStatus::Ok => "ok",
+            OverallStatus::Warn => "warn",
+            OverallStatus::Fail => "fail",
+        }
+    }
+}
+
+/// Honest readiness status for optional subsystems (such as the model runtime)
+/// that may be degraded or absent on headless hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadinessState {
+    Ready,
+    Degraded,
+    Unavailable,
+}
+
+impl ReadinessState {
+    pub fn label(self) -> &'static str {
+        match self {
+            ReadinessState::Ready => "ready",
+            ReadinessState::Degraded => "degraded",
+            ReadinessState::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Captured output of a read-only command probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandOutcome {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Outcome of probing a local IPC socket or session manager.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketProbe {
+    /// Socket or service answered a probe cleanly.
+    Reachable(String),
+    /// Socket or service is not present (graceful warning on headless hosts).
+    Unavailable(String),
+    /// Socket exists or service responded with an error / stale state.
+    Failed(String),
+}
+
+/// Options controlling the full [`run_checks_with_env`] pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DoctorOptions {
+    /// Treat warnings as failures for `overall` and exit codes (`--strict`).
+    pub strict: bool,
+    /// Optional explicit cache directory to verify (`--cache-dir`).
+    pub cache_dir: Option<PathBuf>,
+    /// Optional manifest directory override (`--manifest-dir`).
+    pub manifest_dir: Option<PathBuf>,
+    /// Optional daemon socket path override (`--daemon-socket`).
+    pub daemon_socket: Option<PathBuf>,
+}
+
+/// Structured result of [`run_checks_with_env`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DoctorReport {
+    pub protocol: &'static str,
+    pub execute_version: String,
+    pub strict: bool,
+    pub overall: OverallStatus,
+    pub checks: Vec<Check>,
+}
+
+impl DoctorReport {
+    /// Returns `0` for `ok`/`warn` and `1` for `fail` (`warn` becomes `fail` when `strict` is set).
+    pub fn exit_code(&self) -> i32 {
+        exit_code(&self.checks, self.strict)
+    }
+
+    /// True when the report fails under its `strict` setting.
+    pub fn has_failures(&self) -> bool {
+        self.overall == OverallStatus::Fail
+    }
+
+    /// Render this report as protocol `execute.doctor/1` JSON with `overall` and `remediation`.
+    pub fn render_json(&self) -> Value {
+        render_report_json(&self.checks, &self.execute_version, self.strict)
+    }
+
+    /// Render this report as plain text with status tags and `fix:` hints.
+    pub fn render_text(&self) -> String {
+        render_report_text(&self.checks, self.strict)
+    }
+}
+
+/// Injectable probe environment for deterministic, side-effect-free doctor testing (#424).
+///
+/// Extends [`Environment`] with default no-op implementations for sidecar reads,
+/// Unix socket probes, read-only command probes, privilege-tool lookups, and
+/// model runtime readiness checks.
+pub trait DoctorProbeEnv: Environment {
+    /// Read a small UTF-8 text file such as a `.sha256` sidecar.
+    fn read_text_file(&self, path: &Path) -> Result<String, String> {
+        let _ = path;
+        Err("file not found".to_owned())
+    }
+
+    /// Whether `path` is a Unix domain socket.
+    fn is_socket(&self, path: &Path) -> bool {
+        let _ = path;
+        false
+    }
+
+    /// Probe a Hyprland session socket (`$XDG_RUNTIME_DIR/hypr/$SIG/.socket2.sock`).
+    fn probe_hyprland_socket(&self, socket_path: &Path) -> SocketProbe {
+        let _ = socket_path;
+        SocketProbe::Unavailable("socket probe not configured".to_owned())
+    }
+
+    /// Probe the systemd user manager (`$XDG_RUNTIME_DIR/bus` / `systemctl --user`).
+    fn probe_systemd_user(&self) -> SocketProbe {
+        SocketProbe::Unavailable("systemd user probe not configured".to_owned())
+    }
+
+    /// Run a read-only command probe (such as `quickshell --version`).
+    fn run_command(&self, binary: &str, args: &[&str]) -> Result<CommandOutcome, String> {
+        let _ = (binary, args);
+        Err("command probe not configured".to_owned())
+    }
+
+    /// Probe the optional `execute` daemon socket.
+    fn probe_daemon_socket(&self, socket_path: &Path) -> SocketProbe {
+        let _ = socket_path;
+        SocketProbe::Unavailable("daemon socket probe not configured".to_owned())
+    }
+
+    /// Probe model runtime readiness without making network mutations.
+    fn probe_model_runtime(&self) -> (ReadinessState, String) {
+        (
+            ReadinessState::Unavailable,
+            "model runtime probe not configured".to_owned(),
+        )
+    }
+
+    /// Check whether a privilege or session tool (`pkexec`, `sudo`, `loginctl`) is available.
+    fn probe_tool(&self, binary: &str) -> Option<PathBuf> {
+        self.find_on_path(binary)
+    }
+}
+
+/// Real host implementation of [`DoctorProbeEnv`].
+pub struct SystemDoctorProbeEnv;
+
+impl Environment for SystemDoctorProbeEnv {
+    fn platform(&self) -> Platform {
+        SystemEnvironment.platform()
+    }
+
+    fn build_version(&self) -> &str {
+        SystemEnvironment.build_version()
+    }
+
+    fn env_var(&self, name: &str) -> Option<String> {
+        SystemEnvironment.env_var(name)
+    }
+
+    fn current_exe(&self) -> Option<PathBuf> {
+        SystemEnvironment.current_exe()
+    }
+
+    fn file_kind(&self, path: &Path) -> Result<FileKind, String> {
+        SystemEnvironment.file_kind(path)
+    }
+
+    fn dir_state(&self, path: &Path) -> DirState {
+        SystemEnvironment.dir_state(path)
+    }
+
+    fn list_names(&self, dir: &Path) -> Result<Vec<String>, String> {
+        SystemEnvironment.list_names(dir)
+    }
+
+    fn helper_version(&self, helper: &Path) -> Result<String, String> {
+        SystemEnvironment.helper_version(helper)
+    }
+
+    fn find_on_path(&self, binary: &str) -> Option<PathBuf> {
+        SystemEnvironment.find_on_path(binary)
+    }
+
+    fn bundled_manifest_files(&self) -> Result<Vec<String>, String> {
+        SystemEnvironment.bundled_manifest_files()
+    }
+
+    fn bundled_manifest_digests(&self) -> Result<Vec<(String, String)>, String> {
+        SystemEnvironment.bundled_manifest_digests()
+    }
+
+    fn file_digest(&self, path: &Path) -> Result<String, String> {
+        SystemEnvironment.file_digest(path)
+    }
+
+    fn helper_trust(&self, helper: &Path, name: &str) -> Result<(), String> {
+        SystemEnvironment.helper_trust(helper, name)
+    }
+
+    fn current_uid(&self) -> Option<u32> {
+        SystemEnvironment.current_uid()
+    }
+
+    fn unix_owner_and_mode(&self, path: &Path) -> Result<(u32, u32), String> {
+        SystemEnvironment.unix_owner_and_mode(path)
+    }
+}
+
+impl DoctorProbeEnv for SystemDoctorProbeEnv {
+    fn read_text_file(&self, path: &Path) -> Result<String, String> {
+        fs::read_to_string(path).map_err(|error| error.to_string())
+    }
+
+    fn is_socket(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            fs::symlink_metadata(path)
+                .map(|metadata| metadata.file_type().is_socket())
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            false
+        }
+    }
+
+    fn probe_hyprland_socket(&self, socket_path: &Path) -> SocketProbe {
+        probe_unix_socket(socket_path)
+    }
+
+    fn probe_systemd_user(&self) -> SocketProbe {
+        #[cfg(unix)]
+        {
+            let bus_exists = self
+                .env_var("XDG_RUNTIME_DIR")
+                .filter(|value| value.starts_with('/'))
+                .map(|dir| PathBuf::from(dir).join("bus"))
+                .is_some_and(|bus| self.is_socket(&bus));
+            match self.run_command("systemctl", &["--user", "is-system-running"]) {
+                Ok(outcome) if outcome.success => {
+                    let state = first_line(&outcome.stdout).unwrap_or("running");
+                    SocketProbe::Reachable(format!("user manager is {state}"))
+                }
+                Ok(outcome) => {
+                    let state = first_line(&outcome.stdout)
+                        .or_else(|| first_line(&outcome.stderr))
+                        .unwrap_or("unavailable");
+                    if state.eq_ignore_ascii_case("degraded") {
+                        SocketProbe::Failed("user manager is degraded".to_owned())
+                    } else if bus_exists {
+                        SocketProbe::Unavailable(format!(
+                            "D-Bus socket exists but systemctl --user reported: {state}"
+                        ))
+                    } else {
+                        SocketProbe::Unavailable(format!("user manager unavailable: {state}"))
+                    }
+                }
+                Err(error) if bus_exists => SocketProbe::Unavailable(format!(
+                    "D-Bus socket exists but systemctl could not be run: {error}"
+                )),
+                Err(error) => {
+                    SocketProbe::Unavailable(format!("systemctl --user unavailable: {error}"))
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            SocketProbe::Unavailable("systemd user manager applies to Linux only".to_owned())
+        }
+    }
+
+    fn run_command(&self, binary: &str, args: &[&str]) -> Result<CommandOutcome, String> {
+        let output = std::process::Command::new(binary)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| error.to_string())?;
+        Ok(CommandOutcome {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        })
+    }
+
+    fn probe_daemon_socket(&self, socket_path: &Path) -> SocketProbe {
+        probe_unix_socket(socket_path)
+    }
+
+    fn probe_model_runtime(&self) -> (ReadinessState, String) {
+        if var(self, "EXECUTE_MODEL_FIXTURES").is_some() {
+            return (
+                ReadinessState::Ready,
+                "EXECUTE_MODEL_FIXTURES is configured".to_owned(),
+            );
+        }
+        let helper_name = if self.platform() == Platform::Windows {
+            "execute-model.exe"
+        } else {
+            "execute-model"
+        };
+        let Some(helper_path) = self
+            .current_exe()
+            .and_then(|exe| exe.parent().map(|dir| dir.join(helper_name)))
+        else {
+            return (
+                ReadinessState::Unavailable,
+                "cannot locate execute-model beside the running executable".to_owned(),
+            );
+        };
+        match self.file_kind(&helper_path) {
+            Ok(FileKind::File) => {}
+            Ok(FileKind::Missing) => {
+                return (
+                    ReadinessState::Unavailable,
+                    format!("{helper_name} is not installed beside execute"),
+                );
+            }
+            Ok(kind) => {
+                return (
+                    ReadinessState::Degraded,
+                    format!("{helper_name} has unexpected entry kind {kind:?}"),
+                );
+            }
+            Err(error) => {
+                return (
+                    ReadinessState::Unavailable,
+                    format!("cannot inspect {helper_name}: {error}"),
+                );
+            }
+        }
+        if let Err(error) = self.helper_trust(&helper_path, "execute-model") {
+            return (
+                ReadinessState::Degraded,
+                format!("{helper_name} refused by trust gate: {error}"),
+            );
+        }
+        if var(self, "EXECUTE_MODEL_ENDPOINT").is_some() {
+            (
+                ReadinessState::Ready,
+                format!("{helper_name} passes trust gate and EXECUTE_MODEL_ENDPOINT is set"),
+            )
+        } else {
+            (
+                ReadinessState::Degraded,
+                format!("{helper_name} is installed, but EXECUTE_MODEL_ENDPOINT is not set"),
+            )
+        }
+    }
+}
+
+fn probe_unix_socket(socket_path: &Path) -> SocketProbe {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        use std::os::unix::net::UnixStream;
+
+        let metadata = match fs::symlink_metadata(socket_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return SocketProbe::Unavailable("socket does not exist".to_owned());
+            }
+            Err(error) => return SocketProbe::Failed(format!("cannot stat socket: {error}")),
+        };
+        if !metadata.file_type().is_socket() {
+            return SocketProbe::Failed("path exists but is not a Unix socket".to_owned());
+        }
+        match UnixStream::connect(socket_path) {
+            Ok(_stream) => SocketProbe::Reachable("accepted connection".to_owned()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                SocketProbe::Unavailable("socket disappeared before connect".to_owned())
+            }
+            Err(error) => SocketProbe::Failed(format!("connect failed: {error}")),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket_path;
+        SocketProbe::Unavailable(
+            "Unix domain sockets are not supported on this platform".to_owned(),
+        )
+    }
+}
+
+fn first_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+/// Compute the aggregate report status. When `strict` is true, any warning becomes a failure.
+pub fn overall_status(checks: &[Check], strict: bool) -> OverallStatus {
+    if checks.iter().any(|check| check.status == Status::Fail) {
+        OverallStatus::Fail
+    } else if checks.iter().any(|check| check.status == Status::Warn) {
+        if strict {
+            OverallStatus::Fail
+        } else {
+            OverallStatus::Warn
+        }
+    } else {
+        OverallStatus::Ok
+    }
+}
+
+/// Exit code helper: `0` for `ok`/`warn`, `1` for `fail` (and `warn` when `strict` is true).
+pub fn exit_code(checks: &[Check], strict: bool) -> i32 {
+    if overall_status(checks, strict) == OverallStatus::Fail {
+        1
+    } else {
+        0
+    }
+}
+
+/// Parse extended `execute doctor` arguments (`--json`, `--strict`, `--cache-dir`,
+/// `--manifest-dir`, `--daemon-socket`).
+pub fn parse_doctor_args(arguments: &[String]) -> Result<(bool, DoctorOptions), String> {
+    let mut json = false;
+    let mut options = DoctorOptions::default();
+    let mut index = 0usize;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--json" => json = true,
+            "--strict" => options.strict = true,
+            "--cache-dir" => {
+                index += 1;
+                let value = arguments
+                    .get(index)
+                    .ok_or_else(|| "--cache-dir requires a directory".to_owned())?;
+                options.cache_dir = Some(PathBuf::from(value));
+            }
+            "--manifest-dir" => {
+                index += 1;
+                let value = arguments
+                    .get(index)
+                    .ok_or_else(|| "--manifest-dir requires a directory".to_owned())?;
+                options.manifest_dir = Some(PathBuf::from(value));
+            }
+            "--daemon-socket" => {
+                index += 1;
+                let value = arguments
+                    .get(index)
+                    .ok_or_else(|| "--daemon-socket requires a path".to_owned())?;
+                options.daemon_socket = Some(PathBuf::from(value));
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument `{other}`; usage: execute doctor [--json] [--strict] [--cache-dir DIR] [--manifest-dir DIR] [--daemon-socket PATH]"
+                ));
+            }
+        }
+        index += 1;
+    }
+    Ok((json, options))
+}
+
+/// Run the full installation and desktop-session suite (#424) against an injectable
+/// [`DoctorProbeEnv`]. Leaves [`run_checks`] untouched for `doctor.v1` schema compatibility.
+pub fn run_checks_with_env(env: &dyn DoctorProbeEnv, options: &DoctorOptions) -> DoctorReport {
+    let mut checks = Vec::new();
+    for (index, (id, title, name, trust_id, trust_title)) in HELPERS.into_iter().enumerate() {
+        checks.extend(check_helper(
+            env,
+            (id, title, name),
+            (trust_id, trust_title),
+        ));
+        let (sidecar_id, sidecar_title) = if index == 0 {
+            (
+                HELPER_APPLET_SIDECAR_ID,
+                "Helper sidecar execute-applet.sha256",
+            )
+        } else {
+            (
+                HELPER_MODEL_SIDECAR_ID,
+                "Helper sidecar execute-model.sha256",
+            )
+        };
+        checks.push(check_helper_sidecar(
+            env,
+            (id, title, name),
+            (sidecar_id, sidecar_title),
+        ));
+    }
+    checks.push(check_bundled_index(env));
+    let (manifest_check, resolved_manifest_root) =
+        check_manifest_dir_with_override(env, options.manifest_dir.as_deref());
+    checks.push(manifest_check);
+    checks.push(check_manifest_dir_trust(
+        env,
+        resolved_manifest_root.as_deref(),
+    ));
+    checks.push(check_home(env));
+    let resolved_state = state_dir(env).ok();
+    checks.push(check_state(env));
+    checks.push(check_dir_permissions(
+        env,
+        STATE_PERMS_ID,
+        "State directory permissions",
+        resolved_state.as_deref(),
+        "state directory did not resolve; see dirs.state",
+    ));
+    match options.cache_dir.as_deref() {
+        Some(cache_dir) => {
+            checks.push(dir_check(
+                env,
+                CACHE_ID,
+                "Cache directory",
+                cache_dir,
+                "give this user write access to the cache directory, or pass a writable --cache-dir",
+            ));
+            checks.push(check_dir_permissions(
+                env,
+                CACHE_PERMS_ID,
+                "Cache directory permissions",
+                Some(cache_dir),
+                "no cache directory specified",
+            ));
+        }
+        None => {
+            checks.push(check(
+                CACHE_ID,
+                "Cache directory",
+                Status::Skipped,
+                "no default cache directory; run and resume take --cache-dir",
+                None,
+            ));
+            checks.push(check(
+                CACHE_PERMS_ID,
+                "Cache directory permissions",
+                Status::Skipped,
+                "no default cache directory; pass --cache-dir to verify permissions",
+                None,
+            ));
+        }
+    }
+    checks.extend(extended_desktop_checks(env));
+    checks.push(check_privilege_tools(env));
+    checks.push(check_daemon_socket(env, options.daemon_socket.as_deref()));
+    checks.push(check_model_runtime(env));
+    checks.push(check_build_features());
+
+    let overall = overall_status(&checks, options.strict);
+    DoctorReport {
+        protocol: PROTOCOL,
+        execute_version: env.build_version().to_owned(),
+        strict: options.strict,
+        overall,
+        checks,
+    }
+}
+
+/// Structured JSON rendering for [`DoctorReport`] (`protocol: "execute.doctor/1"`),
+/// including `overall`, `strict`, `remedy`, and `remediation`.
+pub fn render_report_json(checks: &[Check], build_version: &str, strict: bool) -> Value {
+    let overall = overall_status(checks, strict);
+    let count = |status: Status| checks.iter().filter(|check| check.status == status).count();
+    json!({
+        "protocol": PROTOCOL,
+        "execute_version": build_version,
+        "strict": strict,
+        "overall": overall.label(),
+        "ok": overall != OverallStatus::Fail,
+        "counts": {
+            "ok": count(Status::Ok),
+            "warn": count(Status::Warn),
+            "fail": count(Status::Fail),
+            "skipped": count(Status::Skipped),
+        },
+        "checks": checks.iter().map(|check| json!({
+            "id": check.id,
+            "title": check.title,
+            "status": check.status.label(),
+            "detail": check.detail,
+            "remedy": check.remedy,
+            "remediation": check.remedy,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Plain-text rendering for [`DoctorReport`], showing the overall status and strict mode.
+pub fn render_report_text(checks: &[Check], strict: bool) -> String {
+    let mut out = render_text(checks);
+    let overall = overall_status(checks, strict);
+    let mode = if strict { " (strict)" } else { "" };
+    let _ = writeln!(out, "overall: {}{mode}", overall.label());
+    out
+}
+
+fn check_helper_sidecar(
+    env: &dyn DoctorProbeEnv,
+    (id, title, name): (&'static str, &'static str, &str),
+    (sidecar_id, sidecar_title): (&'static str, &'static str),
+) -> Check {
+    let helper_path = match locate_helper(env, id, title, name) {
+        Ok(path) => path,
+        Err(_) => {
+            return check(
+                sidecar_id,
+                sidecar_title,
+                Status::Skipped,
+                format!("not checked; see {id}"),
+                None,
+            );
+        }
+    };
+    let helper_name = helper_path.file_name().map_or_else(
+        || name.to_owned(),
+        |file| file.to_string_lossy().into_owned(),
+    );
+    let sidecar_path = helper_path.with_extension("sha256");
+    let sidecar_name = sidecar_path.file_name().map_or_else(
+        || format!("{name}.sha256"),
+        |file| file.to_string_lossy().into_owned(),
+    );
+    match env.file_kind(&sidecar_path) {
+        Ok(FileKind::Missing) => {
+            let remedy = format!(
+                "install the release checksum file {sidecar_name} beside {helper_name} for binary integrity verification"
+            );
+            check(
+                sidecar_id,
+                sidecar_title,
+                Status::Warn,
+                format!("{sidecar_name} not found beside {helper_name}"),
+                Some(remedy.as_str()),
+            )
+        }
+        Ok(FileKind::Symlink) => {
+            let remedy =
+                format!("replace {sidecar_name} with the regular checksum file from the release");
+            check(
+                sidecar_id,
+                sidecar_title,
+                Status::Fail,
+                format!("{sidecar_name} is a symbolic link; refusing to trust it"),
+                Some(remedy.as_str()),
+            )
+        }
+        Ok(FileKind::Directory) => {
+            let remedy =
+                format!("replace {sidecar_name} with the regular checksum file from the release");
+            check(
+                sidecar_id,
+                sidecar_title,
+                Status::Fail,
+                format!("{sidecar_name} is a directory, not a checksum file"),
+                Some(remedy.as_str()),
+            )
+        }
+        Err(error) => check(
+            sidecar_id,
+            sidecar_title,
+            Status::Fail,
+            format!("cannot inspect {sidecar_name}: {error}"),
+            Some(INSTALL_REMEDY),
+        ),
+        Ok(FileKind::File) => {
+            let text = match env.read_text_file(&sidecar_path) {
+                Ok(text) => text,
+                Err(error) => {
+                    let remedy = format!(
+                        "give this user read access to {sidecar_name} or reinstall from the release"
+                    );
+                    return check(
+                        sidecar_id,
+                        sidecar_title,
+                        Status::Fail,
+                        format!("cannot read {sidecar_name}: {error}"),
+                        Some(remedy.as_str()),
+                    );
+                }
+            };
+            let recorded = text.split_whitespace().next().unwrap_or_default();
+            if recorded.len() != 64 || !recorded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                let remedy = format!(
+                    "reinstall {sidecar_name} from the release (expected a 64-character lowercase SHA-256 hex digest)"
+                );
+                return check(
+                    sidecar_id,
+                    sidecar_title,
+                    Status::Fail,
+                    format!("{sidecar_name} is malformed; refusing to trust {helper_name}"),
+                    Some(remedy.as_str()),
+                );
+            }
+            let actual = match env.file_digest(&helper_path) {
+                Ok(digest) => digest,
+                Err(error) => {
+                    let remedy = format!(
+                        "give this user read access to {helper_name} or reinstall from the release"
+                    );
+                    return check(
+                        sidecar_id,
+                        sidecar_title,
+                        Status::Fail,
+                        format!("cannot hash {helper_name}: {error}"),
+                        Some(remedy.as_str()),
+                    );
+                }
+            };
+            if actual.eq_ignore_ascii_case(recorded) {
+                check(
+                    sidecar_id,
+                    sidecar_title,
+                    Status::Ok,
+                    format!("{helper_name} matches {sidecar_name}"),
+                    None,
+                )
+            } else {
+                let expected = recorded.to_ascii_lowercase();
+                let remedy = format!(
+                    "reinstall {helper_name} and {sidecar_name} together from the same release"
+                );
+                check(
+                    sidecar_id,
+                    sidecar_title,
+                    Status::Fail,
+                    format!("{helper_name} SHA-256 mismatch: expected {expected}, got {actual}"),
+                    Some(remedy.as_str()),
+                )
+            }
+        }
+    }
+}
+
+fn check_manifest_dir_with_override(
+    env: &dyn Environment,
+    override_dir: Option<&Path>,
+) -> (Check, Option<PathBuf>) {
+    let title = "Manifest directory";
+    let root = match override_dir {
+        Some(path) => match env.file_kind(path) {
+            Ok(FileKind::Directory | FileKind::Symlink) => path.to_path_buf(),
+            Ok(FileKind::Missing) => {
+                return (
+                    check(
+                        MANIFEST_DIR_ID,
+                        title,
+                        Status::Fail,
+                        format!("manifest directory {} does not exist", path.display()),
+                        Some(MANIFEST_REMEDY),
+                    ),
+                    None,
+                );
+            }
+            Ok(FileKind::File) => {
+                return (
+                    check(
+                        MANIFEST_DIR_ID,
+                        title,
+                        Status::Fail,
+                        format!("{} is a file, not a manifest directory", path.display()),
+                        Some(MANIFEST_REMEDY),
+                    ),
+                    None,
+                );
+            }
+            Err(error) => {
+                return (
+                    check(
+                        MANIFEST_DIR_ID,
+                        title,
+                        Status::Fail,
+                        format!("cannot inspect {}: {error}", path.display()),
+                        Some("give this user read access to the manifest directory"),
+                    ),
+                    None,
+                );
+            }
+        },
+        None => {
+            let Some(candidates) = manifest_candidates(env) else {
+                return (
+                    check(
+                        MANIFEST_DIR_ID,
+                        title,
+                        Status::Fail,
+                        "cannot locate the running executable",
+                        Some("run execute from its installed bin directory"),
+                    ),
+                    None,
+                );
+            };
+            let Some(found) = candidates.iter().find(|candidate| {
+                matches!(
+                    env.file_kind(candidate),
+                    Ok(FileKind::Directory | FileKind::Symlink)
+                )
+            }) else {
+                let searched = candidates
+                    .iter()
+                    .map(|candidate| candidate.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                return (
+                    check(
+                        MANIFEST_DIR_ID,
+                        title,
+                        Status::Fail,
+                        format!("no manifest directory; looked in {searched}"),
+                        Some(MANIFEST_REMEDY),
+                    ),
+                    None,
+                );
+            };
+            found.clone()
+        }
+    };
+    let actual: BTreeSet<String> = match env.list_names(&root) {
+        Ok(names) => names
+            .into_iter()
+            .filter(|name| name.ends_with(".json"))
+            .collect(),
+        Err(error) => {
+            return (
+                check(
+                    MANIFEST_DIR_ID,
+                    title,
+                    Status::Fail,
+                    format!("cannot read {}: {error}", root.display()),
+                    Some("give this user read access to the manifest directory"),
+                ),
+                Some(root),
+            );
+        }
+    };
+    let expected: BTreeSet<String> = match env.bundled_manifest_files() {
+        Ok(files) => files.into_iter().collect(),
+        Err(_) => {
+            return (
+                check(
+                    MANIFEST_DIR_ID,
+                    title,
+                    Status::Skipped,
+                    "the bundled index did not load (see manifests.bundled-index)",
+                    None,
+                ),
+                Some(root),
+            );
+        }
+    };
+    let missing: Vec<&String> = expected.difference(&actual).collect();
+    let extra: Vec<&String> = actual.difference(&expected).collect();
+    let result = if let Some(first) = missing.first() {
+        check(
+            MANIFEST_DIR_ID,
+            title,
+            Status::Fail,
+            format!(
+                "{} lacks {} bundled manifest(s), first {first}",
+                root.display(),
+                missing.len()
+            ),
+            Some("restore the missing manifests from the release (docs/releases.md)"),
+        )
+    } else if let Some(first) = extra.first() {
+        check(
+            MANIFEST_DIR_ID,
+            title,
+            Status::Warn,
+            format!(
+                "{} has {} manifest(s) the bundled index does not list, first {first}",
+                root.display(),
+                extra.len()
+            ),
+            Some("remove the extra files; the directory then matches the bundled index"),
+        )
+    } else {
+        let digests = match env.bundled_manifest_digests() {
+            Ok(digests) => digests,
+            Err(_) => {
+                return (
+                    check(
+                        MANIFEST_DIR_ID,
+                        title,
+                        Status::Skipped,
+                        "the bundled index did not load (see manifests.bundled-index)",
+                        None,
+                    ),
+                    Some(root),
+                );
+            }
+        };
+        let differing = differing_manifests(env, &root, &digests);
+        if differing.is_empty() {
+            check(
+                MANIFEST_DIR_ID,
+                title,
+                Status::Ok,
+                format!(
+                    "{} holds the {} bundled manifests",
+                    root.display(),
+                    expected.len()
+                ),
+                None,
+            )
+        } else {
+            check(
+                MANIFEST_DIR_ID,
+                title,
+                Status::Fail,
+                format!(
+                    "{} has {} manifest(s) whose bytes differ from the bundled index: {}",
+                    root.display(),
+                    differing.len(),
+                    listed_names(&differing)
+                ),
+                Some("restore the listed manifests from the release (docs/releases.md); this binary runs only the bytes it was built with"),
+            )
+        }
+    };
+    (result, Some(root))
+}
+
+fn check_manifest_dir_trust(env: &dyn Environment, root: Option<&Path>) -> Check {
+    let title = "Manifest directory trust and permissions";
+    if !matches!(env.platform(), Platform::Linux | Platform::MacOs) {
+        return check(
+            MANIFEST_DIR_TRUST_ID,
+            title,
+            Status::Skipped,
+            "owner and mode rules apply to Unix only",
+            None,
+        );
+    }
+    let Some(root) = root else {
+        return check(
+            MANIFEST_DIR_TRUST_ID,
+            title,
+            Status::Skipped,
+            "no manifest directory resolved; see manifests.directory",
+            None,
+        );
+    };
+    let Some(uid) = env.current_uid() else {
+        return check(
+            MANIFEST_DIR_TRUST_ID,
+            title,
+            Status::Skipped,
+            "the current user id is not available on this platform",
+            None,
+        );
+    };
+    let shown = root.display();
+    if matches!(env.file_kind(root), Ok(FileKind::Symlink)) {
+        let remedy = format!("verify the target of {shown} is owned by root or uid {uid} and is not group- or world-writable");
+        return check(
+            MANIFEST_DIR_TRUST_ID,
+            title,
+            Status::Warn,
+            format!("{shown} is a symbolic link; target directory permissions were not verified"),
+            Some(remedy.as_str()),
+        );
+    }
+    match env.unix_owner_and_mode(root) {
+        Ok((owner, mode)) => {
+            let mut violations: Vec<(String, String)> = Vec::new();
+            if owner != 0 && owner != uid {
+                violations.push((
+                    format!("{shown} is owned by uid {owner}, not root or uid {uid}"),
+                    format!("change ownership of {shown} to root or uid {uid}"),
+                ));
+            }
+            if mode & 0o002 != 0 {
+                violations.push((
+                    format!("{shown} is world-writable (mode {mode:04o})"),
+                    format!("run chmod o-w {shown} to remove world write access"),
+                ));
+            }
+            if mode & 0o020 != 0 {
+                violations.push((
+                    format!("{shown} is group-writable (mode {mode:04o})"),
+                    format!("run chmod g-w {shown} to remove group write access"),
+                ));
+            }
+            if violations.is_empty() {
+                check(
+                    MANIFEST_DIR_TRUST_ID,
+                    title,
+                    Status::Ok,
+                    format!("{shown} is trusted (owner uid {owner}, mode {mode:04o})"),
+                    None,
+                )
+            } else {
+                let detail = violations
+                    .iter()
+                    .map(|(detail, _)| detail.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let remedy = violations
+                    .iter()
+                    .map(|(_, remedy)| remedy.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                check(
+                    MANIFEST_DIR_TRUST_ID,
+                    title,
+                    Status::Fail,
+                    detail,
+                    Some(remedy.as_str()),
+                )
+            }
+        }
+        Err(error) => {
+            let remedy = format!("give this user access to inspect {shown}");
+            check(
+                MANIFEST_DIR_TRUST_ID,
+                title,
+                Status::Fail,
+                format!("cannot inspect owner and mode of {shown}: {error}"),
+                Some(remedy.as_str()),
+            )
+        }
+    }
+}
+
+fn check_dir_permissions(
+    env: &dyn Environment,
+    id: &'static str,
+    title: &'static str,
+    path: Option<&Path>,
+    missing_reason: &str,
+) -> Check {
+    if !matches!(env.platform(), Platform::Linux | Platform::MacOs) {
+        return check(
+            id,
+            title,
+            Status::Skipped,
+            "owner and mode rules apply to Unix only",
+            None,
+        );
+    }
+    let Some(path) = path else {
+        return check(id, title, Status::Skipped, missing_reason, None);
+    };
+    let Some(uid) = env.current_uid() else {
+        return check(
+            id,
+            title,
+            Status::Skipped,
+            "the current user id is not available on this platform",
+            None,
+        );
+    };
+    let shown = path.display();
+    match env.file_kind(path) {
+        Ok(FileKind::Missing) => check(
+            id,
+            title,
+            Status::Skipped,
+            format!("{shown} does not exist yet"),
+            None,
+        ),
+        Ok(FileKind::Symlink) => {
+            let remedy =
+                format!("replace {shown} with a real directory owned by uid {uid} with mode 0700");
+            check(
+                id,
+                title,
+                Status::Fail,
+                format!("{shown} is a symbolic link, not a directory"),
+                Some(remedy.as_str()),
+            )
+        }
+        Ok(FileKind::File) => {
+            let remedy =
+                format!("replace {shown} with a directory owned by uid {uid} with mode 0700");
+            check(
+                id,
+                title,
+                Status::Fail,
+                format!("{shown} is a file, not a directory"),
+                Some(remedy.as_str()),
+            )
+        }
+        Err(error) => {
+            let remedy = format!("give this user access to inspect {shown}");
+            check(
+                id,
+                title,
+                Status::Fail,
+                format!("cannot inspect {shown}: {error}"),
+                Some(remedy.as_str()),
+            )
+        }
+        Ok(FileKind::Directory) => match env.unix_owner_and_mode(path) {
+            Ok((owner, mode)) => {
+                let mut violations: Vec<(String, String)> = Vec::new();
+                if owner != uid {
+                    violations.push((
+                        format!("{shown} is owned by uid {owner}, not uid {uid}"),
+                        format!("change ownership of {shown} to uid {uid}"),
+                    ));
+                }
+                if mode & 0o002 != 0 {
+                    violations.push((
+                        format!("{shown} is world-writable (mode {mode:04o})"),
+                        format!("run chmod 0700 on {shown}"),
+                    ));
+                }
+                if mode & 0o020 != 0 {
+                    violations.push((
+                        format!("{shown} is group-writable (mode {mode:04o})"),
+                        format!("run chmod 0700 on {shown}"),
+                    ));
+                }
+                if violations.is_empty() {
+                    check(
+                        id,
+                        title,
+                        Status::Ok,
+                        format!("{shown} is owned by uid {owner} with mode {mode:04o}"),
+                        None,
+                    )
+                } else {
+                    let detail = violations
+                        .iter()
+                        .map(|(detail, _)| detail.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let remedy = violations
+                        .iter()
+                        .map(|(_, remedy)| remedy.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    check(id, title, Status::Fail, detail, Some(remedy.as_str()))
+                }
+            }
+            Err(error) => {
+                let remedy = format!("give this user access to inspect {shown}");
+                check(
+                    id,
+                    title,
+                    Status::Fail,
+                    format!("cannot inspect owner and mode of {shown}: {error}"),
+                    Some(remedy.as_str()),
+                )
+            }
+        },
+    }
+}
+
+fn extended_desktop_checks(env: &dyn DoctorProbeEnv) -> Vec<Check> {
+    if env.platform() != Platform::Linux {
+        let detail = "desktop session checks apply to Linux only";
+        return vec![
+            check(
+                XDG_RUNTIME_ID,
+                "XDG_RUNTIME_DIR",
+                Status::Skipped,
+                detail,
+                None,
+            ),
+            check_xdg_private(env),
+            check(
+                HYPRLAND_ID,
+                "Hyprland session",
+                Status::Skipped,
+                detail,
+                None,
+            ),
+            check(
+                HYPRLAND_SOCKET_ID,
+                "Hyprland socket",
+                Status::Skipped,
+                detail,
+                None,
+            ),
+            check(WAYLAND_ID, "Wayland display", Status::Skipped, detail, None),
+            check(
+                SYSTEMD_USER_ID,
+                "systemd user bus",
+                Status::Skipped,
+                detail,
+                None,
+            ),
+            check(QUICKSHELL_ID, "Quickshell", Status::Skipped, detail, None),
+        ];
+    }
+    let has_desktop_env =
+        var(env, "HYPRLAND_INSTANCE_SIGNATURE").is_some() || var(env, "WAYLAND_DISPLAY").is_some();
+    let xdg = match var(env, "XDG_RUNTIME_DIR") {
+        None if has_desktop_env => check(
+            XDG_RUNTIME_ID,
+            "XDG_RUNTIME_DIR",
+            Status::Fail,
+            "XDG_RUNTIME_DIR is not set inside a desktop session",
+            Some("log in through systemd-logind or another session manager that sets it"),
+        ),
+        None => check(
+            XDG_RUNTIME_ID,
+            "XDG_RUNTIME_DIR",
+            Status::Warn,
+            "XDG_RUNTIME_DIR is not set (expected on headless servers without a user session)",
+            Some("set XDG_RUNTIME_DIR via systemd-logind or a private 0700 directory if running desktop or daemon features"),
+        ),
+        Some(path) if !path.starts_with('/') => check(
+            XDG_RUNTIME_ID,
+            "XDG_RUNTIME_DIR",
+            Status::Fail,
+            format!("XDG_RUNTIME_DIR is `{path}`, not an absolute path"),
+            Some("set XDG_RUNTIME_DIR to an absolute private directory such as /run/user/<uid>"),
+        ),
+        Some(path) => check(
+            XDG_RUNTIME_ID,
+            "XDG_RUNTIME_DIR",
+            Status::Ok,
+            format!("XDG_RUNTIME_DIR is {path}"),
+            None,
+        ),
+    };
+    let hyprland = match var(env, "HYPRLAND_INSTANCE_SIGNATURE") {
+        None => check(
+            HYPRLAND_ID,
+            "Hyprland session",
+            Status::Warn,
+            "HYPRLAND_INSTANCE_SIGNATURE is not set, so this is not a Hyprland session",
+            Some("run from a Hyprland session; hypr.* applets need it"),
+        ),
+        Some(signature) => check(
+            HYPRLAND_ID,
+            "Hyprland session",
+            Status::Ok,
+            format!(
+                "HYPRLAND_INSTANCE_SIGNATURE is set; its event socket is $XDG_RUNTIME_DIR/hypr/{signature}/.socket2.sock"
+            ),
+            None,
+        ),
+    };
+    let hyprland_socket = check_hyprland_socket(env);
+    let wayland = match var(env, "WAYLAND_DISPLAY") {
+        None => check(
+            WAYLAND_ID,
+            "Wayland display",
+            Status::Warn,
+            "WAYLAND_DISPLAY is not set, so no Wayland compositor is advertised",
+            Some("start the session from Wayland; this check is advisory"),
+        ),
+        Some(display) => check(
+            WAYLAND_ID,
+            "Wayland display",
+            Status::Ok,
+            format!("WAYLAND_DISPLAY is {display}"),
+            None,
+        ),
+    };
+    let systemd_user = check_systemd_user(env);
+    let quickshell = check_quickshell(env);
+    vec![
+        xdg,
+        check_xdg_private(env),
+        hyprland,
+        hyprland_socket,
+        wayland,
+        systemd_user,
+        quickshell,
+    ]
+}
+
+fn check_hyprland_socket(env: &dyn DoctorProbeEnv) -> Check {
+    let title = "Hyprland socket";
+    let Some(signature) = var(env, "HYPRLAND_INSTANCE_SIGNATURE") else {
+        return check(
+            HYPRLAND_SOCKET_ID,
+            title,
+            Status::Skipped,
+            "no Hyprland session active (HYPRLAND_INSTANCE_SIGNATURE is not set)",
+            None,
+        );
+    };
+    let Some(runtime_dir) = var(env, "XDG_RUNTIME_DIR").filter(|path| path.starts_with('/')) else {
+        return check(
+            HYPRLAND_SOCKET_ID,
+            title,
+            Status::Skipped,
+            "XDG_RUNTIME_DIR is not set or not absolute; see desktop.xdg-runtime-dir",
+            None,
+        );
+    };
+    let socket_path = PathBuf::from(runtime_dir)
+        .join("hypr")
+        .join(signature)
+        .join(".socket2.sock");
+    let shown = socket_path.display();
+    match env.probe_hyprland_socket(&socket_path) {
+        SocketProbe::Reachable(detail) => check(
+            HYPRLAND_SOCKET_ID,
+            title,
+            Status::Ok,
+            format!("{shown} reachable: {detail}"),
+            None,
+        ),
+        SocketProbe::Unavailable(detail) => {
+            let remedy = "ensure Hyprland is running and exports HYPRLAND_INSTANCE_SIGNATURE";
+            check(
+                HYPRLAND_SOCKET_ID,
+                title,
+                Status::Warn,
+                format!("{shown} unavailable: {detail}"),
+                Some(remedy),
+            )
+        }
+        SocketProbe::Failed(detail) => {
+            let remedy = format!("restart the Hyprland session or inspect permissions on {shown}");
+            check(
+                HYPRLAND_SOCKET_ID,
+                title,
+                Status::Fail,
+                format!("{shown} probe failed: {detail}"),
+                Some(remedy.as_str()),
+            )
+        }
+    }
+}
+
+fn check_systemd_user(env: &dyn DoctorProbeEnv) -> Check {
+    let title = "systemd user bus";
+    match env.probe_systemd_user() {
+        SocketProbe::Reachable(detail) => check(SYSTEMD_USER_ID, title, Status::Ok, detail, None),
+        SocketProbe::Unavailable(detail) => check(
+            SYSTEMD_USER_ID,
+            title,
+            Status::Warn,
+            detail,
+            Some("start a systemd user session (or run loginctl enable-linger <user>) if using systemd service units or timers"),
+        ),
+        SocketProbe::Failed(detail) => check(
+            SYSTEMD_USER_ID,
+            title,
+            Status::Fail,
+            detail,
+            Some("inspect `systemctl --user status` and verify $XDG_RUNTIME_DIR/bus"),
+        ),
+    }
+}
+
+fn check_quickshell(env: &dyn DoctorProbeEnv) -> Check {
+    let title = "Quickshell";
+    let Some(path) = env.find_on_path("quickshell") else {
+        return check(
+            QUICKSHELL_ID,
+            title,
+            Status::Warn,
+            "quickshell not found on PATH; desktop UI applets are unavailable",
+            Some("install quickshell to enable desktop.quickshell applets"),
+        );
+    };
+    match env.run_command("quickshell", &["--version"]) {
+        Ok(outcome) if outcome.success => {
+            let version = first_line(&outcome.stdout)
+                .or_else(|| first_line(&outcome.stderr))
+                .unwrap_or("version unknown");
+            check(
+                QUICKSHELL_ID,
+                title,
+                Status::Ok,
+                format!("{} ({version})", path.display()),
+                None,
+            )
+        }
+        Ok(outcome) => {
+            let reason = first_line(&outcome.stderr)
+                .or_else(|| first_line(&outcome.stdout))
+                .unwrap_or("non-zero exit status");
+            check(
+                QUICKSHELL_ID,
+                title,
+                Status::Warn,
+                format!("{} --version failed: {reason}", path.display()),
+                Some("verify the quickshell installation by running `quickshell --version`"),
+            )
+        }
+        Err(error) => check(
+            QUICKSHELL_ID,
+            title,
+            Status::Warn,
+            format!("could not execute {}: {error}", path.display()),
+            Some("verify quickshell is executable on PATH"),
+        ),
+    }
+}
+
+fn check_privilege_tools(env: &dyn DoctorProbeEnv) -> Check {
+    let title = "Privilege and session tools";
+    if !matches!(env.platform(), Platform::Linux | Platform::MacOs) {
+        return check(
+            PRIVILEGE_TOOLS_ID,
+            title,
+            Status::Skipped,
+            "polkit/sudo/logind checks apply to Unix only",
+            None,
+        );
+    }
+    let mut found = Vec::new();
+    let mut missing = Vec::new();
+    for tool in ["pkexec", "sudo", "loginctl"] {
+        if env.probe_tool(tool).is_some() {
+            found.push(tool);
+        } else {
+            missing.push(tool);
+        }
+    }
+    if missing.is_empty() {
+        check(
+            PRIVILEGE_TOOLS_ID,
+            title,
+            Status::Ok,
+            format!("found {}", found.join(", ")),
+            None,
+        )
+    } else if found.is_empty() {
+        check(
+            PRIVILEGE_TOOLS_ID,
+            title,
+            Status::Warn,
+            "none of pkexec, sudo, loginctl were found on PATH",
+            Some("install polkit (pkexec), sudo, or systemd-logind (loginctl) if programs require privilege or session control"),
+        )
+    } else {
+        let missing_list = missing.join(", ");
+        let remedy = format!("install {missing_list} if programs require those capabilities");
+        check(
+            PRIVILEGE_TOOLS_ID,
+            title,
+            Status::Warn,
+            format!("found {}; missing {missing_list}", found.join(", ")),
+            Some(remedy.as_str()),
+        )
+    }
+}
+
+fn check_daemon_socket(env: &dyn DoctorProbeEnv, override_socket: Option<&Path>) -> Check {
+    let title = "Daemon socket";
+    let socket_path = match override_socket {
+        Some(path) => Some(path.to_path_buf()),
+        None if matches!(env.platform(), Platform::Linux | Platform::MacOs) => {
+            match (
+                var(env, "XDG_RUNTIME_DIR").filter(|value| value.starts_with('/')),
+                env.current_uid(),
+            ) {
+                (Some(runtime_dir), Some(uid)) => Some(
+                    PathBuf::from(runtime_dir)
+                        .join(format!("execute-{uid}"))
+                        .join("daemon.sock"),
+                ),
+                _ => None,
+            }
+        }
+        None => None,
+    };
+    let Some(path) = socket_path else {
+        return check(
+            DAEMON_SOCKET_ID,
+            title,
+            Status::Skipped,
+            "no daemon socket path resolved (set --daemon-socket or XDG_RUNTIME_DIR)",
+            None,
+        );
+    };
+    let shown = path.display();
+    match env.probe_daemon_socket(&path) {
+        SocketProbe::Reachable(detail) => check(
+            DAEMON_SOCKET_ID,
+            title,
+            Status::Ok,
+            format!("{shown} reachable: {detail}"),
+            None,
+        ),
+        SocketProbe::Unavailable(detail) => check(
+            DAEMON_SOCKET_ID,
+            title,
+            Status::Warn,
+            format!("{shown} unavailable: {detail}"),
+            Some("run `execute daemon start` if you need persistent background execution"),
+        ),
+        SocketProbe::Failed(detail) => {
+            let remedy = format!("inspect daemon logs and remove any stale socket at {shown}");
+            check(
+                DAEMON_SOCKET_ID,
+                title,
+                Status::Fail,
+                format!("{shown} probe failed: {detail}"),
+                Some(remedy.as_str()),
+            )
+        }
+    }
+}
+
+fn check_model_runtime(env: &dyn DoctorProbeEnv) -> Check {
+    let title = "Model runtime readiness";
+    let (state, detail) = env.probe_model_runtime();
+    match state {
+        ReadinessState::Ready => check(
+            MODEL_RUNTIME_ID,
+            title,
+            Status::Ok,
+            format!("{}: {detail}", state.label()),
+            None,
+        ),
+        ReadinessState::Degraded => check(
+            MODEL_RUNTIME_ID,
+            title,
+            Status::Warn,
+            format!("{}: {detail}", state.label()),
+            Some("verify execute-model version, trust permissions, and EXECUTE_MODEL_ENDPOINT configuration"),
+        ),
+        ReadinessState::Unavailable => check(
+            MODEL_RUNTIME_ID,
+            title,
+            Status::Warn,
+            format!("{}: {detail}", state.label()),
+            Some("install execute-model or configure a model endpoint/fixtures; non-model programs continue to run"),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

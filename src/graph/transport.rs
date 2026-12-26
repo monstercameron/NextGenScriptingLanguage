@@ -4914,6 +4914,45 @@ mod emit_fanout_tests {
     }
 
     #[test]
+    fn held_outputs_share_checkpoint_record_budget_across_multiple_output_ports() {
+        let (_scope, mut io, queues) = test_io(
+            &[(BufferPolicy::Lossless, 1)],
+            value_schema(OutputType::Bytes),
+            usize::MAX,
+        );
+        let second_queue = BoundedQueue::new(1, BufferPolicy::Lossless);
+        io.output_sinks.insert(
+            "out_b".into(),
+            vec![QueueSink {
+                queue: Arc::clone(&second_queue),
+                input: Some(PortRef::new("sink_b", "in")),
+            }],
+        );
+        let out_schema = io.schemas.get("out").unwrap().clone();
+        io.schemas.insert("out_b".into(), out_schema);
+        io.begin_recording(Arc::new(|| Ok(())));
+
+        // A 5 MiB zero-byte vector encodes as ~10 MiB of JSON array elements ("0,").
+        // The first output fits under the 16 MiB budget; the second output on a
+        // different port shares the same budget and must fail before delivery.
+        let half = PortValue::Bytes(vec![0; 5 * 1024 * 1024]);
+        io.emit("out", half.clone())
+            .expect("first output fits within the shared checkpoint record budget");
+        let error = io
+            .emit("out_b", half)
+            .expect_err("second output on another port must share the record budget");
+        assert!(
+            error.to_string().contains("16 MiB checkpoint record limit"),
+            "{error}"
+        );
+        let held = io.finish_recording();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].port, "out");
+        assert!(queues[0].try_recv().unwrap().is_none());
+        assert!(second_queue.try_recv().unwrap().is_none());
+    }
+
+    #[test]
     fn single_sink_and_fanout_preserve_identity_order_sensitivity_and_metadata() {
         for sink_count in [1, 3] {
             let policies = vec![(BufferPolicy::Lossless, 3); sink_count];

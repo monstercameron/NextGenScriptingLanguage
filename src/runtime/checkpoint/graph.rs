@@ -30,7 +30,10 @@ use super::{is_graph_body, GRAPH_KIND};
 const GRAPH_LOG: &str = "graph.jsonl";
 const GRAPH_CHAIN_START: &str = "execute-graph-completed-log/v5";
 const MAX_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
-const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+/// The largest encoded completion record a graph journal accepts for one node.
+/// Shared with `crate::graph::checkpoint` and `crate::graph::transport` so held
+/// outputs are charged against the exact limit enforced here and on read back.
+pub(crate) const MAX_RECORD_BYTES: usize = super::MAX_CHECKPOINT_LOG_LINE;
 
 /// Checks that a completed node's payloads may be written. It receives the union of
 /// their sensitivity labels and applies the same persistence policy as a program
@@ -56,6 +59,33 @@ struct GraphState {
     /// Bytes of `graph.jsonl` covered by the chain.
     bytes: u64,
     in_flight: Vec<InterruptedNode>,
+}
+
+/// Collects serialized JSON up to `limit` bytes, aborting at the first write
+/// that would exceed it so an oversized record is never buffered in full.
+struct BoundedBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl Write for BoundedBuffer {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        let Some(new_len) = self.bytes.len().checked_add(chunk.len()) else {
+            self.exceeded = true;
+            return Err(io::Error::other("checkpoint record limit exceeded"));
+        };
+        if new_len > self.limit {
+            self.exceeded = true;
+            return Err(io::Error::other("checkpoint record limit exceeded"));
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// An open graph journal. It holds the directory lock for its whole life.
@@ -279,13 +309,21 @@ impl GraphCheckpointStore for GraphJournal {
                 .flat_map(|output| output.sensitivity.iter()),
         );
         (self.authorize)(&floor)?;
-        let line = serde_json::to_vec(&record).context("encoding graph completed node")?;
-        if line.len() > MAX_RECORD_BYTES {
-            bail!(
-                "completed graph node {:?} exceeds the 16 MiB record limit",
-                record.node
-            );
+        let mut writer = BoundedBuffer {
+            bytes: Vec::new(),
+            limit: MAX_RECORD_BYTES,
+            exceeded: false,
+        };
+        if let Err(error) = serde_json::to_writer(&mut writer, &record) {
+            if writer.exceeded {
+                bail!(
+                    "completed graph node {:?} exceeds the 16 MiB record limit",
+                    record.node
+                );
+            }
+            return Err(error).context("encoding graph completed node");
         }
+        let line = writer.bytes;
         let mut state = self.locked();
         let chain = chain_step(&state.chain, &line);
         let bytes = state.bytes + line.len() as u64 + 1;
@@ -472,11 +510,9 @@ fn read_log_file(
     let mut line = Vec::new();
     for _ in 0..count {
         line.clear();
-        if super::read_bounded_line(&mut reader, &mut line, super::MAX_CHECKPOINT_LOG_LINE)
-            .map_err(|error| {
-                anyhow::anyhow!("graph completed log line is too long or unreadable: {error}")
-            })?
-            == 0
+        if super::read_bounded_line(&mut reader, &mut line, MAX_RECORD_BYTES).map_err(|error| {
+            anyhow::anyhow!("graph completed log line is too long or unreadable: {error}")
+        })? == 0
             || line.last() != Some(&b'\n')
         {
             bail!("graph completed log is shorter than its journal records");
@@ -602,5 +638,33 @@ mod lane_v3_tests {
             fs::read(directory.path().join("journal.json")).unwrap(),
             super::super::encode_envelope(&hex_digest(&data), &data)
         );
+    }
+
+    #[test]
+    fn graph_complete_rejects_oversized_record_before_buffering_or_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let authorize: PersistenceAuthorizer = Arc::new(|_| Ok(()));
+        let journal = open_graph_journal(directory.path(), false, "identity", authorize).unwrap();
+        let oversized = CompletedNode {
+            node: "big".to_owned(),
+            fingerprint: "fp".to_owned(),
+            outputs: vec![crate::graph::RecordedOutput {
+                port: "out".to_owned(),
+                payload: crate::graph::PortValue::Value(crate::ast::Value::String(
+                    "x".repeat(MAX_RECORD_BYTES + 1),
+                )),
+                sensitivity: SensitivitySet::empty(),
+            }],
+        };
+        let error = journal
+            .complete(oversized)
+            .expect_err("oversized completion record must be rejected");
+        assert!(
+            format!("{error:#}").contains("16 MiB record limit"),
+            "{error:#}"
+        );
+        let state = journal.load().unwrap();
+        assert!(state.completed.is_empty());
+        assert!(!directory.path().join(GRAPH_LOG).exists());
     }
 }

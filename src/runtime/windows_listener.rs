@@ -25,6 +25,71 @@ impl Read for WindowsListenerReader {
     }
 }
 
+/// Blocks until the stdin pump delivers a chunk/EOF/error, an unreaped child
+/// process handle signals, or one adaptive supervision slice (capped by
+/// `deadline`) elapses. Replaces the former unconditional 2 ms sleep loop.
+///
+/// Synchronization invariants:
+/// - `wait_handles` is reused across calls to avoid per-pass allocation.
+/// - Stdin waits directly on `Pump::wait_readable`, waking immediately on input.
+/// - Child listeners wait via `WaitForMultipleObjects` on unreaped process
+///   handles (rotating a contiguous 64-handle window if wider than 64), waking
+///   immediately on exit while keeping timeouts strictly below `INFINITE`.
+fn wait_for_listener_event(
+    reader: &mut WindowsListenerReader,
+    children: &Children,
+    wait_handles: &mut Vec<std::os::windows::io::RawHandle>,
+    wait_offset: &mut usize,
+    wait_schedule: &mut SupervisionWaitSchedule,
+    deadline: Option<Instant>,
+    eof: bool,
+) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{WAIT_FAILED, WAIT_OBJECT_0},
+        System::Threading::WaitForMultipleObjects,
+    };
+
+    let timeout = wait_schedule.next_wait_capped(deadline);
+    if timeout.is_zero() {
+        return false;
+    }
+    if !eof {
+        if let WindowsListenerReader::Stdin(pump) = reader {
+            pump.wait_readable(timeout);
+            return false;
+        }
+    }
+    wait_handles.clear();
+    wait_handles.extend(
+        children
+            .0
+            .iter()
+            .filter(|child| !child.reaped)
+            .map(|child| child.child.as_handle().as_raw_handle()),
+    );
+    if wait_handles.is_empty() {
+        std::thread::sleep(timeout);
+        return false;
+    }
+    let window = next_wait_window(wait_handles, wait_offset);
+    let count = window.len() as u32;
+    let millis = duration_to_wait_ms(timeout);
+    // SAFETY: `window` holds `count` (1..=64) live process handles owned by
+    // unreaped `Child` entries in `children`, which outlives this call.
+    // `bWaitAll` is 0 (wake on any exit), `millis` is strictly below INFINITE,
+    // and WaitForMultipleObjects only observes handle state without mutating it.
+    let status = unsafe { WaitForMultipleObjects(count, window.as_ptr(), 0, millis) };
+    if (WAIT_OBJECT_0..WAIT_OBJECT_0 + count).contains(&status) {
+        wait_schedule.record_activity();
+        return true;
+    }
+    if status == WAIT_FAILED {
+        std::thread::sleep(timeout);
+    }
+    false
+}
+
 /// Reaps every exited listener child without blocking and records a nonzero exit as the
 /// listener's failure. Called before each limit check so a producer that exits while a handler
 /// runs is seen before the listener reports success.
@@ -203,6 +268,9 @@ fn listen(
         let mut eof = false;
         let mut failure_status = None;
         let mut read_error: Option<String> = None;
+        let mut wait_handles: Vec<std::os::windows::io::RawHandle> = Vec::new();
+        let mut wait_offset = 0usize;
+        let mut wait_schedule = SupervisionWaitSchedule::supervision();
         loop {
             stopped(signals)?;
             reap_listener_children(&mut children, source_manifest, &mut failure_status)?;
@@ -210,6 +278,7 @@ fn listen(
                 match reader.read(&mut buffer) {
                     Ok(0) => {
                         eof = true;
+                        wait_schedule.record_activity();
                         if skip > 0 {
                             bail!("listener producer ended before its committed stream offset");
                         }
@@ -244,6 +313,7 @@ fn listen(
                         }
                     }
                     Ok(count) => {
+                        wait_schedule.record_activity();
                         let chunk_start = stream_offset;
                         stream_offset += count as u64;
                         let discarded = skip.min(count as u64) as usize;
@@ -368,7 +438,15 @@ fn listen(
                     ListenerStopAction::Restart => continue 'supervise,
                 }
             }
-            std::thread::sleep(Duration::from_millis(2));
+            wait_for_listener_event(
+                &mut reader,
+                &children,
+                &mut wait_handles,
+                &mut wait_offset,
+                &mut wait_schedule,
+                signals.deadline,
+                eof,
+            );
         }
     }
 }

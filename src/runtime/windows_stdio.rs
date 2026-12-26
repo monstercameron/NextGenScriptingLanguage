@@ -8,8 +8,92 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-/// Windows currently uses the synchronous native handle writer below. Keep the run-scoped
-/// abstraction available to shared runtime code without changing Windows I/O behavior.
+/// Initial slice when waiting on short lock/reservation contention.
+const CONTENTION_WAIT_INITIAL: Duration = Duration::from_millis(1);
+/// Cap for contention backoff so waiting on a wedged writer never spins at 1 kHz.
+const CONTENTION_WAIT_MAX: Duration = Duration::from_millis(25);
+/// Initial slice when waiting for a cooperative I/O worker completion.
+const COOPERATIVE_WAIT_INITIAL: Duration = Duration::from_millis(5);
+/// Cap for idle cooperative wait slices (keeps cancel detection inside 50 ms
+/// while cutting idle `recv_timeout` wakeups 10x).
+const COOPERATIVE_WAIT_MAX: Duration = Duration::from_millis(50);
+/// Upper bound on parked reusable byte buffers returned from completed writes.
+const MAX_REUSABLE_IO_BUFFERS: usize = 16;
+/// Upper bound on capacity retained per reusable buffer to prevent unbounded growth.
+const MAX_REUSABLE_IO_BUFFER_CAP: usize = 64 * 1024;
+
+/// Bounded exponential backoff policy used by cooperative I/O waits and
+/// merged-terminal reservation contention loops. Always clamps waits against
+/// any caller `deadline` so cancellation and timeouts stay bounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdaptiveWaitPolicy {
+    max: Duration,
+    current: Duration,
+}
+
+impl AdaptiveWaitPolicy {
+    const fn new(initial: Duration, max: Duration) -> Self {
+        let bounded_max = if max.as_nanos() < initial.as_nanos() {
+            initial
+        } else {
+            max
+        };
+        Self {
+            max: bounded_max,
+            current: initial,
+        }
+    }
+
+    const fn for_contention() -> Self {
+        Self::new(CONTENTION_WAIT_INITIAL, CONTENTION_WAIT_MAX)
+    }
+
+    const fn for_cooperative() -> Self {
+        Self::new(COOPERATIVE_WAIT_INITIAL, COOPERATIVE_WAIT_MAX)
+    }
+
+    fn next_wait_capped(&mut self, deadline: Option<Instant>) -> Duration {
+        let slice = self.current;
+        let next = self.current.saturating_mul(2);
+        self.current = if next > self.max { self.max } else { next };
+        match deadline {
+            Some(end) => end.saturating_duration_since(Instant::now()).min(slice),
+            None => slice,
+        }
+    }
+}
+
+/// Bounded pool of reusable byte buffers for borrowed `write_with_deadline`
+/// calls, avoiding repeated heap allocation/deallocation under heavy output.
+static REUSABLE_IO_BUFFERS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+fn take_io_buffer(bytes: &[u8]) -> Vec<u8> {
+    let mut buffer = REUSABLE_IO_BUFFERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .pop()
+        .unwrap_or_default();
+    buffer.clear();
+    buffer.extend_from_slice(bytes);
+    buffer
+}
+
+fn return_io_buffer(mut buffer: Vec<u8>) {
+    if buffer.capacity() == 0 || buffer.capacity() > MAX_REUSABLE_IO_BUFFER_CAP {
+        return;
+    }
+    buffer.clear();
+    let mut pool = REUSABLE_IO_BUFFERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if pool.len() < MAX_REUSABLE_IO_BUFFERS {
+        pool.push(buffer);
+    }
+}
+
+/// Run-scoped output writer handle compatible with the shared runtime.
+/// Windows pools long-lived I/O workers and bounded reusable byte buffers so
+/// sequential output writes neither spawn threads nor reallocate per write.
 pub(super) struct OutputWriterPool;
 
 impl OutputWriterPool {
@@ -18,6 +102,10 @@ impl OutputWriterPool {
     }
 }
 
+/// Owned write fast path: when GitHub Actions terminal filtering is disabled
+/// (or the target is not fd 1/2), `bytes` moves straight to the pooled I/O
+/// worker with zero buffer copy. After the write completes, bounded buffers
+/// are returned to the reusable pool for subsequent borrowed writes.
 pub(super) fn write_with_deadline_owned_reusing(
     _pool: &OutputWriterPool,
     fd: i32,
@@ -25,7 +113,25 @@ pub(super) fn write_with_deadline_owned_reusing(
     cancelled: &AtomicBool,
     deadline: Option<Instant>,
 ) -> Result<()> {
-    write_with_deadline(fd, &bytes, cancelled, deadline)
+    let target = handle(fd)? as usize;
+    let hardened_enabled = crate::github_actions::enabled();
+    let hardened_terminal = hardened_enabled && (fd == 1 || fd == 2);
+    let _sink = hardened_terminal.then(crate::github_actions::terminal_sink_lock);
+    let _merged = hardened_terminal
+        .then(|| reserve_merged_terminal(cancelled, deadline))
+        .transpose()?;
+    let data = if hardened_terminal {
+        let filtered = if fd == 1 {
+            crate::github_actions::filter_stdout(&bytes)
+        } else {
+            crate::github_actions::filter_stderr(&bytes)
+        };
+        return_io_buffer(bytes);
+        filtered
+    } else {
+        bytes
+    };
+    write_bytes(target, data, cancelled, deadline)
 }
 use windows_sys::Win32::{
     Foundation::*,
@@ -118,8 +224,11 @@ fn cooperative<T: Send + 'static>(
             let _ = result_sender.send(operation(worker_stop));
         }))
         .map_err(|_| anyhow::anyhow!("standard I/O worker unavailable"))?;
+    let mut wait_policy = AdaptiveWaitPolicy::for_cooperative();
     let outcome = loop {
-        if cancelled.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d) {
+        let cancelling =
+            cancelled.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d);
+        if cancelling {
             stop.store(true, Ordering::Relaxed);
             // SAFETY: worker.thread is the JoinHandle of the worker this call checked out, so its
             // thread stays open here, and no other call receives this worker until it is
@@ -131,7 +240,12 @@ fn cooperative<T: Send + 'static>(
                 CancelSynchronousIo(worker.thread.as_raw_handle());
             }
         }
-        match result_receiver.recv_timeout(Duration::from_millis(5)) {
+        let wait = if cancelling {
+            COOPERATIVE_WAIT_INITIAL
+        } else {
+            wait_policy.next_wait_capped(deadline)
+        };
+        match result_receiver.recv_timeout(wait) {
             Ok(result) => break Some(result),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -160,6 +274,7 @@ fn reserve_merged_terminal(
     cancelled: &AtomicBool,
     deadline: Option<Instant>,
 ) -> Result<crate::github_actions::MergedTerminalReservation> {
+    let mut backoff = AdaptiveWaitPolicy::for_contention();
     loop {
         check_deadline(deadline)?;
         if cancelled.load(Ordering::Relaxed) {
@@ -168,7 +283,10 @@ fn reserve_merged_terminal(
         if let Some(reservation) = crate::github_actions::try_claim_merged_terminal() {
             return Ok(reservation);
         }
-        std::thread::sleep(Duration::from_millis(1));
+        let wait = backoff.next_wait_capped(deadline);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
     }
 }
 
@@ -189,22 +307,21 @@ pub fn write_with_deadline(
     let _merged = hardened_terminal
         .then(|| reserve_merged_terminal(cancelled, deadline))
         .transpose()?;
-    let data = if crate::github_actions::enabled() {
+    let data = if hardened_terminal {
         if fd == 1 {
             crate::github_actions::filter_stdout(bytes)
-        } else if fd == 2 {
-            crate::github_actions::filter_stderr(bytes)
         } else {
-            bytes.to_vec()
+            crate::github_actions::filter_stderr(bytes)
         }
     } else {
-        bytes.to_vec()
+        take_io_buffer(bytes)
     };
     write_bytes(target, data, cancelled, deadline)
 }
 
 /// Writes already-filtered `data` to the handle `target` through [`cooperative`],
 /// honouring `cancelled` and `deadline` exactly as [`write_with_deadline`] does.
+/// The buffer is returned to the bounded reusable pool after the write finishes.
 fn write_bytes(
     target: usize,
     data: Vec<u8>,
@@ -212,6 +329,7 @@ fn write_bytes(
     deadline: Option<Instant>,
 ) -> Result<()> {
     if data.is_empty() {
+        return_io_buffer(data);
         check_deadline(deadline)?;
         if cancelled.load(Ordering::Relaxed) {
             bail!("workflow cancelled by signal");
@@ -219,7 +337,9 @@ fn write_bytes(
         return Ok(());
     }
     cooperative(cancelled, deadline, move |stop| {
-        write_all(target as HANDLE, &data, &stop)
+        let result = write_all(target as HANDLE, &data, &stop);
+        return_io_buffer(data);
+        result
     })
 }
 
@@ -388,16 +508,19 @@ pub fn write_diagnostic_with_cancel(
     let data = if crate::github_actions::enabled() {
         crate::github_actions::filter_stderr(bytes)
     } else {
-        bytes.to_vec()
+        take_io_buffer(bytes)
     };
     if data.is_empty() {
+        return_io_buffer(data);
         return;
     }
     let _ = cooperative(cancelled, deadline, move |stop| {
         // The merged claim stays with this caller while the worker writes;
         // `cooperative` only returns after the worker is cancelled or done,
         // so no later hardened filter can classify before these bytes land.
-        write_all(target as HANDLE, &data, &stop)
+        let result = write_all(target as HANDLE, &data, &stop);
+        return_io_buffer(data);
+        result
     });
 }
 
@@ -580,6 +703,26 @@ mod tests {
             assert_eq!(format!("{error:#}"), "workflow cancelled by signal");
         });
         drop(reader);
+    }
+
+    #[test]
+    fn adaptive_wait_policy_backs_off_and_respects_bounds() {
+        let mut contention = super::AdaptiveWaitPolicy::for_contention();
+        assert_eq!(contention.next_wait_capped(None), Duration::from_millis(1));
+        assert_eq!(contention.next_wait_capped(None), Duration::from_millis(2));
+        assert_eq!(contention.next_wait_capped(None), Duration::from_millis(4));
+        assert_eq!(contention.next_wait_capped(None), Duration::from_millis(8));
+        assert_eq!(contention.next_wait_capped(None), Duration::from_millis(16));
+        assert_eq!(contention.next_wait_capped(None), Duration::from_millis(25));
+        assert_eq!(contention.next_wait_capped(None), Duration::from_millis(25));
+
+        let mut coop = super::AdaptiveWaitPolicy::for_cooperative();
+        assert_eq!(coop.next_wait_capped(None), Duration::from_millis(5));
+        assert_eq!(coop.next_wait_capped(None), Duration::from_millis(10));
+        assert_eq!(coop.next_wait_capped(None), Duration::from_millis(20));
+        assert_eq!(coop.next_wait_capped(None), Duration::from_millis(40));
+        assert_eq!(coop.next_wait_capped(None), Duration::from_millis(50));
+        assert_eq!(coop.next_wait_capped(None), Duration::from_millis(50));
     }
 
     #[test]

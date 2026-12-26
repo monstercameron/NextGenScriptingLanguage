@@ -7,12 +7,87 @@ use windows_sys::Win32::{
     System::Threading::{WaitForMultipleObjects, WaitForSingleObject},
 };
 
-/// Longest the supervising loop blocks before it re-polls stdout, stderr and
-/// cancellation. Pipes cannot be waited on, so this bounds how late those are
-/// noticed; a child exit wakes the loop immediately.
+/// Longest the supervising loop blocks initially before it re-polls stdout,
+/// stderr and cancellation. Anonymous pipes are not waitable on Windows, so
+/// this bounds active pipe polling; a child exit wakes the loop immediately.
 const SUPERVISION_SLICE: Duration = Duration::from_millis(10);
-/// `WaitForMultipleObjects` accepts at most this many handles.
+/// Upper bound for adaptive backoff when supervised children and pipes are idle.
+/// Keeps idle re-poll wakeups at or below 20 Hz (down from 1,000 Hz in the
+/// original 1 ms loop) while staying inside the 100 ms cancellation target.
+const SUPERVISION_MAX_SLICE: Duration = Duration::from_millis(50);
+/// `WaitForMultipleObjects` accepts at most `MAXIMUM_WAIT_OBJECTS` (64) handles
+/// per call. When more children are live, supervision rotates a contiguous
+/// 64-handle window instead of falling back to blind sleeping.
 const MAX_SUPERVISION_WAIT_HANDLES: usize = 64;
+
+/// Converts a finite duration to a Win32 wait timeout in milliseconds, clamping
+/// below `INFINITE` (`u32::MAX`) so a wait can never block past its deadline.
+fn duration_to_wait_ms(duration: Duration) -> u32 {
+    duration.as_millis().min(u128::from(u32::MAX - 1)) as u32
+}
+
+/// Adaptive wait-slice schedule for supervision loops whose kernel objects do
+/// not all expose waitable readiness (for example anonymous Windows pipes).
+///
+/// Activity (pipe bytes, stderr progress, or a signalled process handle) resets
+/// the interval to `initial`; consecutive idle timeouts double it up to `max`.
+/// Wait timeouts are always capped by the remaining caller `deadline`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SupervisionWaitSchedule {
+    initial: Duration,
+    max: Duration,
+    current: Duration,
+}
+
+impl SupervisionWaitSchedule {
+    const fn new(initial: Duration, max: Duration) -> Self {
+        let bounded_max = if max.as_nanos() < initial.as_nanos() {
+            initial
+        } else {
+            max
+        };
+        Self {
+            initial,
+            max: bounded_max,
+            current: initial,
+        }
+    }
+
+    const fn supervision() -> Self {
+        Self::new(SUPERVISION_SLICE, SUPERVISION_MAX_SLICE)
+    }
+
+    fn record_activity(&mut self) {
+        self.current = self.initial;
+    }
+
+    fn next_wait_capped(&mut self, deadline: Option<Instant>) -> Duration {
+        let slice = self.current;
+        let next = self.current.saturating_mul(2);
+        self.current = if next > self.max { self.max } else { next };
+        match deadline {
+            Some(end) => end.saturating_duration_since(Instant::now()).min(slice),
+            None => slice,
+        }
+    }
+}
+
+/// Selects a contiguous window of at most `MAX_SUPERVISION_WAIT_HANDLES`
+/// handles, advancing `offset` across calls so pipelines wider than 64 stages
+/// still wake immediately on kernel process-handle exits without allocating.
+fn next_wait_window<'a>(
+    handles: &'a [std::os::windows::io::RawHandle],
+    offset: &mut usize,
+) -> &'a [std::os::windows::io::RawHandle] {
+    let len = handles.len();
+    if len <= MAX_SUPERVISION_WAIT_HANDLES {
+        *offset = 0;
+        return handles;
+    }
+    let start = (*offset % len).min(len - MAX_SUPERVISION_WAIT_HANDLES);
+    *offset = (start + MAX_SUPERVISION_WAIT_HANDLES) % len;
+    &handles[start..start + MAX_SUPERVISION_WAIT_HANDLES]
+}
 
 struct ManagedChild {
     child: Child,
@@ -124,28 +199,60 @@ fn windows_escalate_unreaped_for_abort(children: &Children, signals: &Signals) {
         return;
     }
     // `check_native_abort` holds `&Children`, so reaping here would fight the
-    // `Children` drop that owns the final wait. Poll in slices so a trapping
-    // child can flush output and exit early; the drop then reaps, and the job
-    // object ends any ignorer. Bounded by `grace` plus one slice.
+    // `Children` drop that owns the final wait. Wait on the unreaped child
+    // process handles with `bWaitAll = 1` so a trapping child that flushes and
+    // exits wakes shutdown immediately with zero idle polling; the drop then
+    // reaps, and the job object ends any ignorer. Bounded by `grace`.
     // Checked addition: an unrepresentable grace is refused at run entry
     // (issue #752), but abort cleanup must never panic — skip the wait and
     // let the `Children` drop terminate the jobs at once.
     let Some(deadline) = std::time::Instant::now().checked_add(grace) else {
         return;
     };
-    loop {
-        if children
-            .0
-            .iter()
-            .filter(|child| !child.reaped)
-            .all(|child| child_exited(&child.child))
-        {
+    let handles: Vec<std::os::windows::io::RawHandle> = children
+        .0
+        .iter()
+        .filter(|child| !child.reaped)
+        .map(|child| child.child.as_handle().as_raw_handle())
+        .collect();
+    if handles.is_empty() {
+        return;
+    }
+    for chunk in handles.chunks(MAX_SUPERVISION_WAIT_HANDLES) {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
             return;
         }
-        if std::time::Instant::now() >= deadline {
-            break;
+        let count = chunk.len() as u32;
+        let millis = duration_to_wait_ms(remaining);
+        // SAFETY: every handle in `chunk` is a live process handle owned by a
+        // `Child` in `children`, which outlives this call. `count` is at most
+        // `MAX_SUPERVISION_WAIT_HANDLES` (64), `bWaitAll = 1` waits until every
+        // process in the chunk exits or `millis` (< INFINITE) elapses, and the
+        // call only observes handle state without modifying or closing handles.
+        let status = unsafe { WaitForMultipleObjects(count, chunk.as_ptr(), 1, millis) };
+        if status == WAIT_TIMEOUT {
+            return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        if status == WAIT_FAILED {
+            let mut backoff =
+                SupervisionWaitSchedule::new(Duration::from_millis(5), Duration::from_millis(25));
+            loop {
+                if children
+                    .0
+                    .iter()
+                    .filter(|child| !child.reaped)
+                    .all(|child| child_exited(&child.child))
+                {
+                    return;
+                }
+                let wait = backoff.next_wait_capped(Some(deadline));
+                if wait.is_zero() {
+                    return;
+                }
+                std::thread::sleep(wait);
+            }
+        }
     }
 }
 impl Drop for Children {
@@ -160,21 +267,34 @@ impl Drop for Children {
         for child in &self.0 {
             child.job.terminate();
         }
-        // Never hang teardown: poll briefly, re-terminate once per round.
+        // Never hang teardown: wait directly on each child's process handle so
+        // exit wakes immediately, re-terminating with adaptive backoff up to
+        // the teardown deadline.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         for child in &mut self.0 {
             if child.reaped {
                 continue;
             }
+            let mut backoff = SupervisionWaitSchedule::supervision();
             loop {
                 match child.child.try_wait() {
                     Ok(Some(_)) => break,
                     Ok(None) => {
-                        if std::time::Instant::now() >= deadline {
+                        let wait = backoff.next_wait_capped(Some(deadline));
+                        if wait.is_zero() {
                             break;
                         }
                         child.job.terminate();
-                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        let raw = child.child.as_handle().as_raw_handle();
+                        let millis = duration_to_wait_ms(wait);
+                        // SAFETY: `raw` is a live process handle owned by
+                        // `child.child`, which outlives this call. `millis` is
+                        // clamped below INFINITE, and WaitForSingleObject only
+                        // observes the handle without closing or mutating it.
+                        let status = unsafe { WaitForSingleObject(raw, millis) };
+                        if status == WAIT_FAILED {
+                            std::thread::sleep(wait);
+                        }
                     }
                     Err(_) => break,
                 }
@@ -185,10 +305,13 @@ impl Drop for Children {
         }
     }
 }
-/// Drains up to one read budget of captured stderr. Returns true when the
-/// whole budget was used, meaning more bytes may still be waiting.
-fn drain_diagnostic(child: &mut ManagedChild, signals: &Signals) -> Result<bool> {
+/// Drains up to one read budget of captured stderr. Returns `(busy, read_any)`:
+/// `busy` is true when the whole budget was used (more bytes may be waiting),
+/// and `read_any` is true when bytes or EOF were observed so adaptive backoff
+/// resets.
+fn drain_diagnostic(child: &mut ManagedChild, signals: &Signals) -> Result<(bool, bool)> {
     let mut reads = 0usize;
+    let mut saw_eof = false;
     if let Some(reader) = child.stderr.as_mut() {
         let mut buffer = [0u8; 8192];
         // A continuously writable stderr must yield to stdout, status,
@@ -197,6 +320,7 @@ fn drain_diagnostic(child: &mut ManagedChild, signals: &Signals) -> Result<bool>
             match available(reader.as_handle())? {
                 None => {
                     child.stderr = None;
+                    saw_eof = true;
                     break;
                 }
                 Some(0) => break,
@@ -217,43 +341,67 @@ fn drain_diagnostic(child: &mut ManagedChild, signals: &Signals) -> Result<bool>
                     child.diagnostic_truncated |= keep < count;
                     if count == 0 {
                         child.stderr = None;
+                        saw_eof = true;
                         break;
                     }
                 }
             }
         }
     }
-    Ok(reads == 16)
+    Ok((reads == 16, reads > 0 || saw_eof))
 }
 /// Blocks until an unreaped child's process handle is signalled or one
-/// supervision slice (capped by the group deadline) passes. Anonymous pipes
-/// are not waitable, so pipe readiness is picked up at each slice.
-fn wait_for_supervision_event(children: &Children, signals: &Signals) {
-    let timeout = signals.deadline.map_or(SUPERVISION_SLICE, |deadline| {
-        deadline
-            .saturating_duration_since(Instant::now())
-            .min(SUPERVISION_SLICE)
-    });
-    let handles: Vec<_> = children
-        .0
-        .iter()
-        .filter(|child| !child.reaped)
-        .map(|child| child.child.as_handle().as_raw_handle())
-        .collect();
-    if handles.is_empty() || handles.len() > MAX_SUPERVISION_WAIT_HANDLES {
-        std::thread::sleep(timeout);
-        return;
+/// adaptive supervision slice (capped by the group deadline) passes.
+/// Anonymous pipes are not waitable, so pipe readiness is picked up at each
+/// slice while child exit wakes immediately. Returns `true` when a process
+/// handle signalled.
+///
+/// Synchronization invariants:
+/// - `wait_handles` is reused across calls to avoid per-pass heap allocation.
+/// - Every handle is borrowed from an unreaped `Child` inside `children`, which
+///   is kept alive for the duration of the wait call.
+/// - When more than 64 children are unreaped, `next_wait_window` rotates a
+///   contiguous 64-handle slice instead of falling back to blind sleeping.
+/// - Timeouts are always clamped below `INFINITE` (`u32::MAX`).
+fn wait_for_supervision_event(
+    children: &Children,
+    wait_handles: &mut Vec<std::os::windows::io::RawHandle>,
+    wait_offset: &mut usize,
+    wait_schedule: &mut SupervisionWaitSchedule,
+    signals: &Signals,
+) -> bool {
+    let timeout = wait_schedule.next_wait_capped(signals.deadline);
+    if timeout.is_zero() {
+        return false;
     }
-    let millis = timeout.as_millis().min(u32::MAX as u128) as u32;
-    // SAFETY: every handle is a live process handle owned by a `Child` in
-    // `children`, which outlives this call; the count is within the wait
-    // limit, and the wait only observes the handles without modifying them.
-    let count = handles.len() as u32;
-    // SAFETY: as above, `handles` holds `count` live process handles for the whole call.
-    let status = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, millis) };
+    wait_handles.clear();
+    wait_handles.extend(
+        children
+            .0
+            .iter()
+            .filter(|child| !child.reaped)
+            .map(|child| child.child.as_handle().as_raw_handle()),
+    );
+    if wait_handles.is_empty() {
+        std::thread::sleep(timeout);
+        return false;
+    }
+    let window = next_wait_window(wait_handles, wait_offset);
+    let count = window.len() as u32;
+    let millis = duration_to_wait_ms(timeout);
+    // SAFETY: `window` contains `count` (1..=64) live process handles owned by
+    // unreaped `Child` values in `children`, which outlives this call. `bWaitAll`
+    // is 0 (wake on any exit), `millis` is strictly less than INFINITE, and
+    // WaitForMultipleObjects only observes the handles without modifying them.
+    let status = unsafe { WaitForMultipleObjects(count, window.as_ptr(), 0, millis) };
+    if (WAIT_OBJECT_0..WAIT_OBJECT_0 + count).contains(&status) {
+        wait_schedule.record_activity();
+        return true;
+    }
     if status == WAIT_FAILED {
         std::thread::sleep(timeout);
     }
+    false
 }
 /// Reads only what a pipe already holds, so draining a failed command's stdout never
 /// waits for a writer that is still alive.
@@ -281,14 +429,18 @@ fn windows_statuses(
     signals: &Signals,
     last_status: &mut Option<i32>,
     started: Instant,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     children.check_bridge_error()?;
     let mut stderr_busy = false;
+    let mut saw_activity = false;
     for (index, managed) in children.0.iter_mut().enumerate() {
-        stderr_busy |= drain_diagnostic(managed, signals)?;
+        let (busy, read_any) = drain_diagnostic(managed, signals)?;
+        stderr_busy |= busy;
+        saw_activity |= read_any;
         if !managed.reaped {
             if let Some(status) = managed.child.try_wait()? {
                 managed.reaped = true;
+                saw_activity = true;
                 managed.job.terminate();
                 drain_exited_diagnostic(managed, signals)?;
                 let code = status.code();
@@ -383,7 +535,7 @@ fn windows_statuses(
             }
         }
     }
-    Ok(stderr_busy)
+    Ok((stderr_busy, saw_activity))
 }
 fn execute_group_with_sink(
     request: GroupRequest<'_>,
@@ -822,6 +974,10 @@ fn execute_group_from(
         let mut chunk = [0u8; 32768];
         let mut eof = stdout.is_none();
         let mut status = None;
+        let mut wait_handles: Vec<std::os::windows::io::RawHandle> =
+            Vec::with_capacity(children.0.len().min(MAX_SUPERVISION_WAIT_HANDLES));
+        let mut wait_offset = 0usize;
+        let mut wait_schedule = SupervisionWaitSchedule::supervision();
         // A failed command's captured stdout travels with its failure, so a caught
         // failure record shows what it printed, as `keep result` would.
         let attach_stdout = sink.is_none() && terminal_io.captures_terminal_stdout();
@@ -834,7 +990,7 @@ fn execute_group_from(
                 timeout_policy,
             )
             .map_err(|error| attach_abort_stdout(error, &output))?;
-            let stderr_busy = windows_statuses(
+            let (stderr_busy, status_activity) = windows_statuses(
                 &mut children,
                 calls,
                 &mut observed_stages,
@@ -856,11 +1012,18 @@ fn execute_group_from(
                     },
                 )
             })?;
+            if status_activity {
+                wait_schedule.record_activity();
+            }
             if !eof {
                 match available(stdout.as_ref().expect("captured stdout pipe").as_handle())? {
-                    None => eof = true,
+                    None => {
+                        eof = true;
+                        wait_schedule.record_activity();
+                    }
                     Some(0) => {}
                     Some(count) => {
+                        wait_schedule.record_activity();
                         let length = chunk.len().min(count);
                         let count = stdout
                             .as_mut()
@@ -1000,7 +1163,13 @@ fn execute_group_from(
             // its whole read budget loops straight back, so a flooding child
             // drains at pipe speed while the loop still yields each pass.
             if !stderr_busy {
-                wait_for_supervision_event(&children, signals);
+                wait_for_supervision_event(
+                    &children,
+                    &mut wait_handles,
+                    &mut wait_offset,
+                    &mut wait_schedule,
+                    signals,
+                );
             }
         }
     })();
@@ -1031,6 +1200,7 @@ pub fn model_cli(arguments: &[String]) -> Result<i32> {
         .stderr(Stdio::inherit());
     let (mut child, job) = Job::spawn(&mut command)?;
     let result = (|| -> Result<i32> {
+        let mut wait_schedule = SupervisionWaitSchedule::supervision();
         loop {
             if signals.cancelled.load(Ordering::Relaxed) {
                 bail!("model request cancelled; its remote outcome may be uncertain");
@@ -1038,7 +1208,19 @@ pub fn model_cli(arguments: &[String]) -> Result<i32> {
             if let Some(status) = child.try_wait()? {
                 return Ok(status.code().unwrap_or(1));
             }
-            std::thread::sleep(Duration::from_millis(5));
+            let wait = wait_schedule.next_wait_capped(signals.deadline);
+            if !wait.is_zero() {
+                let raw = child.as_handle().as_raw_handle();
+                let millis = duration_to_wait_ms(wait);
+                // SAFETY: `raw` is a live process handle owned by `child`,
+                // which outlives this call. `millis` is clamped below INFINITE,
+                // and WaitForSingleObject only observes the handle without
+                // closing or mutating it.
+                let status = unsafe { WaitForSingleObject(raw, millis) };
+                if status == WAIT_FAILED {
+                    std::thread::sleep(wait);
+                }
+            }
         }
     })();
     job.terminate();

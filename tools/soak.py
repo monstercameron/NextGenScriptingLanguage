@@ -61,13 +61,59 @@ MIN_RSS_GROWTH_KB = 2048
 def fd_targets(pid):
     """What each open descriptor of a live process points at, as sorted ``fd -> target``."""
     targets = {}
-    for name in os.listdir(f"/proc/{pid}/fd"):
+    try:
+        names = os.listdir(f"/proc/{pid}/fd")
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return targets
+    for name in names:
         try:
             targets[int(name)] = os.readlink(f"/proc/{pid}/fd/{name}")
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             # The descriptor closed between listing and reading it.
             continue
     return {str(fd): targets[fd] for fd in sorted(targets)}
+
+
+def zombie_count(pid, proc_root=Path("/proc")):
+    """Count direct child processes of ``pid`` currently in zombie (Z) state."""
+    child_pids = set()
+    task_dir = Path(proc_root) / str(pid) / "task"
+    try:
+        entries = list(task_dir.iterdir())
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return 0
+    for tid_dir in entries:
+        children_file = tid_dir / "children"
+        try:
+            for token in children_file.read_text().split():
+                if token.isdigit():
+                    child_pids.add(token)
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+    zombies = 0
+    for child in child_pids:
+        try:
+            status = (Path(proc_root) / child / "status").read_text()
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        for line in status.splitlines():
+            if line.startswith("State:") and line.split()[1:2] == ["Z"]:
+                zombies += 1
+                break
+    return zombies
+
+
+def sample_zombies_with_settle(pid, retries=5, delay=0.05, proc_root=Path("/proc")):
+    """Sample zombie count, briefly re-sampling so transient child reaping does not flake."""
+    count = zombie_count(pid, proc_root=proc_root)
+    if count == 0:
+        return 0
+    for _ in range(retries):
+        time.sleep(delay)
+        count = zombie_count(pid, proc_root=proc_root)
+        if count == 0:
+            break
+    return count
 
 
 def sample(pid):
@@ -115,8 +161,11 @@ def summarize(samples, warmup_index, interval):
     baseline = samples[warmup_index] if len(samples) > warmup_index else None
     summary = {
         "warmup_seconds": round(warmup_index * interval, 1),
+        "interval_seconds": interval,
+        "total_samples": len(samples),
         "post_warmup_samples": len(post),
         "rss_kb": {
+            "baseline": baseline[0] if baseline else None,
             "min": min(rss_values),
             "max": max(rss_values),
             "last": rss_values[-1],
@@ -127,12 +176,14 @@ def summarize(samples, warmup_index, interval):
             ),
         },
         "threads": {
+            "baseline": baseline[1] if baseline else None,
             "min": min(thread_values),
             "max": max(thread_values),
             "last": thread_values[-1],
             "delta": max(thread_values) - baseline[1] if baseline else None,
         },
         "fds": {
+            "baseline": baseline[2] if baseline else None,
             "min": min(fd_values),
             "max": max(fd_values),
             "last": fd_values[-1],
@@ -154,24 +205,23 @@ def steady_samples(samples, paused):
 
 def violations(samples, warmup_index, limits):
     """Flatness after warm-up for a sampled process. Returns a list of failures."""
-    if len(samples) <= warmup_index:
+    if len(samples) <= warmup_index + 1:
         return ["too few samples after warm-up"]
     baseline = samples[warmup_index]
     later = samples[warmup_index + 1 :]
     failures = []
-    if later:
-        peak_rss = max(s[0] for s in later)
-        growth = (peak_rss - baseline[0]) * 100.0 / max(baseline[0], 1)
-        if growth > limits["rss_growth_pct"]:
-            failures.append(
-                f"RSS grew {growth:.1f}% after warm-up ({baseline[0]} kB to {peak_rss} kB)"
-            )
-        peak_fds = max(s[2] for s in later)
-        if peak_fds > baseline[2] + limits["fd_slack"]:
-            failures.append(f"descriptors rose from {baseline[2]} to {peak_fds}")
-        peak_threads = max(s[1] for s in later)
-        if peak_threads > baseline[1] + limits["thread_slack"]:
-            failures.append(f"threads rose from {baseline[1]} to {peak_threads}")
+    peak_rss = max(s[0] for s in later)
+    growth = (peak_rss - baseline[0]) * 100.0 / max(baseline[0], 1)
+    if growth > limits["rss_growth_pct"]:
+        failures.append(
+            f"RSS grew {growth:.1f}% after warm-up ({baseline[0]} kB to {peak_rss} kB)"
+        )
+    peak_fds = max(s[2] for s in later)
+    if peak_fds > baseline[2] + limits["fd_slack"]:
+        failures.append(f"descriptors rose from {baseline[2]} to {peak_fds}")
+    peak_threads = max(s[1] for s in later)
+    if peak_threads > baseline[1] + limits["thread_slack"]:
+        failures.append(f"threads rose from {baseline[1]} to {peak_threads}")
     return failures
 
 
@@ -239,6 +289,8 @@ def soak_service(binary, duration, warmup, interval, limits):
             peak_time_s = None
             baseline_fd_targets = None
             warmup_index = max(0, int(warmup / interval))
+            max_zombies = 0
+            final_zombies = 0
             early = None
             targets = None
             started = time.monotonic()
@@ -258,9 +310,16 @@ def soak_service(binary, duration, warmup, interval, limits):
                         if baseline_fds is not None
                         else None
                     )
-                    current, raw, spike_targets = sample_with_settle(
-                        process.pid, expected_max_fds=expected
-                    )
+                    try:
+                        current, raw, spike_targets = sample_with_settle(
+                            process.pid, expected_max_fds=expected
+                        )
+                    except (FileNotFoundError, ProcessLookupError):
+                        early = process.wait()
+                        break
+                    zombies = sample_zombies_with_settle(process.pid)
+                    max_zombies = max(max_zombies, zombies)
+                    final_zombies = zombies
                     samples.append(current)
                     idx = len(samples) - 1
                     if idx == warmup_index:
@@ -281,6 +340,8 @@ def soak_service(binary, duration, warmup, interval, limits):
             finally:
                 if process.poll() is None:
                     targets = fd_targets(process.pid)
+                    final_zombies = sample_zombies_with_settle(process.pid)
+                    max_zombies = max(max_zombies, final_zombies)
                 stop(process)
         result = finish("service", samples, early, process.returncode, warmup, interval, limits)
         result["baseline_fd_targets"] = baseline_fd_targets
@@ -291,6 +352,20 @@ def soak_service(binary, duration, warmup, interval, limits):
         result["raw_peak_time_s"] = raw_peak_time_s
         result["raw_peak_fd_targets"] = raw_peak_fd_targets
         result["fd_targets"] = targets
+        result["max_zombies"] = max_zombies
+        result["final_zombies"] = final_zombies
+        clean_service_exit = early is None and process.returncode in (0, 143, -signal.SIGTERM)
+        result["clean_exit"] = clean_service_exit
+        if early is None and not clean_service_exit:
+            result["ok"] = False
+            result["failures"].append(
+                f"service process did not exit cleanly (status={process.returncode})"
+            )
+        if early is None and final_zombies > 0:
+            result["ok"] = False
+            result["failures"].append(
+                f"service retained {final_zombies} zombie child process(es)"
+            )
         return result
 
 
@@ -318,8 +393,18 @@ def soak_live(binary, duration, warmup, interval, limits):
                 cwd=root,
             )
             if not wait_for_socket(socket, 60):
+                exited = server.poll() is not None
                 stop(server)
-                return {"ok": False, "failures": ["the live socket never appeared"]}
+                return {
+                    "scenario": "live",
+                    "ok": False,
+                    "exited_early": exited,
+                    "exit_status": server.returncode,
+                    "clean_exit": False,
+                    "limits": dict(limits),
+                    "summary": None,
+                    "failures": ["the live socket never appeared"],
+                }
             samples = []
             raw_samples = []
             paused = []
@@ -333,6 +418,8 @@ def soak_live(binary, duration, warmup, interval, limits):
             peak_time_s = None
             baseline_fd_targets = None
             warmup_index = max(0, int(warmup / interval))
+            max_zombies = 0
+            final_zombies = 0
             failed_calls = []
             stop_exit_code = None
             early = None
@@ -374,9 +461,16 @@ def soak_live(binary, duration, warmup, interval, limits):
                         if baseline_fds is not None and not held
                         else None
                     )
-                    current, raw, spike_targets = sample_with_settle(
-                        server.pid, expected_max_fds=expected
-                    )
+                    try:
+                        current, raw, spike_targets = sample_with_settle(
+                            server.pid, expected_max_fds=expected
+                        )
+                    except (FileNotFoundError, ProcessLookupError):
+                        early = server.wait()
+                        break
+                    zombies = sample_zombies_with_settle(server.pid)
+                    max_zombies = max(max_zombies, zombies)
+                    final_zombies = zombies
                     samples.append(current)
                     raw_samples.append((elapsed, raw[0], raw[1], raw[2], held))
                     paused.append(held)
@@ -405,6 +499,8 @@ def soak_live(binary, duration, warmup, interval, limits):
             finally:
                 if server.poll() is None:
                     targets = fd_targets(server.pid)
+                    final_zombies = sample_zombies_with_settle(server.pid)
+                    max_zombies = max(max_zombies, final_zombies)
                 try:
                     stop_result = subprocess.run(
                         [str(binary), "live", "control", "stop", "--socket", str(socket)],
@@ -437,6 +533,8 @@ def soak_live(binary, duration, warmup, interval, limits):
         result["calls"] = calls
         result["fd_targets"] = targets
         result["failed_calls"] = failed_calls[:10]
+        result["max_zombies"] = max_zombies
+        result["final_zombies"] = final_zombies
         result["clean_exit"] = early is None and server.returncode == 0 and stop_exit_code == 0
         if failed_calls:
             result["ok"] = False
@@ -445,6 +543,11 @@ def soak_live(binary, duration, warmup, interval, limits):
             result["ok"] = False
             result["failures"].append(
                 f"live server did not exit cleanly (stop={stop_exit_code}, server={server.returncode})"
+            )
+        if early is None and final_zombies > 0:
+            result["ok"] = False
+            result["failures"].append(
+                f"live server retained {final_zombies} zombie child process(es)"
             )
         return result
 
@@ -503,9 +606,42 @@ def soak_graph(binary, duration, limits):
         last_third_peak = (
             [max(p[i] for p in peaks[2 * third :]) for i in range(3)] if third else None
         )
+        summary = None
+        if third:
+            rss_growth_pct = round(
+                (last_third_peak[0] - first_third_peak[0]) * 100.0 / max(first_third_peak[0], 1),
+                2,
+            )
+            summary = {
+                "runs": runs,
+                "failed_runs": len(failed_runs),
+                "rss_kb": {
+                    "first_third_peak": first_third_peak[0],
+                    "middle_third_peak": middle_third_peak[0],
+                    "last_third_peak": last_third_peak[0],
+                    "growth_pct": rss_growth_pct,
+                },
+                "threads": {
+                    "first_third_peak": first_third_peak[1],
+                    "middle_third_peak": middle_third_peak[1],
+                    "last_third_peak": last_third_peak[1],
+                    "delta": last_third_peak[1] - first_third_peak[1],
+                },
+                "fds": {
+                    "first_third_peak": first_third_peak[2],
+                    "middle_third_peak": middle_third_peak[2],
+                    "last_third_peak": last_third_peak[2],
+                    "delta": last_third_peak[2] - first_third_peak[2],
+                },
+            }
+        clean_exit = runs > 0 and not failed_runs
         return {
             "scenario": "graph",
             "ok": not failures,
+            "exited_early": False,
+            "exit_status": 0 if clean_exit else 1,
+            "clean_exit": clean_exit,
+            "limits": dict(limits),
             "runs": runs,
             "failed_runs": failed_runs[:10],
             "failures": failures,
@@ -514,6 +650,7 @@ def soak_graph(binary, duration, limits):
             "first_third_peak": first_third_peak,
             "middle_third_peak": middle_third_peak,
             "last_third_peak": last_third_peak,
+            "summary": summary,
         }
 
 
@@ -534,8 +671,11 @@ def finish(name, samples, early, status, warmup, interval, limits):
             "ok": False,
             "exited_early": True,
             "exit_status": early,
+            "clean_exit": False,
+            "limits": dict(limits),
             "failures": [f"{name} process exited before the soak ended"],
             "samples": len(samples),
+            "summary": summarize(samples, max(0, int(warmup / interval)), interval),
         }
     warmup_index = max(0, int(warmup / interval))
     failures = violations(samples, warmup_index, limits)
@@ -544,6 +684,8 @@ def finish(name, samples, early, status, warmup, interval, limits):
         "ok": not failures,
         "exited_early": False,
         "exit_status": status,
+        "clean_exit": True,
+        "limits": dict(limits),
         "failures": failures,
         "samples": len(samples),
         "warmup_index": warmup_index,
@@ -555,6 +697,82 @@ def finish(name, samples, early, status, warmup, interval, limits):
             for index, (rss_kb, threads, fds) in enumerate(samples)
         ],
     }
+
+
+def validate_summary(report):
+    """Validate the structured JSON report emitted by soak scenarios.
+
+    Returns a list of contract violations (empty when the report is valid).
+    """
+    errors = []
+    if not isinstance(report, dict):
+        return ["report must be a JSON object"]
+    for key in ("scenario", "ok", "exited_early", "exit_status", "clean_exit", "failures", "limits", "summary"):
+        if key not in report:
+            errors.append(f"missing required field: {key}")
+    scenario = report.get("scenario")
+    if scenario not in ("service", "live", "graph"):
+        errors.append(f"unexpected scenario: {scenario!r}")
+    ok = report.get("ok")
+    failures = report.get("failures")
+    if not isinstance(ok, bool):
+        errors.append("ok must be a boolean")
+    if not isinstance(failures, list):
+        errors.append("failures must be a list")
+    elif ok is True and failures:
+        errors.append("ok is true despite non-empty failures")
+    elif ok is False and not failures:
+        errors.append("ok is false with empty failures")
+    if ok is True and report.get("exited_early") is True:
+        errors.append("ok is true despite exited_early=true")
+    if ok is True and report.get("clean_exit") is not True:
+        errors.append("ok is true despite clean_exit not being true")
+    limits = report.get("limits")
+    if isinstance(limits, dict):
+        for key in ("rss_growth_pct", "fd_slack", "thread_slack"):
+            if key not in limits:
+                errors.append(f"limits missing {key}")
+    elif "limits" in report:
+        errors.append("limits must be an object")
+    summary = report.get("summary")
+    if summary is not None:
+        if not isinstance(summary, dict):
+            errors.append("summary must be an object or null")
+        elif scenario in ("service", "live"):
+            for key in ("warmup_seconds", "interval_seconds", "total_samples", "post_warmup_samples"):
+                if key not in summary:
+                    errors.append(f"summary missing {key}")
+            for metric, fields in (
+                ("rss_kb", ("baseline", "min", "max", "last", "growth_pct")),
+                ("threads", ("baseline", "min", "max", "last", "delta")),
+                ("fds", ("baseline", "min", "max", "last", "delta")),
+            ):
+                block = summary.get(metric)
+                if not isinstance(block, dict):
+                    errors.append(f"summary.{metric} must be an object")
+                else:
+                    for field in fields:
+                        if field not in block:
+                            errors.append(f"summary.{metric} missing {field}")
+        elif scenario == "graph":
+            for key in ("runs", "failed_runs"):
+                if key not in summary:
+                    errors.append(f"summary missing {key}")
+            for metric, fields in (
+                ("rss_kb", ("first_third_peak", "middle_third_peak", "last_third_peak", "growth_pct")),
+                ("threads", ("first_third_peak", "middle_third_peak", "last_third_peak", "delta")),
+                ("fds", ("first_third_peak", "middle_third_peak", "last_third_peak", "delta")),
+            ):
+                block = summary.get(metric)
+                if not isinstance(block, dict):
+                    errors.append(f"summary.{metric} must be an object")
+                else:
+                    for field in fields:
+                        if field not in block:
+                            errors.append(f"summary.{metric} missing {field}")
+    elif ok is True:
+        errors.append("summary must not be null when ok is true")
+    return errors
 
 
 def main():
@@ -569,6 +787,18 @@ def main():
     parser.add_argument("--thread-slack", type=int, default=1)
     parser.add_argument("--out", type=Path, help="write the result as JSON")
     args = parser.parse_args()
+    if args.duration <= 0:
+        parser.error("--duration must be positive")
+    if args.interval <= 0:
+        parser.error("--interval must be positive")
+    if args.warmup < 0:
+        parser.error("--warmup must be non-negative")
+    if args.rss_growth_pct < 0:
+        parser.error("--rss-growth-pct must be non-negative")
+    if args.fd_slack < 0:
+        parser.error("--fd-slack must be non-negative")
+    if args.thread_slack < 0:
+        parser.error("--thread-slack must be non-negative")
     if not sys.platform.startswith("linux"):
         raise SystemExit("soak samples /proc and runs on Linux only")
     limits = {
@@ -585,6 +815,7 @@ def main():
         result = soak_graph(binary, args.duration, limits)
     result["scenario"] = args.scenario
     if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
     if result.get("exited_early"):

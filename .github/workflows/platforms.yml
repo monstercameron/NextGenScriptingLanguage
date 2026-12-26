@@ -23,9 +23,9 @@ jobs:
       - name: Check the library, binaries and tests on the minimum version
         run: cargo check --locked --features full,test-fixtures --lib --bins --tests
   linux-arm64:
-    name: Linux arm64 (library tests)
+    name: Linux arm64 (full test suite)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,16 +36,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: linux-arm64
-      - name: Library tests
-        run: cargo test --locked --features full --lib -- --test-threads=1
+      - name: Full library and integration test suite
+        run: |
+          cargo build --locked --features full,test-fixtures --bins
+          cargo test --locked --features full,test-fixtures --lib --tests --no-fail-fast -- --test-threads=1
       - name: Release binary runs
         run: |
           cargo build --locked --release --features full --bin execute
           target/release/execute --version
   alpine-static:
-    name: Static musl build
+    name: Static musl build (full test suite)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,6 +56,9 @@ jobs:
         with:
           toolchain: 1.99.1
           targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: alpine-static
       - name: Build a static musl binary and run it
         run: |
           sudo apt-get update -qq
@@ -64,3 +69,29 @@ jobs:
           target/x86_64-unknown-linux-musl/dist/execute --version
           cd /tmp && printf "%s\n" "run printf with message \"musl\"" > smoke.program
           "$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/dist/execute" run smoke.program --manifest-dir "$GITHUB_WORKSPACE/manifests"
+      - name: Full library and integration test suite (static musl)
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --locked --features full,test-fixtures --target x86_64-unknown-linux-musl --bins
+          cargo test --locked --features full,test-fixtures --target x86_64-unknown-linux-musl --lib --tests --no-fail-fast -- --test-threads=1
+  arch-linux:
+    name: Arch Linux container (full test suite)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Full library and integration test suite in Arch Linux (snapshot 2026-11-01)
+        run: |
+          docker run --rm -v "$PWD:/work:ro" \
+            archlinux:base-20261101.0.620205@sha256:ece6c971fec3c532fd508bce299a446deaf469feecbfe7c353e995bc1a5e7bba \
+            sh -eu -c '
+              printf "%s\n" "Server = https://archive.archlinux.org/repos/2026/11/01/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+              pacman -Sy --noconfirm --needed base-devel rust python jq >/dev/null
+              id builder >/dev/null 2>&1 || useradd -m builder
+              cp -a /work /home/builder/src
+              chown -R builder: /home/builder/src
+              su - builder -c "cd /home/builder/src && cargo build --locked --features full,test-fixtures --bins && cargo test --locked --features full,test-fixtures --lib --tests --no-fail-fast -- --test-threads=1"
+            '

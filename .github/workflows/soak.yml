@@ -31,6 +31,7 @@ jobs:
           python3 tools/soak.py --binary target/release/execute
           --scenario "${{ matrix.scenario }}"
           --duration 3600 --warmup 300 --interval 5
+          --rss-growth-pct 10 --fd-slack 2 --thread-slack 1
           --out "target/soak-${{ matrix.scenario }}.json"
       - name: Keep the soak report
         if: always()
@@ -38,7 +39,7 @@ jobs:
         with:
           name: soak-${{ matrix.scenario }}
           path: target/soak-${{ matrix.scenario }}.json
-          if-no-files-found: ignore
+          if-no-files-found: warn
           retention-days: 30
   report-failure:
     name: Report scheduled soak failure

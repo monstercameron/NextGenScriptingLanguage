@@ -71,6 +71,17 @@ src/bundled_manifests/bodies.bin binary
 # Model fixtures match the exact request text, so their sources must keep LF on every checkout.
 examples/ai-gauntlet/** text eol=lf
 
-# Raw benchmark evidence (binaries, archives, samples) stays out of `git archive` source tarballs.
+# Raw benchmark evidence, patch preimages, historical binary, and archives
+# stay out of `git archive` source tarballs.
 # tools/check_large_files.py blocks new large or binary files in the tree.
 benchmarks/** export-ignore
+work/** export-ignore
+/bin/execute export-ignore
+*.zip export-ignore
+*.tar export-ignore
+*.tar.gz export-ignore
+*.tgz export-ignore
+*.tar.xz export-ignore
+*.txz export-ignore
+*.gz export-ignore
+*.xz export-ignore

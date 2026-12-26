@@ -1,0 +1,1261 @@
+{
+  "schema_version": 1,
+  "max_bytes": 1048576,
+  "total_files": 123,
+  "total_bytes": 228672773,
+  "entries": [
+    {
+      "path": "benchmarks/ai_productivity/public_pilot_2026_10_15/evaluator/public_fixture_adapter.audit.py.gz",
+      "bytes": 9129,
+      "kind": "gzip archive",
+      "reasons": [
+        "gzip archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261015"
+    },
+    {
+      "path": "benchmarks/ai_productivity/public_pilot_2026_10_15/materials/docs/language.md.gz",
+      "bytes": 22152,
+      "kind": "gzip archive",
+      "reasons": [
+        "gzip archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261015"
+    },
+    {
+      "path": "benchmarks/ai_productivity/public_pilot_2026_10_15/raw-evaluator-report.public.json.gz",
+      "bytes": 5265,
+      "kind": "gzip archive",
+      "reasons": [
+        "gzip archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261015"
+    },
+    {
+      "path": "benchmarks/check-json-paired-control-macos-arm64/evidence/check-json-reuse-final.patch.xz",
+      "bytes": 2244,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/check-json-paired-control-macos-arm64/raw/initial.json.xz",
+      "bytes": 37576,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/check-json-paired-control-macos-arm64/raw/repeat-2.json.xz",
+      "bytes": 37508,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/check-json-paired-control-macos-arm64/raw/repeat-3.json.xz",
+      "bytes": 37988,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/emit_perf/baseline-patch.xz",
+      "bytes": 4176,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/emit_perf/baseline-payload-size-patch.xz",
+      "bytes": 5392,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/emit_perf/candidate-patch.xz",
+      "bytes": 5876,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/emit_perf/candidate-payload-size-patch.xz",
+      "bytes": 6468,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/equal_command_plan_control/raw/equal-command-plan-macos-arm64-58b42f6.raw.json.xz",
+      "bytes": 50360,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/graph-collector-hosted-linux-proof-20261016/evidence/hosted-linux-run-38878319193.zip",
+      "bytes": 31262576,
+      "kind": "zip archive",
+      "reasons": [
+        "over_max_bytes",
+        "zip archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-hosted-linux-proof-20261016/work/graph-collector-hosted-replication-publication/work/graph-transport-e2e-paired-runner/graph-collector-candidate.patch.xz",
+      "bytes": 752,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-hosted-linux-proof-20261016/workflow/graph-collector-candidate.patch.xz",
+      "bytes": 752,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-queue-macos-arm64-20261016/collector-cpu-diagnostic/evidence/baseline-test-binary-attempt-1",
+      "bytes": 6643040,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-queue-macos-arm64-20261016/collector-cpu-diagnostic/evidence/candidate-test-binary-attempt-1",
+      "bytes": 6643040,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-queue-macos-arm64-20261016/collector-cpu-diagnostic/evidence/paired-run-attempt-1-raw-attempts.tar.xz",
+      "bytes": 1359288,
+      "kind": "xz archive",
+      "reasons": [
+        "over_max_bytes",
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-queue-macos-arm64-20261016/collector-cpu-diagnostic/evidence/paired-run-attempt-1/paired-report.json",
+      "bytes": 1103134,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-queue-macos-arm64-20261016/collector-e2e/build/baseline-test-binary",
+      "bytes": 6626400,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-queue-macos-arm64-20261016/collector-e2e/build/candidate-test-binary",
+      "bytes": 6626400,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-queue-macos-arm64-20261016/collector-e2e/evidence/paired-run-attempt-1-raw-attempts.tar.xz",
+      "bytes": 11252096,
+      "kind": "xz archive",
+      "reasons": [
+        "over_max_bytes",
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-queue-macos-arm64-20261016/collector-e2e/evidence/paired-run-attempt-1/paired-report.json",
+      "bytes": 3343970,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-queue-macos-arm64-20261016/recv-any-isolated/build/baseline-test-binary",
+      "bytes": 6643472,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-queue-macos-arm64-20261016/recv-any-isolated/build/candidate-test-binary",
+      "bytes": 6643472,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-queue-macos-arm64-20261016/recv-any-isolated/evidence/cat-timeout-probe-20261016T070955Z/fixed-fixture.jsonl",
+      "bytes": 1137581,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-queue-macos-arm64-20261016/recv-any-isolated/evidence/cat-timeout-probe-20261016T071012Z/fixed-fixture.jsonl",
+      "bytes": 1137581,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-queue-macos-arm64-20261016/recv-any-isolated/evidence/paired-run-attempt-1-raw-attempts.tar.xz",
+      "bytes": 12362572,
+      "kind": "xz archive",
+      "reasons": [
+        "over_max_bytes",
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-collector-queue-macos-arm64-20261016/recv-any-isolated/evidence/paired-run-attempt-1/paired-report.json",
+      "bytes": 3344848,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-emit-paired-macos-linux-20261016/identities/local-macos-build-provenance/baseline-release-clean-attempt-2.log.xz",
+      "bytes": 92,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-emit-paired-macos-linux-20261016/identities/local-macos-build-provenance/candidate-clippy-native-attempt-2.log.xz",
+      "bytes": 252,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-emit-paired-macos-linux-20261016/identities/local-macos-build-provenance/candidate-library-attempt-2.log.xz",
+      "bytes": 7864,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-emit-paired-macos-linux-20261016/identities/local-macos-build-provenance/candidate-release-clean-attempt-2.log.xz",
+      "bytes": 92,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-emit-paired-macos-linux-20261016/identities/local-macos-build-provenance/pair-build-attempt-2.log.xz",
+      "bytes": 340,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-emit-paired-macos-linux-20261016/raw-measurements.tar.gz",
+      "bytes": 11290166,
+      "kind": "gzip archive",
+      "reasons": [
+        "over_max_bytes",
+        "gzip archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-emit-paired-macos-linux-20261016/source/emit-benchmark-harness.patch.xz",
+      "bytes": 4176,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-emit-paired-macos-linux-20261016/source/emit-candidate-full.patch.xz",
+      "bytes": 5876,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-emit-paired-macos-linux-20261016/source/hosted-baseline-patch.xz",
+      "bytes": 4176,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-emit-paired-macos-linux-20261016/source/hosted-candidate-full.patch.xz",
+      "bytes": 5876,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-emit-paired-macos-linux-20261016/source/hosted-candidate-patch.xz",
+      "bytes": 5876,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-named-recv-macos-arm64-20261016/build/baseline/cargo-build.log.xz",
+      "bytes": 296,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-named-recv-macos-arm64-20261016/build/baseline/cargo-clean.log.xz",
+      "bytes": 92,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-named-recv-macos-arm64-20261016/build/candidate/cargo-build.log.xz",
+      "bytes": 248,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-named-recv-macos-arm64-20261016/build/candidate/cargo-clean.log.xz",
+      "bytes": 92,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-named-recv-macos-arm64-20261016/raw-artifacts.tar.gz",
+      "bytes": 332971,
+      "kind": "gzip archive",
+      "reasons": [
+        "gzip archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-named-recv-macos-arm64-20261016/run/paired-run-attempt-1.log.xz",
+      "bytes": 228,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-named-recv-macos-arm64-20261016/source/baseline-final.patch.xz",
+      "bytes": 3180,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-named-recv-macos-arm64-20261016/source/candidate-final.patch.xz",
+      "bytes": 4132,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/graph-recv-any-ci-38851233022/raw-artifacts.tar.gz",
+      "bytes": 226951,
+      "kind": "gzip archive",
+      "reasons": [
+        "gzip archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/line-framing-memchr-macos-arm64-20261016/evidence/build/attempt-1/baseline-native_stream_status_bench-test-binary",
+      "bytes": 2814128,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/line-framing-memchr-macos-arm64-20261016/evidence/build/attempt-1/candidate-line_framing_lib_test-test-binary",
+      "bytes": 10245728,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/line-framing-memchr-macos-arm64-20261016/evidence/build/attempt-1/candidate-native_stream_status_bench-test-binary",
+      "bytes": 2814144,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/line-framing-memchr-macos-arm64-20261016/evidence/independent-raw-audit.json",
+      "bytes": 1148767,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/line-framing-memchr-macos-arm64-20261016/evidence/paired-run/attempt-1/journal.jsonl",
+      "bytes": 2474284,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/line-framing-memchr-macos-arm64-20261016/evidence/paired-run/attempt-1/results.json",
+      "bytes": 1784155,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/manifest-catalog-paired-2026-10-16/evidence/cli/cli-paired-attempt-1.log.xz",
+      "bytes": 196,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/manifest-catalog-paired-2026-10-16/evidence/cli/clippy-attempt-1.log.xz",
+      "bytes": 280,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/manifest-catalog-paired-2026-10-16/evidence/cli/integration-commit-staged-checks.log.xz",
+      "bytes": 628,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/manifest-catalog-paired-2026-10-16/evidence/cli/manifest-catalog-cli-tests-attempt-1.log.xz",
+      "bytes": 352,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/manifest-catalog-paired-2026-10-16/evidence/cli/manifest-catalog-tests-attempt-1.log.xz",
+      "bytes": 472,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/manifest-catalog-paired-2026-10-16/evidence/library/manifest-catalog-tests-attempt-1.log.xz",
+      "bytes": 472,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/manifest-catalog-paired-2026-10-16/raw-artifacts.tar.gz",
+      "bytes": 1498682,
+      "kind": "gzip archive",
+      "reasons": [
+        "over_max_bytes",
+        "gzip archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/manifest-catalog-paired-2026-10-16/source/integrated-commit-d66e412.patch.xz",
+      "bytes": 13528,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/manifest-catalog-paired-2026-10-16/source/packed-catalog-cli-integration.patch.xz",
+      "bytes": 8156,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/manifest-catalog-paired-2026-10-16/source/packed-catalog-loader.patch.xz",
+      "bytes": 6128,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/matched-language-macos-arm64-987ef77.json.xz",
+      "bytes": 29292,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/hosted-linux-38854235381/artifact/build/baseline/cargo-stderr.log.xz",
+      "bytes": 2032,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/hosted-linux-38854235381/artifact/build/baseline/receipt-error.log.xz",
+      "bytes": 32,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/hosted-linux-38854235381/artifact/build/baseline/test-binary",
+      "bytes": 11954256,
+      "kind": "ELF executable",
+      "reasons": [
+        "over_max_bytes",
+        "ELF executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/hosted-linux-38854235381/artifact/build/candidate/cargo-stderr.log.xz",
+      "bytes": 1408,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/hosted-linux-38854235381/artifact/build/candidate/receipt-error.log.xz",
+      "bytes": 32,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/hosted-linux-38854235381/artifact/build/candidate/test-binary",
+      "bytes": 12000056,
+      "kind": "ELF executable",
+      "reasons": [
+        "over_max_bytes",
+        "ELF executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/hosted-linux-38854235381/artifact/build/patch-baseline.log.xz",
+      "bytes": 32,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/hosted-linux-38854235381/artifact/build/patch-candidate.log.xz",
+      "bytes": 32,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/hosted-linux-38854235381/artifact/paired-runs/run-38854235381-1/paired-report.json",
+      "bytes": 5078112,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/identities/local-macos-build-provenance/baseline-build-attempt-1.log.xz",
+      "bytes": 296,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/identities/local-macos-build-provenance/candidate-build-attempt-1.log.xz",
+      "bytes": 252,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/identities/local-macos-build-provenance/candidate-clippy-attempt-1.log.xz",
+      "bytes": 296,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/identities/local-macos-build-provenance/candidate-library-attempt-1.log.xz",
+      "bytes": 7868,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/identities/local-macos-build-provenance/integrated-clean-5558708.log.xz",
+      "bytes": 92,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/identities/local-macos-build-provenance/integrated-library-5558708.log.xz",
+      "bytes": 8112,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/identities/local-macos-build-provenance/pair-build-attempt-1.log.xz",
+      "bytes": 348,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/raw-measurements.tar.gz",
+      "bytes": 871659,
+      "kind": "gzip archive",
+      "reasons": [
+        "gzip archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/source/baseline-full.patch.xz",
+      "bytes": 5392,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/source/candidate-full.patch.xz",
+      "bytes": 6468,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/source/direct-size-harness.patch.xz",
+      "bytes": 2252,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/source/full-emit-harness.patch.xz",
+      "bytes": 4176,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/source/hosted-emit-baseline-patch.xz",
+      "bytes": 4176,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/source/hosted-emit-candidate-patch.xz",
+      "bytes": 5876,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/source/hosted-payload-baseline-payload-size-patch.xz",
+      "bytes": 5392,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/source/hosted-payload-candidate-payload-size-patch.xz",
+      "bytes": 6468,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/source/hosted-payload-profile-support.patch.xz",
+      "bytes": 19512,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/payload-size-paired-macos-linux-20261016/source/product-and-correctness.patch.xz",
+      "bytes": 1884,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/performance-2026-10-14-preflight-state.json",
+      "bytes": 1706051,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261014"
+    },
+    {
+      "path": "benchmarks/program-ast-cache-v1-negative/raw-artifacts.tar.xz",
+      "bytes": 57064,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/program-ast-cache-v1-negative/source/patches/baseline-product.patch.xz",
+      "bytes": 32,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/program-ast-cache-v1-negative/source/patches/candidate-product.patch.xz",
+      "bytes": 2568,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/replacement-proofs-v0.6.1-macos-arm64.json",
+      "bytes": 2243547,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/resolved-json-arguments-positive/hosted-linux/source/checked-in-at-dispatch/benchmarks/runtime_json_arguments/baseline-b824.patch.xz",
+      "bytes": 2640,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/resolved-json-arguments-positive/hosted-linux/source/checked-in-at-dispatch/benchmarks/runtime_json_arguments/candidate-b824.patch.xz",
+      "bytes": 4224,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/resolved-json-arguments-positive/raw-artifacts.tar.xz",
+      "bytes": 58168,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/resolved-json-arguments-positive/source/patches/baseline-product.patch.xz",
+      "bytes": 292,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/resolved-json-arguments-positive/source/patches/candidate-product.patch.xz",
+      "bytes": 2328,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/runtime_json_arguments/baseline-b824.patch.xz",
+      "bytes": 2640,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/runtime_json_arguments/candidate-b824.patch.xz",
+      "bytes": 4224,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/source-pair-macos-arm64-1eabbfa.json.xz",
+      "bytes": 92116,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "evidence-benchmarks"
+    },
+    {
+      "path": "benchmarks/text-json-decoder-macos-arm64-20261016/build/baseline/binaries/output_schema_text_json_decode",
+      "bytes": 951984,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/text-json-decoder-macos-arm64-20261016/build/candidate/binaries/output_schema_text_json_decode",
+      "bytes": 951984,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/text-json-decoder-macos-arm64-20261016/drafts/preformat-draft/source-fingerprints.json",
+      "bytes": 2155740,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/text-json-decoder-macos-arm64-20261016/measurement/paired-run-attempt-1/paired-report.json",
+      "bytes": 2667165,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/text-json-decoder-macos-arm64-20261016/measurement/preregistration-attempt-1.json",
+      "bytes": 2166837,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/text-json-decoder-macos-arm64-20261016/source/source-fingerprints.json",
+      "bytes": 2155740,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/text-json-decoder-macos-arm64-20261016/validation/root-candidate-library-test-binary",
+      "bytes": 10328704,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/typed-json-carry-scalar-mixed-20261016/artifacts/binaries/baseline/execute-applet",
+      "bytes": 878352,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/typed-json-carry-scalar-mixed-20261016/artifacts/binaries/baseline/opt_typed_json_carry-test-binary",
+      "bytes": 5854048,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/typed-json-carry-scalar-mixed-20261016/artifacts/binaries/candidate/execute-applet",
+      "bytes": 878320,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/typed-json-carry-scalar-mixed-20261016/artifacts/binaries/candidate/opt_typed_json_carry-test-binary",
+      "bytes": 5886992,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/typed-json-carry-scalar-mixed-20261016/raw/paired-run-v3-attempt-1/paired-report.json",
+      "bytes": 1070224,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/typed-json-carry-structured-20261016/evidence/typed-json-carry-structured/build-attempt-1/baseline/binaries/typed_json_carry_structured",
+      "bytes": 5870608,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/typed-json-carry-structured-20261016/evidence/typed-json-carry-structured/build-attempt-1/candidate/binaries/typed_json_carry_structured",
+      "bytes": 5903552,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "benchmarks/typed-json-carry-structured-20261016/evidence/typed-json-carry-structured/paired-run-attempt-1/paired-report.json",
+      "bytes": 3133426,
+      "kind": null,
+      "reasons": [
+        "over_max_bytes"
+      ],
+      "category": "large-file",
+      "migration_target": "evidence-20261016"
+    },
+    {
+      "path": "bin/execute",
+      "bytes": 2568464,
+      "kind": "Mach-O executable",
+      "reasons": [
+        "over_max_bytes",
+        "Mach-O executable"
+      ],
+      "category": "executable",
+      "migration_target": "release-history"
+    },
+    {
+      "path": "work/graph-transport-e2e-paired-runner/graph-collector-candidate.patch.xz",
+      "bytes": 752,
+      "kind": "xz archive",
+      "reasons": [
+        "xz archive"
+      ],
+      "category": "archive",
+      "migration_target": "work-patch-preimages"
+    }
+  ]
+}

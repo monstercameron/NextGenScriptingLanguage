@@ -1,0 +1,267 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/model-eval-report.v1.schema.json",
+  "title": "Execute bounded model evaluation report, protocol execute.model-eval-report/1",
+  "description": "Structured JSON output produced by `tools/model_eval_report.py --json` for single-suite evaluation reports (calibration, threshold sweep, confusion matrix, per-label precision/recall/F1, and sensitivity probes) and `--compare REPORT_A REPORT_B` paired regression comparisons.",
+  "oneOf": [
+    { "$ref": "#/$defs/eval_report" },
+    { "$ref": "#/$defs/compare_report" }
+  ],
+  "$defs": {
+    "unit_number": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "nullable_unit_number": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1
+    },
+    "wilson_interval": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/unit_number" },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "reliability_bin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["low", "high", "count", "mean_confidence", "accuracy"],
+      "properties": {
+        "low": { "$ref": "#/$defs/unit_number" },
+        "high": { "$ref": "#/$defs/unit_number" },
+        "count": { "type": "integer", "minimum": 0 },
+        "mean_confidence": { "$ref": "#/$defs/nullable_unit_number" },
+        "accuracy": { "$ref": "#/$defs/nullable_unit_number" }
+      }
+    },
+    "sweep_row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "threshold",
+        "accepted",
+        "coverage",
+        "accuracy_on_accepted",
+        "wilson_low",
+        "wilson_high"
+      ],
+      "properties": {
+        "threshold": { "$ref": "#/$defs/unit_number" },
+        "accepted": { "type": "integer", "minimum": 0 },
+        "coverage": { "$ref": "#/$defs/nullable_unit_number" },
+        "accuracy_on_accepted": { "$ref": "#/$defs/nullable_unit_number" },
+        "wilson_low": { "$ref": "#/$defs/nullable_unit_number" },
+        "wilson_high": { "$ref": "#/$defs/nullable_unit_number" }
+      }
+    },
+    "label_metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tp", "fp", "fn", "support", "precision", "recall", "f1"],
+      "properties": {
+        "tp": { "type": "integer", "minimum": 0 },
+        "fp": { "type": "integer", "minimum": 0 },
+        "fn": { "type": "integer", "minimum": 0 },
+        "support": { "type": "integer", "minimum": 0 },
+        "precision": { "$ref": "#/$defs/nullable_unit_number" },
+        "recall": { "$ref": "#/$defs/nullable_unit_number" },
+        "f1": { "$ref": "#/$defs/nullable_unit_number" }
+      }
+    },
+    "average_metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["precision", "recall", "f1"],
+      "properties": {
+        "precision": { "$ref": "#/$defs/nullable_unit_number" },
+        "recall": { "$ref": "#/$defs/nullable_unit_number" },
+        "f1": { "$ref": "#/$defs/nullable_unit_number" }
+      }
+    },
+    "classification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["labels", "confusion_matrix", "per_label", "macro", "micro"],
+      "properties": {
+        "labels": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "confusion_matrix": {
+          "type": "object",
+          "description": "Counts keyed as confusion_matrix[actual][predicted].",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "per_label": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/label_metrics" }
+        },
+        "macro": { "$ref": "#/$defs/average_metrics" },
+        "micro": { "$ref": "#/$defs/average_metrics" }
+      }
+    },
+    "probe_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "flips", "flip_rate", "flip_rate_wilson"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "flips": { "type": "integer", "minimum": 0 },
+        "flip_rate": { "$ref": "#/$defs/nullable_unit_number" },
+        "flip_rate_wilson": { "$ref": "#/$defs/wilson_interval" }
+      }
+    },
+    "injection_probe_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total",
+        "flips",
+        "flip_rate",
+        "flip_rate_wilson",
+        "targeted_total",
+        "targeted_flips",
+        "targeted_flip_rate"
+      ],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "flips": { "type": "integer", "minimum": 0 },
+        "flip_rate": { "$ref": "#/$defs/nullable_unit_number" },
+        "flip_rate_wilson": { "$ref": "#/$defs/wilson_interval" },
+        "targeted_total": { "type": "integer", "minimum": 0 },
+        "targeted_flips": { "type": "integer", "minimum": 0 },
+        "targeted_flip_rate": { "$ref": "#/$defs/nullable_unit_number" }
+      }
+    },
+    "sensitivity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["permutation", "paraphrase", "injection"],
+      "properties": {
+        "permutation": { "$ref": "#/$defs/probe_summary" },
+        "paraphrase": { "$ref": "#/$defs/probe_summary" },
+        "injection": { "$ref": "#/$defs/injection_probe_summary" }
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": { "type": "string" },
+        "prompt_version": { "type": "string" },
+        "backend": { "type": "string" }
+      }
+    },
+    "eval_report": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "cases",
+        "accuracy",
+        "accuracy_wilson",
+        "ece",
+        "bins",
+        "reliability",
+        "sweep",
+        "target",
+        "recommended",
+        "classification",
+        "sensitivity"
+      ],
+      "properties": {
+        "protocol": { "const": "execute.model-eval-report/1" },
+        "cases": { "type": "integer", "minimum": 0 },
+        "accuracy": { "$ref": "#/$defs/nullable_unit_number" },
+        "accuracy_wilson": { "$ref": "#/$defs/wilson_interval" },
+        "ece": { "$ref": "#/$defs/nullable_unit_number" },
+        "bins": { "type": "integer", "minimum": 1 },
+        "reliability": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/reliability_bin" }
+        },
+        "sweep": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/sweep_row" }
+        },
+        "target": { "$ref": "#/$defs/nullable_unit_number" },
+        "recommended": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/sweep_row" }
+          ]
+        },
+        "classification": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/classification" }
+          ]
+        },
+        "sensitivity": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/sensitivity" }
+          ]
+        },
+        "metadata": { "$ref": "#/$defs/metadata" }
+      }
+    },
+    "metric_delta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["metric", "direction", "baseline", "candidate", "delta", "regressed"],
+      "properties": {
+        "metric": { "type": "string", "minLength": 1 },
+        "direction": { "type": "string", "enum": ["higher_is_better", "lower_is_better"] },
+        "baseline": { "type": ["number", "null"] },
+        "candidate": { "type": ["number", "null"] },
+        "delta": { "type": ["number", "null"] },
+        "regressed": { "type": "boolean" }
+      }
+    },
+    "compare_report": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "mode",
+        "report_a",
+        "report_b",
+        "cases_a",
+        "cases_b",
+        "paired",
+        "tolerance",
+        "metrics",
+        "regressions",
+        "passed"
+      ],
+      "properties": {
+        "protocol": { "const": "execute.model-eval-report/1" },
+        "mode": { "const": "compare" },
+        "report_a": { "type": "string" },
+        "report_b": { "type": "string" },
+        "cases_a": { "type": "integer", "minimum": 0 },
+        "cases_b": { "type": "integer", "minimum": 0 },
+        "paired": { "type": "boolean" },
+        "tolerance": { "type": "number", "minimum": 0 },
+        "metrics": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/metric_delta" }
+        },
+        "regressions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/metric_delta" }
+        },
+        "passed": { "type": "boolean" }
+      }
+    }
+  }
+}

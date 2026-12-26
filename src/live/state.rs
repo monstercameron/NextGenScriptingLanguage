@@ -14,6 +14,11 @@ use std::sync::{
 pub(crate) const MAX_MESSAGE: usize = 1024 * 1024;
 pub(crate) const MAX_STATE: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_QUEUE: usize = 128;
+pub(crate) const EVENT_HISTORY_LIMIT: usize = 64;
+#[allow(dead_code)]
+pub(crate) const GRAPH_EVENT_RING_LIMIT: usize = 64;
+const SNAPSHOT_CACHE_LIMIT: usize = 32;
+const MAX_ERROR_CHARS: usize = 4096;
 
 // Count the exact serialized representation without allocating another state-sized
 // buffer. Stop as soon as the budget is exceeded, including JSON escaping.
@@ -51,7 +56,7 @@ pub(super) fn within_state_limit(doc: &Document) -> Result<bool> {
     serialized_within(doc, MAX_STATE)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(crate) enum Data {
     Text { text: String },
@@ -99,6 +104,1010 @@ pub(crate) struct Document {
     pub user: Map<String, Json>,
     #[serde(default)]
     pub ui: Json,
+}
+
+/// Bounded FIFO event ring that tracks how many entries have been evicted.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EventRing<T> {
+    capacity: usize,
+    evicted_count: u64,
+    items: VecDeque<T>,
+}
+
+#[allow(dead_code)]
+impl<T> EventRing<T> {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            evicted_count: 0,
+            items: VecDeque::new(),
+        }
+    }
+
+    pub fn push(&mut self, item: T) -> Option<T> {
+        let evicted = if self.items.len() == self.capacity {
+            self.evicted_count = self.evicted_count.saturating_add(1);
+            self.items.pop_front()
+        } else {
+            None
+        };
+        self.items.push_back(item);
+        evicted
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn evicted_count(&self) -> u64 {
+        self.evicted_count
+    }
+
+    pub fn front(&self) -> Option<&T> {
+        self.items.front()
+    }
+
+    pub fn back(&self) -> Option<&T> {
+        self.items.back()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.items.iter()
+    }
+}
+
+/// Copy-on-write, `Arc`-segmented immutable document snapshot.
+///
+/// Editing one field (or one binding) clones only that segment's handle instead
+/// of copying the entire document (up to [`MAX_STATE`]). Serialization matches
+/// [`Document`] byte-for-byte via serde's `rc` feature.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StateDocument {
+    pub source: Arc<String>,
+    pub cwd: Arc<PathBuf>,
+    pub bindings: Arc<BTreeMap<String, Arc<Json>>>,
+    pub input: Arc<Data>,
+    pub cursor: usize,
+    pub inbox: Arc<VecDeque<Arc<Data>>>,
+    pub user: Arc<Map<String, Json>>,
+    #[serde(default)]
+    pub ui: Arc<Json>,
+}
+
+#[allow(dead_code)]
+impl StateDocument {
+    pub fn from_document(doc: &Document) -> Self {
+        Self {
+            source: Arc::new(doc.source.clone()),
+            cwd: Arc::new(doc.cwd.clone()),
+            bindings: Arc::new(
+                doc.bindings
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Arc::new(v.clone())))
+                    .collect(),
+            ),
+            input: Arc::new(doc.input.clone()),
+            cursor: doc.cursor,
+            inbox: Arc::new(doc.inbox.iter().cloned().map(Arc::new).collect()),
+            user: Arc::new(doc.user.clone()),
+            ui: Arc::new(doc.ui.clone()),
+        }
+    }
+
+    pub fn to_document(&self) -> Document {
+        Document {
+            source: (*self.source).clone(),
+            cwd: (*self.cwd).clone(),
+            bindings: self
+                .bindings
+                .iter()
+                .map(|(k, v)| (k.clone(), (**v).clone()))
+                .collect(),
+            input: (*self.input).clone(),
+            cursor: self.cursor,
+            inbox: self.inbox.iter().map(|entry| (**entry).clone()).collect(),
+            user: (*self.user).clone(),
+            ui: (*self.ui).clone(),
+        }
+    }
+
+    pub fn with_cursor(&self, cursor: usize) -> (Self, Vec<StatePatchOp>) {
+        let mut next = self.clone();
+        next.cursor = cursor;
+        (
+            next,
+            vec![StatePatchOp::Replace {
+                path: "/cursor".into(),
+                value: json!(cursor),
+            }],
+        )
+    }
+
+    pub fn with_source(&self, source: String) -> (Self, Vec<StatePatchOp>) {
+        let mut next = self.clone();
+        let value = Json::String(source.clone());
+        next.source = Arc::new(source);
+        (
+            next,
+            vec![StatePatchOp::Replace {
+                path: "/source".into(),
+                value,
+            }],
+        )
+    }
+
+    pub fn with_cwd(&self, cwd: PathBuf) -> (Self, Vec<StatePatchOp>) {
+        let mut next = self.clone();
+        let value = json!(cwd);
+        next.cwd = Arc::new(cwd);
+        (
+            next,
+            vec![StatePatchOp::Replace {
+                path: "/cwd".into(),
+                value,
+            }],
+        )
+    }
+
+    pub fn with_input(&self, input: Data) -> (Self, Vec<StatePatchOp>) {
+        let mut next = self.clone();
+        let value = json!(input);
+        next.input = Arc::new(input);
+        (
+            next,
+            vec![StatePatchOp::Replace {
+                path: "/input".into(),
+                value,
+            }],
+        )
+    }
+
+    pub fn with_binding(&self, name: impl Into<String>, value: Json) -> (Self, Vec<StatePatchOp>) {
+        let name = name.into();
+        let mut next = self.clone();
+        let existed = next.bindings.contains_key(&name);
+        let mut map = Arc::unwrap_or_clone(next.bindings);
+        map.insert(name.clone(), Arc::new(value.clone()));
+        next.bindings = Arc::new(map);
+        let path = format!("/bindings/{}", escape_pointer_token(&name));
+        let op = if existed {
+            StatePatchOp::Replace { path, value }
+        } else {
+            StatePatchOp::Add { path, value }
+        };
+        (next, vec![op])
+    }
+
+    pub fn without_binding(&self, name: &str) -> (Self, Vec<StatePatchOp>) {
+        if !self.bindings.contains_key(name) {
+            return (self.clone(), Vec::new());
+        }
+        let mut next = self.clone();
+        let mut map = Arc::unwrap_or_clone(next.bindings);
+        map.remove(name);
+        next.bindings = Arc::new(map);
+        (
+            next,
+            vec![StatePatchOp::Remove {
+                path: format!("/bindings/{}", escape_pointer_token(name)),
+            }],
+        )
+    }
+
+    pub fn with_user_entry(
+        &self,
+        key: impl Into<String>,
+        value: Json,
+    ) -> (Self, Vec<StatePatchOp>) {
+        let key = key.into();
+        let mut next = self.clone();
+        let existed = next.user.contains_key(&key);
+        let mut map = (*next.user).clone();
+        map.insert(key.clone(), value.clone());
+        next.user = Arc::new(map);
+        let path = format!("/user/{}", escape_pointer_token(&key));
+        let op = if existed {
+            StatePatchOp::Replace { path, value }
+        } else {
+            StatePatchOp::Add { path, value }
+        };
+        (next, vec![op])
+    }
+
+    pub fn with_ui(&self, ui: Json) -> (Self, Vec<StatePatchOp>) {
+        let mut next = self.clone();
+        next.ui = Arc::new(ui.clone());
+        (
+            next,
+            vec![StatePatchOp::Replace {
+                path: "/ui".into(),
+                value: ui,
+            }],
+        )
+    }
+
+    pub fn with_ui_event(&self, event: Json) -> Result<(Self, Vec<StatePatchOp>)> {
+        let mut ui = (*self.ui).clone();
+        let events = ui
+            .get_mut("events")
+            .and_then(Json::as_array_mut)
+            .context("missing UI events queue")?;
+        if events.len() >= MAX_QUEUE {
+            bail!("UI event queue is full");
+        }
+        events.push(event.clone());
+        let mut next = self.clone();
+        next.ui = Arc::new(ui);
+        Ok((
+            next,
+            vec![StatePatchOp::Add {
+                path: "/ui/events/-".into(),
+                value: event,
+            }],
+        ))
+    }
+
+    pub fn push_inbox(&self, record: Data) -> Result<(Self, Vec<StatePatchOp>)> {
+        if self.inbox.len() >= MAX_QUEUE {
+            bail!("inbox capacity exceeded");
+        }
+        let value = json!(record);
+        let mut next = self.clone();
+        let mut inbox = (*next.inbox).clone();
+        inbox.push_back(Arc::new(record));
+        next.inbox = Arc::new(inbox);
+        Ok((
+            next,
+            vec![StatePatchOp::Add {
+                path: "/inbox/-".into(),
+                value,
+            }],
+        ))
+    }
+
+    pub fn pop_inbox(&self) -> Option<(Arc<Data>, Self, Vec<StatePatchOp>)> {
+        let mut inbox = (*self.inbox).clone();
+        let popped = inbox.pop_front()?;
+        let mut next = self.clone();
+        next.inbox = Arc::new(inbox);
+        Some((
+            popped,
+            next,
+            vec![StatePatchOp::Remove {
+                path: "/inbox/0".into(),
+            }],
+        ))
+    }
+
+    /// Apply a [`StatePatch`] copy-on-write, sharing every untouched segment.
+    pub fn apply_patch(&self, patch: &StatePatch) -> Result<Self> {
+        let mut current = self.clone();
+        for op in &patch.ops {
+            let (kind, path, value) = match op {
+                StatePatchOp::Replace { path, value } => ("replace", path.as_str(), Some(value)),
+                StatePatchOp::Add { path, value } => ("add", path.as_str(), Some(value)),
+                StatePatchOp::Remove { path } => ("remove", path.as_str(), None),
+            };
+            let parts = tokens(path)?;
+            let Some(root) = parts.first().map(String::as_str) else {
+                bail!("replace individual state fields; the document root is fixed");
+            };
+            match root {
+                "cursor" if parts.len() == 1 && kind != "remove" => {
+                    let cursor: usize =
+                        serde_json::from_value(value.context("operation requires value")?.clone())
+                            .context("invalid cursor")?;
+                    current.cursor = cursor;
+                }
+                "source" if parts.len() == 1 && kind != "remove" => {
+                    let source: String =
+                        serde_json::from_value(value.context("operation requires value")?.clone())
+                            .context("invalid source")?;
+                    current.source = Arc::new(source);
+                }
+                "cwd" if parts.len() == 1 && kind != "remove" => {
+                    let cwd: PathBuf =
+                        serde_json::from_value(value.context("operation requires value")?.clone())
+                            .context("invalid cwd")?;
+                    current.cwd = Arc::new(cwd);
+                }
+                "input" if parts.len() == 1 && kind != "remove" => {
+                    let input: Data =
+                        serde_json::from_value(value.context("operation requires value")?.clone())
+                            .context("invalid input")?;
+                    current.input = Arc::new(input);
+                }
+                "bindings" if parts.len() == 2 => {
+                    let key = &parts[1];
+                    let mut map = Arc::unwrap_or_clone(current.bindings);
+                    match kind {
+                        "add" | "replace" => {
+                            if kind == "replace" && !map.contains_key(key) {
+                                return Err(fail("not_found", "path does not exist"));
+                            }
+                            map.insert(
+                                key.clone(),
+                                Arc::new(value.context("operation requires value")?.clone()),
+                            );
+                        }
+                        "remove" => {
+                            if map.remove(key).is_none() {
+                                return Err(fail("not_found", "path does not exist"));
+                            }
+                        }
+                        _ => bail!("unsupported patch operation"),
+                    }
+                    current.bindings = Arc::new(map);
+                }
+                "user" if parts.len() == 2 => {
+                    let key = &parts[1];
+                    let mut map = (*current.user).clone();
+                    match kind {
+                        "add" | "replace" => {
+                            if kind == "replace" && !map.contains_key(key) {
+                                return Err(fail("not_found", "path does not exist"));
+                            }
+                            map.insert(
+                                key.clone(),
+                                value.context("operation requires value")?.clone(),
+                            );
+                        }
+                        "remove" => {
+                            if map.remove(key).is_none() {
+                                return Err(fail("not_found", "path does not exist"));
+                            }
+                        }
+                        _ => bail!("unsupported patch operation"),
+                    }
+                    current.user = Arc::new(map);
+                }
+                "ui" if parts.len() == 1 => {
+                    current.ui = Arc::new(if kind == "remove" {
+                        Json::Null
+                    } else {
+                        value.context("operation requires value")?.clone()
+                    });
+                }
+                "ui" if parts.len() == 3
+                    && parts[1] == "events"
+                    && parts[2] == "-"
+                    && kind == "add" =>
+                {
+                    let (next, _) = current
+                        .with_ui_event(value.context("operation requires value")?.clone())?;
+                    current = next;
+                }
+                "ui" => {
+                    let mut ui = (*current.ui).clone();
+                    mutate_parts(&mut ui, kind, &parts[1..], value.cloned())?;
+                    current.ui = Arc::new(ui);
+                }
+                "inbox" if parts.len() == 2 && parts[1] == "-" && kind == "add" => {
+                    let record: Data =
+                        serde_json::from_value(value.context("operation requires value")?.clone())
+                            .context("invalid inbox record")?;
+                    let (next, _) = current.push_inbox(record)?;
+                    current = next;
+                }
+                "inbox" => {
+                    let mut inbox_json = serde_json::to_value(current.inbox.as_ref())?;
+                    mutate_parts(&mut inbox_json, kind, &parts[1..], value.cloned())?;
+                    let inbox: VecDeque<Data> =
+                        serde_json::from_value(inbox_json).context("invalid inbox")?;
+                    current.inbox = Arc::new(inbox.into_iter().map(Arc::new).collect());
+                }
+                _ => {
+                    let mut full = serde_json::to_value(&current)?;
+                    mutate_parts(&mut full, kind, &parts, value.cloned())?;
+                    current = serde_json::from_value(full).context("invalid state document")?;
+                }
+            }
+        }
+        Ok(current)
+    }
+}
+
+/// One structural operation inside an incremental [`StatePatch`].
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum StatePatchOp {
+    Replace { path: String, value: Json },
+    Add { path: String, value: Json },
+    Remove { path: String },
+}
+
+/// Revision-keyed incremental state notification emitted on each state change.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StatePatch {
+    pub revision: u64,
+    pub event: String,
+    pub cursor: usize,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<StatePatchOp>,
+}
+
+/// Incremental delta returned to observers subscribing from `since_revision`.
+///
+/// When `truncated` is true, events between `from_revision` and
+/// `earliest_retained_revision` were evicted from the bounded ring and the
+/// observer should resync from an `Arc`-shared snapshot.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StateDelta {
+    pub from_revision: u64,
+    pub current_revision: u64,
+    pub earliest_retained_revision: Option<u64>,
+    pub truncated: bool,
+    pub evicted_count: u64,
+    pub events: Vec<Json>,
+    pub patches: Vec<StatePatch>,
+}
+
+/// Immutable, `Arc`-shared state snapshot pairing the segmented document with its
+/// serialized JSON representation for cheap read polling.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct StateSnapshot {
+    pub revision: u64,
+    pub document: Arc<StateDocument>,
+    pub json: Arc<Json>,
+}
+
+/// Copy-on-write state store that caches immutable `Arc<StateSnapshot>` instances
+/// and serves revision-keyed incremental [`StateDelta`] notifications.
+#[allow(dead_code)]
+pub(crate) struct SnapshotStore {
+    document: Arc<StateDocument>,
+    revision: u64,
+    status: String,
+    cached: Option<Arc<StateSnapshot>>,
+    patches: EventRing<StatePatch>,
+}
+
+#[allow(dead_code)]
+impl SnapshotStore {
+    pub fn new(document: StateDocument) -> Self {
+        Self::with_history_limit(document, EVENT_HISTORY_LIMIT)
+    }
+
+    pub fn with_history_limit(document: StateDocument, history_limit: usize) -> Self {
+        Self {
+            document: Arc::new(document),
+            revision: 0,
+            status: "paused".into(),
+            cached: None,
+            patches: EventRing::new(history_limit),
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn document(&self) -> Arc<StateDocument> {
+        Arc::clone(&self.document)
+    }
+
+    pub fn history_len(&self) -> usize {
+        self.patches.len()
+    }
+
+    pub fn evicted_count(&self) -> u64 {
+        self.patches.evicted_count()
+    }
+
+    /// Return the current immutable snapshot, reusing the cached `Arc` across
+    /// repeated read polls until the revision advances.
+    pub fn snapshot(&mut self) -> Arc<StateSnapshot> {
+        if let Some(snapshot) = &self.cached {
+            if snapshot.revision == self.revision {
+                return Arc::clone(snapshot);
+            }
+        }
+        let json = Arc::new(serde_json::to_value(self.document.as_ref()).unwrap_or(Json::Null));
+        let snapshot = Arc::new(StateSnapshot {
+            revision: self.revision,
+            document: Arc::clone(&self.document),
+            json,
+        });
+        self.cached = Some(Arc::clone(&snapshot));
+        snapshot
+    }
+
+    /// Apply a copy-on-write update, bump the revision, invalidate the cached
+    /// snapshot, and append the resulting [`StatePatch`] to the bounded ring.
+    pub fn apply(
+        &mut self,
+        event: &str,
+        status: Option<&str>,
+        update: impl FnOnce(&StateDocument) -> Result<(StateDocument, Vec<StatePatchOp>)>,
+    ) -> Result<StatePatch> {
+        let (next_doc, ops) = update(&self.document)?;
+        self.revision += 1;
+        if let Some(status) = status {
+            self.status = status.to_owned();
+        }
+        let patch = StatePatch {
+            revision: self.revision,
+            event: event.to_owned(),
+            cursor: next_doc.cursor,
+            status: self.status.clone(),
+            ops,
+        };
+        self.document = Arc::new(next_doc);
+        self.cached = None;
+        self.patches.push(patch.clone());
+        Ok(patch)
+    }
+
+    /// Return incremental patches emitted strictly after `since_revision`.
+    pub fn delta_since(&self, since_revision: u64) -> StateDelta {
+        let earliest = self.patches.front().map(|patch| patch.revision);
+        let truncated = is_delta_truncated(
+            since_revision,
+            self.revision,
+            earliest,
+            self.patches.evicted_count(),
+        );
+        let patches: Vec<StatePatch> = self
+            .patches
+            .iter()
+            .filter(|patch| patch.revision > since_revision)
+            .cloned()
+            .collect();
+        let events: Vec<Json> = patches
+            .iter()
+            .map(|patch| {
+                json!({
+                    "revision": patch.revision,
+                    "event": patch.event,
+                    "cursor": patch.cursor,
+                    "status": patch.status,
+                })
+            })
+            .collect();
+        StateDelta {
+            from_revision: since_revision,
+            current_revision: self.revision,
+            earliest_retained_revision: earliest,
+            truncated,
+            evicted_count: self.patches.evicted_count(),
+            events,
+            patches,
+        }
+    }
+}
+
+fn is_delta_truncated(
+    since_revision: u64,
+    current_revision: u64,
+    earliest_retained: Option<u64>,
+    evicted_count: u64,
+) -> bool {
+    if since_revision > current_revision {
+        return true;
+    }
+    match earliest_retained {
+        Some(earliest) if evicted_count > 0 => since_revision.saturating_add(1) < earliest,
+        _ => false,
+    }
+}
+
+/// Execution status for a single graph node in live control.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GraphNodeStatus {
+    #[default]
+    Idle,
+    Running,
+    Paused,
+    Waiting,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+#[allow(dead_code)]
+impl GraphNodeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Waiting => "waiting",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+/// Compact event entry stored inside a graph node's bounded event ring.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GraphNodeEvent {
+    pub revision: u64,
+    pub event: String,
+    pub status: GraphNodeStatus,
+    pub queue_depth: usize,
+}
+
+/// Bounded live status for one node in a multi-node graph.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GraphNodeLiveState {
+    pub node_id: String,
+    pub status: GraphNodeStatus,
+    pub revision: u64,
+    pub event_count: u64,
+    pub queue_depth: usize,
+    pub drop_count: u64,
+    pub stall_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub events: EventRing<GraphNodeEvent>,
+}
+
+#[allow(dead_code)]
+impl GraphNodeLiveState {
+    pub fn new(node_id: impl Into<String>) -> Self {
+        Self::with_event_capacity(node_id, GRAPH_EVENT_RING_LIMIT)
+    }
+
+    pub fn with_event_capacity(node_id: impl Into<String>, capacity: usize) -> Self {
+        Self {
+            node_id: node_id.into(),
+            status: GraphNodeStatus::Idle,
+            revision: 0,
+            event_count: 0,
+            queue_depth: 0,
+            drop_count: 0,
+            stall_count: 0,
+            last_error: None,
+            events: EventRing::new(capacity),
+        }
+    }
+
+    pub fn record_event(
+        &mut self,
+        event: impl Into<String>,
+        status: GraphNodeStatus,
+        queue_depth: usize,
+    ) -> GraphNodeEvent {
+        self.revision += 1;
+        self.event_count += 1;
+        self.status = status;
+        self.queue_depth = queue_depth;
+        let entry = GraphNodeEvent {
+            revision: self.revision,
+            event: event.into(),
+            status,
+            queue_depth,
+        };
+        self.events.push(entry.clone());
+        entry
+    }
+
+    pub fn record_drop(&mut self, queue_depth: usize) -> GraphNodeEvent {
+        self.drop_count += 1;
+        self.record_event("dropped", self.status, queue_depth)
+    }
+
+    pub fn record_stall(&mut self, queue_depth: usize) -> GraphNodeEvent {
+        self.stall_count += 1;
+        self.record_event("stalled", self.status, queue_depth)
+    }
+
+    pub fn set_status(&mut self, status: GraphNodeStatus) -> GraphNodeEvent {
+        self.record_event(status.as_str(), status, self.queue_depth)
+    }
+
+    pub fn set_queue_depth(&mut self, queue_depth: usize) {
+        self.queue_depth = queue_depth;
+    }
+
+    pub fn set_error(&mut self, error: Option<String>) {
+        self.last_error = error.map(|text| text.chars().take(MAX_ERROR_CHARS).collect());
+    }
+
+    /// Compact summary JSON for this node without cloning its event ring.
+    pub fn summary_json(&self) -> Json {
+        json!({
+            "node_id": self.node_id,
+            "status": self.status,
+            "revision": self.revision,
+            "event_count": self.event_count,
+            "queue_depth": self.queue_depth,
+            "drop_count": self.drop_count,
+            "stall_count": self.stall_count,
+            "evicted_events": self.events.evicted_count(),
+            "retained_events": self.events.len(),
+            "last_error": self.last_error,
+        })
+    }
+}
+
+/// Graph-level event referencing the node that transitioned.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GraphLiveEvent {
+    pub revision: u64,
+    pub node_id: String,
+    pub event: String,
+    pub status: GraphNodeStatus,
+    pub queue_depth: usize,
+}
+
+/// Incremental delta for graph-level live events since a caller-supplied revision.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GraphLiveDelta {
+    pub from_revision: u64,
+    pub current_revision: u64,
+    pub earliest_retained_revision: Option<u64>,
+    pub truncated: bool,
+    pub evicted_count: u64,
+    pub events: Vec<GraphLiveEvent>,
+}
+
+/// Immutable, `Arc`-shared snapshot of a [`GraphLiveSummary`].
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct GraphLiveSummarySnapshot {
+    pub revision: u64,
+    pub json: Arc<Json>,
+}
+
+/// Copy-on-write multi-node graph live state summary.
+///
+/// Each node lives behind its own `Arc<GraphNodeLiveState>`, so updating one node
+/// shares every other node's allocation unchanged. Both per-node and graph-level
+/// event rings are bounded.
+#[allow(dead_code)]
+pub(crate) struct GraphLiveSummary {
+    revision: u64,
+    node_event_capacity: usize,
+    nodes: BTreeMap<String, Arc<GraphNodeLiveState>>,
+    events: EventRing<GraphLiveEvent>,
+    cached_snapshot: Option<Arc<GraphLiveSummarySnapshot>>,
+}
+
+#[allow(dead_code)]
+impl GraphLiveSummary {
+    pub fn new() -> Self {
+        Self::with_event_capacity(GRAPH_EVENT_RING_LIMIT, GRAPH_EVENT_RING_LIMIT)
+    }
+
+    pub fn with_event_capacity(node_event_capacity: usize, graph_event_capacity: usize) -> Self {
+        Self {
+            revision: 0,
+            node_event_capacity: node_event_capacity.max(1),
+            nodes: BTreeMap::new(),
+            events: EventRing::new(graph_event_capacity),
+            cached_snapshot: None,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn node(&self, node_id: &str) -> Option<Arc<GraphNodeLiveState>> {
+        self.nodes.get(node_id).map(Arc::clone)
+    }
+
+    pub fn remove_node(&mut self, node_id: &str) -> bool {
+        let removed = self.nodes.remove(node_id).is_some();
+        if removed {
+            self.revision += 1;
+            self.cached_snapshot = None;
+        }
+        removed
+    }
+
+    fn node_mut(&mut self, node_id: &str) -> &mut GraphNodeLiveState {
+        let capacity = self.node_event_capacity;
+        let entry = self.nodes.entry(node_id.to_owned()).or_insert_with(|| {
+            Arc::new(GraphNodeLiveState::with_event_capacity(node_id, capacity))
+        });
+        Arc::make_mut(entry)
+    }
+
+    fn push_graph_event(
+        &mut self,
+        node_id: &str,
+        event: String,
+        status: GraphNodeStatus,
+        queue_depth: usize,
+    ) -> u64 {
+        self.revision += 1;
+        self.cached_snapshot = None;
+        self.events.push(GraphLiveEvent {
+            revision: self.revision,
+            node_id: node_id.to_owned(),
+            event,
+            status,
+            queue_depth,
+        });
+        self.revision
+    }
+
+    pub fn record_node_event(
+        &mut self,
+        node_id: &str,
+        event: impl Into<String>,
+        status: GraphNodeStatus,
+        queue_depth: usize,
+    ) -> u64 {
+        let event_name = event.into();
+        let node = self.node_mut(node_id);
+        let entry = node.record_event(event_name, status, queue_depth);
+        self.push_graph_event(node_id, entry.event, entry.status, entry.queue_depth)
+    }
+
+    pub fn record_node_drop(&mut self, node_id: &str, queue_depth: usize) -> u64 {
+        let node = self.node_mut(node_id);
+        let entry = node.record_drop(queue_depth);
+        self.push_graph_event(node_id, entry.event, entry.status, entry.queue_depth)
+    }
+
+    pub fn record_node_stall(&mut self, node_id: &str, queue_depth: usize) -> u64 {
+        let node = self.node_mut(node_id);
+        let entry = node.record_stall(queue_depth);
+        self.push_graph_event(node_id, entry.event, entry.status, entry.queue_depth)
+    }
+
+    pub fn set_node_status(&mut self, node_id: &str, status: GraphNodeStatus) -> u64 {
+        let node = self.node_mut(node_id);
+        let entry = node.set_status(status);
+        self.push_graph_event(node_id, entry.event, entry.status, entry.queue_depth)
+    }
+
+    pub fn set_node_error(&mut self, node_id: &str, error: Option<String>) -> u64 {
+        let node = self.node_mut(node_id);
+        let status = node.status;
+        let queue_depth = node.queue_depth;
+        node.set_error(error);
+        self.push_graph_event(node_id, "error_updated".into(), status, queue_depth)
+    }
+
+    pub fn total_events(&self) -> u64 {
+        self.nodes.values().map(|node| node.event_count).sum()
+    }
+
+    pub fn total_queue_depth(&self) -> usize {
+        self.nodes.values().map(|node| node.queue_depth).sum()
+    }
+
+    pub fn total_drops(&self) -> u64 {
+        self.nodes.values().map(|node| node.drop_count).sum()
+    }
+
+    pub fn total_stalls(&self) -> u64 {
+        self.nodes.values().map(|node| node.stall_count).sum()
+    }
+
+    pub fn status_counts(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for node in self.nodes.values() {
+            *counts.entry(node.status.as_str().to_owned()).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    pub fn summary_json(&self) -> Json {
+        let nodes: Map<String, Json> = self
+            .nodes
+            .iter()
+            .map(|(id, node)| (id.clone(), node.summary_json()))
+            .collect();
+        json!({
+            "revision": self.revision,
+            "node_count": self.nodes.len(),
+            "total_events": self.total_events(),
+            "total_queue_depth": self.total_queue_depth(),
+            "total_drops": self.total_drops(),
+            "total_stalls": self.total_stalls(),
+            "status_counts": self.status_counts(),
+            "evicted_events": self.events.evicted_count(),
+            "retained_events": self.events.len(),
+            "nodes": nodes,
+        })
+    }
+
+    /// Return the cached `Arc` summary snapshot, reusing it across read polls
+    /// until the graph revision advances.
+    pub fn snapshot(&mut self) -> Arc<GraphLiveSummarySnapshot> {
+        if let Some(snapshot) = &self.cached_snapshot {
+            if snapshot.revision == self.revision {
+                return Arc::clone(snapshot);
+            }
+        }
+        let snapshot = Arc::new(GraphLiveSummarySnapshot {
+            revision: self.revision,
+            json: Arc::new(self.summary_json()),
+        });
+        self.cached_snapshot = Some(Arc::clone(&snapshot));
+        snapshot
+    }
+
+    pub fn delta_since(&self, since_revision: u64) -> GraphLiveDelta {
+        let earliest = self.events.front().map(|event| event.revision);
+        let truncated = is_delta_truncated(
+            since_revision,
+            self.revision,
+            earliest,
+            self.events.evicted_count(),
+        );
+        let events = self
+            .events
+            .iter()
+            .filter(|event| event.revision > since_revision)
+            .cloned()
+            .collect();
+        GraphLiveDelta {
+            from_revision: since_revision,
+            current_revision: self.revision,
+            earliest_retained_revision: earliest,
+            truncated,
+            evicted_count: self.events.evicted_count(),
+            events,
+        }
+    }
+}
+
+impl Default for GraphLiveSummary {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn escape_pointer_token(token: &str) -> String {
+    token.replace('~', "~0").replace('/', "~1")
+}
+
+struct CachedSnapshot {
+    session_ptr: usize,
+    revision: u64,
+    cursor: usize,
+    source_len: usize,
+    bindings_len: usize,
+    inbox_len: usize,
+    user_len: usize,
+    ui_events_len: usize,
+    ui_dirty: bool,
+    status: String,
+    value: Arc<Json>,
+}
+
+fn snapshot_cache() -> &'static Mutex<VecDeque<CachedSnapshot>> {
+    static CACHE: std::sync::OnceLock<Mutex<VecDeque<CachedSnapshot>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn invalidate_cached_snapshot(session_ptr: usize) {
+    if let Ok(mut cache) = snapshot_cache().lock() {
+        cache.retain(|entry| entry.session_ptr != session_ptr);
+    }
 }
 
 #[derive(Clone)]
@@ -249,6 +1258,7 @@ fn push_call_names(call: &crate::ast::Invocation, names: &mut Vec<String>) {
 
 /// Reset or restart: each script-written name returns to its startup value, or is
 /// removed when the startup seed does not provide one. Other bindings stay put.
+#[cfg(test)]
 fn restore_locals(
     bindings: &mut BTreeMap<String, Json>,
     locals: &[String],
@@ -667,13 +1677,99 @@ pub(crate) struct State {
     pub ui_applied_revision: u64,
     pub ui_errors: Json,
 }
+impl Drop for State {
+    fn drop(&mut self) {
+        invalidate_cached_snapshot(Arc::as_ptr(&self.job_session) as usize);
+    }
+}
 impl State {
     pub fn changed(&mut self, event: &str) {
         self.revision += 1;
-        if self.events.len() == 64 {
+        invalidate_cached_snapshot(Arc::as_ptr(&self.job_session) as usize);
+        while self.events.len() >= EVENT_HISTORY_LIMIT {
             self.events.pop_front();
         }
         self.events.push_back(json!({"revision":self.revision,"event":event,"cursor":self.doc.cursor,"status":self.status}));
+    }
+    /// Incremental event delta strictly after `since_revision`.
+    #[allow(dead_code)]
+    pub fn events_since(&self, since_revision: u64) -> StateDelta {
+        let earliest = self
+            .events
+            .front()
+            .and_then(|event| event.get("revision").and_then(Json::as_u64));
+        let evicted_count = self.revision.saturating_sub(self.events.len() as u64);
+        let truncated = is_delta_truncated(since_revision, self.revision, earliest, evicted_count);
+        let events: Vec<Json> = self
+            .events
+            .iter()
+            .filter(|event| {
+                event
+                    .get("revision")
+                    .and_then(Json::as_u64)
+                    .is_some_and(|rev| rev > since_revision)
+            })
+            .cloned()
+            .collect();
+        StateDelta {
+            from_revision: since_revision,
+            current_revision: self.revision,
+            earliest_retained_revision: earliest,
+            truncated,
+            evicted_count,
+            events,
+            patches: Vec::new(),
+        }
+    }
+    /// Return an `Arc`-shared snapshot of the full wire view, reusing the cached
+    /// allocation across read polls until the state revision or shape changes.
+    pub(crate) fn snapshot_arc(&self) -> Arc<Json> {
+        let session_ptr = Arc::as_ptr(&self.job_session) as usize;
+        let ui_events_len = self
+            .doc
+            .ui
+            .get("events")
+            .and_then(Json::as_array)
+            .map_or(0, Vec::len);
+        if let Ok(cache) = snapshot_cache().lock() {
+            if let Some(entry) = cache.iter().rev().find(|entry| {
+                entry.session_ptr == session_ptr
+                    && entry.revision == self.revision
+                    && entry.cursor == self.doc.cursor
+                    && entry.source_len == self.doc.source.len()
+                    && entry.bindings_len == self.doc.bindings.len()
+                    && entry.inbox_len == self.doc.inbox.len()
+                    && entry.user_len == self.doc.user.len()
+                    && entry.ui_events_len == ui_events_len
+                    && entry.ui_dirty == self.ui_dirty
+                    && entry.status == self.status
+            }) {
+                return Arc::clone(&entry.value);
+            }
+        }
+        let value = Arc::new(
+            json!({"state":self.masked_document(),"runtime":self.runtime(true),"events":self.events}),
+        );
+        if let Ok(mut cache) = snapshot_cache().lock() {
+            cache.retain(|entry| entry.session_ptr != session_ptr);
+            if cache.len() == SNAPSHOT_CACHE_LIMIT {
+                cache.pop_front();
+            }
+            cache.push_back(CachedSnapshot {
+                session_ptr,
+                revision: self.revision,
+                cursor: self.doc.cursor,
+                source_len: self.doc.source.len(),
+                bindings_len: self.doc.bindings.len(),
+                inbox_len: self.doc.inbox.len(),
+                user_len: self.doc.user.len(),
+                ui_events_len,
+                ui_dirty: self.ui_dirty,
+                status: self.status.clone(),
+                value: Arc::clone(&value),
+            });
+        }
+        value
     }
     fn runtime(&self, output: bool) -> Json {
         let error = self
@@ -692,7 +1788,7 @@ impl State {
         value
     }
     pub fn snapshot(&self) -> Json {
-        json!({"state":self.masked_document(),"runtime":self.runtime(true),"events":self.events})
+        (*self.snapshot_arc()).clone()
     }
     /// The names of the program's secret prompt inputs. Their answers are withheld from
     /// every read, as records withhold them.
@@ -710,11 +1806,12 @@ impl State {
     }
     /// The state document with every secret answer replaced by the withheld marker.
     fn masked_document(&self) -> Json {
+        let secret_names = self.secret_names();
         let mut value = serde_json::to_value(&self.doc).unwrap_or(Json::Null);
         value["source"] = json!(self.redactor.redact_text(&self.doc.source));
-        let masked = withhold_secret_bindings(&self.doc.bindings, &self.secret_names());
-        value["bindings"] = json!(masked);
-        if !self.secret_names().is_empty() {
+        if !secret_names.is_empty() {
+            let masked = withhold_secret_bindings(&self.doc.bindings, &secret_names);
+            value["bindings"] = json!(masked);
             value["input"] = withheld_marker();
         }
         value
@@ -1297,8 +2394,7 @@ fn array_index(text: &str, len: usize, append: bool) -> Result<usize> {
     }
     Ok(index)
 }
-fn mutate(root: &mut Json, op: &str, path: &str, value: Option<Json>) -> Result<()> {
-    let parts = tokens(path)?;
+fn mutate_parts(root: &mut Json, op: &str, parts: &[String], value: Option<Json>) -> Result<()> {
     if parts.is_empty() {
         bail!("replace individual state fields; the document root is fixed");
     }
@@ -1362,6 +2458,513 @@ fn mutate(root: &mut Json, op: &str, path: &str, value: Option<Json>) -> Result<
         _ => bail!("path parent is not a container"),
     }
     Ok(())
+}
+
+/// Segment-level copy-on-write edit buffer for [`Document`] mutations.
+///
+/// Touches only the fields (and individual `bindings`/`user` entries) referenced
+/// by a mutation batch, avoiding full-document `serde_json::to_value` /
+/// `from_value` round-trips when editing small fields on a large document.
+#[derive(Default)]
+struct DocumentCow {
+    source: Option<Json>,
+    cwd: Option<Json>,
+    input: Option<Json>,
+    cursor: Option<Json>,
+    inbox: Option<Json>,
+    bindings_full: Option<Json>,
+    bindings_overlay: BTreeMap<String, Option<Json>>,
+    user_full: Option<Json>,
+    user_overlay: BTreeMap<String, Option<Json>>,
+    ui_full: Option<Json>,
+    ui_events_appended: Vec<Json>,
+    deleted_fields: std::collections::BTreeSet<String>,
+    extra: BTreeMap<String, Json>,
+}
+
+const DOCUMENT_FIELDS: &[&str] = &[
+    "source", "cwd", "bindings", "input", "cursor", "inbox", "user", "ui",
+];
+
+fn apply_map_overlay<'a>(
+    base_contains: impl Fn(&str) -> bool,
+    base_get: impl Fn(&str) -> Option<&'a Json>,
+    overlay: &mut BTreeMap<String, Option<Json>>,
+    op: &str,
+    parts: &[String],
+    value: Option<Json>,
+) -> Result<()> {
+    let key = &parts[0];
+    let exists = match overlay.get(key) {
+        Some(entry) => entry.is_some(),
+        None => base_contains(key),
+    };
+    if parts.len() == 1 {
+        match op {
+            "create" if exists => {
+                return Err(fail("already_exists", "create requires an absent path"));
+            }
+            "update" | "replace" | "remove" | "delete" | "test" if !exists => {
+                return Err(fail("not_found", "path does not exist"));
+            }
+            _ => {}
+        }
+        match op {
+            "create" | "add" | "update" | "replace" => {
+                overlay.insert(
+                    key.clone(),
+                    Some(value.context("operation requires value")?),
+                );
+            }
+            "remove" | "delete" => {
+                overlay.insert(key.clone(), None);
+            }
+            "test" => {
+                let expected = value.context("operation requires value")?;
+                let actual = match overlay.get(key) {
+                    Some(entry) => entry.as_ref(),
+                    None => base_get(key),
+                };
+                if actual != Some(&expected) {
+                    return Err(fail("test_failed", "patch test failed"));
+                }
+            }
+            _ => bail!("unsupported patch operation"),
+        }
+        return Ok(());
+    }
+    if !exists {
+        bail!("path parent does not exist");
+    }
+    if !overlay.contains_key(key) {
+        let cloned = base_get(key).cloned();
+        overlay.insert(key.clone(), cloned);
+    }
+    let entry = overlay
+        .get_mut(key)
+        .and_then(Option::as_mut)
+        .context("path parent does not exist")?;
+    mutate_parts(entry, op, &parts[1..], value)
+}
+
+impl DocumentCow {
+    fn field_exists(&self, field: &str) -> bool {
+        if DOCUMENT_FIELDS.contains(&field) {
+            !self.deleted_fields.contains(field)
+        } else {
+            self.extra.contains_key(field)
+        }
+    }
+
+    fn current_source<'a>(&'a self, doc: &'a Document) -> Result<&'a str> {
+        match &self.source {
+            Some(value) => value.as_str().context("state source must be text"),
+            None if self.deleted_fields.contains("source") => bail!("state source must be text"),
+            None => Ok(doc.source.as_str()),
+        }
+    }
+
+    fn materialize_ui(&mut self, doc: &Document) -> &mut Json {
+        if self.ui_full.is_none() {
+            let mut ui = if self.deleted_fields.contains("ui") {
+                Json::Null
+            } else {
+                doc.ui.clone()
+            };
+            if !self.ui_events_appended.is_empty() {
+                if let Some(events) = ui.get_mut("events").and_then(Json::as_array_mut) {
+                    events.append(&mut self.ui_events_appended);
+                }
+            }
+            self.ui_full = Some(ui);
+            self.deleted_fields.remove("ui");
+        }
+        self.ui_full.as_mut().unwrap()
+    }
+
+    fn materialize_bindings(&mut self, doc: &Document) -> &mut Json {
+        if self.bindings_full.is_none() {
+            let mut map = Map::new();
+            for (k, v) in &doc.bindings {
+                if let Some(override_value) = self.bindings_overlay.get(k) {
+                    if let Some(value) = override_value {
+                        map.insert(k.clone(), value.clone());
+                    }
+                } else {
+                    map.insert(k.clone(), v.clone());
+                }
+            }
+            for (k, v) in std::mem::take(&mut self.bindings_overlay) {
+                if let Some(value) = v {
+                    map.insert(k, value);
+                }
+            }
+            self.bindings_full = Some(Json::Object(map));
+            self.deleted_fields.remove("bindings");
+        }
+        self.bindings_full.as_mut().unwrap()
+    }
+
+    fn materialize_user(&mut self, doc: &Document) -> &mut Json {
+        if self.user_full.is_none() {
+            let mut map = Map::new();
+            for (k, v) in &doc.user {
+                if let Some(override_value) = self.user_overlay.get(k) {
+                    if let Some(value) = override_value {
+                        map.insert(k.clone(), value.clone());
+                    }
+                } else {
+                    map.insert(k.clone(), v.clone());
+                }
+            }
+            for (k, v) in std::mem::take(&mut self.user_overlay) {
+                if let Some(value) = v {
+                    map.insert(k, value);
+                }
+            }
+            self.user_full = Some(Json::Object(map));
+            self.deleted_fields.remove("user");
+        }
+        self.user_full.as_mut().unwrap()
+    }
+
+    fn apply(
+        &mut self,
+        doc: &Document,
+        op: &str,
+        parts: &[String],
+        value: Option<Json>,
+    ) -> Result<()> {
+        if parts.is_empty() {
+            bail!("replace individual state fields; the document root is fixed");
+        }
+        let field = parts[0].as_str();
+        if !DOCUMENT_FIELDS.contains(&field) {
+            let exists = self.extra.contains_key(field);
+            if parts.len() == 1 {
+                match op {
+                    "create" if exists => {
+                        return Err(fail("already_exists", "create requires an absent path"));
+                    }
+                    "update" | "replace" | "remove" | "delete" | "test" if !exists => {
+                        return Err(fail("not_found", "path does not exist"));
+                    }
+                    _ => {}
+                }
+                match op {
+                    "create" | "add" | "update" | "replace" => {
+                        self.extra
+                            .insert(field.to_owned(), value.context("operation requires value")?);
+                    }
+                    "remove" | "delete" => {
+                        self.extra.remove(field);
+                    }
+                    "test" => {
+                        if self.extra.get(field)
+                            != Some(&value.context("operation requires value")?)
+                        {
+                            return Err(fail("test_failed", "patch test failed"));
+                        }
+                    }
+                    _ => bail!("unsupported patch operation"),
+                }
+                return Ok(());
+            }
+            let entry = self
+                .extra
+                .get_mut(field)
+                .context("path parent does not exist")?;
+            return mutate_parts(entry, op, &parts[1..], value);
+        }
+
+        if parts.len() == 1 {
+            let exists = self.field_exists(field);
+            match op {
+                "create" if exists => {
+                    return Err(fail("already_exists", "create requires an absent path"));
+                }
+                "update" | "replace" | "remove" | "delete" | "test" if !exists => {
+                    return Err(fail("not_found", "path does not exist"));
+                }
+                _ => {}
+            }
+            match op {
+                "remove" | "delete" => {
+                    self.deleted_fields.insert(field.to_owned());
+                    match field {
+                        "source" => self.source = None,
+                        "cwd" => self.cwd = None,
+                        "input" => self.input = None,
+                        "cursor" => self.cursor = None,
+                        "inbox" => self.inbox = None,
+                        "bindings" => {
+                            self.bindings_full = None;
+                            self.bindings_overlay.clear();
+                        }
+                        "user" => {
+                            self.user_full = None;
+                            self.user_overlay.clear();
+                        }
+                        "ui" => {
+                            self.ui_full = None;
+                            self.ui_events_appended.clear();
+                        }
+                        _ => {}
+                    }
+                }
+                "create" | "add" | "update" | "replace" => {
+                    let val = value.context("operation requires value")?;
+                    self.deleted_fields.remove(field);
+                    match field {
+                        "source" => self.source = Some(val),
+                        "cwd" => self.cwd = Some(val),
+                        "input" => self.input = Some(val),
+                        "cursor" => self.cursor = Some(val),
+                        "inbox" => self.inbox = Some(val),
+                        "bindings" => {
+                            self.bindings_overlay.clear();
+                            self.bindings_full = Some(val);
+                        }
+                        "user" => {
+                            self.user_overlay.clear();
+                            self.user_full = Some(val);
+                        }
+                        "ui" => {
+                            self.ui_events_appended.clear();
+                            self.ui_full = Some(val);
+                        }
+                        _ => {}
+                    }
+                }
+                "test" => {
+                    let expected = value.context("operation requires value")?;
+                    let matches = match field {
+                        "source" => match &self.source {
+                            Some(v) => v == &expected,
+                            None => expected.as_str() == Some(doc.source.as_str()),
+                        },
+                        "cursor" => match &self.cursor {
+                            Some(v) => v == &expected,
+                            None => expected.as_u64() == Some(doc.cursor as u64),
+                        },
+                        "cwd" => match &self.cwd {
+                            Some(v) => v == &expected,
+                            None => json!(doc.cwd) == expected,
+                        },
+                        "input" => match &self.input {
+                            Some(v) => v == &expected,
+                            None => json!(doc.input) == expected,
+                        },
+                        "inbox" => match &self.inbox {
+                            Some(v) => v == &expected,
+                            None => json!(doc.inbox) == expected,
+                        },
+                        "bindings" => {
+                            let current = self.materialize_bindings(doc);
+                            *current == expected
+                        }
+                        "user" => {
+                            let current = self.materialize_user(doc);
+                            *current == expected
+                        }
+                        "ui" => {
+                            let current = self.materialize_ui(doc);
+                            *current == expected
+                        }
+                        _ => false,
+                    };
+                    if !matches {
+                        return Err(fail("test_failed", "patch test failed"));
+                    }
+                }
+                _ => bail!("unsupported patch operation"),
+            }
+            return Ok(());
+        }
+
+        if self.deleted_fields.contains(field) {
+            bail!("path parent does not exist");
+        }
+        match field {
+            "bindings" => {
+                if self.bindings_full.is_some() {
+                    let target = self.bindings_full.as_mut().unwrap();
+                    mutate_parts(target, op, &parts[1..], value)
+                } else {
+                    apply_map_overlay(
+                        |k| doc.bindings.contains_key(k),
+                        |k| doc.bindings.get(k),
+                        &mut self.bindings_overlay,
+                        op,
+                        &parts[1..],
+                        value,
+                    )
+                }
+            }
+            "user" => {
+                if self.user_full.is_some() {
+                    let target = self.user_full.as_mut().unwrap();
+                    mutate_parts(target, op, &parts[1..], value)
+                } else {
+                    apply_map_overlay(
+                        |k| doc.user.contains_key(k),
+                        |k| doc.user.get(k),
+                        &mut self.user_overlay,
+                        op,
+                        &parts[1..],
+                        value,
+                    )
+                }
+            }
+            "ui" if self.ui_full.is_none()
+                && parts.len() == 3
+                && parts[1] == "events"
+                && parts[2] == "-"
+                && matches!(op, "create" | "add")
+                && doc.ui.get("events").and_then(Json::as_array).is_some() =>
+            {
+                self.ui_events_appended
+                    .push(value.context("operation requires value")?);
+                Ok(())
+            }
+            "ui" => {
+                let target = self.materialize_ui(doc);
+                mutate_parts(target, op, &parts[1..], value)
+            }
+            "inbox" => {
+                if self.inbox.is_none() {
+                    self.inbox = Some(json!(doc.inbox));
+                }
+                mutate_parts(self.inbox.as_mut().unwrap(), op, &parts[1..], value)
+            }
+            "input" => {
+                if self.input.is_none() {
+                    self.input = Some(json!(doc.input));
+                }
+                mutate_parts(self.input.as_mut().unwrap(), op, &parts[1..], value)
+            }
+            "source" => {
+                if self.source.is_none() {
+                    self.source = Some(Json::String(doc.source.clone()));
+                }
+                mutate_parts(self.source.as_mut().unwrap(), op, &parts[1..], value)
+            }
+            "cwd" => {
+                if self.cwd.is_none() {
+                    self.cwd = Some(json!(doc.cwd));
+                }
+                mutate_parts(self.cwd.as_mut().unwrap(), op, &parts[1..], value)
+            }
+            "cursor" => {
+                if self.cursor.is_none() {
+                    self.cursor = Some(json!(doc.cursor));
+                }
+                mutate_parts(self.cursor.as_mut().unwrap(), op, &parts[1..], value)
+            }
+            _ => bail!("path parent is not a container"),
+        }
+    }
+}
+
+/// Rollback guard that restores only the segments swapped into a live [`Document`]
+/// if validation fails or panics before commit.
+struct DocUndo<'a> {
+    doc: &'a mut Document,
+    source: Option<String>,
+    cwd: Option<PathBuf>,
+    input: Option<Data>,
+    cursor: Option<usize>,
+    inbox: Option<VecDeque<Data>>,
+    bindings_full: Option<BTreeMap<String, Json>>,
+    bindings_entries: Vec<(String, Option<Json>)>,
+    user_full: Option<Map<String, Json>>,
+    user_entries: Vec<(String, Option<Json>)>,
+    ui_full: Option<Json>,
+    ui_events_appended: usize,
+    committed: bool,
+}
+
+impl<'a> DocUndo<'a> {
+    fn new(doc: &'a mut Document) -> Self {
+        Self {
+            doc,
+            source: None,
+            cwd: None,
+            input: None,
+            cursor: None,
+            inbox: None,
+            bindings_full: None,
+            bindings_entries: Vec::new(),
+            user_full: None,
+            user_entries: Vec::new(),
+            ui_full: None,
+            ui_events_appended: 0,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for DocUndo<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Some(source) = self.source.take() {
+            self.doc.source = source;
+        }
+        if let Some(cwd) = self.cwd.take() {
+            self.doc.cwd = cwd;
+        }
+        if let Some(input) = self.input.take() {
+            self.doc.input = input;
+        }
+        if let Some(cursor) = self.cursor.take() {
+            self.doc.cursor = cursor;
+        }
+        if let Some(inbox) = self.inbox.take() {
+            self.doc.inbox = inbox;
+        }
+        if let Some(bindings) = self.bindings_full.take() {
+            self.doc.bindings = bindings;
+        } else {
+            for (name, previous) in self.bindings_entries.drain(..).rev() {
+                match previous {
+                    Some(value) => {
+                        self.doc.bindings.insert(name, value);
+                    }
+                    None => {
+                        self.doc.bindings.remove(&name);
+                    }
+                }
+            }
+        }
+        if let Some(user) = self.user_full.take() {
+            self.doc.user = user;
+        } else {
+            for (key, previous) in self.user_entries.drain(..).rev() {
+                match previous {
+                    Some(value) => {
+                        self.doc.user.insert(key, value);
+                    }
+                    None => {
+                        self.doc.user.remove(&key);
+                    }
+                }
+            }
+        }
+        if let Some(ui) = self.ui_full.take() {
+            self.doc.ui = ui;
+        } else if self.ui_events_appended > 0 {
+            if let Some(events) = self.doc.ui.get_mut("events").and_then(Json::as_array_mut) {
+                let keep = events.len().saturating_sub(self.ui_events_appended);
+                events.truncate(keep);
+            }
+        }
+    }
 }
 
 /// Whether a patch includes a `test` operation. Every test is an equality
@@ -1539,27 +3142,49 @@ pub(crate) fn request(shared: &Shared, request: Request) -> Result<Json> {
                     if state.in_flight {
                         return Err(fail("busy", "pause/cancel and wait before resetting"));
                     }
-                    let mut candidate = state.doc.clone();
-                    restore_locals(
-                        &mut candidate.bindings,
-                        &state.plan.locals(),
-                        &shared.initial_bindings,
-                    );
-                    candidate.cursor = 0;
-                    candidate.cwd = shared.initial_cwd.clone();
-                    candidate.input = shared.initial_input.clone();
-                    if let Some(screen) = &state.plan.screen {
-                        candidate.ui = crate::ui::initial_live_state(screen)?;
+                    let locals = state.plan.locals();
+                    let next_ui = state
+                        .plan
+                        .screen
+                        .as_ref()
+                        .map(crate::ui::initial_live_state)
+                        .transpose()?;
+                    let state_ref = &mut *state;
+                    let plan = &state_ref.plan;
+                    let mut undo = DocUndo::new(&mut state_ref.doc);
+                    let mut seen = std::collections::BTreeSet::new();
+                    for name in locals {
+                        if !seen.insert(name.clone()) {
+                            continue;
+                        }
+                        let previous = match shared.initial_bindings.get(&name) {
+                            Some(value) => undo.doc.bindings.insert(name.clone(), value.clone()),
+                            None => undo.doc.bindings.remove(&name),
+                        };
+                        undo.bindings_entries.push((name, previous));
                     }
-                    validate(
-                        &candidate,
+                    undo.cursor = Some(std::mem::replace(&mut undo.doc.cursor, 0));
+                    undo.cwd = Some(std::mem::replace(
+                        &mut undo.doc.cwd,
+                        shared.initial_cwd.clone(),
+                    ));
+                    undo.input = Some(std::mem::replace(
+                        &mut undo.doc.input,
+                        shared.initial_input.clone(),
+                    ));
+                    if let Some(ui) = next_ui {
+                        undo.ui_full = Some(std::mem::replace(&mut undo.doc.ui, ui));
+                    }
+                    validate_parsed(
+                        undo.doc,
+                        plan,
                         &shared.registry,
                         shared.max_bytes,
                         shared.run_mode,
                     )?;
+                    undo.commit();
                     state.ui_epoch += 1;
                     state.ui_dirty = true;
-                    state.doc = candidate;
                     state.cycle = false;
                     state.uncertain = false;
                     state.error = None;
@@ -1633,7 +3258,7 @@ pub(crate) fn request(shared: &Shared, request: Request) -> Result<Json> {
             state.changed("input_queued");
         }
         "create" | "update" | "delete" | "patch" => {
-            let mut candidate = serde_json::to_value(&state.doc)?;
+            let mut edit = DocumentCow::default();
             let operations = if request.op == "patch" {
                 request.operations.context("patch requires operations")?
             } else {
@@ -1652,7 +3277,8 @@ pub(crate) fn request(shared: &Shared, request: Request) -> Result<Json> {
             if operations.is_empty() || operations.len() > 128 {
                 bail!("patch needs 1..128 operations");
             }
-            let mut secret_names = state.secret_names();
+            let old_secret_names = state.secret_names();
+            let mut secret_names = old_secret_names.clone();
             let mut checked_source = state.doc.source.clone();
             let mut source_is_redacted =
                 state.redactor.redact_text(&state.doc.source) != state.doc.source;
@@ -1666,10 +3292,7 @@ pub(crate) fn request(shared: &Shared, request: Request) -> Result<Json> {
                     .and_then(Json::as_str)
                     .context("patch operation needs path")?;
                 let parts = tokens(path)?;
-                let current_source = candidate
-                    .get("source")
-                    .and_then(Json::as_str)
-                    .context("state source must be text")?;
+                let current_source = edit.current_source(&state.doc)?;
                 if current_source != checked_source {
                     // A batch may introduce a secret input before testing its
                     // binding. Keep existing secret names too, so changing or
@@ -1706,54 +3329,197 @@ pub(crate) fn request(shared: &Shared, request: Request) -> Result<Json> {
                         "state edits require a safe boundary; pause or cancel, then wait",
                     ));
                 }
-                mutate(&mut candidate, op, path, operation.get("value").cloned())?;
+                edit.apply(&state.doc, op, &parts, operation.get("value").cloned())?;
             }
-            let mut candidate: Document =
-                serde_json::from_value(candidate).context("invalid state document")?;
+            if !edit.extra.is_empty() {
+                bail!("invalid state document");
+            }
+            for required in [
+                "source", "cwd", "bindings", "input", "cursor", "inbox", "user",
+            ] {
+                if edit.deleted_fields.contains(required) {
+                    bail!("invalid state document");
+                }
+            }
+            let mut next_source = edit
+                .source
+                .map(serde_json::from_value::<String>)
+                .transpose()
+                .context("invalid state document")?;
+            let next_cwd = edit
+                .cwd
+                .map(serde_json::from_value::<PathBuf>)
+                .transpose()
+                .context("invalid state document")?;
+            let next_input = edit
+                .input
+                .map(serde_json::from_value::<Data>)
+                .transpose()
+                .context("invalid state document")?;
+            let next_cursor = edit
+                .cursor
+                .map(serde_json::from_value::<usize>)
+                .transpose()
+                .context("invalid state document")?;
+            let next_inbox = edit
+                .inbox
+                .map(serde_json::from_value::<VecDeque<Data>>)
+                .transpose()
+                .context("invalid state document")?;
+            let mut next_bindings_full = edit
+                .bindings_full
+                .map(serde_json::from_value::<BTreeMap<String, Json>>)
+                .transpose()
+                .context("invalid state document")?;
+            let mut next_bindings_overlay = edit.bindings_overlay;
+            let next_user_full = edit
+                .user_full
+                .map(serde_json::from_value::<Map<String, Json>>)
+                .transpose()
+                .context("invalid state document")?;
+            let next_user_overlay = edit.user_overlay;
+            let mut next_ui_full = if edit.deleted_fields.contains("ui") && edit.ui_full.is_none() {
+                Some(Json::Null)
+            } else {
+                edit.ui_full
+            };
+            let mut next_ui_events = edit.ui_events_appended;
+
             // A client that sends back a read of a secret binding sends the marker. The
             // stored answer stays; the marker is never stored in its place.
-            restore_secret_bindings(
-                &mut candidate.bindings,
-                &state.doc.bindings,
-                &state.secret_names(),
-            );
-            let redacted_source = state.redactor.redact_text(&state.doc.source);
-            if candidate.source == redacted_source {
-                // A read-modify-write of the visible redacted source must not
-                // replace the stored program with its redacted presentation.
-                candidate.source.clone_from(&state.doc.source);
+            if let Some(bindings) = &mut next_bindings_full {
+                restore_secret_bindings(bindings, &state.doc.bindings, &old_secret_names);
+            } else {
+                for name in &old_secret_names {
+                    if next_bindings_overlay
+                        .get(name)
+                        .and_then(Option::as_ref)
+                        .is_some_and(is_withheld_marker)
+                    {
+                        next_bindings_overlay.remove(name);
+                    }
+                }
             }
+            if let Some(source) = &next_source {
+                let redacted_source = state.redactor.redact_text(&state.doc.source);
+                if *source == redacted_source {
+                    // A read-modify-write of the visible redacted source must not
+                    // replace the stored program with its redacted presentation.
+                    next_source = None;
+                }
+            }
+
+            let source_changed = next_source
+                .as_ref()
+                .is_some_and(|source| source != &state.doc.source);
+            let cwd_changed = next_cwd.as_ref().is_some_and(|cwd| cwd != &state.doc.cwd);
+            let cursor_changed = next_cursor.is_some_and(|cursor| cursor != state.doc.cursor);
+
             // The plan for the candidate's source: parsed once when the source changes,
             // otherwise the plan the state already holds for the same text.
-            let plan = if candidate.source != state.doc.source {
-                let plan = Plan::parse(&candidate.source)?;
-                candidate.ui = if let Some(screen) = &plan.screen {
-                    crate::ui::normalize_live_state(
-                        screen,
-                        &candidate.ui,
-                        state.plan.screen.as_ref(),
-                    )?
+            let new_plan = if source_changed {
+                let plan = Plan::parse(next_source.as_deref().unwrap())?;
+                if !next_ui_events.is_empty() && next_ui_full.is_none() {
+                    let mut ui = state.doc.ui.clone();
+                    if let Some(events) = ui.get_mut("events").and_then(Json::as_array_mut) {
+                        events.append(&mut next_ui_events);
+                    }
+                    next_ui_full = Some(ui);
+                }
+                let base_ui = next_ui_full.as_ref().unwrap_or(&state.doc.ui);
+                next_ui_full = Some(if let Some(screen) = &plan.screen {
+                    crate::ui::normalize_live_state(screen, base_ui, state.plan.screen.as_ref())?
                 } else {
                     Json::Null
-                };
-                plan
+                });
+                Some(plan)
             } else {
-                state.plan.clone()
+                None
             };
+            let ui_changed = source_changed
+                || !next_ui_events.is_empty()
+                || next_ui_full.as_ref().is_some_and(|ui| ui != &state.doc.ui);
+
+            let producer = |plan: &Plan| match &plan.program.trigger {
+                Some(Trigger::Listen {
+                    source: crate::ast::ListenSource::Applet(call),
+                    ..
+                }) => Some(call.clone()),
+                _ => None,
+            };
+            let producer_changed = new_plan
+                .as_ref()
+                .is_some_and(|plan| producer(plan) != producer(&state.plan))
+                || cwd_changed;
+
+            let State { doc, plan, .. } = &mut *state;
+            let active_plan = new_plan.as_ref().unwrap_or(plan);
+            let mut undo = DocUndo::new(doc);
+            if let Some(source) = next_source {
+                undo.source = Some(std::mem::replace(&mut undo.doc.source, source));
+            }
+            if let Some(cwd) = next_cwd {
+                undo.cwd = Some(std::mem::replace(&mut undo.doc.cwd, cwd));
+            }
+            if let Some(input) = next_input {
+                undo.input = Some(std::mem::replace(&mut undo.doc.input, input));
+            }
+            if let Some(cursor) = next_cursor {
+                undo.cursor = Some(std::mem::replace(&mut undo.doc.cursor, cursor));
+            }
+            if let Some(inbox) = next_inbox {
+                undo.inbox = Some(std::mem::replace(&mut undo.doc.inbox, inbox));
+            }
+            if let Some(bindings) = next_bindings_full {
+                undo.bindings_full = Some(std::mem::replace(&mut undo.doc.bindings, bindings));
+            } else {
+                for (name, value) in next_bindings_overlay {
+                    let previous = match value {
+                        Some(v) => undo.doc.bindings.insert(name.clone(), v),
+                        None => undo.doc.bindings.remove(&name),
+                    };
+                    undo.bindings_entries.push((name, previous));
+                }
+            }
+            if let Some(user) = next_user_full {
+                undo.user_full = Some(std::mem::replace(&mut undo.doc.user, user));
+            } else {
+                for (key, value) in next_user_overlay {
+                    let previous = match value {
+                        Some(v) => undo.doc.user.insert(key.clone(), v),
+                        None => undo.doc.user.remove(&key),
+                    };
+                    undo.user_entries.push((key, previous));
+                }
+            }
+            if let Some(ui) = next_ui_full {
+                undo.ui_full = Some(std::mem::replace(&mut undo.doc.ui, ui));
+            } else if !next_ui_events.is_empty() {
+                let events = undo
+                    .doc
+                    .ui
+                    .get_mut("events")
+                    .and_then(Json::as_array_mut)
+                    .context("missing UI events queue")?;
+                let count = next_ui_events.len();
+                events.extend(next_ui_events);
+                undo.ui_events_appended = count;
+            }
+
             validate_parsed(
-                &candidate,
-                &plan,
+                undo.doc,
+                active_plan,
                 &shared.registry,
                 shared.max_bytes,
                 shared.run_mode,
             )?;
-            for input in plan
+            for input in active_plan
                 .program
                 .inputs
                 .iter()
                 .filter(|input| crate::ast::is_sensitive(input))
             {
-                if let Some(value) = candidate.bindings.get(&input.name) {
+                if let Some(value) = undo.doc.bindings.get(&input.name) {
                     crate::security::register_sensitive_value(
                         &shared.registry,
                         &argument(value),
@@ -1767,39 +3533,34 @@ pub(crate) fn request(shared: &Shared, request: Request) -> Result<Json> {
             // hanging the session.
             crate::security::register_sensitive_program(
                 &shared.registry,
-                &plan.program,
+                &active_plan.program,
                 &shared.stop,
                 None,
             )?;
-            if plan.screen.is_some() && !shared.headless {
+            if active_plan.screen.is_some() && !shared.headless {
                 use std::io::IsTerminal;
                 if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                     bail!("live TUI needs a terminal or a session started with --headless");
                 }
             }
-            if candidate.source != state.doc.source || candidate.cwd != state.doc.cwd {
+            undo.commit();
+            if source_changed || cwd_changed {
                 state.ui_epoch += 1;
             }
-            if candidate.source != state.doc.source || candidate.ui != state.doc.ui {
+            if ui_changed {
                 state.ui_dirty = true;
             }
-            let producer = |plan: &Plan| match &plan.program.trigger {
-                Some(Trigger::Listen {
-                    source: crate::ast::ListenSource::Applet(call),
-                    ..
-                }) => Some(call.clone()),
-                _ => None,
-            };
-            if producer(&plan) != producer(&state.plan) || candidate.cwd != state.doc.cwd {
+            if producer_changed {
                 state.producer_epoch += 1;
                 state.producer_cancel.store(true, Ordering::Relaxed);
             }
-            if candidate.cursor != state.doc.cursor {
+            if cursor_changed {
                 state.uncertain = false;
                 state.error = None;
             }
-            state.doc = candidate;
-            state.plan = plan;
+            if let Some(new_plan) = new_plan {
+                state.plan = new_plan;
+            }
             state.changed("state_edited");
         }
         _ => bail!("unknown operation"),
@@ -2088,5 +3849,462 @@ mod capacity_tests {
         }
         press(&shared).unwrap();
         assert_eq!(parses(), 2);
+    }
+}
+
+#[cfg(test)]
+mod live_scale_tests {
+    use super::*;
+
+    fn sample_doc(padding_bytes: usize) -> Document {
+        let mut user = Map::new();
+        if padding_bytes > 0 {
+            user.insert("padding".into(), json!("p".repeat(padding_bytes)));
+        }
+        let mut bindings = BTreeMap::new();
+        if padding_bytes > 0 {
+            bindings.insert("blob".into(), json!("b".repeat(padding_bytes)));
+        }
+        bindings.insert("count".into(), json!(0));
+        Document {
+            source: "run \"printf\" with arguments [\"ok\"]\n".into(),
+            cwd: std::env::current_dir().unwrap(),
+            bindings,
+            input: Data::default(),
+            cursor: 0,
+            inbox: VecDeque::new(),
+            user,
+            ui: Json::Null,
+        }
+    }
+
+    fn live_shared(doc: Document) -> Arc<Shared> {
+        let plan = Plan::parse(&doc.source).unwrap();
+        let initial_cwd = doc.cwd.clone();
+        let initial_bindings = doc.bindings.clone();
+        let initial_input = doc.input.clone();
+        let state = State {
+            doc,
+            job_session: Arc::new(crate::runtime::live::JobSession::new()),
+            redactor: Arc::default(),
+            registry: Registry::default(),
+            exit: None,
+            debug: Default::default(),
+            plan,
+            revision: 0,
+            running: false,
+            in_flight: false,
+            status: "paused".into(),
+            uncertain: false,
+            error: None,
+            active: None,
+            step_budget: None,
+            cycle: false,
+            runs: 0,
+            nodes: 0,
+            launches: 0,
+            cache_hits: 0,
+            last_output: Data::default(),
+            active_cancel: Arc::new(AtomicBool::new(false)),
+            producer_cancel: Arc::new(AtomicBool::new(false)),
+            producer_done: false,
+            producer_error: None,
+            producer_epoch: 0,
+            events: VecDeque::new(),
+            ui_epoch: 0,
+            ui_dirty: true,
+            ui_frame: String::new(),
+            ui_applied_revision: 0,
+            ui_errors: Json::Null,
+        };
+        Arc::new(Shared {
+            state: Mutex::new(state),
+            wake: Condvar::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+            registry: Registry::default(),
+            flood: Mutex::new(FloodBudget::new()),
+            max_bytes: 262_144,
+            initial_cwd,
+            initial_bindings,
+            initial_input,
+            headless: true,
+            run_mode: false,
+            agent_policy_path: None,
+            allow_unauthenticated: true,
+        })
+    }
+
+    fn send_req(shared: &Shared, req: Request) -> Result<Json> {
+        request(shared, req)
+    }
+
+    #[test]
+    fn state_snapshot_arc_reuses_allocation_across_read_polls_and_invalidates_on_change() {
+        let shared = live_shared(sample_doc(64 * 1024));
+        let (first, second) = {
+            let state = shared.state.lock().unwrap();
+            let first = state.snapshot_arc();
+            let second = state.snapshot_arc();
+            (first, second)
+        };
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated read polls at the same revision must reuse the Arc snapshot"
+        );
+        // Existing wire JSON shape is preserved verbatim.
+        assert!(first.get("state").is_some());
+        assert!(first.get("runtime").is_some());
+        assert!(first.get("events").is_some());
+        assert_eq!(
+            *first,
+            json!({
+                "state": shared.state.lock().unwrap().masked_document(),
+                "runtime": shared.state.lock().unwrap().runtime(true),
+                "events": shared.state.lock().unwrap().events,
+            })
+        );
+
+        let third = {
+            let mut state = shared.state.lock().unwrap();
+            state.changed("tick");
+            state.snapshot_arc()
+        };
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "revision bump must invalidate the cached snapshot"
+        );
+        let fourth = shared.state.lock().unwrap().snapshot_arc();
+        assert!(Arc::ptr_eq(&third, &fourth));
+    }
+
+    #[test]
+    fn state_document_cow_shares_untouched_segments_and_matches_wire_json() {
+        let raw = sample_doc(1024);
+        let base = StateDocument::from_document(&raw);
+        assert_eq!(
+            serde_json::to_value(&base).unwrap(),
+            serde_json::to_value(&raw).unwrap(),
+            "StateDocument wire JSON must match Document byte-for-byte"
+        );
+
+        let (updated, ops) = base.with_binding("count", json!(42));
+        assert!(Arc::ptr_eq(&base.source, &updated.source));
+        assert!(Arc::ptr_eq(&base.cwd, &updated.cwd));
+        assert!(Arc::ptr_eq(&base.input, &updated.input));
+        assert!(Arc::ptr_eq(&base.inbox, &updated.inbox));
+        assert!(Arc::ptr_eq(&base.user, &updated.user));
+        assert!(Arc::ptr_eq(&base.ui, &updated.ui));
+        assert!(
+            Arc::ptr_eq(&base.bindings["blob"], &updated.bindings["blob"]),
+            "untouched binding values stay pointer-equal across CoW updates"
+        );
+        assert!(!Arc::ptr_eq(
+            &base.bindings["count"],
+            &updated.bindings["count"]
+        ));
+        assert_eq!(*updated.bindings["count"], json!(42));
+
+        let patch = StatePatch {
+            revision: 1,
+            event: "binding_updated".into(),
+            cursor: updated.cursor,
+            status: "paused".into(),
+            ops,
+        };
+        let replayed = base.apply_patch(&patch).unwrap();
+        assert_eq!(
+            serde_json::to_value(&replayed).unwrap(),
+            serde_json::to_value(&updated).unwrap()
+        );
+
+        // Escaped RFC 6901 binding names round-trip through patches cleanly.
+        let (with_escaped, esc_ops) = updated.with_binding("a/b~c", json!("ok"));
+        let esc_patch = StatePatch {
+            revision: 2,
+            event: "binding_added".into(),
+            cursor: with_escaped.cursor,
+            status: "paused".into(),
+            ops: esc_ops,
+        };
+        let replayed_esc = updated.apply_patch(&esc_patch).unwrap();
+        assert_eq!(*replayed_esc.bindings["a/b~c"], json!("ok"));
+    }
+
+    #[test]
+    fn snapshot_store_reuses_arc_and_serves_incremental_deltas_under_10000_events() {
+        let mut store = SnapshotStore::new(StateDocument::from_document(&sample_doc(0)));
+        let s0 = store.snapshot();
+        let s1 = store.snapshot();
+        assert!(Arc::ptr_eq(&s0, &s1));
+
+        for step in 1..=10_000u64 {
+            store
+                .apply("step", Some("running"), |doc| {
+                    Ok(doc.with_binding("count", json!(step)))
+                })
+                .unwrap();
+        }
+        assert_eq!(store.revision(), 10_000);
+        assert_eq!(store.history_len(), EVENT_HISTORY_LIMIT);
+        assert_eq!(store.evicted_count(), 10_000 - EVENT_HISTORY_LIMIT as u64);
+
+        let s_latest_a = store.snapshot();
+        let s_latest_b = store.snapshot();
+        assert!(Arc::ptr_eq(&s_latest_a, &s_latest_b));
+        assert!(!Arc::ptr_eq(&s0, &s_latest_a));
+
+        let earliest = 10_000 - EVENT_HISTORY_LIMIT as u64 + 1;
+
+        let caught_up = store.delta_since(10_000);
+        assert!(!caught_up.truncated);
+        assert!(caught_up.events.is_empty());
+        assert!(caught_up.patches.is_empty());
+
+        let exact_tail = store.delta_since(9_997);
+        assert!(!exact_tail.truncated);
+        assert_eq!(exact_tail.patches.len(), 3);
+        assert_eq!(exact_tail.patches[0].revision, 9_998);
+        assert_eq!(exact_tail.patches[2].revision, 10_000);
+
+        let boundary_ok = store.delta_since(earliest - 1);
+        assert!(!boundary_ok.truncated);
+        assert_eq!(boundary_ok.patches.len(), EVENT_HISTORY_LIMIT);
+        assert_eq!(boundary_ok.earliest_retained_revision, Some(earliest));
+
+        let gap = store.delta_since(earliest - 2);
+        assert!(gap.truncated);
+        assert_eq!(gap.evicted_count, 10_000 - EVENT_HISTORY_LIMIT as u64);
+        assert_eq!(gap.patches.len(), EVENT_HISTORY_LIMIT);
+
+        let ahead = store.delta_since(10_001);
+        assert!(ahead.truncated);
+    }
+
+    #[test]
+    fn state_events_since_handles_10000_events_and_eviction_boundaries() {
+        let shared = live_shared(sample_doc(0));
+        let mut state = shared.state.lock().unwrap();
+        for _ in 0..10_000 {
+            state.changed("tick");
+        }
+        assert_eq!(state.revision, 10_000);
+        assert_eq!(state.events.len(), EVENT_HISTORY_LIMIT);
+
+        let earliest = 10_000 - EVENT_HISTORY_LIMIT as u64 + 1;
+        let none = state.events_since(10_000);
+        assert!(!none.truncated);
+        assert!(none.events.is_empty());
+
+        let recent = state.events_since(9_995);
+        assert!(!recent.truncated);
+        assert_eq!(recent.events.len(), 5);
+        assert_eq!(recent.events[0]["revision"], json!(9_996));
+        assert_eq!(recent.events[4]["revision"], json!(10_000));
+
+        let exact = state.events_since(earliest - 1);
+        assert!(!exact.truncated);
+        assert_eq!(exact.events.len(), EVENT_HISTORY_LIMIT);
+
+        let evicted = state.events_since(0);
+        assert!(evicted.truncated);
+        assert_eq!(evicted.evicted_count, 10_000 - EVENT_HISTORY_LIMIT as u64);
+        assert_eq!(evicted.events.len(), EVENT_HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn cow_edits_and_reset_never_copy_untouched_2mib_segments_and_roll_back_on_error() {
+        let shared = live_shared(sample_doc(2 * 1024 * 1024));
+        let (padding_ptr, blob_ptr) = {
+            let state = shared.state.lock().unwrap();
+            (
+                state.doc.user["padding"].as_str().unwrap().as_ptr(),
+                state.doc.bindings["blob"].as_str().unwrap().as_ptr(),
+            )
+        };
+
+        for i in 0..1_000 {
+            send_req(
+                &shared,
+                Request {
+                    op: "patch".into(),
+                    path: None,
+                    value: RequestValue::Missing,
+                    operations: Some(vec![
+                        json!({"op": "replace", "path": "/bindings/count", "value": i}),
+                        json!({"op": "add", "path": "/user/last_step", "value": i}),
+                    ]),
+                    action: None,
+                    if_revision: None,
+                    after: None,
+                    timeout_ms: None,
+                },
+            )
+            .unwrap();
+        }
+
+        // Rejected patch rolls back cleanly and preserves untouched segment pointers.
+        let before_rev = shared.state.lock().unwrap().revision;
+        assert!(send_req(
+            &shared,
+            Request {
+                op: "patch".into(),
+                path: None,
+                value: RequestValue::Missing,
+                operations: Some(vec![
+                    json!({"op": "replace", "path": "/bindings/count", "value": 999_999}),
+                    json!({"op": "replace", "path": "/cursor", "value": "not-an-integer"}),
+                ]),
+                action: None,
+                if_revision: None,
+                after: None,
+                timeout_ms: None,
+            },
+        )
+        .is_err());
+        {
+            let state = shared.state.lock().unwrap();
+            assert_eq!(state.revision, before_rev);
+            assert_eq!(state.doc.bindings["count"], json!(999));
+            assert_eq!(
+                state.doc.user["padding"].as_str().unwrap().as_ptr(),
+                padding_ptr
+            );
+            assert_eq!(
+                state.doc.bindings["blob"].as_str().unwrap().as_ptr(),
+                blob_ptr
+            );
+        }
+
+        // Control reset preserves untouched user/blob buffers without cloning them.
+        send_req(
+            &shared,
+            Request {
+                op: "control".into(),
+                path: None,
+                value: RequestValue::Missing,
+                operations: None,
+                action: Some("reset".into()),
+                if_revision: None,
+                after: None,
+                timeout_ms: None,
+            },
+        )
+        .unwrap();
+        {
+            let state = shared.state.lock().unwrap();
+            assert_eq!(
+                state.doc.user["padding"].as_str().unwrap().as_ptr(),
+                padding_ptr
+            );
+            assert_eq!(
+                state.doc.bindings["blob"].as_str().unwrap().as_ptr(),
+                blob_ptr
+            );
+        }
+    }
+
+    #[test]
+    fn graph_live_summary_updates_single_nodes_with_arc_sharing_and_bounded_rings() {
+        let mut graph = GraphLiveSummary::with_event_capacity(8, 16);
+        graph.record_node_event("ingest", "started", GraphNodeStatus::Running, 4);
+        graph.record_node_event("transform", "started", GraphNodeStatus::Waiting, 0);
+        graph.record_node_event("sink", "started", GraphNodeStatus::Idle, 2);
+
+        let transform_before = graph.node("transform").unwrap();
+        let sink_before = graph.node("sink").unwrap();
+        let snap_a = graph.snapshot();
+        let snap_b = graph.snapshot();
+        assert!(Arc::ptr_eq(&snap_a, &snap_b));
+
+        // 10,000 events on `ingest` must keep `transform` and `sink` pointer-equal
+        // and bound both per-node and graph-level rings.
+        for i in 0..10_000usize {
+            let depth = i % 32;
+            match i % 50 {
+                0 => graph.record_node_drop("ingest", depth),
+                1 => graph.record_node_stall("ingest", depth),
+                _ => graph.record_node_event("ingest", "record", GraphNodeStatus::Running, depth),
+            };
+        }
+
+        let transform_after = graph.node("transform").unwrap();
+        let sink_after = graph.node("sink").unwrap();
+        assert!(
+            Arc::ptr_eq(&transform_before, &transform_after),
+            "updating one node must not clone untouched sibling nodes"
+        );
+        assert!(Arc::ptr_eq(&sink_before, &sink_after));
+
+        let ingest = graph.node("ingest").unwrap();
+        assert_eq!(ingest.event_count, 10_001);
+        assert_eq!(ingest.drop_count, 200);
+        assert_eq!(ingest.stall_count, 200);
+        assert_eq!(ingest.events.len(), 8);
+        assert_eq!(ingest.events.evicted_count(), 10_001 - 8);
+
+        let delta = graph.delta_since(0);
+        assert!(delta.truncated);
+        assert_eq!(delta.events.len(), 16);
+        assert_eq!(delta.evicted_count, 10_003 - 16);
+
+        let tail = graph.delta_since(10_003 - 4);
+        assert!(!tail.truncated);
+        assert_eq!(tail.events.len(), 4);
+
+        // Long errors are bounded to MAX_ERROR_CHARS.
+        graph.set_node_error("ingest", Some("e".repeat(MAX_ERROR_CHARS + 500)));
+        assert_eq!(
+            graph
+                .node("ingest")
+                .unwrap()
+                .last_error
+                .as_ref()
+                .unwrap()
+                .len(),
+            MAX_ERROR_CHARS
+        );
+
+        let summary = graph.summary_json();
+        assert_eq!(summary["node_count"], json!(3));
+        assert_eq!(summary["total_events"], json!(10_003));
+        assert_eq!(summary["total_drops"], json!(200));
+        assert_eq!(summary["total_stalls"], json!(200));
+        assert_eq!(summary["retained_events"], json!(16));
+        assert_eq!(summary["nodes"]["ingest"]["retained_events"], json!(8));
+
+        let roundtrip: GraphNodeLiveState =
+            serde_json::from_value(serde_json::to_value(ingest.as_ref()).unwrap()).unwrap();
+        assert_eq!(roundtrip, *ingest);
+
+        assert!(graph.remove_node("sink"));
+        assert!(!graph.remove_node("sink"));
+        assert_eq!(graph.node_count(), 2);
+    }
+
+    #[test]
+    fn event_ring_bounds_capacity_and_counts_evictions() {
+        let mut ring = EventRing::new(4);
+        assert!(ring.is_empty());
+        assert_eq!(ring.evicted_count(), 0);
+        for i in 0..10_000u64 {
+            let evicted = ring.push(i);
+            if i < 4 {
+                assert_eq!(evicted, None);
+            } else {
+                assert_eq!(evicted, Some(i - 4));
+            }
+        }
+        assert_eq!(ring.len(), 4);
+        assert_eq!(ring.evicted_count(), 9_996);
+        assert_eq!(ring.front(), Some(&9_996));
+        assert_eq!(ring.back(), Some(&9_999));
+
+        // Zero capacity clamps safely to 1.
+        let mut clamped = EventRing::new(0);
+        assert_eq!(clamped.capacity(), 1);
+        assert_eq!(clamped.push("a"), None);
+        assert_eq!(clamped.push("b"), Some("a"));
+        assert_eq!(clamped.len(), 1);
+        assert_eq!(clamped.evicted_count(), 1);
     }
 }

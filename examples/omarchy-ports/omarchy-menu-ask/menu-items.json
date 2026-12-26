@@ -1,0 +1,314 @@
+[
+  {
+    "id": "trigger.toggle.nightlight",
+    "label": "Nightlight",
+    "description": "Toggle warm screen color temperature between 6500 K and 4000 K",
+    "aliases": [
+      "warm screen",
+      "warmer screen",
+      "screen warmer",
+      "night light",
+      "blue light filter",
+      "sunset filter",
+      "reduce blue light"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "trigger.toggle.notifications",
+    "label": "Do Not Disturb",
+    "description": "Toggle notification pop-ups and desktop alerts silencing",
+    "aliases": [
+      "turn off pop-ups",
+      "mute notifications",
+      "silence alerts",
+      "hide popups",
+      "dnd",
+      "quiet notifications"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "trigger.toggle.screensaver",
+    "label": "Screensaver",
+    "description": "Toggle automatic idle screensaver activation",
+    "aliases": [
+      "screen saver",
+      "idle animation",
+      "turn off screensaver"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "trigger.toggle.suspend",
+    "label": "Auto Suspend",
+    "description": "Toggle automatic sleep when the system is idle",
+    "aliases": [
+      "prevent sleep",
+      "stay awake",
+      "caffeine mode",
+      "stop suspending",
+      "auto sleep"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "trigger.toggle.animations",
+    "label": "Window Animations",
+    "description": "Toggle compositor window animations and motion effects",
+    "aliases": [
+      "disable animations",
+      "reduce motion",
+      "turn off effects",
+      "snappier windows"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "trigger.toggle.bar",
+    "label": "Status Bar",
+    "description": "Show or hide the top desktop status bar",
+    "aliases": [
+      "hide top bar",
+      "show bar",
+      "toggle panel",
+      "top panel"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "trigger.toggle.touchpad",
+    "label": "Touchpad",
+    "description": "Enable or disable the laptop trackpad input device",
+    "aliases": [
+      "trackpad",
+      "disable trackpad",
+      "turn off trackpad"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "trigger.toggle.window_gaps",
+    "label": "Window Gaps",
+    "description": "Toggle spacing between tiled windows on the active workspace",
+    "aliases": [
+      "remove gaps",
+      "tighter tiling",
+      "gapless windows",
+      "window spacing"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "trigger.toggle.theme_sync",
+    "label": "Theme Sync",
+    "description": "Toggle automatic syncing of system light and dark theme",
+    "aliases": [
+      "sync dark mode",
+      "auto dark mode",
+      "follow system theme"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "setup.network.dns.cloudflare",
+    "label": "Cloudflare DNS",
+    "description": "Switch network DNS resolver to Cloudflare 1.1.1.1",
+    "aliases": [
+      "cloudflare dns",
+      "1.1.1.1",
+      "use cloudflare",
+      "fast dns resolver"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "setup.network.wifi",
+    "label": "Wi-Fi Settings",
+    "description": "Connect to wireless networks and manage saved Wi-Fi profiles",
+    "aliases": [
+      "join wifi",
+      "wireless settings",
+      "change network",
+      "wifi profiles"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "setup.network.bluetooth",
+    "label": "Bluetooth",
+    "description": "Pair and manage Bluetooth headphones, keyboards, and mice",
+    "aliases": [
+      "pair headphones",
+      "connect speaker",
+      "bluetooth settings"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "setup.audio.output",
+    "label": "Audio Output",
+    "description": "Select the active speaker, headphone, or HDMI sound output device",
+    "aliases": [
+      "sound output",
+      "switch speakers",
+      "change headphones",
+      "output device"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "setup.display.brightness",
+    "label": "Display Brightness",
+    "description": "Adjust monitor backlight brightness level",
+    "aliases": [
+      "dim screen",
+      "dim the screen",
+      "screen brightness",
+      "monitor backlight"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "setup.display.timezone",
+    "label": "Timezone",
+    "description": "Select the system clock timezone and regional time",
+    "aliases": [
+      "change time zone",
+      "local clock",
+      "set region time"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "setup.theme.pick",
+    "label": "Switch Theme",
+    "description": "Browse and apply a desktop color scheme and wallpaper theme",
+    "aliases": [
+      "change theme",
+      "color scheme",
+      "wallpaper theme"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "setup.reminder.add",
+    "label": "Set Reminder",
+    "description": "Schedule a timed desktop notification reminder",
+    "aliases": [
+      "remind me",
+      "schedule reminder",
+      "alarm notification"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "capture.screenshot.region",
+    "label": "Screenshot Region",
+    "description": "Capture a selected area of the screen to the clipboard or disk",
+    "aliases": [
+      "snip screen",
+      "screen capture",
+      "take screenshot",
+      "capture area"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "capture.screenrecord.toggle",
+    "label": "Screen Recording",
+    "description": "Start or stop recording video of the desktop screen",
+    "aliases": [
+      "record screen",
+      "video capture",
+      "stop recording"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "overlay.clipboard.open",
+    "label": "Clipboard History",
+    "description": "Open the clipboard history picker overlay",
+    "aliases": [
+      "paste history",
+      "copied items",
+      "recent copies"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "overlay.emoji.open",
+    "label": "Emoji Picker",
+    "description": "Open the searchable emoji picker overlay",
+    "aliases": [
+      "insert emoji",
+      "smiley picker",
+      "find emoji"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "system.power.lock",
+    "label": "Lock Screen",
+    "description": "Lock the current desktop session immediately",
+    "aliases": [
+      "lock computer",
+      "lock laptop",
+      "secure screen"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "system.update.packages",
+    "label": "Update System",
+    "description": "Check for and install available system package updates",
+    "aliases": [
+      "upgrade packages",
+      "install updates",
+      "run updates"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "system.restart.bluetooth",
+    "label": "Restart Bluetooth",
+    "description": "Restart the Bluetooth service when devices fail to reconnect",
+    "aliases": [
+      "fix bluetooth",
+      "reset bluetooth",
+      "bluetooth stuck"
+    ],
+    "enabled": true
+  },
+  {
+    "id": "trigger.toggle.touchscreen",
+    "label": "Touchscreen",
+    "description": "Enable or disable the touchscreen digitizer",
+    "aliases": [
+      "touch screen",
+      "disable touchscreen"
+    ],
+    "enabled": false
+  },
+  {
+    "id": "setup.power.battery_threshold",
+    "label": "Battery Charge Limit",
+    "description": "Limit maximum laptop battery charge percentage",
+    "aliases": [
+      "charge limit",
+      "battery health",
+      "battery threshold"
+    ],
+    "enabled": false
+  },
+  {
+    "id": "setup.gaming.xbox_cloud",
+    "label": "Remove Xbox Cloud",
+    "description": "Remove the Xbox Cloud Gaming web application",
+    "aliases": [
+      "uninstall xbox cloud",
+      "xbox gaming"
+    ],
+    "enabled": false
+  }
+]

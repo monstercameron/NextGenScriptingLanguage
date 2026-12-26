@@ -330,6 +330,149 @@ pub mod dropin {
             message: String,
             left_in_place: PathBuf,
         },
+        /// Rollback was disabled (`rollback_on_reload_failure: false`), so the new bytes
+        /// were left in place.
+        Skipped,
+    }
+
+    /// Built-in validation, permission, and reload defaults for a drop-in directory.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DropinProfile {
+        /// Short stable identifier for this profile (for example `"sudoers.d"`).
+        pub name: &'static str,
+        /// Directory components matched against the target's parent directories.
+        pub dir_parts: &'static [&'static str],
+        /// When true, match `dir_parts` anywhere inside the target's ancestor directories
+        /// (for example `/etc/systemd/system/foo.service.d/override.conf`). When false,
+        /// `dir_parts` must match the target's immediate parent directory suffix.
+        pub match_subtree: bool,
+        /// Default validator argv prefix; empty when no safe offline staged validator exists.
+        pub validate_argv: &'static [&'static str],
+        /// Whether the staged file path is appended as the final argument to `validate_argv`.
+        pub validate_appends_path: bool,
+        /// Default reload commands executed in order after installing the drop-in.
+        pub reload_commands: &'static [&'static [&'static str]],
+        /// Optional named reload action corresponding to `reload_commands`.
+        pub reload_action: Option<&'static str>,
+        /// Default octal mode applied on Unix when the caller omits `mode`.
+        pub default_mode: Option<&'static str>,
+        /// Whether the owning tool ignores filenames containing `.` or ending in `~`.
+        pub forbid_dots_in_name: bool,
+    }
+
+    /// Built-in directory-keyed drop-in profiles (issue #321).
+    pub const DROPIN_PROFILES: &[DropinProfile] = &[
+        DropinProfile {
+            name: "sudoers.d",
+            dir_parts: &["sudoers.d"],
+            match_subtree: false,
+            validate_argv: &["visudo", "-cf"],
+            validate_appends_path: true,
+            reload_commands: &[],
+            reload_action: None,
+            default_mode: Some("0440"),
+            forbid_dots_in_name: true,
+        },
+        DropinProfile {
+            name: "sshd_config.d",
+            dir_parts: &["sshd_config.d"],
+            match_subtree: false,
+            validate_argv: &["sshd", "-t", "-f"],
+            validate_appends_path: true,
+            reload_commands: &[&["systemctl", "reload", "ssh"]],
+            reload_action: Some("reload-ssh"),
+            default_mode: Some("0644"),
+            forbid_dots_in_name: false,
+        },
+        DropinProfile {
+            name: "sysctl.d",
+            dir_parts: &["sysctl.d"],
+            match_subtree: false,
+            validate_argv: &[],
+            validate_appends_path: false,
+            reload_commands: &[&["sysctl", "--system"]],
+            reload_action: Some("sysctl-system"),
+            default_mode: Some("0644"),
+            forbid_dots_in_name: false,
+        },
+        DropinProfile {
+            name: "udev/rules.d",
+            dir_parts: &["udev", "rules.d"],
+            match_subtree: false,
+            validate_argv: &["udevadm", "verify"],
+            validate_appends_path: true,
+            reload_commands: &[&["udevadm", "control", "--reload"], &["udevadm", "trigger"]],
+            reload_action: Some("udev-reload"),
+            default_mode: Some("0644"),
+            forbid_dots_in_name: false,
+        },
+        DropinProfile {
+            name: "systemd/system",
+            dir_parts: &["systemd", "system"],
+            match_subtree: true,
+            validate_argv: &["systemd-analyze", "verify"],
+            validate_appends_path: true,
+            reload_commands: &[&["systemctl", "daemon-reload"]],
+            reload_action: Some("daemon-reload"),
+            default_mode: Some("0644"),
+            forbid_dots_in_name: false,
+        },
+        DropinProfile {
+            name: "netplan",
+            dir_parts: &["netplan"],
+            match_subtree: false,
+            validate_argv: &["netplan", "generate"],
+            validate_appends_path: false,
+            reload_commands: &[],
+            reload_action: None,
+            default_mode: Some("0600"),
+            forbid_dots_in_name: false,
+        },
+    ];
+
+    /// Look up the built-in drop-in profile matching `path`'s parent directory.
+    /// Matches both `/` and `\` separators so path classification is consistent across
+    /// platforms and relative fixture paths such as `sysctl.d/99-example.conf`.
+    pub fn profile_for_path(path: &Path) -> Option<&'static DropinProfile> {
+        let raw = path.to_string_lossy();
+        let segments: Vec<&str> = raw
+            .split(['/', '\\'])
+            .filter(|segment| !segment.is_empty() && *segment != ".")
+            .collect();
+        if segments.len() < 2 {
+            return None;
+        }
+        let parent = &segments[..segments.len() - 1];
+        DROPIN_PROFILES.iter().find(|profile| {
+            let needle = profile.dir_parts;
+            if needle.is_empty() || parent.len() < needle.len() {
+                return false;
+            }
+            if profile.match_subtree {
+                parent.windows(needle.len()).any(|window| window == needle)
+            } else {
+                parent[parent.len() - needle.len()..] == *needle
+            }
+        })
+    }
+
+    /// Resolve a named reload action to its argument vectors.
+    pub fn reload_action_argv(name: &str) -> Option<Vec<Vec<String>>> {
+        let commands: &[&[&str]] = match name {
+            "none" => &[],
+            "daemon-reload" => &[&["systemctl", "daemon-reload"]],
+            "reload-ssh" => &[&["systemctl", "reload", "ssh"]],
+            "sysctl-system" => &[&["sysctl", "--system"]],
+            "udev-reload" => &[&["udevadm", "control", "--reload"], &["udevadm", "trigger"]],
+            "netplan-generate" => &[&["netplan", "generate"]],
+            _ => return None,
+        };
+        Some(
+            commands
+                .iter()
+                .map(|argv| argv.iter().map(|part| (*part).to_string()).collect())
+                .collect(),
+        )
     }
 
     /// The first failure in the sequence. Nothing after it ran.
@@ -371,6 +514,30 @@ pub mod dropin {
     pub fn install_dropin<V, I, R>(
         target: &Path,
         new_bytes: &[u8],
+        validate: V,
+        install: I,
+        reload: R,
+    ) -> Outcome
+    where
+        V: FnMut(&Path) -> Result<(), String>,
+        I: FnMut(Replacement<'_>, &Path) -> Result<(), String>,
+        R: FnMut() -> Result<(), String>,
+    {
+        install_dropin_with_options(target, new_bytes, true, false, validate, install, reload)
+    }
+
+    /// Stage, validate, install and reload `new_bytes` at `target` with explicit
+    /// `rollback_on_reload_failure` and `dry_run` controls.
+    ///
+    /// - If the target already holds exactly `new_bytes`, no step runs and `changed` is false.
+    /// - If `dry_run` is true and bytes differ, no step runs and `changed` is true.
+    /// - If `rollback_on_reload_failure` is false and `reload` fails, the newly installed
+    ///   bytes are left in place and `Rollback::Skipped` is reported.
+    pub fn install_dropin_with_options<V, I, R>(
+        target: &Path,
+        new_bytes: &[u8],
+        rollback_on_reload_failure: bool,
+        dry_run: bool,
         mut validate: V,
         mut install: I,
         mut reload: R,
@@ -396,6 +563,12 @@ pub mod dropin {
         if previous.as_deref() == Some(new_bytes) {
             return Outcome::empty(previous_sha256);
         }
+        if dry_run {
+            return Outcome {
+                changed: true,
+                ..Outcome::empty(previous_sha256)
+            };
+        }
 
         let mut out = Outcome::empty(previous_sha256);
         let stage = match create_stage(target, new_bytes) {
@@ -420,26 +593,30 @@ pub mod dropin {
         out.changed = true;
 
         if let Err(reload_message) = reload() {
-            let restored = match previous.as_deref() {
-                Some(bytes) => match create_stage(target, bytes) {
-                    Ok(stage) => {
-                        let result = install(Replacement::Staged(&stage.path), target);
-                        out.staged_leftovers.extend(stage.finish());
-                        result
-                    }
-                    Err(message) => Err(message),
-                },
-                None => install(Replacement::Remove, target),
-            };
-            let rollback = match restored {
-                Err(message) => Rollback::RestoreFailed {
-                    message,
-                    left_in_place: target.to_path_buf(),
-                },
-                Ok(()) => match reload() {
-                    Ok(()) => Rollback::Restored,
-                    Err(message) => Rollback::RestoredReloadFailed { message },
-                },
+            let rollback = if rollback_on_reload_failure {
+                let restored = match previous.as_deref() {
+                    Some(bytes) => match create_stage(target, bytes) {
+                        Ok(stage) => {
+                            let result = install(Replacement::Staged(&stage.path), target);
+                            out.staged_leftovers.extend(stage.finish());
+                            result
+                        }
+                        Err(message) => Err(message),
+                    },
+                    None => install(Replacement::Remove, target),
+                };
+                match restored {
+                    Err(message) => Rollback::RestoreFailed {
+                        message,
+                        left_in_place: target.to_path_buf(),
+                    },
+                    Ok(()) => match reload() {
+                        Ok(()) => Rollback::Restored,
+                        Err(message) => Rollback::RestoredReloadFailed { message },
+                    },
+                }
+            } else {
+                Rollback::Skipped
             };
             out.changed = true;
             out.failure = Some(Failure::Reload {
@@ -530,7 +707,8 @@ pub mod dropin {
         ))
     }
 
-    pub(super) fn sha256_hex(bytes: &[u8]) -> String {
+    /// Lowercase hexadecimal SHA-256 digest of `bytes`.
+    pub fn sha256_hex(bytes: &[u8]) -> String {
         let mut hex = String::with_capacity(64);
         for byte in Sha256::digest(bytes) {
             let _ = write!(hex, "{byte:02x}");

@@ -1,0 +1,349 @@
+{
+  "name": "system.install_dropin",
+  "description": "Stages a drop-in configuration file beside the target, validates it with the built-in or overridden owning tool (never through a shell), installs it atomically with mode and optional owner/group, runs the matching reload command(s), and rolls back on reload failure.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "path",
+      "required": true,
+      "description": "Destination drop-in file path; relative paths resolve from the program working directory. Rejects symlinks and parent-directory traversal."
+    },
+    "content": {
+      "type": "string",
+      "description": "Exact UTF-8 text to install; mutually exclusive with source."
+    },
+    "source": {
+      "type": "path",
+      "description": "Path to a regular file whose bytes will be installed; mutually exclusive with content. Rejects symlinks and parent-directory traversal."
+    },
+    "mode": {
+      "type": "string",
+      "pattern": "octal_mode",
+      "description": "Optional octal permission text, such as 0440 or 0644, applied on Unix before atomic rename; omitted uses the matched profile default."
+    },
+    "owner": {
+      "type": "string",
+      "description": "Optional owner user name or numeric uid applied on Unix before atomic rename."
+    },
+    "group": {
+      "type": "string",
+      "description": "Optional group name or numeric gid applied on Unix before atomic rename."
+    },
+    "validate": {
+      "type": "list",
+      "items": "string",
+      "description": "Optional validator argv run against the staged file with the staged path appended as the final argument; an empty list skips validation."
+    },
+    "reload": {
+      "type": "list",
+      "items": "string",
+      "description": "Optional reload argv executed after installing; an empty list skips reload. Mutually exclusive with reload_action."
+    },
+    "reload_action": {
+      "type": "string",
+      "enum": [
+        "none",
+        "daemon-reload",
+        "reload-ssh",
+        "sysctl-system",
+        "udev-reload",
+        "netplan-generate"
+      ],
+      "description": "Optional named reload action to run after installing; mutually exclusive with reload."
+    },
+    "rollback_on_reload_failure": {
+      "type": "boolean",
+      "description": "Restore the previous bytes (or remove a newly created target) and re-run reload when reload fails; defaults to true."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Return the resolved drop-in plan without staging, validating, installing, or reloading; defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "system.install_dropin"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "changed": {
+          "type": "boolean"
+        },
+        "validated": {
+          "type": "boolean"
+        },
+        "reloaded": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "text"
+        },
+        "profile": {
+          "type": "text",
+          "nullable": true
+        },
+        "mode": {
+          "type": "text",
+          "nullable": true
+        },
+        "previous_sha256": {
+          "type": "text",
+          "nullable": true
+        },
+        "sha256": {
+          "type": "text"
+        },
+        "validate_argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "reload_commands": {
+          "type": "list",
+          "items": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          }
+        },
+        "rollback_on_reload_failure": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "changed",
+        "validated",
+        "reloaded",
+        "dry_run",
+        "path",
+        "profile",
+        "mode",
+        "previous_sha256",
+        "sha256",
+        "validate_argv",
+        "reload_commands",
+        "rollback_on_reload_failure"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "filesystem.write",
+      "filesystem.lock",
+      "process.spawn",
+      "systemd.control"
+    ],
+    "effects": [
+      "filesystem.write",
+      "filesystem.lock",
+      "process.spawn",
+      "systemd.control"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "content": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "source": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "mode": {
+          "schema": {
+            "type": "text",
+            "pattern": "octal_mode"
+          },
+          "delivery": "single"
+        },
+        "owner": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "group": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "validate": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "reload": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "reload_action": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "none",
+              "daemon-reload",
+              "reload-ssh",
+              "sysctl-system",
+              "udev-reload",
+              "netplan-generate"
+            ]
+          },
+          "delivery": "single"
+        },
+        "rollback_on_reload_failure": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "changed": {
+                "type": "boolean"
+              },
+              "validated": {
+                "type": "boolean"
+              },
+              "reloaded": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "path": {
+                "type": "text"
+              },
+              "profile": {
+                "type": "text",
+                "nullable": true
+              },
+              "mode": {
+                "type": "text",
+                "nullable": true
+              },
+              "previous_sha256": {
+                "type": "text",
+                "nullable": true
+              },
+              "sha256": {
+                "type": "text"
+              },
+              "validate_argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "reload_commands": {
+                "type": "list",
+                "items": {
+                  "type": "list",
+                  "items": {
+                    "type": "text"
+                  }
+                }
+              },
+              "rollback_on_reload_failure": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "changed",
+              "validated",
+              "reloaded",
+              "dry_run",
+              "path",
+              "profile",
+              "mode",
+              "previous_sha256",
+              "sha256",
+              "validate_argv",
+              "reload_commands",
+              "rollback_on_reload_failure"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "install dropin",
+    "system install_dropin",
+    "validated drop-in"
+  ],
+  "examples": [
+    {
+      "program": "run system.install_dropin with path \"sysctl.d/99-example.conf\" and content \"vm.swappiness=10\\n\" and dry_run true as result",
+      "expected_output": {
+        "changed": true,
+        "validated": false,
+        "reloaded": false,
+        "dry_run": true,
+        "path": "sysctl.d/99-example.conf",
+        "profile": "sysctl.d",
+        "mode": "0644",
+        "previous_sha256": null,
+        "sha256": "dc675677ebcc291db589f8a697aee9725644fe9fdae2bcad315cb8b2e958460c",
+        "validate_argv": [],
+        "reload_commands": [
+          [
+            "sysctl",
+            "--system"
+          ]
+        ],
+        "rollback_on_reload_failure": true
+      }
+    }
+  ]
+}

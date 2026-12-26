@@ -10,6 +10,7 @@ mod config;
 mod construct;
 mod csv;
 mod desktop_entry;
+mod dropin;
 mod ensure;
 mod env_file;
 mod executable_lookup;
@@ -441,6 +442,7 @@ pub fn execute_with_context(
         "sys.input_devices" => sys_facts::input_devices(args, context),
         "sys.match" => sys_facts::sys_match(args, context),
         "system.restart_required" => system_restart::assess(args, context),
+        "system.install_dropin" => dropin::install(args, cwd, context),
         "unix.request" => unix_socket::request(args, cwd, context),
         "hypr.request" => hypr::request(args, cwd, context),
         "hypr.events" => hypr::events(args, cwd, context),

@@ -1,0 +1,211 @@
+{
+  "name": "gsettings.list",
+  "description": "Lists keys and typed GVariant values for a validated GSettings schema. Supports raw fixture output and dry_run so checks never touch the host desktop.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "schema": {
+      "type": "string",
+      "required": true,
+      "description": "Dotted GSettings schema identifier such as org.gnome.desktop.interface."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Optional recorded gsettings list-recursively output (or key value lines) to parse in memory."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "When true, validate the schema and return the planned argv without running gsettings."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "gsettings.list"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "schema": {
+          "type": "text"
+        },
+        "entries": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "schema": {
+                "type": "text"
+              },
+              "key": {
+                "type": "text"
+              },
+              "raw": {
+                "type": "text"
+              },
+              "value": {
+                "type": "json"
+              }
+            },
+            "required": [
+              "schema",
+              "key",
+              "raw",
+              "value"
+            ]
+          }
+        },
+        "count": {
+          "type": "integer"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "dry_run": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema",
+        "entries",
+        "count",
+        "argv",
+        "dry_run"
+      ]
+    },
+    "capabilities": [
+      "compositor.inspect"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "schema": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "schema": {
+                "type": "text"
+              },
+              "entries": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "schema": {
+                      "type": "text"
+                    },
+                    "key": {
+                      "type": "text"
+                    },
+                    "raw": {
+                      "type": "text"
+                    },
+                    "value": {
+                      "type": "json"
+                    }
+                  },
+                  "required": [
+                    "schema",
+                    "key",
+                    "raw",
+                    "value"
+                  ]
+                }
+              },
+              "count": {
+                "type": "integer"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "dry_run": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "schema",
+              "entries",
+              "count",
+              "argv",
+              "dry_run"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "list gsettings schema",
+    "list gnome settings"
+  ],
+  "examples": [
+    {
+      "program": "run gsettings.list with schema \"org.gnome.desktop.interface\" and raw \"color-scheme 'prefer-dark'\\nclock-format '24h'\" as result",
+      "expected_output": {
+        "schema": "org.gnome.desktop.interface",
+        "entries": [
+          {
+            "schema": "org.gnome.desktop.interface",
+            "key": "color-scheme",
+            "raw": "'prefer-dark'",
+            "value": "prefer-dark"
+          },
+          {
+            "schema": "org.gnome.desktop.interface",
+            "key": "clock-format",
+            "raw": "'24h'",
+            "value": "24h"
+          }
+        ],
+        "count": 2,
+        "argv": [
+          "gsettings",
+          "list-recursively",
+          "org.gnome.desktop.interface"
+        ],
+        "dry_run": false
+      }
+    }
+  ]
+}

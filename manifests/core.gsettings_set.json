@@ -1,0 +1,187 @@
+{
+  "name": "gsettings.set",
+  "description": "Validates a GSettings schema, key, and GVariant text value, then writes the setting via gsettings set. Supports dry_run to preview the validated argv without modifying the host desktop.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "schema": {
+      "type": "string",
+      "required": true,
+      "description": "Dotted GSettings schema identifier such as org.gnome.desktop.interface."
+    },
+    "key": {
+      "type": "string",
+      "required": true,
+      "description": "GSettings key name within the schema such as color-scheme."
+    },
+    "value": {
+      "type": "string",
+      "required": true,
+      "description": "GVariant text representation of the value to write, such as 'prefer-dark' or true."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "When true, validate inputs and return the planned argv without modifying any setting."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "gsettings.set"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "schema": {
+          "type": "text"
+        },
+        "key": {
+          "type": "text"
+        },
+        "value": {
+          "type": "json"
+        },
+        "raw_value": {
+          "type": "text"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "applied": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema",
+        "key",
+        "value",
+        "raw_value",
+        "argv",
+        "applied",
+        "dry_run"
+      ]
+    },
+    "capabilities": [
+      "compositor.control",
+      "compositor.dispatch"
+    ],
+    "effects": [
+      "compositor.dispatch"
+    ],
+    "ports": {
+      "inputs": {
+        "schema": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "key": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "value": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "schema": {
+                "type": "text"
+              },
+              "key": {
+                "type": "text"
+              },
+              "value": {
+                "type": "json"
+              },
+              "raw_value": {
+                "type": "text"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "applied": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "schema",
+              "key",
+              "value",
+              "raw_value",
+              "argv",
+              "applied",
+              "dry_run"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "set gsettings key",
+    "write gnome setting"
+  ],
+  "examples": [
+    {
+      "program": "run gsettings.set with schema \"org.gnome.desktop.interface\" and key \"color-scheme\" and value \"'prefer-dark'\" and dry_run true as result",
+      "expected_output": {
+        "schema": "org.gnome.desktop.interface",
+        "key": "color-scheme",
+        "value": "prefer-dark",
+        "raw_value": "'prefer-dark'",
+        "argv": [
+          "gsettings",
+          "set",
+          "org.gnome.desktop.interface",
+          "color-scheme",
+          "'prefer-dark'"
+        ],
+        "applied": false,
+        "dry_run": true
+      }
+    }
+  ]
+}

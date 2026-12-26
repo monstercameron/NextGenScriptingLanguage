@@ -1,0 +1,185 @@
+{
+  "name": "gnome.extensions",
+  "description": "Lists, enables, or disables GNOME Shell extensions with strict extension UUID validation. Supports raw fixture output for list and dry_run for all actions so checks never mutate a host session.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "action": {
+      "type": "string",
+      "required": true,
+      "description": "Extension operation to perform: list, enable, or disable."
+    },
+    "uuid": {
+      "type": "string",
+      "description": "GNOME Shell extension UUID required for enable and disable, such as ubuntu-dock@ubuntu.com."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Optional newline-separated gnome-extensions list output to parse in memory when action is list."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "When true, validate inputs and return the planned argv without running gnome-extensions."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "gnome.extensions"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "action": {
+          "type": "text"
+        },
+        "uuid": {
+          "type": "text",
+          "nullable": true
+        },
+        "extensions": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "applied": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action",
+        "uuid",
+        "extensions",
+        "argv",
+        "applied",
+        "dry_run"
+      ]
+    },
+    "capabilities": [
+      "compositor.inspect",
+      "compositor.control",
+      "compositor.dispatch"
+    ],
+    "effects": [
+      "compositor.dispatch"
+    ],
+    "ports": {
+      "inputs": {
+        "action": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "uuid": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "action": {
+                "type": "text"
+              },
+              "uuid": {
+                "type": "text",
+                "nullable": true
+              },
+              "extensions": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "applied": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "action",
+              "uuid",
+              "extensions",
+              "argv",
+              "applied",
+              "dry_run"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "manage gnome extensions",
+    "toggle gnome shell extension"
+  ],
+  "examples": [
+    {
+      "program": "run gnome.extensions with action \"list\" and raw \"ubuntu-dock@ubuntu.com\\nblur-my-shell@aunetx\" as result",
+      "expected_output": {
+        "action": "list",
+        "uuid": null,
+        "extensions": [
+          "ubuntu-dock@ubuntu.com",
+          "blur-my-shell@aunetx"
+        ],
+        "argv": [
+          "gnome-extensions",
+          "list"
+        ],
+        "applied": false,
+        "dry_run": false
+      }
+    }
+  ]
+}

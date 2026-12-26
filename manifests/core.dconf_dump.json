@@ -1,0 +1,158 @@
+{
+  "name": "dconf.dump",
+  "description": "Dumps a validated dconf directory prefix and decodes its INI stanzas into typed JSON values grouped by section. Supports raw fixture text and dry_run without touching the host database.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "path": {
+      "type": "string",
+      "required": true,
+      "description": "Absolute dconf directory prefix beginning and ending with '/', such as /org/gnome/desktop/interface/."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Optional recorded dconf dump INI output to parse in memory instead of running dconf."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "When true, validate the dconf path and return the planned argv without running dconf."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "dconf.dump"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "path": {
+          "type": "text"
+        },
+        "sections": {
+          "type": "json"
+        },
+        "raw": {
+          "type": "text",
+          "nullable": true
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "dry_run": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "sections",
+        "raw",
+        "argv",
+        "dry_run"
+      ]
+    },
+    "capabilities": [
+      "compositor.inspect"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "path": {
+                "type": "text"
+              },
+              "sections": {
+                "type": "json"
+              },
+              "raw": {
+                "type": "text",
+                "nullable": true
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "dry_run": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "path",
+              "sections",
+              "raw",
+              "argv",
+              "dry_run"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "dump dconf path",
+    "export dconf settings"
+  ],
+  "examples": [
+    {
+      "program": "run dconf.dump with path \"/org/gnome/desktop/interface/\" and raw \"[/]\\ncolor-scheme='prefer-dark'\\n\" as result",
+      "expected_output": {
+        "path": "/org/gnome/desktop/interface/",
+        "sections": {
+          "/": {
+            "color-scheme": "prefer-dark"
+          }
+        },
+        "raw": "[/]\ncolor-scheme='prefer-dark'\n",
+        "argv": [
+          "dconf",
+          "dump",
+          "/org/gnome/desktop/interface/"
+        ],
+        "dry_run": false
+      }
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-use flow::gsettings_value::parse_gvariant_text;
+use flow::gsettings_value::{format_gvariant_text, parse_gvariant_text};
 use serde_json::json;
 
 #[test]
@@ -48,4 +48,23 @@ fn malformed_gsettings_text_returns_a_typed_error() {
             "{bad:?} should explain the failure"
         );
     }
+}
+
+#[test]
+fn gvariant_text_round_trips_json_values() {
+    for value in [
+        json!("dark"),
+        json!("it's\n\tready"),
+        json!(true),
+        json!(42),
+        json!(-3),
+        json!(1.25),
+        json!(2.0),
+        json!(["a", "b"]),
+        json!({"theme": "dark", "scale": 1.25}),
+    ] {
+        let text = format_gvariant_text(&value).unwrap();
+        assert_eq!(parse_gvariant_text(&text).unwrap(), value, "{text}");
+    }
+    assert!(format_gvariant_text(&json!(null)).is_err());
 }

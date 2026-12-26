@@ -1,0 +1,157 @@
+{
+  "name": "gsettings.reset",
+  "description": "Validates a GSettings schema and key, then resets the key to its schema default via gsettings reset. Supports dry_run to preview the planned argv without modifying the host desktop.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "schema": {
+      "type": "string",
+      "required": true,
+      "description": "Dotted GSettings schema identifier such as org.gnome.desktop.interface."
+    },
+    "key": {
+      "type": "string",
+      "required": true,
+      "description": "GSettings key name to reset to its schema default."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "When true, validate inputs and return the planned argv without resetting the key."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "gsettings.reset"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "schema": {
+          "type": "text"
+        },
+        "key": {
+          "type": "text"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "applied": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema",
+        "key",
+        "argv",
+        "applied",
+        "dry_run"
+      ]
+    },
+    "capabilities": [
+      "compositor.control",
+      "compositor.dispatch"
+    ],
+    "effects": [
+      "compositor.dispatch"
+    ],
+    "ports": {
+      "inputs": {
+        "schema": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "key": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "schema": {
+                "type": "text"
+              },
+              "key": {
+                "type": "text"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "applied": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "schema",
+              "key",
+              "argv",
+              "applied",
+              "dry_run"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "reset gsettings key",
+    "restore gnome setting"
+  ],
+  "examples": [
+    {
+      "program": "run gsettings.reset with schema \"org.gnome.desktop.interface\" and key \"color-scheme\" and dry_run true as result",
+      "expected_output": {
+        "schema": "org.gnome.desktop.interface",
+        "key": "color-scheme",
+        "argv": [
+          "gsettings",
+          "reset",
+          "org.gnome.desktop.interface",
+          "color-scheme"
+        ],
+        "applied": false,
+        "dry_run": true
+      }
+    }
+  ]
+}

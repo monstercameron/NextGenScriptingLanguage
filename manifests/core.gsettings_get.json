@@ -1,0 +1,175 @@
+{
+  "name": "gsettings.get",
+  "description": "Reads one key from a validated GSettings schema and decodes its GVariant text into a typed JSON value. Supports raw fixture text and dry_run so checks never touch the host desktop.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "schema": {
+      "type": "string",
+      "required": true,
+      "description": "Dotted GSettings schema identifier such as org.gnome.desktop.interface."
+    },
+    "key": {
+      "type": "string",
+      "required": true,
+      "description": "GSettings key name within the schema such as color-scheme."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Optional recorded gsettings get output to parse in memory instead of running gsettings."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "When true, validate the schema and key and return the planned argv without running gsettings."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "gsettings.get"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "schema": {
+          "type": "text"
+        },
+        "key": {
+          "type": "text"
+        },
+        "raw": {
+          "type": "text",
+          "nullable": true
+        },
+        "value": {
+          "type": "json"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "dry_run": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema",
+        "key",
+        "raw",
+        "value",
+        "argv",
+        "dry_run"
+      ]
+    },
+    "capabilities": [
+      "compositor.inspect"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "schema": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "key": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "schema": {
+                "type": "text"
+              },
+              "key": {
+                "type": "text"
+              },
+              "raw": {
+                "type": "text",
+                "nullable": true
+              },
+              "value": {
+                "type": "json"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "dry_run": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "schema",
+              "key",
+              "raw",
+              "value",
+              "argv",
+              "dry_run"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "read gsettings key",
+    "get gnome setting"
+  ],
+  "examples": [
+    {
+      "program": "run gsettings.get with schema \"org.gnome.desktop.interface\" and key \"color-scheme\" and raw \"'prefer-dark'\" as result",
+      "expected_output": {
+        "schema": "org.gnome.desktop.interface",
+        "key": "color-scheme",
+        "raw": "'prefer-dark'",
+        "value": "prefer-dark",
+        "argv": [
+          "gsettings",
+          "get",
+          "org.gnome.desktop.interface",
+          "color-scheme"
+        ],
+        "dry_run": false
+      }
+    }
+  ]
+}

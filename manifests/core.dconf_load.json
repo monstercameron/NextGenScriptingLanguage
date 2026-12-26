@@ -1,0 +1,174 @@
+{
+  "name": "dconf.load",
+  "description": "Validates a dconf directory prefix and INI stanza payload, canonicalizes the stanzas, and writes them via dconf load. Supports dry_run to preview the canonical payload and argv without touching the host database.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "path": {
+      "type": "string",
+      "required": true,
+      "description": "Absolute dconf directory prefix beginning and ending with '/', such as /org/gnome/desktop/interface/."
+    },
+    "data": {
+      "type": "string",
+      "required": true,
+      "description": "dconf INI stanza text containing section headers and GVariant key=value entries to validate and load."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "When true, validate and canonicalize the payload without invoking dconf load."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "dconf.load"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "path": {
+          "type": "text"
+        },
+        "section_count": {
+          "type": "integer"
+        },
+        "key_count": {
+          "type": "integer"
+        },
+        "canonical": {
+          "type": "text"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "applied": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "section_count",
+        "key_count",
+        "canonical",
+        "argv",
+        "applied",
+        "dry_run"
+      ]
+    },
+    "capabilities": [
+      "compositor.control",
+      "compositor.dispatch"
+    ],
+    "effects": [
+      "compositor.dispatch"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "data": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "path": {
+                "type": "text"
+              },
+              "section_count": {
+                "type": "integer"
+              },
+              "key_count": {
+                "type": "integer"
+              },
+              "canonical": {
+                "type": "text"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "applied": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "path",
+              "section_count",
+              "key_count",
+              "canonical",
+              "argv",
+              "applied",
+              "dry_run"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "load dconf path",
+    "import dconf settings"
+  ],
+  "examples": [
+    {
+      "program": "run dconf.load with path \"/org/gnome/desktop/interface/\" and data \"[/]\\ncolor-scheme='prefer-dark'\\n\" and dry_run true as result",
+      "expected_output": {
+        "path": "/org/gnome/desktop/interface/",
+        "section_count": 1,
+        "key_count": 1,
+        "canonical": "[/]\ncolor-scheme='prefer-dark'\n",
+        "argv": [
+          "dconf",
+          "load",
+          "/org/gnome/desktop/interface/"
+        ],
+        "applied": false,
+        "dry_run": true
+      }
+    }
+  ]
+}

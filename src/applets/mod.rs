@@ -19,6 +19,7 @@ mod file_test;
 mod filesystem;
 mod formats;
 mod glob;
+mod gsettings;
 mod hash;
 mod hypr;
 mod i18n;
@@ -464,6 +465,13 @@ pub fn execute_with_context(
         "dbus.call" => dbus::call(args, context),
         "dbus.wait_name" => dbus::wait_name(args, context),
         "notify.send.payload" => dbus::notify_payload(args, context),
+        "gsettings.get" => gsettings::get(args, cwd, context),
+        "gsettings.set" => gsettings::set(args, cwd, context),
+        "gsettings.reset" => gsettings::reset(args, cwd, context),
+        "gsettings.list" => gsettings::list(args, cwd, context),
+        "dconf.dump" => gsettings::dconf_dump(args, cwd, context),
+        "dconf.load" => gsettings::dconf_load(args, cwd, context),
+        "gnome.extensions" => gsettings::extensions(args, cwd, context),
         "lock.try" => lock::try_lock(args, context),
         "lock.acquire" => lock::acquire(args, context),
         "lock.held" => lock::held(args, context),

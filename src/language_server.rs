@@ -168,6 +168,7 @@ pub fn run_with_io<R: Read, W: Write>(reader: R, writer: W, registry: Registry) 
                         "signatureHelpProvider": { "triggerCharacters": [" ", ","] },
                         "workspaceSymbolProvider": true,
                         "inlayHintProvider": true,
+                        "documentFormattingProvider": true,
                         "codeLensProvider": { "resolveProvider": false },
                     "workspace": { "workspaceFolders": { "supported": true, "changeNotifications": true } }
                     },
@@ -391,10 +392,21 @@ pub fn run_with_io<R: Read, W: Write>(reader: R, writer: W, registry: Registry) 
             }
             "workspace/symbol" => Some(workspace_symbols(&params, &documents, &workspace)),
             "textDocument/inlayHint" => Some(if inlay_hints_enabled {
-                inlay_hints(&params, &documents)
+                let doc_registry =
+                    document_registry_for_request(&params, &documents, &workspace, &registry);
+                inlay_hints(&params, &documents, &doc_registry)
             } else {
                 json!([])
             }),
+            "textDocument/formatting" => match document_formatting(&params, &documents) {
+                Ok(edits) => Some(edits),
+                Err(message) => {
+                    if let Some(id) = id.as_ref() {
+                        write_error(&mut writer, id, -32803, &message)?;
+                    }
+                    None
+                }
+            },
             "textDocument/codeLens" => {
                 let doc_registry =
                     document_registry_for_request(&params, &documents, &workspace, &registry);
@@ -3741,21 +3753,9 @@ fn hover(
     let program_path =
         local_file_path(uri).map_or_else(|| uri.to_owned(), |path| path.display().to_string());
     let effects = step_effects_markdown(&document.text, &program_path, position.line + 1, registry);
-    let binding = binding_hover_markdown(&document.text, offset, &program_path);
+    let binding = binding_hover_markdown(&document.text, offset, &program_path, registry);
     if let Some(manifest) = manifest_at(&document.text, offset, manifests) {
-        let contract = manifest.contract();
-        let details = json!({
-            "name": contract["name"],
-            "parameters": contract["parameters_schema"],
-            "output": contract["io"]["output_schema"],
-            "ports": contract.get("ports").cloned().unwrap_or(JsonValue::Null),
-            "execution": contract["execution"]
-        });
-        let mut value = format!(
-            "### Execute applet `{}`\n\n```json\n{}\n```",
-            manifest.name,
-            serde_json::to_string_pretty(&details).unwrap_or_default()
-        );
+        let mut value = format_applet_signature_markdown(manifest);
         if let Some(effects) = &effects {
             value = format!("{effects}\n\n{value}");
         }
@@ -3773,11 +3773,61 @@ fn hover(
     json!({ "contents": { "kind": "markdown", "value": value } })
 }
 
-/// Markdown naming the binding at `offset`: its kind and the line that introduces
-/// it. A declared input also states its type and its `described as` text, rendered
-/// by the same `help` describer the command-line help uses.
-fn binding_hover_markdown(source: &str, offset: usize, program_path: &str) -> Option<String> {
-    let site = binding_site_at(source, offset)?;
+/// Renders an applet contract as a readable signature card instead of raw JSON.
+fn format_applet_signature_markdown(manifest: &crate::manifest::Manifest) -> String {
+    let params = manifest_signature_params(manifest);
+    let formatted_params: Vec<String> = params
+        .iter()
+        .map(|param| {
+            let opt = if param.required { "" } else { "?" };
+            format!("{}{opt}: {}", param.name, param.kind)
+        })
+        .collect();
+    let return_type = manifest_inferred_output_type(manifest).map(|ty| ty.label);
+    let signature = match return_type {
+        Some(ret) => format!(
+            "{}({}) -> {ret}",
+            manifest.name,
+            formatted_params.join(", ")
+        ),
+        None => format!("{}({})", manifest.name, formatted_params.join(", ")),
+    };
+    let mut sections = vec![format!("```execute\n{signature}\n```")];
+    if let Some(description) = manifest
+        .contract()
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        sections.push(description.to_owned());
+    }
+    let doc_lines: Vec<String> = params
+        .iter()
+        .filter_map(|param| {
+            param.documentation.as_deref().map(|doc| {
+                let opt = if param.required { "" } else { "?" };
+                format!("- `{}{opt}: {}` — {}", param.name, param.kind, doc.trim())
+            })
+        })
+        .collect();
+    if !doc_lines.is_empty() {
+        sections.push(doc_lines.join("\n"));
+    }
+    sections.join("\n\n")
+}
+
+/// Markdown naming the binding at `offset`: its kind, introducing line, and
+/// inferred static type (including closed label sets when known). A declared
+/// input also reports its default, source, choices, and `described as` text.
+fn binding_hover_markdown(
+    source: &str,
+    offset: usize,
+    program_path: &str,
+    registry: &Registry,
+) -> Option<String> {
+    let analysis = analyze_bindings(source, registry)?;
+    let site = analysis.site_at(source, offset)?;
     let mut value = format!(
         "`{}` is {}, introduced at line {}.",
         site.name,
@@ -3803,8 +3853,44 @@ fn binding_hover_markdown(source: &str, offset: usize, program_path: &str) -> Op
         if let Some(kind) = entry["type"].as_str() {
             value.push_str(&format!(" Type: {}.", escape_markdown(kind)));
         }
+        if let Some(choices) = input
+            .choices
+            .as_deref()
+            .filter(|choices| !choices.is_empty())
+        {
+            let formatted = choices
+                .iter()
+                .map(|choice| format!("{choice:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            value.push_str(&format!(" Allowed values: {formatted}."));
+        }
+        if !entry["default"].is_null() {
+            let default_text = match &entry["default"] {
+                JsonValue::String(text) => format!("{text:?}"),
+                other => other.to_string(),
+            };
+            value.push_str(&format!(" Default: `{default_text}`."));
+        }
+        if let Some(src) = entry["source"].as_str().filter(|text| !text.is_empty()) {
+            value.push_str(&format!(" Source: {}.", escape_markdown(src)));
+        }
         if let Some(description) = entry["description"].as_str() {
             value.push_str(&format!("\n\n{}", escape_markdown(description)));
+        }
+    } else if let Some(inferred) = &site.inferred_type {
+        value.push_str(&format!(" Type: {}.", escape_markdown(&inferred.label)));
+        if let Some(values) = inferred
+            .closed_values
+            .as_deref()
+            .filter(|values| !values.is_empty())
+        {
+            let formatted = values
+                .iter()
+                .map(|item| format!("{item:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            value.push_str(&format!(" Allowed values: {formatted}."));
         }
     }
     Some(value)
@@ -3883,29 +3969,1401 @@ fn definition(params: &JsonValue, documents: &BTreeMap<String, Document>) -> Jso
     json!({ "uri": uri, "range": range_from_offsets(&document.text, symbol.start, symbol.end) })
 }
 
-/// The introduction of the binding named by the word at `offset`: the nearest
-/// introduction at or before the word's line, as the validator resolves a use.
-/// Returns None for a position on no word, a quoted word, or a name the program
-/// does not introduce before that line.
-fn binding_definition_at(source: &str, offset: usize) -> Option<(String, SymbolLocation)> {
-    let word = lexical_words(source)
-        .into_iter()
-        .find(|word| !word.quoted && word.text_start <= offset && offset <= word.text_end)?;
-    let name = &source[word.text_start..word.text_end];
+/// Static type inferred for a binding or applet output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InferredBindingType {
+    label: String,
+    item_type: Option<Box<InferredBindingType>>,
+    fields: BTreeMap<String, InferredBindingType>,
+    closed_values: Option<Vec<String>>,
+}
+
+impl InferredBindingType {
+    fn simple(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            item_type: None,
+            fields: BTreeMap::new(),
+            closed_values: None,
+        }
+    }
+
+    fn list_of(item: InferredBindingType) -> Self {
+        Self {
+            label: format!("list of {}", item.label),
+            item_type: Some(Box::new(item)),
+            fields: BTreeMap::new(),
+            closed_values: None,
+        }
+    }
+
+    fn record_with_fields(fields: BTreeMap<String, InferredBindingType>) -> Self {
+        let label = if fields.is_empty() {
+            "record".to_owned()
+        } else {
+            let entries = fields
+                .iter()
+                .map(|(name, ty)| format!("{name}: {}", ty.label))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("record {{{entries}}}")
+        };
+        Self {
+            label,
+            item_type: None,
+            fields,
+            closed_values: None,
+        }
+    }
+
+    fn with_closed_values(mut self, values: Vec<String>) -> Self {
+        if !values.is_empty() {
+            self.closed_values = Some(values);
+        }
+        self
+    }
+
+    fn from_input_type(kind: crate::ast::InputType) -> Self {
+        match kind {
+            crate::ast::InputType::TextList => Self::list_of(Self::simple("text")),
+            crate::ast::InputType::IntegerList => Self::list_of(Self::simple("integer")),
+            crate::ast::InputType::UnsignedIntegerList => {
+                Self::list_of(Self::simple("unsigned integer"))
+            }
+            crate::ast::InputType::UsizeList => Self::list_of(Self::simple("usize")),
+            crate::ast::InputType::JsonList => Self::list_of(Self::simple("json")),
+            other => Self::simple(input_type_label(&other)),
+        }
+    }
+
+    fn from_input_declaration(input: &crate::ast::InputDeclaration) -> Self {
+        let ty = Self::from_input_type(input.kind);
+        match &input.choices {
+            Some(choices) if !choices.is_empty() => ty.with_closed_values(choices.clone()),
+            _ => ty,
+        }
+    }
+
+    fn from_output_type(kind: crate::contracts::OutputType) -> Self {
+        match kind {
+            crate::contracts::OutputType::Bytes => Self::simple("bytes"),
+            crate::contracts::OutputType::Text => Self::simple("text"),
+            crate::contracts::OutputType::Path => Self::simple("path"),
+            crate::contracts::OutputType::Integer => Self::simple("integer"),
+            crate::contracts::OutputType::UnsignedInteger => Self::simple("unsigned integer"),
+            crate::contracts::OutputType::Usize => Self::simple("usize"),
+            crate::contracts::OutputType::Number => Self::simple("number"),
+            crate::contracts::OutputType::Boolean => Self::simple("boolean"),
+            crate::contracts::OutputType::Json => Self::simple("json"),
+            crate::contracts::OutputType::Record => Self::simple("record"),
+            crate::contracts::OutputType::List => Self::simple("list"),
+        }
+    }
+
+    fn from_value_schema(
+        schema: &crate::contracts::ValueSchema,
+        closed_override: Option<Vec<String>>,
+    ) -> Self {
+        let mut ty = match schema.kind {
+            crate::contracts::OutputType::List => match schema.items.as_deref() {
+                Some(items) => Self::list_of(Self::from_value_schema(items, None)),
+                None => Self::simple("list"),
+            },
+            crate::contracts::OutputType::Record => {
+                let fields = schema
+                    .fields
+                    .iter()
+                    .map(|(name, field)| (name.clone(), Self::from_value_schema(field, None)))
+                    .collect();
+                Self::record_with_fields(fields)
+            }
+            other => Self::from_output_type(other),
+        };
+        if let Some(values) = closed_override.or_else(|| schema.enum_values.clone()) {
+            ty = ty.with_closed_values(values);
+        }
+        ty
+    }
+
+    fn from_output_schema(
+        output: &crate::contracts::OutputSchema,
+        enum_from_call: &BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        let mut ty = match output.kind {
+            crate::contracts::OutputType::List => match output.items.as_deref() {
+                Some(items) => Self::list_of(Self::from_value_schema(items, None)),
+                None => Self::simple("list"),
+            },
+            crate::contracts::OutputType::Record => {
+                let fields = output
+                    .fields
+                    .iter()
+                    .map(|(name, field)| {
+                        let closed = enum_from_call.get(name).cloned();
+                        (name.clone(), Self::from_value_schema(field, closed))
+                    })
+                    .collect();
+                Self::record_with_fields(fields)
+            }
+            other => Self::from_output_type(other),
+        };
+        if let Some(values) = output.enum_values.clone() {
+            ty = ty.with_closed_values(values);
+        }
+        ty
+    }
+
+    fn from_ast_value(
+        value: &crate::ast::Value,
+        env: &BTreeMap<String, InferredBindingType>,
+    ) -> Option<Self> {
+        match value {
+            crate::ast::Value::Reference(name) => env.get(name).cloned(),
+            crate::ast::Value::String(text) if text.contains('\0') => Some(Self::simple("json")),
+            crate::ast::Value::String(_) => Some(Self::simple("text")),
+            crate::ast::Value::Integer(_) => Some(Self::simple("integer")),
+            crate::ast::Value::Number(number) if number.as_i64().is_some() => {
+                Some(Self::simple("integer"))
+            }
+            crate::ast::Value::Number(number) if number.as_u64().is_some() => {
+                Some(Self::simple("unsigned integer"))
+            }
+            crate::ast::Value::Number(_) => Some(Self::simple("number")),
+            crate::ast::Value::Bool(_) => Some(Self::simple("boolean")),
+            crate::ast::Value::List(items) => {
+                if items.is_empty() {
+                    return Some(Self::simple("list"));
+                }
+                let mut iter = items.iter().map(|item| Self::from_ast_value(item, env));
+                let first = iter.next()??;
+                if iter.all(|item| item.as_ref().is_some_and(|ty| ty.label == first.label)) {
+                    Some(Self::list_of(first))
+                } else {
+                    Some(Self::list_of(Self::simple("json")))
+                }
+            }
+            crate::ast::Value::Record(map) => {
+                let mut fields = BTreeMap::new();
+                for (key, entry) in map {
+                    if let Some(ty) = Self::from_ast_value(entry, env) {
+                        fields.insert(key.clone(), ty);
+                    }
+                }
+                Some(Self::record_with_fields(fields))
+            }
+            crate::ast::Value::Null => Some(Self::simple("json")),
+        }
+    }
+
+    fn resolve_pointer(&self, pointer: &str) -> Option<&Self> {
+        let trimmed = pointer.strip_prefix('/')?;
+        if trimmed.is_empty() {
+            return Some(self);
+        }
+        let mut current = self;
+        for raw_segment in trimmed.split('/') {
+            let segment = raw_segment.replace("~1", "/").replace("~0", "~");
+            current = current.fields.get(&segment)?;
+        }
+        Some(current)
+    }
+
+    fn from_take(
+        kind: crate::ast::InputType,
+        pointer: Option<&str>,
+        source_type: Option<&InferredBindingType>,
+    ) -> Self {
+        let base = Self::from_input_type(kind);
+        let Some(field) =
+            source_type.and_then(|source| pointer.and_then(|ptr| source.resolve_pointer(ptr)))
+        else {
+            return base;
+        };
+        if matches!(kind, crate::ast::InputType::Json) {
+            return field.clone();
+        }
+        match &field.closed_values {
+            Some(values) if !values.is_empty() => base.with_closed_values(values.clone()),
+            _ => base,
+        }
+    }
+
+    fn hint_label(&self) -> String {
+        match self.closed_values.as_deref() {
+            Some(values) if !values.is_empty() && values.len() <= 8 => {
+                let choices = values
+                    .iter()
+                    .map(|value| format!("{value:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                format!("{} ({choices})", self.label)
+            }
+            _ => self.label.clone(),
+        }
+    }
+}
+
+fn manifest_inferred_output_type(
+    manifest: &crate::manifest::Manifest,
+) -> Option<InferredBindingType> {
+    if let Some(output) = manifest
+        .execution_contract()
+        .and_then(|contract| contract.output.as_ref())
+    {
+        return Some(InferredBindingType::from_output_schema(
+            output,
+            &BTreeMap::new(),
+        ));
+    }
+    let contract = manifest.contract();
+    let schema_type = contract.pointer("/io/output_schema/type")?.as_str()?;
+    let label = match schema_type {
+        "bytes" => "bytes",
+        "text" => "text",
+        "path" => "path",
+        "integer" => "integer",
+        "unsigned_integer" => "unsigned integer",
+        "usize" => "usize",
+        "number" => "number",
+        "boolean" => "boolean",
+        "json" => "json",
+        "object" | "record" => "record",
+        "array" | "list" => "list",
+        _ => return None,
+    };
+    Some(InferredBindingType::simple(label))
+}
+
+fn call_inferred_output_type(
+    call: &crate::ast::Invocation,
+    registry: &Registry,
+    env: &BTreeMap<String, InferredBindingType>,
+) -> Option<InferredBindingType> {
+    if call.direct {
+        return None;
+    }
+    let manifest = registry.resolve_call(call).ok()?;
+    let Some(output) = manifest
+        .execution_contract()
+        .and_then(|contract| contract.output.as_ref())
+    else {
+        return manifest_inferred_output_type(manifest);
+    };
+    let mut enum_from_call = BTreeMap::new();
+    for (field, parameter) in &output.enum_from_parameter {
+        if let Some(crate::ast::Value::List(items)) = call.parameters.get(parameter.as_str()) {
+            if let Some(values) = items
+                .iter()
+                .map(|item| match item {
+                    crate::ast::Value::String(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<String>>>()
+            {
+                enum_from_call.insert(field.clone(), values);
+            }
+        }
+    }
+    if let Some(parameter) = output.same_as_parameter.as_deref() {
+        if let Some(value) = call.parameters.get(parameter) {
+            if let Some(arg_type) = InferredBindingType::from_ast_value(value, env) {
+                if output.kind == crate::contracts::OutputType::List {
+                    if let Some(item) = arg_type.item_type {
+                        return Some(InferredBindingType::list_of(*item));
+                    }
+                } else if let Some(item) = arg_type.item_type {
+                    return Some(*item);
+                } else if !matches!(arg_type.label.as_str(), "list" | "record") {
+                    return Some(arg_type);
+                }
+            }
+        }
+    }
+    Some(InferredBindingType::from_output_schema(
+        output,
+        &enum_from_call,
+    ))
+}
+
+fn for_each_item_type(
+    values: &crate::ast::Value,
+    env: &BTreeMap<String, InferredBindingType>,
+) -> Option<InferredBindingType> {
+    match values {
+        crate::ast::Value::Reference(name) => env.get(name).and_then(|ty| {
+            ty.item_type
+                .as_deref()
+                .cloned()
+                .or_else(|| (ty.label == "json").then(|| InferredBindingType::simple("json")))
+        }),
+        crate::ast::Value::List(items) if items.is_empty() => None,
+        crate::ast::Value::List(items) => {
+            let mut iter = items
+                .iter()
+                .map(|item| InferredBindingType::from_ast_value(item, env));
+            let first = iter.next()??;
+            if iter.all(|item| item.as_ref().is_some_and(|ty| ty.label == first.label)) {
+                Some(first)
+            } else {
+                Some(InferredBindingType::simple("json"))
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScopeOwner {
+    Main,
+    Definition(String),
+}
+
+#[derive(Debug, Clone)]
+struct ScopeRegion {
+    owner: ScopeOwner,
+    scope_path: Vec<usize>,
+    start_line: usize,
+    end_line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct BindingRecord {
+    name: String,
+    line: usize,
+    kind: &'static str,
+    owner: ScopeOwner,
+    declaration: SymbolLocation,
+    scope_path: Vec<usize>,
+    scope_end_line: Option<usize>,
+    explicit_take: bool,
+    inferred_type: Option<InferredBindingType>,
+}
+
+struct BindingAnalysis {
+    records: Vec<BindingRecord>,
+    def_ranges: BTreeMap<String, (usize, usize)>,
+    regions: Vec<ScopeRegion>,
+    words: Vec<Word>,
+}
+
+fn block_last_line_by_indent(source_lines: &[&str], header_line: usize) -> usize {
+    let Some(header_index) = header_line.checked_sub(1) else {
+        return header_line;
+    };
+    let Some(header) = source_lines.get(header_index) else {
+        return header_line;
+    };
+    let header_indent = header
+        .bytes()
+        .take_while(|byte| *byte == b' ' || *byte == b'\t')
+        .count();
+    let mut last = header_line;
+    for (offset, line) in source_lines[header_index + 1..].iter().enumerate() {
+        if crate::parser::strip_comment(line).trim().is_empty() {
+            continue;
+        }
+        let indent = line
+            .bytes()
+            .take_while(|byte| *byte == b' ' || *byte == b'\t')
+            .count();
+        if indent <= header_indent {
+            break;
+        }
+        last = header_line + 1 + offset;
+    }
+    last
+}
+
+fn catch_body_end(steps: &[crate::ast::Step], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut index = start;
+    while index < steps.len() {
+        match steps[index].kind {
+            crate::ast::StepKind::Try { .. } => depth += 1,
+            crate::ast::StepKind::Finally if depth == 0 => return index,
+            crate::ast::StepKind::EndTry => {
+                if depth == 0 {
+                    return index;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    steps.len()
+}
+
+fn analyze_bindings(source: &str, registry: &Registry) -> Option<BindingAnalysis> {
     let program = crate::parser::parse(source).ok()?;
-    let introduction = crate::diagnostics::binding_introductions(&program)
-        .into_iter()
-        .filter(|introduction| introduction.name == name && introduction.line <= word.line)
-        .max_by_key(|introduction| introduction.line)?;
-    let location = binding_name_location(source, introduction.line, name)?;
-    Some((name.to_owned(), location))
+    let source_lines: Vec<&str> = source.split('\n').collect();
+    let words = lexical_words(source);
+    let mut def_ranges = BTreeMap::new();
+    for (name, definition) in program.definitions.iter() {
+        let last = block_last_line_by_indent(&source_lines, definition.line);
+        def_ranges.insert(name.clone(), (definition.line, last));
+    }
+
+    let mut analysis = BindingAnalysis {
+        records: Vec::new(),
+        def_ranges,
+        regions: Vec::new(),
+        words,
+    };
+    let mut next_scope_id = 1usize;
+
+    // Main program scope.
+    let main_owner = ScopeOwner::Main;
+    let main_root_path = vec![0usize];
+    let mut main_env = BTreeMap::new();
+    for input in &program.inputs {
+        let ty = InferredBindingType::from_input_declaration(input);
+        main_env.insert(input.name.clone(), ty.clone());
+        analysis.push_record(
+            source,
+            input.name.clone(),
+            input.line,
+            "input",
+            main_owner.clone(),
+            main_root_path.clone(),
+            None,
+            false,
+            Some(ty),
+        );
+    }
+    let mut main_last_json = None;
+    walk_scoped_bindings(
+        source,
+        &source_lines,
+        &program.steps,
+        registry,
+        &main_owner,
+        &main_root_path,
+        None,
+        &mut next_scope_id,
+        &mut main_env,
+        &mut main_last_json,
+        &mut analysis,
+    );
+
+    // Reusable program scopes.
+    for (def_name, definition) in program.definitions.iter() {
+        let owner = ScopeOwner::Definition(def_name.clone());
+        let owner_end = analysis.def_ranges.get(def_name).map(|(_, end)| *end);
+        let root_path = vec![0usize];
+        let mut env = BTreeMap::new();
+        for input in &definition.inputs {
+            let ty = InferredBindingType::from_input_declaration(input);
+            env.insert(input.name.clone(), ty.clone());
+            analysis.push_record(
+                source,
+                input.name.clone(),
+                input.line,
+                "input",
+                owner.clone(),
+                root_path.clone(),
+                owner_end,
+                false,
+                Some(ty),
+            );
+        }
+        let mut last_json = None;
+        walk_scoped_bindings(
+            source,
+            &source_lines,
+            &definition.steps,
+            registry,
+            &owner,
+            &root_path,
+            owner_end,
+            &mut next_scope_id,
+            &mut env,
+            &mut last_json,
+            &mut analysis,
+        );
+    }
+
+    Some(analysis)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_scoped_bindings(
+    source: &str,
+    source_lines: &[&str],
+    steps: &[crate::ast::Step],
+    registry: &Registry,
+    owner: &ScopeOwner,
+    scope_path: &[usize],
+    scope_end_line: Option<usize>,
+    next_scope_id: &mut usize,
+    env: &mut BTreeMap<String, InferredBindingType>,
+    last_json_type: &mut Option<InferredBindingType>,
+    analysis: &mut BindingAnalysis,
+) {
+    let record_call_bindings = |call: &crate::ast::Invocation,
+                                line: usize,
+                                env: &mut BTreeMap<String, InferredBindingType>,
+                                last_json_type: &mut Option<InferredBindingType>,
+                                analysis: &mut BindingAnalysis| {
+        let output_type = call_inferred_output_type(call, registry, env);
+        if let Some(binding) = call.binding.as_deref() {
+            if let Some(ty) = &output_type {
+                env.insert(binding.to_owned(), ty.clone());
+            } else {
+                env.remove(binding);
+            }
+            analysis.push_record(
+                source,
+                binding.to_owned(),
+                line,
+                "result",
+                owner.clone(),
+                scope_path.to_vec(),
+                scope_end_line,
+                false,
+                output_type.clone(),
+            );
+        }
+        if let Some(status) = call.status_binding.as_deref() {
+            let ty = InferredBindingType::simple("integer");
+            env.insert(status.to_owned(), ty.clone());
+            analysis.push_record(
+                source,
+                status.to_owned(),
+                line,
+                "status",
+                owner.clone(),
+                scope_path.to_vec(),
+                scope_end_line,
+                false,
+                Some(ty),
+            );
+        }
+        if let Some(result) = call.result_binding.as_deref() {
+            let ty = InferredBindingType::simple("json");
+            env.insert(result.to_owned(), ty.clone());
+            analysis.push_record(
+                source,
+                result.to_owned(),
+                line,
+                "result",
+                owner.clone(),
+                scope_path.to_vec(),
+                scope_end_line,
+                false,
+                Some(ty),
+            );
+        }
+        *last_json_type = output_type;
+    };
+
+    let mut index = 0usize;
+    while index < steps.len() {
+        let step = &steps[index];
+        match &step.kind {
+            crate::ast::StepKind::Loop { kind, end } => {
+                let finish = index.saturating_add(*end);
+                let body_end_idx = finish.saturating_sub(1).min(steps.len());
+                let block_last = block_last_line_by_indent(source_lines, step.line);
+                let body_max = steps[index..body_end_idx]
+                    .iter()
+                    .map(|item| item.line)
+                    .max()
+                    .unwrap_or(step.line);
+                let end_line = block_last.max(body_max);
+                let scope_id = *next_scope_id;
+                *next_scope_id += 1;
+                let mut child_path = scope_path.to_vec();
+                child_path.push(scope_id);
+                analysis.regions.push(ScopeRegion {
+                    owner: owner.clone(),
+                    scope_path: child_path.clone(),
+                    start_line: step.line,
+                    end_line,
+                });
+                let mut body_env = env.clone();
+                if let crate::ast::LoopKind::ForEach { binding, values } = kind {
+                    let item_type = for_each_item_type(values, &body_env);
+                    if let Some(ty) = &item_type {
+                        body_env.insert(binding.clone(), ty.clone());
+                    } else {
+                        body_env.remove(binding);
+                    }
+                    analysis.push_record(
+                        source,
+                        binding.clone(),
+                        step.line,
+                        "loop variable",
+                        owner.clone(),
+                        child_path.clone(),
+                        Some(end_line),
+                        false,
+                        item_type,
+                    );
+                }
+                if finish > index + 1 && finish <= steps.len() {
+                    let mut body_last_json = None;
+                    walk_scoped_bindings(
+                        source,
+                        source_lines,
+                        &steps[index + 1..finish - 1],
+                        registry,
+                        owner,
+                        &child_path,
+                        Some(end_line),
+                        next_scope_id,
+                        &mut body_env,
+                        &mut body_last_json,
+                        analysis,
+                    );
+                    index = finish;
+                    continue;
+                }
+            }
+            crate::ast::StepKind::TempScope { binding, end, .. } => {
+                let finish = index.saturating_add(*end);
+                let body_end_idx = finish.saturating_sub(1).min(steps.len());
+                let block_last = block_last_line_by_indent(source_lines, step.line);
+                let body_max = steps[index..body_end_idx]
+                    .iter()
+                    .map(|item| item.line)
+                    .max()
+                    .unwrap_or(step.line);
+                let end_line = block_last.max(body_max);
+                let scope_id = *next_scope_id;
+                *next_scope_id += 1;
+                let mut child_path = scope_path.to_vec();
+                child_path.push(scope_id);
+                analysis.regions.push(ScopeRegion {
+                    owner: owner.clone(),
+                    scope_path: child_path.clone(),
+                    start_line: step.line,
+                    end_line,
+                });
+                let mut body_env = env.clone();
+                let ty = InferredBindingType::simple("path");
+                body_env.insert(binding.clone(), ty.clone());
+                analysis.push_record(
+                    source,
+                    binding.clone(),
+                    step.line,
+                    "scope",
+                    owner.clone(),
+                    child_path.clone(),
+                    Some(end_line),
+                    false,
+                    Some(ty),
+                );
+                if finish > index + 1 && finish <= steps.len() {
+                    let mut body_last_json = None;
+                    walk_scoped_bindings(
+                        source,
+                        source_lines,
+                        &steps[index + 1..finish - 1],
+                        registry,
+                        owner,
+                        &child_path,
+                        Some(end_line),
+                        next_scope_id,
+                        &mut body_env,
+                        &mut body_last_json,
+                        analysis,
+                    );
+                    index = finish;
+                    continue;
+                }
+            }
+            crate::ast::StepKind::Catch { binding, .. } => {
+                let body_end_idx = catch_body_end(steps, index + 1);
+                let block_last = block_last_line_by_indent(source_lines, step.line);
+                let body_max = steps[index..body_end_idx]
+                    .iter()
+                    .map(|item| item.line)
+                    .max()
+                    .unwrap_or(step.line);
+                let end_line = block_last.max(body_max);
+                let scope_id = *next_scope_id;
+                *next_scope_id += 1;
+                let mut child_path = scope_path.to_vec();
+                child_path.push(scope_id);
+                analysis.regions.push(ScopeRegion {
+                    owner: owner.clone(),
+                    scope_path: child_path.clone(),
+                    start_line: step.line,
+                    end_line,
+                });
+                let mut body_env = env.clone();
+                let ty = InferredBindingType::simple("json");
+                body_env.insert(binding.clone(), ty.clone());
+                analysis.push_record(
+                    source,
+                    binding.clone(),
+                    step.line,
+                    "error",
+                    owner.clone(),
+                    child_path.clone(),
+                    Some(end_line),
+                    false,
+                    Some(ty),
+                );
+                let mut body_last_json = None;
+                walk_scoped_bindings(
+                    source,
+                    source_lines,
+                    &steps[index + 1..body_end_idx],
+                    registry,
+                    owner,
+                    &child_path,
+                    Some(end_line),
+                    next_scope_id,
+                    &mut body_env,
+                    &mut body_last_json,
+                    analysis,
+                );
+                index = body_end_idx;
+                continue;
+            }
+            crate::ast::StepKind::Invoke { call, .. } => {
+                record_call_bindings(call, step.line, env, last_json_type, analysis);
+            }
+            crate::ast::StepKind::CallProgram { call, end, .. } => {
+                let ty = InferredBindingType::simple("text");
+                if let Some(binding) = call.binding.as_deref() {
+                    env.insert(binding.to_owned(), ty.clone());
+                    analysis.push_record(
+                        source,
+                        binding.to_owned(),
+                        step.line,
+                        "result",
+                        owner.clone(),
+                        scope_path.to_vec(),
+                        scope_end_line,
+                        false,
+                        Some(ty),
+                    );
+                }
+                if let Some(status) = call.status_binding.as_deref() {
+                    let st = InferredBindingType::simple("integer");
+                    env.insert(status.to_owned(), st.clone());
+                    analysis.push_record(
+                        source,
+                        status.to_owned(),
+                        step.line,
+                        "status",
+                        owner.clone(),
+                        scope_path.to_vec(),
+                        scope_end_line,
+                        false,
+                        Some(st),
+                    );
+                }
+                if let Some(result) = call.result_binding.as_deref() {
+                    let rt = InferredBindingType::simple("json");
+                    env.insert(result.to_owned(), rt.clone());
+                    analysis.push_record(
+                        source,
+                        result.to_owned(),
+                        step.line,
+                        "result",
+                        owner.clone(),
+                        scope_path.to_vec(),
+                        scope_end_line,
+                        false,
+                        Some(rt),
+                    );
+                }
+                *last_json_type = None;
+                let finish = index.saturating_add(*end);
+                if finish > index + 1 && finish <= steps.len() {
+                    index = finish;
+                    continue;
+                }
+            }
+            crate::ast::StepKind::TaskGroup {
+                binding,
+                tasks,
+                each,
+                ..
+            } => {
+                if let Some(each) = each {
+                    let end_line = block_last_line_by_indent(source_lines, step.line);
+                    let scope_id = *next_scope_id;
+                    *next_scope_id += 1;
+                    let mut child_path = scope_path.to_vec();
+                    child_path.push(scope_id);
+                    analysis.regions.push(ScopeRegion {
+                        owner: owner.clone(),
+                        scope_path: child_path.clone(),
+                        start_line: step.line,
+                        end_line,
+                    });
+                    let item_type = for_each_item_type(&each.values, env);
+                    analysis.push_record(
+                        source,
+                        each.binding.clone(),
+                        step.line,
+                        "loop variable",
+                        owner.clone(),
+                        child_path,
+                        Some(end_line),
+                        false,
+                        item_type,
+                    );
+                } else {
+                    for task in tasks {
+                        record_call_bindings(task, step.line, env, last_json_type, analysis);
+                    }
+                }
+                let ty = InferredBindingType::simple("json");
+                env.insert(binding.clone(), ty.clone());
+                analysis.push_record(
+                    source,
+                    binding.clone(),
+                    step.line,
+                    "task",
+                    owner.clone(),
+                    scope_path.to_vec(),
+                    scope_end_line,
+                    false,
+                    Some(ty),
+                );
+                *last_json_type = None;
+            }
+            crate::ast::StepKind::SpawnJob { name, stages } => {
+                analysis.push_record(
+                    source,
+                    name.clone(),
+                    step.line,
+                    "job",
+                    owner.clone(),
+                    scope_path.to_vec(),
+                    scope_end_line,
+                    false,
+                    None,
+                );
+                for stage in stages {
+                    record_call_bindings(&stage.call, stage.line, env, last_json_type, analysis);
+                }
+            }
+            crate::ast::StepKind::InspectJob { binding, .. } => {
+                let ty = InferredBindingType::simple("json");
+                env.insert(binding.clone(), ty.clone());
+                analysis.push_record(
+                    source,
+                    binding.clone(),
+                    step.line,
+                    "job",
+                    owner.clone(),
+                    scope_path.to_vec(),
+                    scope_end_line,
+                    false,
+                    Some(ty),
+                );
+            }
+            crate::ast::StepKind::AwaitJob {
+                status_binding,
+                result_binding,
+                ..
+            } => {
+                if let Some(status) = status_binding.as_deref() {
+                    let ty = InferredBindingType::simple("integer");
+                    env.insert(status.to_owned(), ty.clone());
+                    analysis.push_record(
+                        source,
+                        status.to_owned(),
+                        step.line,
+                        "status",
+                        owner.clone(),
+                        scope_path.to_vec(),
+                        scope_end_line,
+                        false,
+                        Some(ty),
+                    );
+                }
+                if let Some(result) = result_binding.as_deref() {
+                    let ty = InferredBindingType::simple("json");
+                    env.insert(result.to_owned(), ty.clone());
+                    analysis.push_record(
+                        source,
+                        result.to_owned(),
+                        step.line,
+                        "result",
+                        owner.clone(),
+                        scope_path.to_vec(),
+                        scope_end_line,
+                        false,
+                        Some(ty),
+                    );
+                }
+                *last_json_type = None;
+            }
+            crate::ast::StepKind::BindValue {
+                source: value,
+                binding,
+            } => {
+                let ty = InferredBindingType::from_ast_value(value, env);
+                if let Some(ty) = &ty {
+                    env.insert(binding.clone(), ty.clone());
+                } else {
+                    env.remove(binding);
+                }
+                analysis.push_record(
+                    source,
+                    binding.clone(),
+                    step.line,
+                    "result",
+                    owner.clone(),
+                    scope_path.to_vec(),
+                    scope_end_line,
+                    false,
+                    ty,
+                );
+            }
+            crate::ast::StepKind::CaptureBytes { binding } => {
+                let ty = InferredBindingType::simple("bytes");
+                env.insert(binding.clone(), ty.clone());
+                analysis.push_record(
+                    source,
+                    binding.clone(),
+                    step.line,
+                    "result",
+                    owner.clone(),
+                    scope_path.to_vec(),
+                    scope_end_line,
+                    false,
+                    Some(ty),
+                );
+            }
+            crate::ast::StepKind::ParseJson { binding } => {
+                let ty = last_json_type
+                    .clone()
+                    .filter(|ty| {
+                        !ty.fields.is_empty()
+                            || ty.label.starts_with("list of ")
+                            || ty.label == "record"
+                            || ty.label == "json"
+                    })
+                    .unwrap_or_else(|| InferredBindingType::simple("json"));
+                env.insert(binding.clone(), ty.clone());
+                analysis.push_record(
+                    source,
+                    binding.clone(),
+                    step.line,
+                    "result",
+                    owner.clone(),
+                    scope_path.to_vec(),
+                    scope_end_line,
+                    false,
+                    Some(ty),
+                );
+            }
+            crate::ast::StepKind::TakeJson {
+                pointer,
+                source: from_value,
+                kind,
+                binding,
+            } => {
+                let src_ty = match from_value {
+                    crate::ast::Value::Reference(name) => env.get(name),
+                    _ => None,
+                };
+                let ty = InferredBindingType::from_take(*kind, Some(pointer.as_str()), src_ty);
+                env.insert(binding.clone(), ty.clone());
+                analysis.push_record(
+                    source,
+                    binding.clone(),
+                    step.line,
+                    "result",
+                    owner.clone(),
+                    scope_path.to_vec(),
+                    scope_end_line,
+                    true,
+                    Some(ty),
+                );
+            }
+            crate::ast::StepKind::TakeJsonDynamic {
+                source: from_value,
+                kind,
+                binding,
+                ..
+            } => {
+                let src_ty = match from_value {
+                    crate::ast::Value::Reference(name) => env.get(name),
+                    _ => None,
+                };
+                let ty = InferredBindingType::from_take(*kind, None, src_ty);
+                env.insert(binding.clone(), ty.clone());
+                analysis.push_record(
+                    source,
+                    binding.clone(),
+                    step.line,
+                    "result",
+                    owner.clone(),
+                    scope_path.to_vec(),
+                    scope_end_line,
+                    true,
+                    Some(ty),
+                );
+            }
+            crate::ast::StepKind::Read { binding, .. }
+            | crate::ast::StepKind::ReadStdin { binding }
+            | crate::ast::StepKind::ReadCallInput { binding } => {
+                if let Some(binding) = binding.as_deref() {
+                    let ty = InferredBindingType::simple("text");
+                    env.insert(binding.to_owned(), ty.clone());
+                    analysis.push_record(
+                        source,
+                        binding.to_owned(),
+                        step.line,
+                        "result",
+                        owner.clone(),
+                        scope_path.to_vec(),
+                        scope_end_line,
+                        false,
+                        Some(ty),
+                    );
+                }
+                *last_json_type = None;
+            }
+            crate::ast::StepKind::UseValue { .. }
+            | crate::ast::StepKind::UseBytes { .. }
+            | crate::ast::StepKind::EncodeJson { .. }
+            | crate::ast::StepKind::Save { .. }
+            | crate::ast::StepKind::Append { .. }
+            | crate::ast::StepKind::Exit { .. }
+            | crate::ast::StepKind::Fail { .. } => {
+                *last_json_type = None;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+}
+
+impl BindingAnalysis {
+    #[allow(clippy::too_many_arguments)]
+    fn push_record(
+        &mut self,
+        source: &str,
+        name: String,
+        line: usize,
+        kind: &'static str,
+        owner: ScopeOwner,
+        scope_path: Vec<usize>,
+        scope_end_line: Option<usize>,
+        explicit_take: bool,
+        inferred_type: Option<InferredBindingType>,
+    ) {
+        let Some(declaration) = binding_name_location_in(source, &self.words, line, &name) else {
+            return;
+        };
+        self.records.push(BindingRecord {
+            name,
+            line,
+            kind,
+            owner,
+            declaration,
+            scope_path,
+            scope_end_line,
+            explicit_take,
+            inferred_type,
+        });
+    }
+
+    fn owner_for_line(&self, line: usize) -> ScopeOwner {
+        self.def_ranges
+            .iter()
+            .find(|(_, (start, end))| line >= *start && line <= *end)
+            .map(|(name, _)| ScopeOwner::Definition(name.clone()))
+            .unwrap_or(ScopeOwner::Main)
+    }
+
+    fn scope_path_for_line(&self, owner: &ScopeOwner, line: usize) -> Vec<usize> {
+        self.regions
+            .iter()
+            .filter(|region| {
+                &region.owner == owner && line >= region.start_line && line <= region.end_line
+            })
+            .max_by_key(|region| region.scope_path.len())
+            .map(|region| region.scope_path.clone())
+            .unwrap_or_else(|| vec![0usize])
+    }
+
+    fn resolve_word(&self, source: &str, word: &Word) -> Option<&BindingRecord> {
+        if word.quoted || is_non_reference_word(source, word) {
+            return None;
+        }
+        let name = &source[word.text_start..word.text_end];
+        let owner = self.owner_for_line(word.line);
+        let word_scope = self.scope_path_for_line(&owner, word.line);
+        self.records
+            .iter()
+            .filter(|record| {
+                if record.name != name || record.owner != owner {
+                    return false;
+                }
+                if !word_scope.starts_with(&record.scope_path) {
+                    return false;
+                }
+                if record.scope_end_line.is_some_and(|end| word.line > end) {
+                    return false;
+                }
+                if record.line > word.line {
+                    return false;
+                }
+                if record.line == word.line {
+                    if word.text_start < record.declaration.start {
+                        return false;
+                    }
+                    // On `for each x in x`, the RHS `x` reads the outer binding, not `x`.
+                    if record.kind == "loop variable" && word.text_start > record.declaration.start
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .max_by_key(|record| {
+                (
+                    record.scope_path.len(),
+                    record.line,
+                    record.declaration.start,
+                )
+            })
+    }
+
+    fn site_at(&self, source: &str, offset: usize) -> Option<BindingSite> {
+        let word = self
+            .words
+            .iter()
+            .find(|word| !word.quoted && word.text_start <= offset && offset <= word.text_end)?;
+        let record = self.resolve_word(source, word)?;
+        Some(BindingSite {
+            name: record.name.clone(),
+            line: record.line,
+            kind: record.kind,
+            owner: record.owner.clone(),
+            scope_path: record.scope_path.clone(),
+            declaration: record.declaration.clone(),
+            inferred_type: record.inferred_type.clone(),
+            word: SymbolLocation {
+                start: word.text_start,
+                end: word.text_end,
+                line: word.line,
+            },
+        })
+    }
+
+    fn word_spans_for(&self, source: &str, site: &BindingSite) -> Vec<(usize, usize)> {
+        self.words
+            .iter()
+            .filter(|word| {
+                !word.quoted
+                    && source[word.text_start..word.text_end] == site.name
+                    && self.resolve_word(source, word).is_some_and(|record| {
+                        record.owner == site.owner
+                            && record.line == site.line
+                            && record.declaration.start == site.declaration.start
+                    })
+            })
+            .map(|word| (word.text_start, word.text_end))
+            .collect()
+    }
+}
+
+/// Returns true when a lexical word sits in a non-reference syntactic position
+/// (such as an applet parameter key, an `accept`/`take` type keyword, or a
+/// reusable program name) so binding navigation and rename never collide with it.
+fn is_non_reference_word(source: &str, word: &Word) -> bool {
+    let Some(line_idx) = word.line.checked_sub(1) else {
+        return false;
+    };
+    let Some((line_start, line_end)) = line_bounds(source, line_idx) else {
+        return false;
+    };
+    let Some(raw_line) = source.get(line_start..line_end) else {
+        return false;
+    };
+    let code_line = crate::parser::strip_comment(raw_line);
+    let tokens = tokenize_semantic_line(code_line, line_start);
+    let mut start = 0usize;
+    if tokens.len() >= 2
+        && tokens[0].kind == RawSemanticKind::Word
+        && tokens[1].kind == RawSemanticKind::Operator
+        && source.get(tokens[1].start..tokens[1].end) == Some(":")
+    {
+        start = 2;
+    }
+    let slice = &tokens[start..];
+    let tok_text = |index: usize| -> Option<&str> {
+        let token = slice.get(index)?;
+        (token.kind == RawSemanticKind::Word)
+            .then(|| source.get(token.start..token.end))
+            .flatten()
+    };
+    let is_target = |index: usize| -> bool {
+        slice
+            .get(index)
+            .is_some_and(|token| token.start == word.text_start && token.end == word.text_end)
+    };
+
+    // `define a program named NAME`
+    if tok_text(0) == Some("define")
+        && tok_text(1) == Some("a")
+        && tok_text(2) == Some("program")
+        && tok_text(3) == Some("named")
+        && is_target(4)
+    {
+        return true;
+    }
+    // `run|then program NAME` or `pipe to program NAME`
+    if matches!(tok_text(0), Some("run" | "then")) && tok_text(1) == Some("program") && is_target(2)
+    {
+        return true;
+    }
+    if tok_text(0) == Some("pipe")
+        && tok_text(1) == Some("to")
+        && tok_text(2) == Some("program")
+        && is_target(3)
+    {
+        return true;
+    }
+    // `accept NAME as TYPE ...`: type words after `as` are not references.
+    if tok_text(0) == Some("accept") && tok_text(2) == Some("as") {
+        let mut cursor = 3usize;
+        while cursor < slice.len() {
+            if matches!(
+                tok_text(cursor),
+                Some("one" | "from" | "with" | "described" | "matching")
+            ) {
+                break;
+            }
+            if is_target(cursor) {
+                return true;
+            }
+            cursor += 1;
+        }
+    }
+    // `take TYPE ... from ...`: type words after `take` are not references.
+    if tok_text(0) == Some("take") {
+        let mut cursor = 1usize;
+        while cursor < slice.len() && cursor <= 3 {
+            if matches!(tok_text(cursor), Some("from" | "at" | "as"))
+                || slice
+                    .get(cursor)
+                    .is_some_and(|token| token.kind != RawSemanticKind::Word)
+            {
+                break;
+            }
+            if is_target(cursor) {
+                return true;
+            }
+            cursor += 1;
+        }
+    }
+    // Parameter keys in `run|then|pipe to|if run|while run|interactively ... with KEY VAL [and KEY VAL]`.
+    let head_len = if matches!(tok_text(0), Some("if" | "while")) && tok_text(1) == Some("run") {
+        Some(2)
+    } else if tok_text(0) == Some("pipe") && tok_text(1) == Some("to") {
+        Some(2)
+    } else if matches!(tok_text(0), Some("run" | "then" | "interactively")) {
+        Some(1)
+    } else {
+        None
+    };
+    if let Some(head_len) = head_len {
+        let mut bracket_depth = 0usize;
+        let mut brace_depth = 0usize;
+        let mut with_index = None;
+        for (index, token) in slice.iter().enumerate().skip(head_len) {
+            if token.kind == RawSemanticKind::Operator {
+                match source.get(token.start..token.end) {
+                    Some("[") => bracket_depth += 1,
+                    Some("]") => bracket_depth = bracket_depth.saturating_sub(1),
+                    Some("{") => brace_depth += 1,
+                    Some("}") => brace_depth = brace_depth.saturating_sub(1),
+                    _ => {}
+                }
+                continue;
+            }
+            if bracket_depth == 0 && brace_depth == 0 {
+                if tok_text(index) == Some("with") {
+                    with_index = Some(index);
+                    break;
+                }
+                if matches!(tok_text(index), Some("as" | "and" | "succeeds" | "fails")) {
+                    break;
+                }
+            }
+        }
+        if let Some(with_index) = with_index {
+            let mut expecting_key = true;
+            let mut bracket_depth = 0usize;
+            let mut brace_depth = 0usize;
+            for (index, token) in slice.iter().enumerate().skip(with_index + 1) {
+                if token.kind == RawSemanticKind::Operator {
+                    match source.get(token.start..token.end) {
+                        Some("[") => bracket_depth += 1,
+                        Some("]") => bracket_depth = bracket_depth.saturating_sub(1),
+                        Some("{") => brace_depth += 1,
+                        Some("}") => brace_depth = brace_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    continue;
+                }
+                if bracket_depth > 0 || brace_depth > 0 {
+                    continue;
+                }
+                if let Some(text) = tok_text(index) {
+                    if text == "as" && !expecting_key {
+                        break;
+                    }
+                    if text == "and" {
+                        expecting_key = true;
+                        continue;
+                    }
+                    if expecting_key {
+                        if is_invocation_suffix_word(text) {
+                            break;
+                        }
+                        if is_target(index) {
+                            return true;
+                        }
+                        expecting_key = false;
+                        continue;
+                    }
+                } else if expecting_key {
+                    expecting_key = false;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The introduction of the binding named by the word at `offset`, resolved with
+/// lexical scope awareness across main, reusable program, loop, catch, and
+/// temporary scopes.
+fn binding_definition_at(source: &str, offset: usize) -> Option<(String, SymbolLocation)> {
+    let analysis = analyze_bindings(source, &Registry::default())?;
+    let site = analysis.site_at(source, offset)?;
+    Some((site.name, site.declaration))
 }
 
 /// The range of the name `name` on its introducing line (1-based). When the name
 /// occurs more than once there, the occurrence that follows an introducing keyword
-/// (`as`, `each`, `catch`, `accept`) wins, else the first occurrence.
+/// (`as`, `each`, `catch`, `accept`, `spawn`) wins, else the first occurrence.
 fn binding_name_location(source: &str, line: usize, name: &str) -> Option<SymbolLocation> {
     let words = lexical_words(source);
+    binding_name_location_in(source, &words, line, name)
+}
+
+fn binding_name_location_in(
+    source: &str,
+    words: &[Word],
+    line: usize,
+    name: &str,
+) -> Option<SymbolLocation> {
     let occurrences = (0..words.len())
         .filter(|&index| {
             words[index].line == line
@@ -3917,9 +5375,9 @@ fn binding_name_location(source: &str, line: usize, name: &str) -> Option<Symbol
         .iter()
         .copied()
         .find(|&index| {
-            ["as", "each", "catch", "accept"]
+            ["as", "each", "catch", "accept", "spawn"]
                 .iter()
-                .any(|keyword| index > 0 && word_eq(source, &words, index - 1, keyword))
+                .any(|keyword| index > 0 && word_eq(source, words, index - 1, keyword))
         })
         .or_else(|| occurrences.first().copied())?;
     let word = &words[index];
@@ -3936,75 +5394,36 @@ struct BindingSite {
     /// The line of the introduction and its kind (see `diagnostics::binding_introductions`).
     line: usize,
     kind: &'static str,
+    owner: ScopeOwner,
+    scope_path: Vec<usize>,
     /// The introducing occurrence of the name on the introduction's line.
     declaration: SymbolLocation,
-    /// The line of the next introduction of the same name after `line`, if any.
-    next_line: Option<usize>,
+    inferred_type: Option<InferredBindingType>,
     /// The word at the position that was resolved.
     word: SymbolLocation,
 }
 
-/// The binding named by the word at `offset`, resolved as `binding_definition_at`
-/// resolves it, together with the span of its next introduction.
+/// The binding named by the word at `offset`, resolved with lexical scope rules.
 fn binding_site_at(source: &str, offset: usize) -> Option<BindingSite> {
-    let word = lexical_words(source)
-        .into_iter()
-        .find(|word| !word.quoted && word.text_start <= offset && offset <= word.text_end)?;
-    let name = source[word.text_start..word.text_end].to_owned();
-    let program = crate::parser::parse(source).ok()?;
-    let introductions = crate::diagnostics::binding_introductions(&program);
-    let introduction = introductions
-        .iter()
-        .filter(|introduction| introduction.name == name && introduction.line <= word.line)
-        .max_by_key(|introduction| introduction.line)?;
-    let next_line = introductions
-        .iter()
-        .filter(|next| next.name == name && next.line > introduction.line)
-        .map(|next| next.line)
-        .min();
-    let declaration = binding_name_location(source, introduction.line, &name)?;
-    Some(BindingSite {
-        line: introduction.line,
-        kind: introduction.kind,
-        declaration,
-        next_line,
-        word: SymbolLocation {
-            start: word.text_start,
-            end: word.text_end,
-            line: word.line,
-        },
-        name,
-    })
+    analyze_bindings(source, &Registry::default())?.site_at(source, offset)
 }
 
-/// The byte spans of the binding's words: each whole-word, unquoted occurrence
-/// of its name from its introduction's line up to, not including, the next
-/// introduction of the same name, in source order. The introduction itself is
-/// the first span. Quoted text and comments are never words here.
-fn binding_word_spans(source: &str, site: &BindingSite) -> Vec<(usize, usize)> {
-    lexical_words(source)
-        .into_iter()
-        .filter(|word| {
-            !word.quoted
-                && word.line >= site.line
-                && site.next_line.is_none_or(|next| word.line < next)
-                && source[word.text_start..word.text_end] == site.name
-        })
-        .map(|word| (word.text_start, word.text_end))
-        .collect()
-}
-
-/// The references of the binding at `offset`, from `binding_word_spans`.
+/// The references of the binding at `offset`, scoped to its lexical binding and
+/// skipping string literals, comments, parameter keys, and unrelated scopes.
 fn binding_references(
     uri: &str,
     source: &str,
     offset: usize,
     include_declaration: bool,
 ) -> JsonValue {
-    let Some(site) = binding_site_at(source, offset) else {
+    let Some(analysis) = analyze_bindings(source, &Registry::default()) else {
         return JsonValue::Null;
     };
-    let locations = binding_word_spans(source, &site)
+    let Some(site) = analysis.site_at(source, offset) else {
+        return JsonValue::Null;
+    };
+    let locations = analysis
+        .word_spans_for(source, &site)
         .into_iter()
         .filter(|(start, _)| include_declaration || *start != site.declaration.start)
         .map(|(start, end)| json!({ "uri": uri, "range": range_from_offsets(source, start, end) }))
@@ -4017,11 +5436,10 @@ fn binding_references(
 /// name gets what `rename` returns. `Err` refuses the rename with a message.
 /// A document with a parse error has no bindings to resolve, so it gets no edit.
 ///
-/// The new name must be a binding name as the parser reads one
-/// (`parser::parse_binding_identifier`: `parser::is_identifier`, not `true`, `false`
-/// or `null`). Bindings share one flat scope in the validator, so the name is refused
-/// when any introduction in the document already uses it, which also covers a
-/// declared input; it is refused when it names a program in the file.
+/// The new name must be a valid Execute binding identifier (not `true`, `false`,
+/// `null`, or a reserved statement keyword). It is refused if it names a reusable
+/// program, a declared input in the same scope, or another binding whose lexical
+/// scope overlaps the renamed binding.
 fn binding_rename(
     params: &JsonValue,
     documents: &BTreeMap<String, Document>,
@@ -4042,12 +5460,20 @@ fn binding_rename(
     if program_symbol_at(source, offset).is_some() {
         return Ok(None);
     }
-    let Some(site) = binding_site_at(source, offset) else {
+    let Some(analysis) = analyze_bindings(source, &Registry::default()) else {
+        return Ok(None);
+    };
+    let Some(site) = analysis.site_at(source, offset) else {
         return Ok(None);
     };
     if !is_completion_binding_word(new_name) {
         return Err(format!(
             "`{new_name}` is not a valid binding name: it must start with a letter or underscore, use only letters, digits and underscores, and cannot be true, false or null"
+        ));
+    }
+    if crate::parser::STATEMENT_KEYWORDS.contains(&new_name) {
+        return Err(format!(
+            "`{new_name}` is not a valid binding name: it is a reserved keyword"
         ));
     }
     if new_name == site.name {
@@ -4061,27 +5487,24 @@ fn binding_rename(
             "`{new_name}` names a program in this file, so it cannot name a binding"
         ));
     }
-    let Ok(program) = crate::parser::parse(source) else {
-        return Ok(None);
-    };
-    let introductions = crate::diagnostics::binding_introductions(&program);
-    if introductions
-        .iter()
-        .any(|introduction| introduction.name == new_name && introduction.kind == "input")
-    {
+    if analysis.records.iter().any(|record| {
+        record.owner == site.owner && record.name == new_name && record.kind == "input"
+    }) {
         return Err(format!(
             "`{new_name}` is a declared input, so it cannot name a binding"
         ));
     }
-    if introductions
-        .iter()
-        .any(|introduction| introduction.name == new_name)
-    {
+    let scopes_overlap = |a: &[usize], b: &[usize]| a.starts_with(b) || b.starts_with(a);
+    if analysis.records.iter().any(|record| {
+        record.owner == site.owner
+            && record.name == new_name
+            && scopes_overlap(&record.scope_path, &site.scope_path)
+    }) {
         return Err(format!(
-            "`{new_name}` is already introduced in this document; bindings share one flat scope, so renaming to it would merge two bindings"
+            "`{new_name}` is already introduced in this document; renaming to it would shadow or merge two bindings in scope"
         ));
     }
-    let spans = binding_word_spans(source, &site);
+    let spans = analysis.word_spans_for(source, &site);
     if spans.len() > MAX_RENAME_EDITS {
         return Err("the binding has too many occurrences to rename at once".to_owned());
     }
@@ -5136,38 +6559,9 @@ fn signature_help_in(
                         .any(|phrase| phrase == operation)
             })
         })?;
-        let contract = manifest.contract();
-        let required: BTreeSet<&str> = contract
-            .pointer("/parameters_schema/required")
-            .and_then(JsonValue::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(JsonValue::as_str)
-            .collect();
-        let mut params = Vec::new();
-        if let Some(properties) = contract
-            .pointer("/parameters_schema/properties")
-            .and_then(JsonValue::as_object)
-        {
-            for (name, schema) in properties {
-                let kind = schema
-                    .get("type")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("value")
-                    .to_owned();
-                let documentation = schema
-                    .get("description")
-                    .and_then(JsonValue::as_str)
-                    .map(str::to_owned);
-                params.push(SignatureParam {
-                    name: name.clone(),
-                    kind,
-                    required: required.contains(name.as_str()),
-                    documentation,
-                });
-            }
-        }
-        let doc = contract
+        let params = manifest_signature_params(manifest);
+        let doc = manifest
+            .contract()
             .get("description")
             .and_then(JsonValue::as_str)
             .map(str::to_owned);
@@ -5474,9 +6868,77 @@ fn collect_workspace_symbols_in(
     }
 }
 
+/// Extracts sorted parameter descriptors (required first, then optional;
+/// alphabetical within each group) for signature help and applet hover cards.
+fn manifest_signature_params(manifest: &crate::manifest::Manifest) -> Vec<SignatureParam> {
+    let contract = manifest.contract();
+    let required: BTreeSet<&str> = contract
+        .pointer("/parameters_schema/required")
+        .and_then(JsonValue::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    let mut params = Vec::new();
+    if let Some(properties) = contract
+        .pointer("/parameters_schema/properties")
+        .and_then(JsonValue::as_object)
+    {
+        for (name, schema) in properties {
+            let kind = schema
+                .get("type")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("value")
+                .to_owned();
+            let documentation = schema
+                .get("description")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned);
+            params.push(SignatureParam {
+                name: name.clone(),
+                kind,
+                required: required.contains(name.as_str()),
+                documentation,
+            });
+        }
+    }
+    params.sort_by(|left, right| {
+        right
+            .required
+            .cmp(&left.required)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    params
+}
+
+/// Formats an entire document with `crate::format::full_document_text_edit`.
+fn document_formatting(
+    params: &JsonValue,
+    documents: &BTreeMap<String, Document>,
+) -> std::result::Result<JsonValue, String> {
+    let Some(uri) = params
+        .pointer("/textDocument/uri")
+        .and_then(JsonValue::as_str)
+    else {
+        return Ok(json!([]));
+    };
+    let Some(document) = documents.get(uri) else {
+        return Ok(json!([]));
+    };
+    match crate::format::full_document_text_edit(&document.text) {
+        Ok(Some(edit)) => Ok(json!([edit])),
+        Ok(None) => Ok(json!([])),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Inlay hints for the request's range. Only the client's opt-in (see `run_with_io`)
 /// enables them; this function answers the hints for a document.
-fn inlay_hints(params: &JsonValue, documents: &BTreeMap<String, Document>) -> JsonValue {
+fn inlay_hints(
+    params: &JsonValue,
+    documents: &BTreeMap<String, Document>,
+    registry: &Registry,
+) -> JsonValue {
     let Some(uri) = params
         .pointer("/textDocument/uri")
         .and_then(JsonValue::as_str)
@@ -5494,7 +6956,7 @@ fn inlay_hints(params: &JsonValue, documents: &BTreeMap<String, Document>) -> Js
         .pointer("/range/end/line")
         .and_then(JsonValue::as_u64)
         .unwrap_or(u64::MAX);
-    let hints = inlay_hints_in(&document.text)
+    let hints = inlay_hints_in(&document.text, registry)
         .into_iter()
         .filter(|(line, _)| (first..=last).contains(&(*line as u64)))
         .map(|(_, hint)| hint)
@@ -5502,41 +6964,36 @@ fn inlay_hints(params: &JsonValue, documents: &BTreeMap<String, Document>) -> Js
     json!(hints)
 }
 
-/// One type hint after each `keep status as NAME`, labelled with the static type of
-/// the name: the exit status is always an integer. Returns the 0-based line of each
-/// hint with its LSP `InlayHint`. A document that does not parse gets no hints. Other
-/// step results have no type here: the checker that infers them is not exposed to
-/// the server yet, so they get no hint rather than a guessed one.
-fn inlay_hints_in(source: &str) -> Vec<(usize, JsonValue)> {
-    let Ok(program) = crate::parser::parse(source) else {
+/// Type hints placed right after each binding declaration whose static type is
+/// known (including `keep status`, `keep result`, applet outputs, `use value`,
+/// `parse json`, `capture bytes`, `read`, `for each`, `catch`, `with temporary`,
+/// and `take` bindings when refined or constrained to a closed set of values).
+/// Returns the 0-based line of each hint with its LSP `InlayHint`.
+fn inlay_hints_in(source: &str, registry: &Registry) -> Vec<(usize, JsonValue)> {
+    let Some(analysis) = analyze_bindings(source, registry) else {
         return Vec::new();
     };
-    let words = lexical_words(source);
     let positions = SourcePositions::new(source);
     let mut hints = Vec::new();
-    for introduction in crate::diagnostics::binding_introductions(&program) {
-        if introduction.kind != "status" {
+    for record in &analysis.records {
+        if record.kind == "input" {
             continue;
         }
-        let Some(index) = (3..words.len()).find(|&index| {
-            words[index].line == introduction.line
-                && !words[index].quoted
-                && source[words[index].text_start..words[index].text_end] == introduction.name
-                && word_eq(source, &words, index - 1, "as")
-                && word_eq(source, &words, index - 2, "status")
-                && word_eq(source, &words, index - 3, "keep")
-        }) else {
+        let Some(inferred) = &record.inferred_type else {
             continue;
         };
-        let Some(line) = introduction.line.checked_sub(1) else {
+        if record.explicit_take && inferred.closed_values.is_none() && inferred.fields.is_empty() {
+            continue;
+        }
+        let Some(line) = record.line.checked_sub(1) else {
             continue;
         };
-        let position = positions.position(source, words[index].text_end);
+        let position = positions.position(source, record.declaration.end);
         hints.push((
             line,
             json!({
                 "position": position_json(position),
-                "label": "integer",
+                "label": inferred.hint_label(),
                 "kind": 1,
                 "paddingLeft": true,
             }),

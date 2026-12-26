@@ -78,11 +78,13 @@
     "match": "string"
   },
   "decode.base64": {
+    "output_encoding": "string",
     "padding": "boolean",
     "text": "string",
     "url_safe": "boolean"
   },
   "decode.hex": {
+    "output_encoding": "string",
     "text": "string"
   },
   "decode.url": {
@@ -139,6 +141,11 @@
     "secret": "json",
     "text": "string"
   },
+  "exec.require": {
+    "fail_if_missing": "boolean",
+    "names": "list<string>",
+    "path": "string"
+  },
   "exec.which": {
     "name": "string",
     "names": "list<string>",
@@ -170,9 +177,28 @@
     "path": "path",
     "target": "path"
   },
+  "fs.find": {
+    "extension": "string",
+    "follow_symlinks": "boolean",
+    "include_hidden": "boolean",
+    "kind": "string",
+    "max_depth": "integer",
+    "max_entries": "integer",
+    "max_size": "integer",
+    "min_size": "integer",
+    "name_glob": "string",
+    "newer_than_unix_ms": "integer",
+    "path": "path"
+  },
   "fs.glob": {
     "include_hidden": "boolean",
     "pattern": "string"
+  },
+  "fs.list": {
+    "include_hidden": "boolean",
+    "kind": "string",
+    "max_entries": "integer",
+    "path": "path"
   },
   "fs.move": {
     "from": "path",
@@ -190,6 +216,7 @@
   },
   "fs.stat": {
     "follow": "boolean",
+    "follow_symlinks": "boolean",
     "path": "path"
   },
   "fs.test": {
@@ -233,10 +260,18 @@
     "flags": "list<string>",
     "pattern": "string"
   },
+  "hash.hmac_sha256": {
+    "key": "string",
+    "key_hex": "string",
+    "path": "path",
+    "text": "string"
+  },
   "hash.sha256": {
+    "path": "path",
     "text": "string"
   },
   "hash.sha512": {
+    "path": "path",
     "text": "string"
   },
   "head": {
@@ -1023,8 +1058,10 @@
     "host": "string",
     "interval_ms": "integer",
     "path": "string",
+    "pid": "integer",
     "port": "integer",
     "probe": "string",
+    "since_mtime_ms": "integer",
     "timeout_ms": "integer"
   },
   "wc": {

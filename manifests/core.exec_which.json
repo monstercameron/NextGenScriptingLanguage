@@ -6,7 +6,7 @@
   "parameters": {
     "name": { "type": "string", "description": "One executable name to find. Use names instead to check several." },
     "names": { "type": "list", "items": "string", "description": "Executable names to search for; found is true if any name exists." },
-    "path": { "type": "string", "description": "Optional PATH value to search instead of the process PATH." }
+    "path": { "type": "string", "description": "Optional workflow-scoped PATH value to search instead of the process PATH; empty and relative entries are ignored." }
   },
   "arguments": [
     { "literal": "exec.which" },

@@ -73,6 +73,8 @@ fn listen(
     emit: &mut impl FnMut(&[u8], &AtomicBool, Option<Instant>) -> Result<()>,
     result: &mut ServiceResult,
     mut journal: Option<&mut Journal>,
+    supervision: &SupervisionOptions,
+    health: &mut SupervisionHealth,
 ) -> Result<()> {
     let FiniteRun {
         program: body,
@@ -80,147 +82,115 @@ fn listen(
         options,
         signals,
     } = run;
-    let mut children = Children::default();
-    let mut source_manifest: Option<&Manifest> = None;
-    let mut reader = match source {
-        ListenSource::Stdin => Reader::Stdin(std::io::stdin()),
-        ListenSource::Applet(call) => {
-            let manifest = registry.resolve_call(call)?;
-            source_manifest = Some(manifest);
-            crate::security::authorize_declared_filesystem_write(
-                registry,
-                manifest,
-                &signals.sensitivity_floor(),
-            )?;
-            let binary = binary_path_for_applet(manifest, call, &options.working_directory)?;
-            let argv = arguments_for_call(call, manifest, &options.inputs)?;
-            stopped(signals)?;
-            let mut command = crate::capabilities::command_for(
-                &binary,
-                argv,
-                registry,
-                &manifest.name,
-                &crate::working_dir::WorkingDirectory::plain(options.working_directory.clone()),
-            )?;
-            super::bind_parent_death_signal(&mut command);
-            let mut child = command
-                .current_dir(&options.working_directory)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .process_group(0)
-                .spawn()
-                .with_context(|| format!("starting listener {:?}", manifest.name))?;
-            signals.record_process_launch();
-            result.launched_processes += 1;
-            let pid = child.id();
-            let reader = Reader::Applet(child.stdout.take().expect("listener stdout"));
-            children.0.push(ManagedChild {
-                child,
-                reaped: false,
-                stderr: None,
-                diagnostic: Vec::new(),
-                diagnostic_truncated: false,
-            });
-            stopped(signals)?;
-            trace_event(
-                options.trace,
-                signals,
-                || serde_json::json!({"event":"listener_spawn","applet":manifest.name_for(call),"pid":pid}),
-            )?;
-            reader
-        }
-    };
-    let fd = reader.as_raw_fd();
-    // Only the applet pipe is private to this process, so only it may be nonblocking. The
-    // inherited stdin shares its status flags with the parent shell and any sibling holding the
-    // same description, so it stays blocking and is read only after poll reports it readable.
-    let _nonblocking = match reader {
-        Reader::Applet(_) => Some(Nonblocking::set(fd)?),
-        Reader::Stdin(_) => None,
-    };
-    // Every applet records its producer offset with each admitted record. Only a manifest
-    // that declares `replayable_stream` restarts its stream from byte 0, so only that producer
-    // has its committed prefix discarded. Live sources (stdin, event monitors, followers) emit
-    // just new events after a restart, so they are never seeked and never refused.
-    let mut skip = match (
-        source_manifest.filter(|manifest| manifest.replayable_stream),
-        journal.as_deref(),
-    ) {
-        (Some(_), Some(journal)) => journal
-            .listener_event_cursor()
-            .map_or(0, |cursor| cursor.stream_offset),
-        _ => 0,
-    };
-    // Producer bytes read so far, including the discarded prefix.
-    let mut stream_offset = 0u64;
-    let mut record = Vec::new();
-    let mut buffer = [0u8; 8192];
-    let mut eof = false;
-    let mut failure_status = None;
-    loop {
+    let restartable_source = matches!(source, ListenSource::Applet(_));
+    let mut attempts: u32 = 0;
+    'supervise: loop {
         stopped(signals)?;
-        reap_listener_children(&mut children, source_manifest, &mut failure_status)?;
-        let readable = match reader {
-            Reader::Applet(_) => true,
-            Reader::Stdin(_) => match crate::platform::unix_ffi::poll_one(fd, libc::POLLIN, 0) {
-                Ok((ready, _)) => ready != 0,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => false,
-                Err(error) => return Err(error).context("polling listener"),
-            },
+        let run_started = Instant::now();
+        let mut children = Children::default();
+        let mut source_manifest: Option<&Manifest> = None;
+        let mut reader = match source {
+            ListenSource::Stdin => Reader::Stdin(std::io::stdin()),
+            ListenSource::Applet(call) => {
+                let manifest = registry.resolve_call(call)?;
+                source_manifest = Some(manifest);
+                crate::security::authorize_declared_filesystem_write(
+                    registry,
+                    manifest,
+                    &signals.sensitivity_floor(),
+                )?;
+                let binary = binary_path_for_applet(manifest, call, &options.working_directory)?;
+                let argv = arguments_for_call(call, manifest, &options.inputs)?;
+                stopped(signals)?;
+                let mut command = crate::capabilities::command_for(
+                    &binary,
+                    argv,
+                    registry,
+                    &manifest.name,
+                    &crate::working_dir::WorkingDirectory::plain(options.working_directory.clone()),
+                )?;
+                super::bind_parent_death_signal(&mut command);
+                let mut child = command
+                    .current_dir(&options.working_directory)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::inherit())
+                    .process_group(0)
+                    .spawn()
+                    .with_context(|| format!("starting listener {:?}", manifest.name))?;
+                signals.record_process_launch();
+                result.launched_processes += 1;
+                let pid = child.id();
+                let reader = Reader::Applet(child.stdout.take().expect("listener stdout"));
+                children.0.push(ManagedChild {
+                    child,
+                    reaped: false,
+                    stderr: None,
+                    diagnostic: Vec::new(),
+                    diagnostic_truncated: false,
+                });
+                stopped(signals)?;
+                trace_event(
+                    options.trace,
+                    signals,
+                    || serde_json::json!({"event":"listener_spawn","applet":manifest.name_for(call),"pid":pid}),
+                )?;
+                reader
+            }
         };
-        if !eof && readable {
-            match reader.read(&mut buffer) {
-                Ok(0) => {
-                    eof = true;
-                    if skip > 0 {
-                        bail!("listener producer ended before its committed stream offset");
-                    }
-                    if !record.is_empty() {
-                        if let Some(journal) = journal.as_deref_mut() {
-                            journal.set_listener_stream_offset(stream_offset);
-                        }
-                        fire(
-                            FiniteRun {
-                                program: body,
-                                registry,
-                                options,
-                                signals,
-                            },
-                            Some((binding, std::mem::take(&mut record))),
-                            emit,
-                            result,
-                            journal.as_deref_mut(),
-                        )?;
-                        reap_listener_children(
-                            &mut children,
-                            source_manifest,
-                            &mut failure_status,
-                        )?;
-                        if finish_listener_at_limit(limits, result, failure_status)? {
-                            return Ok(());
-                        }
+        let fd = reader.as_raw_fd();
+        // Only the applet pipe is private to this process, so only it may be nonblocking. The
+        // inherited stdin shares its status flags with the parent shell and any sibling holding the
+        // same description, so it stays blocking and is read only after poll reports it readable.
+        let nonblocking = match reader {
+            Reader::Applet(_) => Some(Nonblocking::set(fd)?),
+            Reader::Stdin(_) => None,
+        };
+        // Every applet records its producer offset with each admitted record. Only a manifest
+        // that declares `replayable_stream` restarts its stream from byte 0, so only that producer
+        // has its committed prefix discarded. Live sources (stdin, event monitors, followers) emit
+        // just new events after a restart, so they are never seeked and never refused.
+        let mut skip = match (
+            source_manifest.filter(|manifest| manifest.replayable_stream),
+            journal.as_deref(),
+        ) {
+            (Some(_), Some(journal)) => journal
+                .listener_event_cursor()
+                .map_or(0, |cursor| cursor.stream_offset),
+            _ => 0,
+        };
+        // Producer bytes read so far, including the discarded prefix.
+        let mut stream_offset = 0u64;
+        let mut record = Vec::new();
+        let mut buffer = [0u8; 8192];
+        let mut eof = false;
+        let mut failure_status = None;
+        let mut read_error: Option<String> = None;
+        loop {
+            stopped(signals)?;
+            reap_listener_children(&mut children, source_manifest, &mut failure_status)?;
+            let readable = match reader {
+                Reader::Applet(_) => true,
+                Reader::Stdin(_) => {
+                    match crate::platform::unix_ffi::poll_one(fd, libc::POLLIN, 0) {
+                        Ok((ready, _)) => ready != 0,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => false,
+                        Err(error) => return Err(error).context("polling listener"),
                     }
                 }
-                Ok(count) => {
-                    let chunk_start = stream_offset;
-                    stream_offset += count as u64;
-                    let discarded = skip.min(count as u64) as usize;
-                    skip -= discarded as u64;
-                    let mut offset = discarded;
-                    while offset < count {
-                        let (length, terminated) = next_record_segment(
-                            &buffer[offset..count],
-                            record.len(),
-                            limits.max_record_bytes,
-                        )?;
-                        record.extend_from_slice(&buffer[offset..offset + length]);
-                        offset += length;
-                        if terminated {
+            };
+            if !eof && readable {
+                match reader.read(&mut buffer) {
+                    Ok(0) => {
+                        eof = true;
+                        if skip > 0 {
+                            bail!("listener producer ended before its committed stream offset");
+                        }
+                        if !record.is_empty() {
                             if let Some(journal) = journal.as_deref_mut() {
-                                journal.set_listener_stream_offset(chunk_start + offset as u64);
+                                journal.set_listener_stream_offset(stream_offset);
                             }
-                            fire(
+                            fire_supervised(
                                 FiniteRun {
                                     program: body,
                                     registry,
@@ -231,6 +201,8 @@ fn listen(
                                 emit,
                                 result,
                                 journal.as_deref_mut(),
+                                supervision,
+                                health,
                             )?;
                             reap_listener_children(
                                 &mut children,
@@ -238,33 +210,114 @@ fn listen(
                                 &mut failure_status,
                             )?;
                             if finish_listener_at_limit(limits, result, failure_status)? {
+                                health.state = SupervisionState::Stopped;
+                                supervision.notify(health);
                                 return Ok(());
                             }
                         }
                     }
-                    continue;
+                    Ok(count) => {
+                        let chunk_start = stream_offset;
+                        stream_offset += count as u64;
+                        let discarded = skip.min(count as u64) as usize;
+                        skip -= discarded as u64;
+                        let mut offset = discarded;
+                        while offset < count {
+                            let (length, terminated) = next_record_segment(
+                                &buffer[offset..count],
+                                record.len(),
+                                limits.max_record_bytes,
+                            )?;
+                            record.extend_from_slice(&buffer[offset..offset + length]);
+                            offset += length;
+                            if terminated {
+                                if let Some(journal) = journal.as_deref_mut() {
+                                    journal.set_listener_stream_offset(chunk_start + offset as u64);
+                                }
+                                fire_supervised(
+                                    FiniteRun {
+                                        program: body,
+                                        registry,
+                                        options,
+                                        signals,
+                                    },
+                                    Some((binding, std::mem::take(&mut record))),
+                                    emit,
+                                    result,
+                                    journal.as_deref_mut(),
+                                    supervision,
+                                    health,
+                                )?;
+                                reap_listener_children(
+                                    &mut children,
+                                    source_manifest,
+                                    &mut failure_status,
+                                )?;
+                                if finish_listener_at_limit(limits, result, failure_status)? {
+                                    health.state = SupervisionState::Stopped;
+                                    supervision.notify(health);
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        if supervision.restart_policy.is_some() && restartable_source {
+                            read_error = Some(format!("reading listener: {error}"));
+                            eof = true;
+                        } else {
+                            return Err(error).context("reading listener");
+                        }
+                    }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error).context("reading listener"),
             }
-        }
-        if eof && children.0.iter().all(|child| child.reaped) {
-            finish_listener(failure_status)?;
-            return Ok(());
-        }
-        let mut descriptor = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `descriptor` is one live pollfd and nfds is 0 or 1, so poll reads at most
-        // that entry. `fd` is the open descriptor of `reader`, which is alive in this loop.
-        let ready = unsafe { libc::poll(&mut descriptor, if eof { 0 } else { 1 }, 20) };
-        if ready == -1 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error).context("polling listener");
+            if (eof && children.0.iter().all(|child| child.reaped)) || read_error.is_some() {
+                drop(nonblocking);
+                drop(reader);
+                drop(children);
+                let (exit, reason) = if let Some(message) = read_error {
+                    (SupervisedExit::Failure, message)
+                } else if let Some(status) = failure_status {
+                    (
+                        SupervisedExit::Failure,
+                        format!("listener failed ({status})"),
+                    )
+                } else {
+                    (
+                        SupervisedExit::CleanExit,
+                        "listener exited cleanly".to_owned(),
+                    )
+                };
+                match supervise_listener_exit(
+                    restartable_source,
+                    exit,
+                    reason,
+                    run_started,
+                    &mut attempts,
+                    signals,
+                    options,
+                    supervision,
+                    health,
+                )? {
+                    ListenerStopAction::Stop => return Ok(()),
+                    ListenerStopAction::Restart => continue 'supervise,
+                }
+            }
+            let mut descriptor = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `descriptor` is one live pollfd with nfds 0 or 1, and `fd` belongs to `reader`, which lives throughout this loop.
+            let ready = unsafe { libc::poll(&mut descriptor, if eof { 0 } else { 1 }, 20) };
+            if ready == -1 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error).context("polling listener");
+                }
             }
         }
     }
@@ -350,6 +403,8 @@ mod native_listener_tests {
             },
             &mut ServiceResult::default(),
             None,
+            &SupervisionOptions::default(),
+            &mut SupervisionHealth::default(),
         );
         FixtureListenerRun { result, output }
     }

@@ -190,6 +190,7 @@ fn save_cron_progress(
 }
 
 #[derive(Default)]
+#[derive(Debug)]
 pub struct ServiceResult {
     pub runs: usize,
     pub cache_hits: usize,
@@ -562,8 +563,6 @@ fn apply_missed_interval_policy(
 }
 
 /// How a supervised listener producer or graph node stopped.
-// Not called by the service loop yet (#555 wiring is a later slice).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SupervisedExit {
     /// A non-zero or signal status, or a handler or node error.
@@ -574,20 +573,18 @@ pub(crate) enum SupervisedExit {
 
 /// Restart budget and backoff for one supervised listener producer or graph node.
 /// Where these values come from (CLI flag or generated unit) is decided by the caller.
-// Not called by the service loop yet (#555 wiring is a later slice).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RestartPolicy {
+pub struct RestartPolicy {
     /// Restarts allowed for consecutive failing runs before the component is given up.
-    pub(crate) max_restarts: u32,
+    pub max_restarts: u32,
     /// A run lasting at least this long counts as healthy and resets the budget and backoff.
-    pub(crate) window: Duration,
+    pub window: Duration,
     /// Delay before the first restart. It doubles for each consecutive restart.
-    pub(crate) initial_backoff: Duration,
+    pub initial_backoff: Duration,
     /// Upper bound on the backoff delay.
-    pub(crate) max_backoff: Duration,
+    pub max_backoff: Duration,
     /// Whether a clean exit is restarted as well as a failure.
-    pub(crate) restart_clean_exit: bool,
+    pub restart_clean_exit: bool,
 }
 
 impl Default for RestartPolicy {
@@ -604,9 +601,7 @@ impl Default for RestartPolicy {
 
 impl RestartPolicy {
     /// Reject policies that would make `restart_decision` meaningless.
-    // Not called by the service loop yet (#555 wiring is a later slice).
-    #[allow(dead_code)]
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if self.window.is_zero() {
             bail!("restart window must be greater than zero");
         }
@@ -618,8 +613,6 @@ impl RestartPolicy {
 }
 
 /// The supervisor's answer for one stopped component.
-// Not called by the service loop yet (#555 wiring is a later slice).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RestartDecision {
     /// Start the component again after this delay.
@@ -635,8 +628,6 @@ pub(crate) enum RestartDecision {
 /// `policy.window` is healthy, so the budget and backoff start over. Otherwise the
 /// delay is `initial_backoff * 2^attempts`, capped at `max_backoff`. The function is
 /// pure: the caller supplies the observations, so it never reads a clock.
-// Not called by the service loop yet (#555 wiring is a later slice).
-#[allow(dead_code)]
 pub(crate) fn restart_decision(
     policy: &RestartPolicy,
     exit: SupervisedExit,
@@ -660,6 +651,291 @@ pub(crate) fn restart_decision(
         .checked_mul(multiplier)
         .unwrap_or(policy.max_backoff);
     RestartDecision::RestartAfter(backoff.min(policy.max_backoff))
+}
+
+/// What a supervised service does when a single handler execution fails.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HandlerFailurePolicy {
+    /// Stop the service on the first unhandled handler failure (default).
+    #[default]
+    Stop,
+    /// Record the failure, mark the service degraded, and continue handling events.
+    // Re-export from src/runtime.rs when CLI/manifest wiring lands (#555).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Continue,
+}
+
+/// Health state of a supervised service or component.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SupervisionState {
+    /// Running normally with no active restart backoff or recent handler failure.
+    #[default]
+    Running,
+    /// Running, but at least one recent handler failed under `HandlerFailurePolicy::Continue`.
+    Degraded,
+    /// Waiting in cancellable backoff before restarting a failed producer.
+    Restarting,
+    /// Restart budget exhausted or fatal failure escalated to stopping the service.
+    Escalated,
+    /// Stopped cleanly or cancelled.
+    Stopped,
+}
+
+impl SupervisionState {
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Degraded => "degraded",
+            Self::Restarting => "restarting",
+            Self::Escalated => "escalated",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+/// Snapshot of supervision health for a service.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SupervisionHealth {
+    pub state: SupervisionState,
+    pub restarts: u32,
+    pub handler_failures: u64,
+    pub consecutive_handler_failures: u64,
+    pub last_error: Option<String>,
+    pub last_backoff: Option<Duration>,
+}
+
+/// Callback invoked whenever a supervised service's health state changes.
+pub type SupervisionHealthObserver = Arc<dyn Fn(&SupervisionHealth) + Send + Sync>;
+
+/// Supervision configuration for persistent services.
+///
+/// The default preserves existing behavior: no automatic listener restarts and
+/// stopping on the first unhandled handler failure.
+#[derive(Clone, Default)]
+pub struct SupervisionOptions {
+    pub restart_policy: Option<RestartPolicy>,
+    pub handler_failure_policy: HandlerFailurePolicy,
+    pub health_observer: Option<SupervisionHealthObserver>,
+}
+
+impl SupervisionOptions {
+    fn notify(&self, health: &SupervisionHealth) {
+        if let Some(observer) = &self.health_observer {
+            observer(health);
+        }
+    }
+}
+
+fn is_service_cancellation_or_deadline(error: &anyhow::Error, signals: &Signals) -> bool {
+    if signals.cancelled.load(Ordering::Relaxed)
+        || signals
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        return true;
+    }
+    error
+        .downcast_ref::<execution_result::ExecutionFailure>()
+        .is_some_and(|failure| failure.result.kind == execution_result::ExecutionKind::Cancelled)
+}
+
+fn wait_backoff(delay: Duration, signals: &Signals) -> Result<()> {
+    if delay.is_zero() {
+        return stopped(signals);
+    }
+    let deadline = Instant::now()
+        .checked_add(delay)
+        .ok_or_else(|| anyhow!("restart backoff deadline is out of range"))?;
+    wait_until(deadline, signals)
+}
+
+fn fire_supervised(
+    run: FiniteRun<'_>,
+    input: Option<(&str, Vec<u8>)>,
+    emit: &mut impl FnMut(&[u8], &AtomicBool, Option<Instant>) -> Result<()>,
+    result: &mut ServiceResult,
+    journal: Option<&mut Journal>,
+    supervision: &SupervisionOptions,
+    health: &mut SupervisionHealth,
+) -> Result<()> {
+    let options = run.options;
+    let signals = run.signals;
+    match fire(run, input, emit, result, journal) {
+        Ok(()) => {
+            if health.consecutive_handler_failures > 0 || health.state == SupervisionState::Degraded
+            {
+                health.consecutive_handler_failures = 0;
+                health.state = SupervisionState::Running;
+                supervision.notify(health);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if is_service_cancellation_or_deadline(&error, signals) {
+                health.state = SupervisionState::Stopped;
+                supervision.notify(health);
+                return Err(error);
+            }
+            let message = format!("{error:#}");
+            match supervision.handler_failure_policy {
+                HandlerFailurePolicy::Stop => {
+                    health.state = SupervisionState::Escalated;
+                    health.last_error = Some(message);
+                    supervision.notify(health);
+                    Err(error)
+                }
+                HandlerFailurePolicy::Continue => {
+                    health.handler_failures = health.handler_failures.saturating_add(1);
+                    health.consecutive_handler_failures =
+                        health.consecutive_handler_failures.saturating_add(1);
+                    health.state = SupervisionState::Degraded;
+                    health.last_error = Some(message.clone());
+                    supervision.notify(health);
+                    trace_event(options.trace, signals, || {
+                        serde_json::json!({
+                            "event": "handler_error",
+                            "policy": "continue",
+                            "handler_failures": health.handler_failures,
+                            "error": message,
+                        })
+                    })?;
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+enum ListenerStopAction {
+    Stop,
+    Restart,
+}
+
+fn supervise_listener_exit(
+    restartable_source: bool,
+    exit: SupervisedExit,
+    reason: String,
+    run_started: Instant,
+    attempts: &mut u32,
+    signals: &Signals,
+    options: &RunOptions,
+    supervision: &SupervisionOptions,
+    health: &mut SupervisionHealth,
+) -> Result<ListenerStopAction> {
+    if !restartable_source {
+        if exit == SupervisedExit::Failure {
+            health.state = SupervisionState::Escalated;
+            health.last_error = Some(reason.clone());
+            supervision.notify(health);
+            bail!("{reason}");
+        }
+        health.state = SupervisionState::Stopped;
+        supervision.notify(health);
+        return Ok(ListenerStopAction::Stop);
+    }
+    let Some(policy) = supervision.restart_policy else {
+        if exit == SupervisedExit::Failure {
+            health.state = SupervisionState::Escalated;
+            health.last_error = Some(reason.clone());
+            supervision.notify(health);
+            bail!("{reason}");
+        }
+        health.state = SupervisionState::Stopped;
+        supervision.notify(health);
+        return Ok(ListenerStopAction::Stop);
+    };
+    let since_last_start = run_started.elapsed();
+    match restart_decision(&policy, exit, *attempts, since_last_start) {
+        RestartDecision::RestartAfter(delay) => {
+            if since_last_start >= policy.window {
+                *attempts = 0;
+            }
+            *attempts = attempts.saturating_add(1);
+            health.restarts = health.restarts.saturating_add(1);
+            health.state = SupervisionState::Restarting;
+            health.last_error = Some(reason.clone());
+            health.last_backoff = Some(delay);
+            supervision.notify(health);
+            trace_event(options.trace, signals, || {
+                serde_json::json!({
+                    "event": "listener_restart",
+                    "attempt": *attempts,
+                    "restarts": health.restarts,
+                    "backoff_ms": delay.as_millis(),
+                    "error": reason,
+                })
+            })?;
+            if let Err(error) = wait_backoff(delay, signals) {
+                health.state = SupervisionState::Stopped;
+                supervision.notify(health);
+                return Err(error);
+            }
+            health.state = if health.consecutive_handler_failures > 0 {
+                SupervisionState::Degraded
+            } else {
+                SupervisionState::Running
+            };
+            supervision.notify(health);
+            Ok(ListenerStopAction::Restart)
+        }
+        RestartDecision::GiveUp => {
+            if exit == SupervisedExit::CleanExit && !policy.restart_clean_exit {
+                health.state = SupervisionState::Stopped;
+                supervision.notify(health);
+                return Ok(ListenerStopAction::Stop);
+            }
+            let escalated = format!("{reason} after {} restart(s)", health.restarts);
+            health.state = SupervisionState::Escalated;
+            health.last_error = Some(escalated.clone());
+            supervision.notify(health);
+            trace_event(options.trace, signals, || {
+                serde_json::json!({
+                    "event": "listener_escalated",
+                    "restarts": health.restarts,
+                    "error": escalated,
+                })
+            })?;
+            bail!("{escalated}");
+        }
+    }
+}
+
+/// Run a foreground service with explicit listener-producer restart and
+/// handler-failure supervision policy.
+// Re-export from src/runtime.rs when CLI/manifest wiring lands (#555).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn run_service_supervised(
+    program: &Program,
+    registry: &Registry,
+    options: &RunOptions,
+    limits: &ServiceLimits,
+    schedule: &ScheduleOptions,
+    supervision: &SupervisionOptions,
+    emit: impl FnMut(&[u8], &AtomicBool, Option<Instant>) -> Result<()>,
+) -> Result<(ServiceResult, SupervisionHealth)> {
+    #[cfg(target_os = "linux")]
+    let _sandbox_probe_run = crate::platform::sandbox::begin_probe_run();
+    schedule.validate()?;
+    let signals = register_service_signals(options)?;
+    let mut health = SupervisionHealth::default();
+    let result = run_service_with_signals(
+        ServiceRequest {
+            program,
+            registry,
+            options,
+            limits,
+            checkpoint: None,
+            schedule_options: *schedule,
+            schedule_state: None,
+            signals,
+            additional_sensitivity: None,
+            supervision,
+            health: &mut health,
+        },
+        emit,
+    )?;
+    Ok((result, health))
 }
 
 /// Run a foreground service. No OS cron, launchd or systemd configuration is changed.
@@ -766,6 +1042,8 @@ pub fn run_service_with_schedule_state(
     let _sandbox_probe_run = crate::platform::sandbox::begin_probe_run();
     schedule.validate()?;
     let signals = register_service_signals(options)?;
+    let supervision = SupervisionOptions::default();
+    let mut health = SupervisionHealth::default();
     run_service_with_signals(
         ServiceRequest {
             program,
@@ -777,6 +1055,8 @@ pub fn run_service_with_schedule_state(
             schedule_state: Some(schedule_state),
             signals,
             additional_sensitivity: None,
+            supervision: &supervision,
+            health: &mut health,
         },
         emit,
     )
@@ -808,6 +1088,8 @@ fn run_service_internal(
     let _sandbox_probe_run = crate::platform::sandbox::begin_probe_run();
     schedule_options.validate()?;
     let signals = register_service_signals(options)?;
+    let supervision = SupervisionOptions::default();
+    let mut health = SupervisionHealth::default();
     run_service_with_signals(
         ServiceRequest {
             program,
@@ -819,6 +1101,8 @@ fn run_service_internal(
             schedule_state: None,
             signals,
             additional_sensitivity: None,
+            supervision: &supervision,
+            health: &mut health,
         },
         emit,
     )
@@ -862,6 +1146,8 @@ pub(crate) fn run_program_module_service(
         max_runs: None,
         max_record_bytes: options.max_output_bytes.max(1),
     };
+    let supervision = SupervisionOptions::default();
+    let mut health = SupervisionHealth::default();
     let result = run_service_with_signals(
         ServiceRequest {
             program: &loaded.program,
@@ -873,6 +1159,8 @@ pub(crate) fn run_program_module_service(
             schedule_state: None,
             signals,
             additional_sensitivity: Some(context.additional_sensitivity),
+            supervision: &supervision,
+            health: &mut health,
         },
         emit,
     );
@@ -902,6 +1190,8 @@ struct ServiceRequest<'a> {
     schedule_state: Option<&'a Path>,
     signals: Signals,
     additional_sensitivity: Option<crate::security::SensitivitySet>,
+    supervision: &'a SupervisionOptions,
+    health: &'a mut SupervisionHealth,
 }
 
 fn run_service_with_signals(
@@ -918,8 +1208,21 @@ fn run_service_with_signals(
         schedule_state,
         mut signals,
         additional_sensitivity,
+        supervision,
+        health,
     } = request;
     schedule_options.validate()?;
+    if let Some(policy) = supervision.restart_policy {
+        policy.validate()?;
+    }
+    if checkpoint.is_some() && supervision.handler_failure_policy == HandlerFailurePolicy::Continue
+    {
+        bail!(
+            "handler failure policy continue cannot be combined with durable service checkpoints"
+        );
+    }
+    health.state = SupervisionState::Running;
+    supervision.notify(health);
     stopped(&signals)?;
     validate(program, registry)?;
     stopped(&signals)?;
@@ -1163,7 +1466,7 @@ fn run_service_with_signals(
     // triggered it. Finish it before starting a new listener or waiting for a
     // future schedule tick.
     if journal.as_ref().is_some_and(Journal::has_pending) {
-        fire(
+        fire_supervised(
             FiniteRun {
                 program: &body,
                 registry,
@@ -1174,8 +1477,12 @@ fn run_service_with_signals(
             &mut emit,
             &mut result,
             journal.as_mut(),
+            supervision,
+            health,
         )?;
         if limit_reached(limits, &result) {
+            health.state = SupervisionState::Stopped;
+            supervision.notify(health);
             return Ok(result);
         }
     }
@@ -1210,7 +1517,7 @@ fn run_service_with_signals(
                     &signals,
                     || serde_json::json!({"event":"interval_tick","lateness_us":lateness,"pending":pending_runs}),
                 )?;
-                fire(
+                fire_supervised(
                     FiniteRun {
                         program: &body,
                         registry,
@@ -1221,8 +1528,12 @@ fn run_service_with_signals(
                     &mut emit,
                     &mut result,
                     journal.as_mut(),
+                    supervision,
+                    health,
                 )?;
                 if limit_reached(limits, &result) {
+                    health.state = SupervisionState::Stopped;
+                    supervision.notify(health);
                     return Ok(result);
                 }
                 let now = Instant::now();
@@ -1275,7 +1586,7 @@ fn run_service_with_signals(
                         &signals,
                         || serde_json::json!({"event":"calendar_tick","local_time":candidate.to_rfc3339()}),
                     )?;
-                    fire(
+                    fire_supervised(
                         FiniteRun {
                             program: &body,
                             registry,
@@ -1286,8 +1597,12 @@ fn run_service_with_signals(
                         &mut emit,
                         &mut result,
                         journal.as_mut(),
+                        supervision,
+                        health,
                     )?;
                     if limit_reached(limits, &result) {
+                        health.state = SupervisionState::Stopped;
+                        supervision.notify(health);
                         return Ok(result);
                     }
                     // Saved after the run completes: a stop during the run re-runs it on restart.
@@ -1315,6 +1630,8 @@ fn run_service_with_signals(
                 &mut emit,
                 &mut result,
                 journal.as_mut(),
+                supervision,
+                health,
             )?;
             Ok(result)
         }
@@ -1362,6 +1679,8 @@ mod tests {
             }
             cancel_service.store(true, Ordering::Release);
         });
+        let supervision = SupervisionOptions::default();
+        let mut health = SupervisionHealth::default();
         let result = run_service_with_signals(
             ServiceRequest {
                 program: &program,
@@ -1373,6 +1692,8 @@ mod tests {
                 schedule_state: None,
                 signals,
                 additional_sensitivity: None,
+                supervision: &supervision,
+                health: &mut health,
             },
             |_, _, _| Ok(()),
         );
@@ -1788,5 +2109,343 @@ mod tests {
             ..supervision_policy()
         };
         assert!(inverted.validate().is_err());
+    }
+
+    #[test]
+    fn handler_failure_policy_continue_records_degraded_and_stop_escalates() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("seen.txt");
+        let marker_lit = serde_json::to_string(&marker.to_string_lossy()).unwrap();
+        // First run fails because the marker doesn't exist yet; create it after observing failure
+        // so the second run succeeds and resets consecutive failures.
+        let source = format!(
+            "every 5 milliseconds\n  run \"sh\" with arguments [\"-c\", \"if [ -f \\\"$1\\\" ]; then echo ok; else echo fail > \\\"$1\\\"; exit 7; fi\", \"h\", {marker_lit}]\n"
+        );
+        let program = crate::parser::parse(&source).unwrap();
+        let options = RunOptions {
+            max_output_bytes: 1024,
+            total_timeout: Some(Duration::from_secs(5)),
+            ..RunOptions::new(directory.path().to_owned())
+        };
+        let limits = ServiceLimits {
+            max_runs: Some(1),
+            max_record_bytes: 1024,
+        };
+        let states = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&states);
+        let continue_supervision = SupervisionOptions {
+            restart_policy: None,
+            handler_failure_policy: HandlerFailurePolicy::Continue,
+            health_observer: Some(Arc::new(move |health| {
+                observed.lock().unwrap().push(health.state);
+            })),
+        };
+        let (result, health) = run_service_supervised(
+            &program,
+            &Registry::default(),
+            &options,
+            &limits,
+            &ScheduleOptions::default(),
+            &continue_supervision,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(result.runs, 1);
+        assert_eq!(health.handler_failures, 1);
+        assert_eq!(health.consecutive_handler_failures, 0);
+        assert_eq!(health.state, SupervisionState::Stopped);
+        assert!(health.last_error.is_some());
+        let recorded = states.lock().unwrap().clone();
+        assert!(recorded.contains(&SupervisionState::Degraded));
+
+        // Under Stop (the default), the first handler failure stops immediately.
+        std::fs::remove_file(&marker).unwrap();
+        let stop_states = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop_observed = Arc::clone(&stop_states);
+        let stop_supervision = SupervisionOptions {
+            restart_policy: None,
+            handler_failure_policy: HandlerFailurePolicy::Stop,
+            health_observer: Some(Arc::new(move |health| {
+                stop_observed.lock().unwrap().push(health.state);
+            })),
+        };
+        let err = run_service_supervised(
+            &program,
+            &Registry::default(),
+            &options,
+            &limits,
+            &ScheduleOptions::default(),
+            &stop_supervision,
+            |_, _, _| Ok(()),
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            stop_states.lock().unwrap().last().copied(),
+            Some(SupervisionState::Escalated)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listener_producer_restarts_with_backoff_and_recovers() {
+        let directory = tempfile::tempdir().unwrap();
+        let counter = directory.path().join("count.txt");
+        let counter_lit = counter.to_string_lossy().to_string();
+        let script = format!(
+            "count=$(cat \"{counter_lit}\" 2>/dev/null || echo 0); count=$((count + 1)); echo \"$count\" > \"{counter_lit}\"; if [ \"$count\" -le 2 ]; then exit 3; fi; echo recovered"
+        );
+        let manifest = serde_json::json!({
+            "name": "test.flaky_producer",
+            "binary": "/bin/sh",
+            "parameters": {},
+            "arguments": [{"literal": "-c"}, {"literal": script}],
+            "contract": {
+                "version": 1,
+                "output": {"type": "bytes", "encoding": "raw"}
+            }
+        });
+        let registry = Registry::from_sources(&[manifest.to_string()]).unwrap();
+        let program = crate::parser::parse(
+            "listen to test.flaky_producer\nwhenever a line arrives as event\n  then encode event as json\n",
+        )
+        .unwrap();
+        let options = RunOptions {
+            max_output_bytes: 1024,
+            total_timeout: Some(Duration::from_secs(5)),
+            ..RunOptions::new(directory.path().to_owned())
+        };
+        let states = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&states);
+        let supervision = SupervisionOptions {
+            restart_policy: Some(RestartPolicy {
+                max_restarts: 3,
+                window: Duration::from_secs(30),
+                initial_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(20),
+                restart_clean_exit: false,
+            }),
+            handler_failure_policy: HandlerFailurePolicy::Stop,
+            health_observer: Some(Arc::new(move |health| {
+                observed.lock().unwrap().push(health.clone());
+            })),
+        };
+        let mut output = Vec::new();
+        let (result, health) = run_service_supervised(
+            &program,
+            &registry,
+            &options,
+            &ServiceLimits {
+                max_runs: None,
+                max_record_bytes: 1024,
+            },
+            &ScheduleOptions::default(),
+            &supervision,
+            |bytes, _, _| {
+                output.push(bytes.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(result.runs, 1);
+        assert_eq!(health.restarts, 2);
+        assert_eq!(health.state, SupervisionState::Stopped);
+        assert_eq!(output.len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output[0]).unwrap(),
+            serde_json::json!("recovered\n")
+        );
+        let history = states.lock().unwrap();
+        assert!(history
+            .iter()
+            .any(|h| h.state == SupervisionState::Restarting));
+        assert!(history
+            .iter()
+            .any(|h| h.last_backoff == Some(Duration::from_millis(5))));
+        assert!(history
+            .iter()
+            .any(|h| h.last_backoff == Some(Duration::from_millis(10))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listener_producer_exhausting_budget_escalates_cleanly() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = serde_json::json!({
+            "name": "test.always_fail",
+            "binary": "/bin/sh",
+            "parameters": {},
+            "arguments": [{"literal": "-c"}, {"literal": "exit 5"}],
+            "contract": {
+                "version": 1,
+                "output": {"type": "bytes", "encoding": "raw"}
+            }
+        });
+        let registry = Registry::from_sources(&[manifest.to_string()]).unwrap();
+        let program = crate::parser::parse(
+            "listen to test.always_fail\nwhenever a line arrives as event\n  then encode event as json\n",
+        )
+        .unwrap();
+        let options = RunOptions {
+            max_output_bytes: 1024,
+            total_timeout: Some(Duration::from_secs(5)),
+            ..RunOptions::new(directory.path().to_owned())
+        };
+        let last_health = Arc::new(std::sync::Mutex::new(SupervisionHealth::default()));
+        let observed = Arc::clone(&last_health);
+        let supervision = SupervisionOptions {
+            restart_policy: Some(RestartPolicy {
+                max_restarts: 2,
+                window: Duration::from_secs(30),
+                initial_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(20),
+                restart_clean_exit: false,
+            }),
+            handler_failure_policy: HandlerFailurePolicy::Stop,
+            health_observer: Some(Arc::new(move |health| {
+                *observed.lock().unwrap() = health.clone();
+            })),
+        };
+        let error = match run_service_supervised(
+            &program,
+            &registry,
+            &options,
+            &ServiceLimits {
+                max_runs: None,
+                max_record_bytes: 1024,
+            },
+            &ScheduleOptions::default(),
+            &supervision,
+            |_, _, _| Ok(()),
+        ) {
+            Ok(_) => panic!("expected escalation error"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("listener failed"), "{message}");
+        assert!(message.contains("2 restart(s)"), "{message}");
+        let health = last_health.lock().unwrap().clone();
+        assert_eq!(health.state, SupervisionState::Escalated);
+        assert_eq!(health.restarts, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listener_restart_backoff_cancels_promptly() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = serde_json::json!({
+            "name": "test.cancel_backoff",
+            "binary": "/bin/sh",
+            "parameters": {},
+            "arguments": [{"literal": "-c"}, {"literal": "exit 4"}],
+            "contract": {
+                "version": 1,
+                "output": {"type": "bytes", "encoding": "raw"}
+            }
+        });
+        let registry = Registry::from_sources(&[manifest.to_string()]).unwrap();
+        let program = crate::parser::parse(
+            "listen to test.cancel_backoff\nwhenever a line arrives as event\n  then encode event as json\n",
+        )
+        .unwrap();
+        let options = RunOptions {
+            max_output_bytes: 1024,
+            total_timeout: Some(Duration::from_secs(10)),
+            ..RunOptions::new(directory.path().to_owned())
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancelled);
+        let signals = Signals::with_cancellation_and_deadline(cancelled, false, None).unwrap();
+        let supervision = SupervisionOptions {
+            restart_policy: Some(RestartPolicy {
+                max_restarts: 5,
+                window: Duration::from_secs(60),
+                initial_backoff: Duration::from_secs(5),
+                max_backoff: Duration::from_secs(5),
+                restart_clean_exit: false,
+            }),
+            handler_failure_policy: HandlerFailurePolicy::Stop,
+            health_observer: None,
+        };
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            cancel_worker.store(true, Ordering::Release);
+        });
+        let mut health = SupervisionHealth::default();
+        let started = Instant::now();
+        let err = run_service_with_signals(
+            ServiceRequest {
+                program: &program,
+                registry: &registry,
+                options: &options,
+                limits: &ServiceLimits {
+                    max_runs: None,
+                    max_record_bytes: 1024,
+                },
+                checkpoint: None,
+                schedule_options: ScheduleOptions::default(),
+                schedule_state: None,
+                signals,
+                additional_sensitivity: None,
+                supervision: &supervision,
+                health: &mut health,
+            },
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        cancel_thread.join().unwrap();
+        assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(health.state, SupervisionState::Stopped);
+        assert_eq!(health.restarts, 1);
+    }
+
+    #[test]
+    fn checkpoint_rejects_handler_failure_policy_continue() {
+        let directory = tempfile::tempdir().unwrap();
+        let program =
+            crate::parser::parse("every 10 milliseconds\n  then encode \"x\" as json\n").unwrap();
+        let options = RunOptions {
+            max_output_bytes: 1024,
+            ..RunOptions::new(directory.path().to_owned())
+        };
+        let checkpoint = CheckpointOptions {
+            directory: directory.path().join("cp"),
+            program_path: directory.path().join("service.program"),
+            resume: false,
+            retry_uncertain: false,
+        };
+        let supervision = SupervisionOptions {
+            restart_policy: None,
+            handler_failure_policy: HandlerFailurePolicy::Continue,
+            health_observer: None,
+        };
+        let signals =
+            Signals::with_cancellation_and_deadline(Arc::new(AtomicBool::new(false)), false, None)
+                .unwrap();
+        let mut health = SupervisionHealth::default();
+        let err = run_service_with_signals(
+            ServiceRequest {
+                program: &program,
+                registry: &Registry::default(),
+                options: &options,
+                limits: &ServiceLimits {
+                    max_runs: Some(1),
+                    max_record_bytes: 1024,
+                },
+                checkpoint: Some(&checkpoint),
+                schedule_options: ScheduleOptions::default(),
+                schedule_state: None,
+                signals,
+                additional_sensitivity: None,
+                supervision: &supervision,
+                health: &mut health,
+            },
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("cannot be combined with durable service checkpoints"),
+            "{err:#}"
+        );
     }
 }

@@ -1132,6 +1132,212 @@ impl NodeIo {
     }
 }
 
+/// Restart policy for a single supervised graph node.
+/// Mirrors `runtime::service::RestartPolicy` until `src/runtime.rs` exposes it
+/// crate-wide (#555).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeRestartPolicy {
+    /// Restarts allowed for consecutive failing runs before the node gives up.
+    pub max_restarts: u32,
+    /// A run lasting at least this long counts as healthy and resets the budget and backoff.
+    pub window: Duration,
+    /// Delay before the first restart. It doubles for each consecutive restart.
+    pub initial_backoff: Duration,
+    /// Upper bound on the backoff delay.
+    pub max_backoff: Duration,
+    /// Whether a clean exit is restarted as well as a failure.
+    pub restart_clean_exit: bool,
+    /// Whether exhausting the restart budget cancels the whole graph (`true`) or
+    /// only stops this node in [`NodeHealthState::Escalated`] while siblings keep
+    /// delivering events (`false`, the default).
+    pub escalate_on_exhaustion: bool,
+}
+
+impl Default for NodeRestartPolicy {
+    fn default() -> Self {
+        Self {
+            max_restarts: 20,
+            window: Duration::from_secs(600),
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(60),
+            restart_clean_exit: false,
+            escalate_on_exhaustion: false,
+        }
+    }
+}
+
+impl NodeRestartPolicy {
+    pub fn validate(&self) -> Result<()> {
+        if self.window.is_zero() {
+            bail!("node restart window must be greater than zero");
+        }
+        if self.initial_backoff > self.max_backoff {
+            bail!("node restart initial backoff must not exceed the maximum backoff");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeSupervisedExit {
+    Failure,
+    CleanExit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeRestartDecision {
+    RestartAfter(Duration),
+    GiveUp,
+}
+
+fn node_restart_decision(
+    policy: &NodeRestartPolicy,
+    exit: NodeSupervisedExit,
+    attempts: u32,
+    since_last_start: Duration,
+) -> NodeRestartDecision {
+    if exit == NodeSupervisedExit::CleanExit && !policy.restart_clean_exit {
+        return NodeRestartDecision::GiveUp;
+    }
+    let attempts = if since_last_start >= policy.window {
+        0
+    } else {
+        attempts
+    };
+    if attempts >= policy.max_restarts {
+        return NodeRestartDecision::GiveUp;
+    }
+    let multiplier = 1u32.checked_shl(attempts).unwrap_or(u32::MAX);
+    let backoff = policy
+        .initial_backoff
+        .checked_mul(multiplier)
+        .unwrap_or(policy.max_backoff);
+    NodeRestartDecision::RestartAfter(backoff.min(policy.max_backoff))
+}
+
+/// Health state of one graph node.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NodeHealthState {
+    #[default]
+    Running,
+    Degraded,
+    Restarting,
+    Escalated,
+    Stopped,
+}
+
+impl NodeHealthState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Degraded => "degraded",
+            Self::Restarting => "restarting",
+            Self::Escalated => "escalated",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+/// Snapshot of supervision health for one graph node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeHealthSnapshot {
+    pub node_id: String,
+    pub state: NodeHealthState,
+    pub restarts: u32,
+    pub last_error: Option<String>,
+    pub last_backoff: Option<Duration>,
+}
+
+/// Observer callback invoked on every graph node health state transition.
+#[derive(Clone)]
+pub struct NodeHealthHook(Arc<dyn Fn(&NodeHealthSnapshot) + Send + Sync>);
+
+impl NodeHealthHook {
+    pub fn new(observer: impl Fn(&NodeHealthSnapshot) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(observer))
+    }
+
+    fn notify(&self, snapshot: &NodeHealthSnapshot) {
+        (self.0)(snapshot);
+    }
+}
+
+impl std::fmt::Debug for NodeHealthHook {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("NodeHealthHook")
+            .finish_non_exhaustive()
+    }
+}
+
+fn update_node_health(
+    health: &Arc<Mutex<BTreeMap<String, NodeHealthSnapshot>>>,
+    observer: Option<&NodeHealthHook>,
+    node_id: &str,
+    state: NodeHealthState,
+    restarts: u32,
+    last_error: Option<String>,
+    last_backoff: Option<Duration>,
+) {
+    let snapshot = {
+        let mut map = health.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry(node_id.to_owned())
+            .or_insert_with(|| NodeHealthSnapshot {
+                node_id: node_id.to_owned(),
+                state,
+                restarts,
+                last_error: last_error.clone(),
+                last_backoff,
+            });
+        entry.state = state;
+        entry.restarts = restarts;
+        entry.last_error = last_error;
+        entry.last_backoff = last_backoff;
+        entry.clone()
+    };
+    if let Some(observer) = observer {
+        observer.notify(&snapshot);
+    }
+}
+
+fn wait_backoff_signal(
+    signal: &ScopeSignal,
+    token: &CancellationToken,
+    external_cancelled: &AtomicBool,
+    deadline: Option<Instant>,
+    delay: Duration,
+) -> Result<()> {
+    if delay.is_zero() {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            bail!("graph execution deadline exceeded");
+        }
+        if external_cancelled.load(Ordering::Acquire) {
+            token.request_cancel();
+        }
+        return token.check();
+    }
+    let target = Instant::now()
+        .checked_add(delay)
+        .ok_or_else(|| anyhow!("node restart backoff deadline is out of range"))?;
+    loop {
+        let observed = signal.epoch();
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            bail!("graph execution deadline exceeded");
+        }
+        if external_cancelled.load(Ordering::Acquire) {
+            token.request_cancel();
+        }
+        token.check()?;
+        let now = Instant::now();
+        if now >= target {
+            return Ok(());
+        }
+        let until = wake_deadline(earliest(Some(target), deadline));
+        signal.wait_past(observed, until);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GraphRunOptions {
     pub max_parallel: usize,
@@ -1150,6 +1356,53 @@ pub struct GraphRunOptions {
     pub revision: u64,
     pub deadline: Option<Instant>,
     pub cancelled: Arc<AtomicBool>,
+    /// Optional per-node restart policies keyed by node id.
+    pub node_restart_policies: BTreeMap<String, NodeRestartPolicy>,
+    /// Optional observer invoked on every node health state transition.
+    pub node_health_hook: Option<NodeHealthHook>,
+}
+
+impl GraphRunOptions {
+    /// Configure bounded restart supervision for a single graph node.
+    pub fn with_node_restart_policy(
+        mut self,
+        node_id: impl Into<String>,
+        max_restarts: u32,
+        window: Duration,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+        restart_clean_exit: bool,
+        escalate_on_exhaustion: bool,
+    ) -> Self {
+        self.node_restart_policies.insert(
+            node_id.into(),
+            NodeRestartPolicy {
+                max_restarts,
+                window,
+                initial_backoff,
+                max_backoff,
+                restart_clean_exit,
+                escalate_on_exhaustion,
+            },
+        );
+        self
+    }
+
+    /// Observe node health transitions `(node_id, state, restarts, last_error)`.
+    pub fn with_node_health_callback(
+        mut self,
+        callback: impl Fn(&str, &str, u32, Option<&str>) + Send + Sync + 'static,
+    ) -> Self {
+        self.node_health_hook = Some(NodeHealthHook::new(move |snapshot| {
+            callback(
+                &snapshot.node_id,
+                snapshot.state.as_str(),
+                snapshot.restarts,
+                snapshot.last_error.as_deref(),
+            );
+        }));
+        self
+    }
 }
 
 impl Default for GraphRunOptions {
@@ -1168,6 +1421,8 @@ impl Default for GraphRunOptions {
             revision: 1,
             deadline: None,
             cancelled: Arc::new(AtomicBool::new(false)),
+            node_restart_policies: BTreeMap::new(),
+            node_health_hook: None,
         }
     }
 }
@@ -1256,6 +1511,7 @@ pub struct GraphSession {
     /// after `scope`, so it is joined after the session has been cancelled.
     _external_watch: ExternalCancelWatch,
     worker_error: Arc<Mutex<Option<String>>>,
+    node_health: Arc<Mutex<BTreeMap<String, NodeHealthSnapshot>>>,
     options: GraphRunOptions,
 }
 
@@ -1351,6 +1607,14 @@ fn preflight_graph_admission(plan: &GraphPlan, options: &GraphRunOptions) -> Res
             options.max_queue_slots
         );
     }
+    for (node_id, policy) in &options.node_restart_policies {
+        policy
+            .validate()
+            .with_context(|| format!("invalid restart policy for graph node {node_id:?}"))?;
+        if !plan.nodes().iter().any(|node| node.id == *node_id) {
+            bail!("restart policy references unknown graph node {node_id:?}");
+        }
+    }
     Ok(())
 }
 
@@ -1413,6 +1677,23 @@ impl GraphSession {
             BoundedQueue::wake_on_cancel(queue, &cancel_token);
         }
         let worker_error = Arc::new(Mutex::new(None));
+        let node_health = Arc::new(Mutex::new(
+            plan.nodes()
+                .iter()
+                .map(|node| {
+                    (
+                        node.id.clone(),
+                        NodeHealthSnapshot {
+                            node_id: node.id.clone(),
+                            state: NodeHealthState::Running,
+                            restarts: 0,
+                            last_error: None,
+                            last_backoff: None,
+                        },
+                    )
+                })
+                .collect::<BTreeMap<_, _>>(),
+        ));
         let context = GraphContext {
             graph_name: plan.name.clone(),
             generation: options.generation,
@@ -1487,21 +1768,167 @@ impl GraphSession {
                 .flat_map(|(_, sinks)| sinks.iter().map(|sink| Arc::clone(&sink.queue)))
                 .collect::<Vec<_>>();
             let worker_error_on_error = Arc::clone(&worker_error);
+            let node_health_map = Arc::clone(&node_health);
+            let health_hook = options.node_health_hook.clone();
+            let restart_policy = options.node_restart_policies.get(&node_owned.id).copied();
+            let backoff_signal = Arc::clone(&io.input_signal);
+            let backoff_external_cancelled = Arc::clone(&io.external_cancelled);
+            let backoff_deadline = io.deadline;
             let handle = scope.spawn(move |token| {
                 #[cfg(target_os = "linux")]
                 let _sandbox_probe_run = crate::platform::sandbox::begin_probe_run();
                 io.token = token;
                 let _close = CloseQueues(queues);
-                let result = executor.execute(&node_owned, &mut io, &context);
-                if result.is_err() {
+                let Some(policy) = restart_policy else {
+                    let result = executor.execute(&node_owned, &mut io, &context);
                     if let Err(error) = &result {
+                        let message = format!("{error:#}");
+                        update_node_health(
+                            &node_health_map,
+                            health_hook.as_ref(),
+                            &node_owned.id,
+                            NodeHealthState::Escalated,
+                            0,
+                            Some(message.clone()),
+                            None,
+                        );
                         if let Ok(mut first) = worker_error_on_error.lock() {
-                            first.get_or_insert_with(|| format!("{error:#}"));
+                            first.get_or_insert(message);
+                        }
+                        io.token.request_cancel();
+                    } else {
+                        update_node_health(
+                            &node_health_map,
+                            health_hook.as_ref(),
+                            &node_owned.id,
+                            NodeHealthState::Stopped,
+                            0,
+                            None,
+                            None,
+                        );
+                    }
+                    return result;
+                };
+                let mut attempts: u32 = 0;
+                let mut total_restarts: u32 = 0;
+                let mut last_error: Option<String> = None;
+                loop {
+                    let attempt_started = Instant::now();
+                    let result = executor.execute(&node_owned, &mut io, &context);
+                    if io.token.is_cancelled()
+                        || backoff_external_cancelled.load(Ordering::Acquire)
+                        || backoff_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        update_node_health(
+                            &node_health_map,
+                            health_hook.as_ref(),
+                            &node_owned.id,
+                            NodeHealthState::Stopped,
+                            total_restarts,
+                            last_error,
+                            None,
+                        );
+                        return result;
+                    }
+                    let (exit, err_opt) = match result {
+                        Ok(()) => (NodeSupervisedExit::CleanExit, None),
+                        Err(error) => (NodeSupervisedExit::Failure, Some(error)),
+                    };
+                    let since_last_start = attempt_started.elapsed();
+                    let decision = node_restart_decision(&policy, exit, attempts, since_last_start);
+                    match decision {
+                        NodeRestartDecision::RestartAfter(delay) => {
+                            if since_last_start >= policy.window {
+                                attempts = 0;
+                            }
+                            attempts = attempts.saturating_add(1);
+                            total_restarts = total_restarts.saturating_add(1);
+                            last_error = err_opt.map(|error| format!("{error:#}"));
+                            update_node_health(
+                                &node_health_map,
+                                health_hook.as_ref(),
+                                &node_owned.id,
+                                NodeHealthState::Restarting,
+                                total_restarts,
+                                last_error.clone(),
+                                Some(delay),
+                            );
+                            if let Err(cancel_err) = wait_backoff_signal(
+                                &backoff_signal,
+                                &io.token,
+                                &backoff_external_cancelled,
+                                backoff_deadline,
+                                delay,
+                            ) {
+                                update_node_health(
+                                    &node_health_map,
+                                    health_hook.as_ref(),
+                                    &node_owned.id,
+                                    NodeHealthState::Stopped,
+                                    total_restarts,
+                                    last_error,
+                                    Some(delay),
+                                );
+                                return Err(cancel_err);
+                            }
+                            let resume_state = if last_error.is_some() {
+                                NodeHealthState::Degraded
+                            } else {
+                                NodeHealthState::Running
+                            };
+                            update_node_health(
+                                &node_health_map,
+                                health_hook.as_ref(),
+                                &node_owned.id,
+                                resume_state,
+                                total_restarts,
+                                last_error.clone(),
+                                Some(delay),
+                            );
+                        }
+                        NodeRestartDecision::GiveUp => {
+                            if exit == NodeSupervisedExit::CleanExit && !policy.restart_clean_exit {
+                                update_node_health(
+                                    &node_health_map,
+                                    health_hook.as_ref(),
+                                    &node_owned.id,
+                                    NodeHealthState::Stopped,
+                                    total_restarts,
+                                    last_error,
+                                    None,
+                                );
+                                return Ok(());
+                            }
+                            let message = err_opt
+                                .as_ref()
+                                .map(|error| format!("{error:#}"))
+                                .unwrap_or_else(|| "node exited cleanly".to_owned());
+                            let escalated = format!("{message} after {total_restarts} restart(s)");
+                            update_node_health(
+                                &node_health_map,
+                                health_hook.as_ref(),
+                                &node_owned.id,
+                                NodeHealthState::Escalated,
+                                total_restarts,
+                                Some(escalated.clone()),
+                                None,
+                            );
+                            if policy.escalate_on_exhaustion {
+                                if let Ok(mut first) = worker_error_on_error.lock() {
+                                    first.get_or_insert(escalated.clone());
+                                }
+                                io.token.request_cancel();
+                                return Err(anyhow!(
+                                    "graph node {:?} failed: {escalated}",
+                                    node_owned.id
+                                ));
+                            }
+                            // Stop only this node (closing its outgoing queues via `_close`)
+                            // so sibling nodes keep delivering events.
+                            return Ok(());
                         }
                     }
-                    io.token.request_cancel();
                 }
-                result
             })?;
             tasks.push(Some(handle));
         }
@@ -1519,12 +1946,40 @@ impl GraphSession {
             exits,
             _external_watch: external_watch,
             worker_error,
+            node_health,
             options,
         })
     }
 
     pub fn context(&self) -> &GraphContext {
         &self.context
+    }
+
+    /// Snapshot of one node's supervision health state.
+    pub fn node_health(&self, node_id: &str) -> Option<NodeHealthSnapshot> {
+        self.node_health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(node_id)
+            .cloned()
+    }
+
+    /// String label for one node's current health state (`"running"`, `"degraded"`,
+    /// `"restarting"`, `"escalated"`, or `"stopped"`).
+    pub fn node_health_state_name(&self, node_id: &str) -> Option<&'static str> {
+        self.node_health(node_id)
+            .map(|snapshot| snapshot.state.as_str())
+    }
+
+    /// Total restart count observed for one graph node.
+    pub fn node_restart_count(&self, node_id: &str) -> Option<u32> {
+        self.node_health(node_id).map(|snapshot| snapshot.restarts)
+    }
+
+    /// Most recent error recorded for one graph node, if any.
+    pub fn node_last_error(&self, node_id: &str) -> Option<String> {
+        self.node_health(node_id)
+            .and_then(|snapshot| snapshot.last_error)
     }
 
     /// Per-event serialized byte bound for this session's stream, derived

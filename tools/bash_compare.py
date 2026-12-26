@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compare Execute with bash (and dash where it applies) on the same jobs.
+"""Compare Execute with both bash and dash on the same jobs.
 
-Each scenario pairs a bash command line with an Execute program that does the same
-work, feeds both the same stdin, and reports the median wall time and, on POSIX,
-the peak resident set size of each. Every timed arm also reports a deterministic
+Each scenario pairs a bash (and dash) command line with an Execute program that
+does the same work, feeds every arm the same stdin, and reports the median wall
+time, speedup/ratio comparisons against both bash and dash, and on POSIX the peak
+resident set size of each. Every timed arm also reports a deterministic
 bootstrap 95% confidence interval for its median wall time, and on Linux with a
 working counter the median instruction count next to wall time: hardware user
 instructions (`instructions:u`) via perf when available, otherwise executed
@@ -12,14 +13,16 @@ automatically selected. The report records which backend produced the counts plu
 counter diagnostics, the measurement-tool hash, and the valgrind provider
 version, because baselines are backend-specific. `--source-revision` overrides
 the recorded revision when the measured binary was built from a different
-checkout than the tool. The report ends with
+checkout than the tool. The report ends with a deterministic summary table and
 the size of each binary.
 Bash runs with `--norc --noprofile`; nothing is cached between runs except what
 the OS caches for both.
 
 The script exits 0 after reporting. `--require-win` makes it exit 1 when Execute
-loses any scenario, so a CI job can track the goal without blocking on it today.
-Python 3.9+, standard library only.
+loses any scenario to bash, and `--require-dash-win` makes it exit 1 when Execute
+loses any scenario to dash, so CI jobs can track both goals without blocking
+until ready. `--md-out` writes the deterministic Markdown comparison table to a
+file. Python 3.9+, standard library only.
 """
 import argparse
 import hashlib
@@ -308,6 +311,54 @@ SCENARIOS = [
         reset_output_dir=True,
         expected_file_count=100,
     ),
+    Scenario(
+        "text_replace",
+        "replace literal substring across 1 MB (sed vs text.replace)",
+        "sed 's/fox/cat/g'",
+        'read from stdin as text\n'
+        'run text.replace with text text and old "fox" and new "cat" as replaced\n'
+        'use value replaced\n',
+        group="text",
+        stdin="text",
+        dash=True,
+    ),
+    Scenario(
+        "json_filter_map",
+        "JSON filter + map pipeline (jq vs json.filter/json.map)",
+        "jq -cj '[.a.b[] | select(.id == 17) | .name]'",
+        'read from stdin\nthen parse json as document\n'
+        'run json.filter with document document and pointer "/a/b" and where [{"pointer":"/id","equals":17}] as filtered\n'
+        'run json.map with document filtered and select "/name" as names\n'
+        'then encode names as json\n',
+        group="data",
+        stdin="json",
+        dash=True,
+        requires=["jq"],
+        expected_stdout=b'["item-17"]',
+    ),
+    Scenario(
+        "jsonl_parse",
+        "parse 1,000-line JSONL stream",
+        "jq -cjs '.'",
+        'read from stdin as text\n'
+        'run jsonl.parse with text text as records\n'
+        'then encode records as json\n',
+        group="data",
+        stdin="jsonl",
+        dash=True,
+        requires=["jq"],
+    ),
+    Scenario(
+        "arithmetic_loop",
+        f"sum {LOOP_COUNT} integers (loop vs list.range + json.sum)",
+        f'i=0; sum=0; while [ "$i" -lt {LOOP_COUNT} ]; do sum=$((sum + i)); i=$((i + 1)); done; printf "%s" "$sum"',
+        f'run list.range with start 0 and stop {LOOP_COUNT} as numbers\n'
+        'run json.sum with document numbers as total\n'
+        'then encode total as json\n',
+        group="processes",
+        dash=True,
+        expected_stdout=str(LOOP_COUNT * (LOOP_COUNT - 1) // 2).encode(),
+    ),
 ]
 
 def lines_input():
@@ -322,17 +373,26 @@ def csv_input():
     return ("name,city\n" + "".join(f"name-{n},city-{n}\n" for n in range(1000))).encode()
 
 
+def jsonl_input():
+    return "".join(f'{{"id":{n},"name":"item-{n}"}}\n' for n in range(1000)).encode()
+
+
 INPUTS = {"text": text_input, "json": json_input, "lines": lines_input,
-          "events": events_input, "csv": csv_input, "here": lambda: b"alpha beta\n",
-          "capture": lambda: b"x" * 1_000_000}
+          "events": events_input, "csv": csv_input, "jsonl": jsonl_input,
+          "here": lambda: b"alpha beta\n", "capture": lambda: b"x" * 1_000_000}
 
 def expected_output(scenario):
     if scenario.key == "text_upper":
         return text_input().upper()
+    if scenario.key == "text_replace":
+        return text_input().replace(b"fox", b"cat")
     if scenario.key == "csv_parse":
         rows = [[f"name-{n}", f"city-{n}"] for n in range(1000)]
         value = {"headers": ["name", "city"], "rows": rows}
         return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
+    if scenario.key == "jsonl_parse":
+        rows = [{"id": n, "name": f"item-{n}"} for n in range(1000)]
+        return json.dumps(rows, separators=(",", ":"), ensure_ascii=False).encode()
     if scenario.key == "read_10k_lines":
         return json.dumps(["line"] * 10_000, separators=(",", ":")).encode()
     return scenario.expected_stdout
@@ -821,40 +881,253 @@ def format_ci(low, high):
     return f"{low:.2f}–{high:.2f}"
 
 
-def render(results, sizes):
+def ratio(numerator, denominator):
+    """Return numerator / denominator for finite non-negative numerator and positive denominator."""
+    if numerator is None or denominator is None:
+        return None
+    try:
+        num = float(numerator)
+        den = float(denominator)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or not math.isfinite(den) or den <= 0.0 or num < 0.0:
+        return None
+    return num / den
+
+
+def geometric_mean(values):
+    """Return the geometric mean of positive finite numbers, or None when empty."""
+    positive = []
+    for value in values:
+        if value is None:
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number) and number > 0.0:
+            positive.append(number)
+    if not positive:
+        return None
+    return math.exp(math.fsum(math.log(value) for value in positive) / len(positive))
+
+
+def format_ratio(value):
+    return "-" if value is None else f"{value:.2f}x"
+
+
+def sort_results(results):
+    """Sort benchmark result rows deterministically by group order, then scenario key."""
+    return sorted(
+        results,
+        key=lambda row: (GROUP_ORDER.get(row.get("group", ""), len(GROUP_ORDER)), row.get("key", "")),
+    )
+
+
+def row_comparison(row):
+    """Compute deterministic Execute vs bash/dash ratio, speedup, and outcome metrics."""
+    bash = row.get("bash") if isinstance(row.get("bash"), dict) else {}
+    dash = row.get("dash") if isinstance(row.get("dash"), dict) else None
+    execute = row.get("execute") if isinstance(row.get("execute"), dict) else {}
+
+    exec_ms = execute.get("median_ms")
+    bash_ms = bash.get("median_ms")
+    dash_ms = dash.get("median_ms") if dash else None
+
+    def outcome(exec_val, ref_val):
+        if exec_val is None or ref_val is None:
+            return None
+        if exec_val < ref_val:
+            return "win"
+        if exec_val > ref_val:
+            return "loss"
+        return "tie"
+
+    return {
+        "execute_over_bash": ratio(exec_ms, bash_ms),
+        "bash_speedup": ratio(bash_ms, exec_ms),
+        "vs_bash": outcome(exec_ms, bash_ms),
+        "execute_over_dash": ratio(exec_ms, dash_ms),
+        "dash_speedup": ratio(dash_ms, exec_ms),
+        "vs_dash": outcome(exec_ms, dash_ms),
+        "rss_execute_over_bash": ratio(execute.get("max_rss_kb"), bash.get("max_rss_kb")),
+        "rss_execute_over_dash": ratio(execute.get("max_rss_kb"), dash.get("max_rss_kb")) if dash else None,
+        "instr_execute_over_bash": ratio(
+            execute.get("median_instructions"), bash.get("median_instructions")
+        ),
+        "instr_execute_over_dash": (
+            ratio(execute.get("median_instructions"), dash.get("median_instructions")) if dash else None
+        ),
+    }
+
+
+def summarize_results(results):
+    """Aggregate win/tie/loss counts and geometric-mean ratios against bash and dash."""
+
+    def aggregate(rows):
+        bash_ratios = []
+        dash_ratios = []
+        bash_speedups = []
+        dash_speedups = []
+        bash_counts = {"win": 0, "loss": 0, "tie": 0}
+        dash_counts = {"win": 0, "loss": 0, "tie": 0}
+        for row in rows:
+            comp = row_comparison(row)
+            if comp["execute_over_bash"] is not None:
+                bash_ratios.append(comp["execute_over_bash"])
+            if comp["bash_speedup"] is not None:
+                bash_speedups.append(comp["bash_speedup"])
+            if comp["vs_bash"] in bash_counts:
+                bash_counts[comp["vs_bash"]] += 1
+            if comp["execute_over_dash"] is not None:
+                dash_ratios.append(comp["execute_over_dash"])
+            if comp["dash_speedup"] is not None:
+                dash_speedups.append(comp["dash_speedup"])
+            if comp["vs_dash"] in dash_counts:
+                dash_counts[comp["vs_dash"]] += 1
+        return {
+            "scenarios": len(rows),
+            "dash_scenarios": dash_counts["win"] + dash_counts["loss"] + dash_counts["tie"],
+            "vs_bash": {
+                "win": bash_counts["win"],
+                "loss": bash_counts["loss"],
+                "tie": bash_counts["tie"],
+                "geomean_execute_over_bash": geometric_mean(bash_ratios),
+                "geomean_speedup": geometric_mean(bash_speedups),
+            },
+            "vs_dash": {
+                "win": dash_counts["win"],
+                "loss": dash_counts["loss"],
+                "tie": dash_counts["tie"],
+                "geomean_execute_over_dash": geometric_mean(dash_ratios),
+                "geomean_speedup": geometric_mean(dash_speedups),
+            },
+        }
+
+    ordered = sort_results(results)
+    groups = {}
+    for row in ordered:
+        groups.setdefault(row.get("group", ""), []).append(row)
+    return {
+        "overall": aggregate(ordered),
+        "by_group": {group: aggregate(rows) for group, rows in groups.items()},
+    }
+
+
+def render_summary(results):
+    """Render a deterministic Markdown summary table comparing Execute against bash and dash."""
+    summary = summarize_results(results)
     lines = [
-        "| group | scenario | bash ms | dash ms | execute ms | execute/bash | bash KiB | execute KiB | bash instr | execute instr | exec median 95% CI |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| scope | scenarios | vs bash (W/L/T) | geomean exec/bash | geomean bash speedup | vs dash (W/L/T) | geomean exec/dash | geomean dash speedup |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for row in results:
-        bash, dash, execute = row["bash"], row.get("dash"), row["execute"]
-        ratio = execute["median_ms"] / bash["median_ms"] if bash["median_ms"] else float("inf")
+    rows = [("overall", summary["overall"])] + list(summary["by_group"].items())
+    for scope, stats in rows:
+        vs_bash = stats["vs_bash"]
+        vs_dash = stats["vs_dash"]
+        dash_wlt = (
+            f"{vs_dash['win']}/{vs_dash['loss']}/{vs_dash['tie']}"
+            if stats["dash_scenarios"]
+            else "-"
+        )
         lines.append(
-            f"| {row['group']} | {row['label']} | {format_ms(bash['median_ms'])} | "
-            f"{format_ms(dash['median_ms'] if dash else None)} | {format_ms(execute['median_ms'])} | "
-            f"{ratio:.2f}x | {format_kb(bash['max_rss_kb'])} | {format_kb(execute['max_rss_kb'])} | "
+            f"| {scope} | {stats['scenarios']} | "
+            f"{vs_bash['win']}/{vs_bash['loss']}/{vs_bash['tie']} | "
+            f"{format_ratio(vs_bash['geomean_execute_over_bash'])} | "
+            f"{format_ratio(vs_bash['geomean_speedup'])} | "
+            f"{dash_wlt} | "
+            f"{format_ratio(vs_dash['geomean_execute_over_dash'])} | "
+            f"{format_ratio(vs_dash['geomean_speedup'])} |"
+        )
+    return "\n".join(lines)
+
+
+def ordered_sizes(sizes):
+    """Order binary size entries deterministically with execute, bash, dash first."""
+    preferred = ("execute", "bash", "dash")
+    keys = [key for key in preferred if key in sizes]
+    keys.extend(sorted(key for key in sizes if key not in preferred))
+    return {key: sizes[key] for key in keys}
+
+
+def render(results, sizes):
+    ordered = sort_results(results)
+    lines = [
+        "| group | scenario | bash ms | dash ms | execute ms | execute/bash | bash speedup | execute/dash | dash speedup | bash KiB | dash KiB | execute KiB | bash instr | dash instr | execute instr | exec median 95% CI |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for row in ordered:
+        bash = row.get("bash") if isinstance(row.get("bash"), dict) else {}
+        dash = row.get("dash") if isinstance(row.get("dash"), dict) else None
+        execute = row.get("execute") if isinstance(row.get("execute"), dict) else {}
+        comp = row_comparison(row)
+        lines.append(
+            f"| {row['group']} | {row['label']} | {format_ms(bash.get('median_ms'))} | "
+            f"{format_ms(dash.get('median_ms') if dash else None)} | {format_ms(execute.get('median_ms'))} | "
+            f"{format_ratio(comp['execute_over_bash'])} | {format_ratio(comp['bash_speedup'])} | "
+            f"{format_ratio(comp['execute_over_dash'])} | {format_ratio(comp['dash_speedup'])} | "
+            f"{format_kb(bash.get('max_rss_kb'))} | {format_kb(dash.get('max_rss_kb') if dash else None)} | "
+            f"{format_kb(execute.get('max_rss_kb'))} | "
             f"{format_instructions(bash.get('median_instructions'))} | "
+            f"{format_instructions(dash.get('median_instructions') if dash else None)} | "
             f"{format_instructions(execute.get('median_instructions'))} | "
             f"{format_ci(execute.get('median_ci_low_ms'), execute.get('median_ci_high_ms'))} |"
         )
+    if ordered:
+        lines += ["", render_summary(ordered)]
     lines += ["", "| binary | bytes |", "|---|---:|"]
-    for name, size in sizes.items():
+    for name, size in ordered_sizes(sizes).items():
         lines.append(f"| {name} | {'-' if size is None else f'{size:,}'} |")
     return "\n".join(lines)
 
 
-def losses(results, sizes):
-    lost = [row["key"] for row in results if row["execute"]["median_ms"] > row["bash"]["median_ms"]]
-    lost += [
-        f"{row['key']}_rss"
-        for row in results
-        if row["execute"]["max_rss_kb"] is not None
-        and row["bash"]["max_rss_kb"] is not None
-        and row["execute"]["max_rss_kb"] > row["bash"]["max_rss_kb"]
-    ]
-    if sizes.get("execute") and sizes.get("bash") and sizes["execute"] > sizes["bash"]:
+def losses_vs(results, sizes, baseline="bash"):
+    """Return scenario/metric keys where Execute loses to the specified shell baseline."""
+    if baseline not in ("bash", "dash"):
+        raise ValueError(f"unsupported baseline: {baseline!r}")
+    ordered = sort_results(results)
+    lost = []
+    for row in ordered:
+        ref = row.get(baseline)
+        if not isinstance(ref, dict):
+            continue
+        exec_ms = row["execute"].get("median_ms")
+        ref_ms = ref.get("median_ms")
+        if exec_ms is not None and ref_ms is not None and exec_ms > ref_ms:
+            lost.append(row["key"])
+    for row in ordered:
+        ref = row.get(baseline)
+        if not isinstance(ref, dict):
+            continue
+        exec_rss = row["execute"].get("max_rss_kb")
+        ref_rss = ref.get("max_rss_kb")
+        if exec_rss is not None and ref_rss is not None and exec_rss > ref_rss:
+            lost.append(f"{row['key']}_rss")
+    if sizes.get("execute") and sizes.get(baseline) and sizes["execute"] > sizes[baseline]:
         lost.append("binary_size")
     return lost
+
+
+def losses(results, sizes):
+    return losses_vs(results, sizes, baseline="bash")
+
+
+def build_report(metadata, results, sizes):
+    """Build a deterministic JSON-serializable report including bash and dash comparisons."""
+    ordered = []
+    for row in sort_results(results):
+        enriched = dict(row)
+        enriched["comparison"] = row_comparison(row)
+        ordered.append(enriched)
+    normalized_sizes = ordered_sizes(sizes)
+    return {
+        "metadata": dict(metadata),
+        "results": ordered,
+        "sizes": normalized_sizes,
+        "summary": summarize_results(ordered),
+        "losses": losses_vs(ordered, normalized_sizes, baseline="bash"),
+        "losses_vs_dash": losses_vs(ordered, normalized_sizes, baseline="dash"),
+    }
 
 
 def percentile_nearest_rank(samples, percentile):
@@ -1125,11 +1398,15 @@ def main(argv=None):
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--only", action="append", help="run only these scenario keys")
     parser.add_argument("--json-out", type=Path)
+    parser.add_argument("--md-out", type=Path, help="write the rendered Markdown comparison table to this path")
     parser.add_argument("--validate-only", action="store_true",
                         help="run all output and filesystem-effect oracles without collecting timings")
     parser.add_argument("--max-runtime-seconds", type=float, default=285,
                         help="hard end-to-end wall-clock cap, at most 300 seconds (default: 285)")
-    parser.add_argument("--require-win", action="store_true")
+    parser.add_argument("--require-win", action="store_true",
+                        help="exit 1 when Execute loses any scenario to bash")
+    parser.add_argument("--require-dash-win", action="store_true",
+                        help="exit 1 when Execute loses any scenario to dash")
     args = parser.parse_args(argv)
 
     if not args.binary.is_file():
@@ -1255,15 +1532,16 @@ def main(argv=None):
             )
             results.append(row)
             execute_instr = row["execute"]["median_instructions"]
-            print(f"{scenario.key}: bash {row['bash']['median_ms']:.2f} ms, execute {row['execute']['median_ms']:.2f} ms"
+            dash_part = f", dash {row['dash']['median_ms']:.2f} ms" if "dash" in row else ""
+            print(f"{scenario.key}: bash {row['bash']['median_ms']:.2f} ms{dash_part}, execute {row['execute']['median_ms']:.2f} ms"
                   + (f", execute instructions {int(execute_instr):,}" if execute_instr is not None else ""))
 
     if args.validate_only:
         print("All selected output and file oracles passed.")
         return 0
 
-    results.sort(key=lambda row: GROUP_ORDER[row["group"]])
-    sizes = {"execute": binary_size(args.binary), "bash": binary_size(args.bash), "dash": binary_size(args.dash)}
+    results = sort_results(results)
+    sizes = ordered_sizes({"execute": binary_size(args.binary), "bash": binary_size(args.bash), "dash": binary_size(args.dash)})
     table = render(results, sizes)
     print()
     print(table)
@@ -1272,11 +1550,15 @@ def main(argv=None):
                 f"{covered}/{total} execute arms report counts; {diagnostics}")
     print()
     print(coverage)
+    if args.md_out:
+        args.md_out.parent.mkdir(parents=True, exist_ok=True)
+        args.md_out.write_text("## Execute vs bash and dash\n\n" + table + "\n\n" + coverage + "\n", encoding="utf-8")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as handle:
-            handle.write("## Execute vs bash\n\n" + table + "\n\n" + coverage + "\n")
-    lost = losses(results, sizes)
+            handle.write("## Execute vs bash and dash\n\n" + table + "\n\n" + coverage + "\n")
+    lost = losses_vs(results, sizes, baseline="bash")
+    lost_dash = losses_vs(results, sizes, baseline="dash")
     if args.json_out:
         manifest_location = None
         if args.manifest_dir:
@@ -1298,6 +1580,8 @@ def main(argv=None):
             "platform": platform.platform(),
             "machine": platform.machine(),
             "python": platform.python_version(),
+            "bash_binary": args.bash,
+            "dash_binary": args.dash,
             "execute_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
             "runner_sha256": tool_digest,
             "tool_sha256": tool_digest,
@@ -1314,10 +1598,15 @@ def main(argv=None):
             "max_runtime_seconds": args.max_runtime_seconds,
             "elapsed_seconds": round(time.monotonic() - benchmark_started, 3),
         }
-        args.json_out.write_text(json.dumps({"metadata": metadata, "results": results, "sizes": sizes, "losses": lost}, indent=2) + "\n", encoding="utf-8")
+        report = build_report(metadata, results, sizes)
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print()
     print("execute loses: " + (", ".join(lost) if lost else "nothing"))
-    return 1 if args.require_win and lost else 0
+    if any("dash" in row for row in results):
+        print("execute loses vs dash: " + (", ".join(lost_dash) if lost_dash else "nothing"))
+    failed = (args.require_win and bool(lost)) or (args.require_dash_win and bool(lost_dash))
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

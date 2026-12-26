@@ -68,6 +68,29 @@ fn median(mut samples: Vec<Duration>) -> Duration {
     samples[samples.len() / 2]
 }
 
+fn text_input() -> String {
+    let line = "the quick brown fox jumps over the lazy dog 0123456789\n";
+    let mut text = line.repeat(1_000_000 / line.len() + 1);
+    text.truncate(1_000_000);
+    text
+}
+
+fn csv_input() -> Vec<u8> {
+    let mut text = String::from("name,city\n");
+    for id in 0..1000 {
+        text.push_str(&format!("name-{id},city-{id}\n"));
+    }
+    text.into_bytes()
+}
+
+fn jsonl_input() -> Vec<u8> {
+    let mut text = String::new();
+    for id in 0..1000 {
+        text.push_str(&format!("{{\"id\":{id},\"name\":\"item-{id}\"}}\n"));
+    }
+    text.into_bytes()
+}
+
 fn json_input() -> Vec<u8> {
     let mut text = String::from("{\"a\":{\"b\":[");
     for id in 0..5000 {
@@ -80,6 +103,26 @@ fn json_input() -> Vec<u8> {
     }
     text.push_str(" ]},\"meta\":{\"count\":5000}}");
     text.into_bytes()
+}
+
+fn run_program(
+    source: &str,
+    input: &[u8],
+    bindings: std::collections::BTreeMap<String, flow::ast::Value>,
+    registry: &Registry,
+) -> Vec<u8> {
+    let program = parser::parse(source).expect("workload source parses");
+    let options = RunOptions::new(std::env::current_dir().expect("current directory"));
+    runtime::run_with_context(
+        &program,
+        registry,
+        &options,
+        bindings,
+        input.to_vec(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("workload run succeeds")
+    .output
 }
 
 fn benchmark(
@@ -123,14 +166,17 @@ fn benchmark(
 fn end_to_end_json_and_text() {
     let cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let registry = Registry::from_bundled(&cwd.join("manifests")).expect("bundled registry");
-    let line = "the quick brown fox jumps over the lazy dog 0123456789\n";
-    let mut text = line.repeat(1_000_000 / line.len() + 1);
-    text.truncate(1_000_000);
+    let text = text_input();
     let json = json_input();
+    let csv = csv_input();
+    let jsonl = jsonl_input();
+    let lines = "line\n".repeat(10_000).into_bytes();
     eprintln!(
-        "text input bytes: {}; JSON input bytes: {}",
+        "text input bytes: {}; JSON input bytes: {}; CSV input bytes: {}; JSONL input bytes: {}",
         text.len(),
-        json.len()
+        json.len(),
+        csv.len(),
+        jsonl.len(),
     );
     benchmark(
         "text upper",
@@ -146,6 +192,22 @@ fn end_to_end_json_and_text() {
         31,
     );
     benchmark(
+        "text replace",
+        "read from stdin as text\nrun text.replace with text text and old \"fox\" and new \"cat\" as replaced\nuse value replaced\n",
+        text.as_bytes(),
+        Default::default,
+        &registry,
+        21,
+    );
+    benchmark(
+        "text lines 10k",
+        "read from stdin as text\nrun text.lines with text text as lines\nthen encode lines as json\n",
+        &lines,
+        Default::default,
+        &registry,
+        21,
+    );
+    benchmark(
         "JSON parse only",
         "then parse json as document\n",
         &json,
@@ -157,6 +219,38 @@ fn end_to_end_json_and_text() {
         "JSON pointer",
         "then parse json as document\njson.get with document document and pointer \"/meta/count\"\n",
         &json,
+        Default::default,
+        &registry,
+        31,
+    );
+    benchmark(
+        "JSON filter + map pipeline",
+        "read from stdin\nthen parse json as document\nrun json.filter with document document and pointer \"/a/b\" and where [{\"pointer\":\"/id\",\"equals\":17}] as filtered\nrun json.map with document filtered and select \"/name\" as names\nthen encode names as json\n",
+        &json,
+        Default::default,
+        &registry,
+        11,
+    );
+    benchmark(
+        "JSONL parse 1000",
+        "read from stdin as text\nrun jsonl.parse with text text as records\nthen encode records as json\n",
+        &jsonl,
+        Default::default,
+        &registry,
+        21,
+    );
+    benchmark(
+        "CSV parse 1000",
+        "read from stdin as text\nrun csv.parse with text text as table\nthen encode table as json\n",
+        &csv,
+        Default::default,
+        &registry,
+        21,
+    );
+    benchmark(
+        "arithmetic loop range + sum 1000",
+        "run list.range with start 0 and stop 1000 as numbers\nrun json.sum with document numbers as total\nthen encode total as json\n",
+        &[],
         Default::default,
         &registry,
         31,
@@ -211,6 +305,135 @@ fn end_to_end_json_and_text() {
     );
 }
 
+#[test]
+#[ignore = "deterministic micro-workload parity checks matching tools/bash_compare.py"]
+fn bash_compare_micro_workloads_parity() {
+    let cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let registry = Registry::from_bundled(&cwd.join("manifests")).expect("bundled registry");
+
+    // startup (no work)
+    assert_eq!(
+        run_program("use value \"\"\n", &[], Default::default(), &registry),
+        b"",
+    );
+
+    // suffix strip
+    assert_eq!(
+        run_program(
+            "run text.strip_suffix with text \"archive-2026.tar.gz\" and suffix \".tar.gz\" as value\nuse value value\n",
+            &[],
+            Default::default(),
+            &registry,
+        ),
+        b"archive-2026",
+    );
+
+    // split + join
+    assert_eq!(
+        run_program(
+            "run text.split with text \"alpha,beta,gamma\" and separator \",\" as parts\nrun text.join with parts parts and separator \"|\" as joined\nuse value joined\n",
+            &[],
+            Default::default(),
+            &registry,
+        ),
+        b"alpha|beta|gamma",
+    );
+
+    // literal substring replace
+    let sample = "the quick brown fox jumps over the lazy dog 0123456789\n";
+    let expected_replaced = sample.replace("fox", "cat");
+    assert_eq!(
+        run_program(
+            "read from stdin as text\nrun text.replace with text text and old \"fox\" and new \"cat\" as replaced\nuse value replaced\n",
+            sample.as_bytes(),
+            Default::default(),
+            &registry,
+        ),
+        expected_replaced.as_bytes(),
+    );
+
+    // text.lines + JSON encode
+    let lines = "line\n".repeat(100);
+    let expected_lines: Vec<&str> = vec!["line"; 100];
+    assert_eq!(
+        run_program(
+            "read from stdin as text\nrun text.lines with text text as lines\nthen encode lines as json\n",
+            lines.as_bytes(),
+            Default::default(),
+            &registry,
+        ),
+        serde_json::to_vec(&expected_lines).expect("serialize expected lines"),
+    );
+
+    // json.get pointer lookup
+    let json = json_input();
+    assert_eq!(
+        run_program(
+            "read from stdin\nthen parse json as document\nrun json.get with document document and pointer \"/meta/count\"\n",
+            &json,
+            Default::default(),
+            &registry,
+        ),
+        b"5000\n",
+    );
+
+    // json.filter + json.map pipeline
+    assert_eq!(
+        run_program(
+            "read from stdin\nthen parse json as document\nrun json.filter with document document and pointer \"/a/b\" and where [{\"pointer\":\"/id\",\"equals\":17}] as filtered\nrun json.map with document filtered and select \"/name\" as names\nthen encode names as json\n",
+            &json,
+            Default::default(),
+            &registry,
+        ),
+        b"[\"item-17\"]",
+    );
+
+    // jsonl.parse (1,000 rows)
+    let jsonl = jsonl_input();
+    let expected_jsonl: Vec<serde_json::Value> = (0..1000)
+        .map(|id| serde_json::json!({"id": id, "name": format!("item-{id}")}))
+        .collect();
+    assert_eq!(
+        run_program(
+            "read from stdin as text\nrun jsonl.parse with text text as records\nthen encode records as json\n",
+            &jsonl,
+            Default::default(),
+            &registry,
+        ),
+        serde_json::to_vec(&expected_jsonl).expect("serialize expected jsonl"),
+    );
+
+    // csv.parse (1,000 rows)
+    let csv = csv_input();
+    let expected_rows: Vec<Vec<String>> = (0..1000)
+        .map(|id| vec![format!("name-{id}"), format!("city-{id}")])
+        .collect();
+    let expected_csv = serde_json::json!({
+        "headers": ["name", "city"],
+        "rows": expected_rows,
+    });
+    assert_eq!(
+        run_program(
+            "read from stdin as text\nrun csv.parse with text text as table\nthen encode table as json\n",
+            &csv,
+            Default::default(),
+            &registry,
+        ),
+        serde_json::to_vec(&expected_csv).expect("serialize expected csv"),
+    );
+
+    // arithmetic loop range + sum
+    assert_eq!(
+        run_program(
+            "run list.range with start 0 and stop 1000 as numbers\nrun json.sum with document numbers as total\nthen encode total as json\n",
+            &[],
+            Default::default(),
+            &registry,
+        ),
+        b"499500",
+    );
+}
+
 /// These components overlap; they are diagnostics, not an additive cost model.
 /// In particular, the runtime also clones bindings and validates applet contracts.
 #[test]
@@ -226,9 +449,7 @@ fn text_upper_cost_breakdown() {
         eprintln!("text component {label}: median {:?}", median(samples));
     }
 
-    let line = "the quick brown fox jumps over the lazy dog 0123456789\n";
-    let mut text = line.repeat(1_000_000 / line.len() + 1);
-    text.truncate(1_000_000);
+    let text = text_input();
     let args =
         serde_json::Map::from_iter([("text".into(), serde_json::Value::String(text.clone()))]);
     let cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -262,27 +483,54 @@ fn text_upper_cost_breakdown() {
 #[test]
 #[ignore = "relative performance gate; run on an otherwise idle machine"]
 fn text_upper_does_not_regress_standard_mapping() {
-    let text = "the quick brown fox 0123456789\n".repeat(1_000_000 / 30 + 1);
-    let text = &text[..1_000_000];
+    let text = text_input();
     let args =
-        serde_json::Map::from_iter([("text".into(), serde_json::Value::String(text.to_owned()))]);
+        serde_json::Map::from_iter([("text".into(), serde_json::Value::String(text.clone()))]);
     let cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut standard = Vec::with_capacity(101);
     let mut applet = Vec::with_capacity(101);
     for _ in 0..101 {
         let started = Instant::now();
-        black_box(black_box(text).to_uppercase());
+        let expected = black_box(text.as_str()).to_uppercase();
         standard.push(started.elapsed());
         let started = Instant::now();
-        black_box(
-            flow::applets::execute_in_cwd("text.upper", black_box(&args), &[], &cwd).unwrap(),
-        );
+        let actual =
+            flow::applets::execute_in_cwd("text.upper", black_box(&args), &[], &cwd).unwrap();
         applet.push(started.elapsed());
+        assert_eq!(actual, serde_json::Value::String(expected));
     }
     let standard = median(standard);
     let applet = median(applet);
     eprintln!("text upper gate: standard {standard:?}, applet {applet:?}");
     assert!(applet <= standard.mul_f64(1.10) + Duration::from_micros(1));
+}
+
+#[test]
+#[ignore = "relative performance gate; run on an otherwise idle machine"]
+fn text_replace_does_not_regress_standard_mapping() {
+    let text = text_input();
+    let args = serde_json::Map::from_iter([
+        ("text".into(), serde_json::Value::String(text.clone())),
+        ("old".into(), serde_json::Value::String("fox".into())),
+        ("new".into(), serde_json::Value::String("cat".into())),
+    ]);
+    let cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut standard = Vec::with_capacity(51);
+    let mut applet = Vec::with_capacity(51);
+    for _ in 0..51 {
+        let started = Instant::now();
+        let expected = black_box(text.as_str()).replace("fox", "cat");
+        standard.push(started.elapsed());
+        let started = Instant::now();
+        let actual =
+            flow::applets::execute_in_cwd("text.replace", black_box(&args), &[], &cwd).unwrap();
+        applet.push(started.elapsed());
+        assert_eq!(actual, serde_json::Value::String(expected));
+    }
+    let standard = median(standard);
+    let applet = median(applet);
+    eprintln!("text replace gate: standard {standard:?}, applet {applet:?}");
+    assert!(applet <= standard.mul_f64(1.50) + Duration::from_micros(5));
 }
 
 #[test]

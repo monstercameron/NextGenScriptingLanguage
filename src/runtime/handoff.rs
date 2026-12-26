@@ -54,8 +54,9 @@ pub(crate) fn validate(program: &Program, checkpointed: bool) -> Result<()> {
             );
         }
     }
-    // Temporary scopes hold paths that a checkpoint cannot replay, so they are refused
-    // under one, as hand-over and detached launch are.
+    // Temporary scopes hold ephemeral paths that are removed on exit and cannot be
+    // replayed across resume, so they are refused under --checkpoint with an
+    // actionable diagnostic, as hand-over and detached launch are.
     if checkpointed {
         if let Some(step) = program
             .steps
@@ -63,7 +64,7 @@ pub(crate) fn validate(program: &Program, checkpointed: bool) -> Result<()> {
             .find(|step| matches!(step.kind, StepKind::TempScope { .. }))
         {
             bail!(
-                "line {}: temporary scopes are not supported under --checkpoint",
+                "line {}: temporary scopes are not supported under --checkpoint: temporary paths are ephemeral and removed when a run exits, so a checkpoint cannot replay or preserve them across resume; use an explicit path in the working directory and clean it up in `on exit`, or run without --checkpoint",
                 step.line
             );
         }
@@ -75,10 +76,17 @@ pub(crate) fn validate(program: &Program, checkpointed: bool) -> Result<()> {
             _ => continue,
         };
         if checkpointed {
-            bail!(
-                "line {}: `{verb}` is not supported under --checkpoint",
-                step.line
-            );
+            match step.kind {
+                StepKind::HandOver => bail!(
+                    "line {}: `hand over to` is not supported under --checkpoint: it replaces the current process via exec, ending the interpreter before the journal can record completion or resume; `run` the command normally so its completion is journaled, or run without --checkpoint",
+                    step.line
+                ),
+                StepKind::LaunchDetached { .. } => bail!(
+                    "line {}: `launch detached` is not supported under --checkpoint: it starts an unowned process outside this run's session and active-process tracking, so a checkpoint cannot wait for, verify, or resume it; use a bounded background job awaited or cancelled in the same statement, `run` the command directly, or run without --checkpoint",
+                    step.line
+                ),
+                _ => unreachable!("filtered above"),
+            }
         }
         if program.trigger.is_some() {
             bail!(

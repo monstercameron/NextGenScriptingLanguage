@@ -440,7 +440,7 @@ pub(super) fn validate_checkpoint_jobs(program: &Program) -> Result<()> {
         .flat_map(|definition| &definition.steps)
         .any(|step| is_job_step(&step.kind))
     {
-        bail!("checkpointed and resumed programs do not support background jobs inside reusable program definitions");
+        bail!("checkpointed and resumed programs do not support background jobs inside reusable program definitions: job handles cannot cross checkpoint nodes; move the job spawn and its await/cancel to top level so they form one checkpoint node, or run without --checkpoint");
     }
     let mut index = 0;
     while index < program.steps.len() {
@@ -450,7 +450,7 @@ pub(super) fn validate_checkpoint_jobs(program: &Program) -> Result<()> {
             if let StepKind::SpawnJob { name, .. } = &step.kind {
                 if !node.iter().any(|other| ends_job(&other.kind, name)) {
                     bail!(
-                        "line {}: checkpointed job {name:?} must be awaited or cancelled in the same statement",
+                        "line {}: checkpointed job {name:?} must be awaited or cancelled in the same statement: job handles are not serialized in the checkpoint journal and cannot cross node boundaries; keep `spawn`, `await`, or `cancel` for {name:?} in one statement, or run without --checkpoint",
                         step.line
                     );
                 }
@@ -496,7 +496,7 @@ fn manifest_identity(
     if manifest.builtin.is_none() {
         let binary_result = match path_override {
             Some(None) => bail!(
-                "checkpoint executable identity cannot use a runtime-derived PATH; use a fresh checkpoint"
+                "checkpoint executable identity cannot use a runtime-derived PATH: the journal cannot verify which binary ran on resume; set PATH to a literal or immutable top-level binding, use a fresh checkpoint, or run without --checkpoint"
             ),
             Some(Some(path)) => binary_path_for_applet_with_path(manifest, call, cwd, Some(path)),
             None => binary_path_for_applet(manifest, call, cwd),
@@ -1022,7 +1022,7 @@ pub(super) fn validate_checkpoint_controls(program: &Program, registry: &Registr
         .find(|input| crate::ast::is_sensitive(input))
     {
         bail!(
-            "checkpointed and resumed programs do not support sensitive input {:?}: a journal would keep the value or data computed from it",
+            "checkpointed and resumed programs do not support sensitive input {:?}: a journal would keep the value or data computed from it; pass sensitive values only in non-checkpointed runs (or read them inside the step that needs them without binding them to a program input)",
             input.name
         );
     }
@@ -1032,7 +1032,7 @@ pub(super) fn validate_checkpoint_controls(program: &Program, registry: &Registr
         .find(|step| matches!(step.kind, StepKind::OnInterrupt { .. }))
     {
         bail!(
-            "line {}: on interrupt is not supported with checkpointed runs yet",
+            "line {}: on interrupt is not supported with checkpointed runs: drain-on-interrupt state is not persisted in the checkpoint journal, so resume cannot replay an interrupted drain; use `on exit` for checkpoint-compatible cleanup (resume rebuilds `on exit` frames), or run without --checkpoint",
             step.line
         );
     }
@@ -1044,7 +1044,7 @@ pub(super) fn validate_checkpoint_controls(program: &Program, registry: &Registr
         )
     }) {
         bail!(
-            "line {}: byte captures are not supported with checkpointed runs yet",
+            "line {}: byte captures are not supported with checkpointed runs: raw byte bindings live outside the checkpoint journal and would be lost on resume; write raw bytes to a file with `then save to`, bind UTF-8 text with `as NAME`, or run without --checkpoint",
             step.line
         );
     }
@@ -1054,7 +1054,7 @@ pub(super) fn validate_checkpoint_controls(program: &Program, registry: &Registr
         .find(|step| matches!(step.kind, StepKind::Interactive))
     {
         bail!(
-            "line {}: checkpointed and resumed programs do not support interactively",
+            "line {}: checkpointed and resumed programs do not support interactively: terminal handoff depends on live terminal and user input that cannot be replayed across resume; run the command non-interactively with explicit arguments or flags, or run without --checkpoint",
             step.line
         );
     }
@@ -1075,7 +1075,7 @@ pub(super) fn validate_checkpoint_controls(program: &Program, registry: &Registr
             }
             StepKind::Exit { .. } | StepKind::Fail { .. } if nested > 0 => {
                 bail!(
-                    "line {}: checkpointed programs can exit or fail only at top level; move it out of if, loop, try and reusable-program bodies",
+                    "line {}: checkpointed programs can exit or fail only at top level: nested exits end partway through a compound node that resume cannot re-enter; move `exit` or `fail` out of if, loop, try, and reusable-program bodies, or run without --checkpoint",
                     step.line
                 );
             }
@@ -1086,7 +1086,7 @@ pub(super) fn validate_checkpoint_controls(program: &Program, registry: &Registr
             } => {
                 if nested > 0 {
                     bail!(
-                        "line {}: checkpointed workflow environment changes must be at top level",
+                        "line {}: checkpointed workflow environment changes must be at top level: executable identity cannot replay conditional or nested environment overlays on resume; move `use environment` to top level, use a per-command `and environment` suffix, or run without --checkpoint",
                         step.line
                     );
                 }
@@ -1136,7 +1136,7 @@ pub(super) fn validate_checkpoint_controls(program: &Program, registry: &Registr
             }
             StepKind::UseFolder { .. } if depth > 0 => {
                 bail!(
-                    "line {}: checkpointed conditionals cannot change directory; loops and reusable calls also require directory setup outside their bodies",
+                    "line {}: checkpointed conditionals cannot change directory; loops and reusable calls also require directory setup outside their bodies: executable identity and cwd tracking cannot replay directory changes inside compound nodes; move `use folder` to top level before the block or pass explicit paths to each command",
                     step.line
                 );
             }
@@ -1144,7 +1144,7 @@ pub(super) fn validate_checkpoint_controls(program: &Program, registry: &Registr
                 if depth > 0 && registry.resolve_call(call)?.builtin == Some(Builtin::Cd) =>
             {
                 bail!(
-                    "line {}: checkpointed conditionals cannot change directory; loops and reusable calls also require cd outside their bodies",
+                    "line {}: checkpointed conditionals cannot change directory; loops and reusable calls also require cd outside their bodies: executable identity and cwd tracking cannot replay directory changes inside compound nodes; move `cd` to top level before the block or pass explicit paths to each command",
                     step.line
                 );
             }
@@ -1481,7 +1481,7 @@ pub fn run_checkpointed_with_options(
     check_execution_budget(&signals.cancelled, signals.deadline)?;
     let module_session = preload_program_modules(program, registry, &signals, &cwd)?;
     if module_session.has_background_job_operations() {
-        bail!("checkpointed and resumed programs do not support background job operations inside imported program modules");
+        bail!("checkpointed and resumed programs do not support background job operations inside imported program modules: job handles cannot cross checkpoint nodes; move the job spawn and its await/cancel to the top-level program, or run without --checkpoint");
     }
     module_session.validate_checkpoint_identity()?;
     let sensitivity_floor =

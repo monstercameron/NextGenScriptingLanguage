@@ -84,7 +84,7 @@ def run_once(command, rss_command=None):
         result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=stderr, check=False)
         elapsed = (time.perf_counter() - started) * 1000.0
         rss = None
-        if time_binary:
+        if time_binary and result.returncode == 0:
             rss_path = None
             try:
                 with tempfile.NamedTemporaryFile(prefix="execute-rss-", delete=False) as output:
@@ -186,7 +186,16 @@ def run_ratio_gate(baseline_path, candidate_path, max_regression=RATIO_MAX_REGRE
     stays within max_regression of the baseline, 1 on regression, 2 when a report
     is missing, unreadable, or not comparable."""
     # Imported here so loading this module by file path (as the tests do) needs no tools/ on sys.path.
-    from check_bash_ratio_regression import evaluate as evaluate_ratios
+    try:
+        from check_bash_ratio_regression import evaluate as evaluate_ratios
+    except ModuleNotFoundError:
+        import importlib.util
+
+        sibling = Path(__file__).resolve().parent / "check_bash_ratio_regression.py"
+        spec = importlib.util.spec_from_file_location("check_bash_ratio_regression", sibling)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        evaluate_ratios = module.evaluate
 
     for path in (baseline_path, candidate_path):
         if not path.is_file():
@@ -196,7 +205,7 @@ def run_ratio_gate(baseline_path, candidate_path, max_regression=RATIO_MAX_REGRE
         baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
         candidate = json.loads(candidate_path.read_text(encoding="utf-8"))
         comparisons, failures = evaluate_ratios(baseline, candidate, max_regression)
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     for key, before, after, regression in comparisons:
@@ -249,6 +258,9 @@ def main(argv=None):
         return 1
     if args.runs < 1:
         print("error: --runs must be at least 1", file=sys.stderr)
+        return 1
+    if args.warmup < 0:
+        print("error: --warmup must be non-negative", file=sys.stderr)
         return 1
     budget = json.loads(args.budget.read_text(encoding="utf-8"))
 

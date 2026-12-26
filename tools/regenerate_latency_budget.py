@@ -17,6 +17,7 @@ came from. `--check` compares ceilings only, so identical ceilings regenerated
 from newer runs still match. Python 3.9+, standard library only.
 """
 import argparse
+from decimal import Decimal, ROUND_CEILING
 import json
 import math
 import re
@@ -75,9 +76,12 @@ def load_sample(path):
     for key, measured in results.items():
         if not isinstance(measured, dict):
             raise ValueError(f"sample {path} has invalid results for {key!r}")
+        raw_median = measured.get("median_ms")
+        if isinstance(raw_median, bool):
+            raise ValueError(f"sample {path} has non-numeric median_ms for {key!r}")
         try:
-            median_ms = float(measured["median_ms"])
-        except (KeyError, TypeError, ValueError) as error:
+            median_ms = float(raw_median)
+        except (TypeError, ValueError) as error:
             raise ValueError(f"sample {path} has no numeric median_ms for {key!r}") from error
         if not math.isfinite(median_ms) or median_ms <= 0:
             raise ValueError(f"sample {path} has a non-positive median_ms for {key!r}")
@@ -89,6 +93,8 @@ def load_sample(path):
             raise ValueError(f"sample {path} has an invalid runs count for {key!r}")
         p95 = measured.get("p95_ms")
         if p95 is not None:
+            if isinstance(p95, bool):
+                raise ValueError(f"sample {path} has non-numeric p95_ms for {key!r}")
             try:
                 p95 = float(p95)
             except (TypeError, ValueError) as error:
@@ -97,6 +103,8 @@ def load_sample(path):
                 raise ValueError(f"sample {path} has an inconsistent p95_ms for {key!r}")
         rss = measured.get("max_rss_kb")
         if rss is not None:
+            if isinstance(rss, bool):
+                raise ValueError(f"sample {path} has non-numeric max_rss_kb for {key!r}")
             try:
                 rss = float(rss)
             except (TypeError, ValueError) as error:
@@ -108,11 +116,14 @@ def load_sample(path):
 
 
 def ceiling_ms(baseline):
-    return math.ceil((baseline + max(TIME_HEADROOM_RATIO * baseline, TIME_HEADROOM_FLOOR_MS)) * 10) / 10
+    base = Decimal(str(baseline))
+    headroom = max(base * Decimal(str(TIME_HEADROOM_RATIO)), Decimal(str(TIME_HEADROOM_FLOOR_MS)))
+    return float((base + headroom).quantize(Decimal("0.1"), rounding=ROUND_CEILING))
 
 
 def ceiling_kb(peak):
-    return int(math.ceil(peak * (1 + RSS_HEADROOM_RATIO)))
+    raw = Decimal(str(peak)) * (Decimal("1") + Decimal(str(RSS_HEADROOM_RATIO)))
+    return int(raw.to_integral_value(rounding=ROUND_CEILING))
 
 
 def regenerate(samples):

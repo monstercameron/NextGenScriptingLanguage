@@ -5,9 +5,11 @@
 //! injects as closures. Nothing here runs an applet, so every phase is tested
 //! with fakes. The runtime decides how each operation maps to an applet call.
 
+use super::{json_kind, validate_json_value, OutputType, ValueSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Write};
@@ -646,6 +648,660 @@ fn diff_at(desired: &Value, observed: &Value, depth: usize) -> Option<Value> {
             }
         }
         _ => (desired != observed).then(|| desired.clone()),
+    }
+}
+
+/// Schema-validated partial desired state synthesized from an untrusted patch
+/// (for example, structured extraction from natural-language intent).
+///
+/// Only keys explicitly present in `patch` are listed in `managed_keys` and
+/// reconciled; keys omitted from `patch` keep their values from
+/// `current_state` in `desired` and are never wiped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartialDesiredState {
+    /// Validated partial JSON patch produced from intent extraction.
+    pub patch: Value,
+    /// Desired full state formed by deep-merging `patch` into `current_state`
+    /// without wiping omitted fields.
+    pub desired: Value,
+    /// Sorted dot-separated paths explicitly managed by `patch`.
+    pub managed_keys: Vec<String>,
+}
+
+impl PartialDesiredState {
+    /// Validate `candidate_patch` against `schema` and `protected_fields`, then
+    /// deep-merge it into `current_state` without wiping omitted fields.
+    pub fn merge(
+        current_state: &Value,
+        candidate_patch: &Value,
+        schema: &ValueSchema,
+        protected_fields: &[&str],
+    ) -> OperationResult<Self> {
+        schema
+            .validate()
+            .map_err(|error| format!("invalid state schema: {error}"))?;
+        if schema.kind != OutputType::Record {
+            return Err("partial desired-state synthesis requires a record schema".to_owned());
+        }
+        if !current_state.is_object() {
+            return Err(format!(
+                "expected JSON object for current state, got {}",
+                json_kind(current_state)
+            ));
+        }
+        if !candidate_patch.is_object() {
+            return Err(format!(
+                "expected JSON object for partial desired state, got {}",
+                json_kind(candidate_patch)
+            ));
+        }
+
+        let normalized_protected: Vec<&str> = protected_fields
+            .iter()
+            .map(|field| field.trim())
+            .filter(|field| !field.is_empty())
+            .collect();
+
+        validate_partial_record(candidate_patch, schema, &normalized_protected, "", 0)?;
+
+        let mut desired = current_state.clone();
+        deep_merge_objects(&mut desired, candidate_patch, 0)?;
+
+        validate_required_fields(&desired, schema, "", 0)?;
+
+        let mut keys = BTreeSet::new();
+        collect_managed_keys(candidate_patch, "", &mut keys, 0);
+
+        Ok(Self {
+            patch: candidate_patch.clone(),
+            desired,
+            managed_keys: keys.into_iter().collect(),
+        })
+    }
+}
+
+/// Lifecycle status of synthesizing a partial desired state from an untrusted
+/// natural-language intent patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SynthesisStatus {
+    /// Validated, meets confidence threshold, and already matches current state.
+    Ready,
+    /// Requires explicit human confirmation before any apply step (either
+    /// because `would_change == true` or because confidence fell below the
+    /// minimum threshold).
+    NeedsConfirmation,
+    /// Refused due to invalid confidence bounds, invalid schema, protected
+    /// field access, undeclared field, or schema violation.
+    Rejected,
+}
+
+/// Read-only synthesis plan produced by [`synthesize_partial_desired_state`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IntentSynthesisPlan {
+    pub status: SynthesisStatus,
+    pub confidence: f64,
+    pub min_confidence: f64,
+    pub requires_confirmation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<PartialDesiredState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<ReconcilePreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+impl IntentSynthesisPlan {
+    fn rejected(confidence: f64, min_confidence: f64, message: impl Into<String>) -> Self {
+        Self {
+            status: SynthesisStatus::Rejected,
+            confidence,
+            min_confidence,
+            requires_confirmation: false,
+            confirmation_fingerprint: None,
+            partial: None,
+            preview: None,
+            errors: vec![message.into()],
+        }
+    }
+
+    /// Return whether applying this plan is permitted given an optional
+    /// confirmation fingerprint from the caller.
+    pub fn can_apply(&self, confirmed_fingerprint: Option<&str>) -> bool {
+        if self.status == SynthesisStatus::Rejected
+            || self.partial.is_none()
+            || self.preview.is_none()
+        {
+            return false;
+        }
+        if !self.requires_confirmation {
+            return true;
+        }
+        matches!(
+            (
+                self.confirmation_fingerprint.as_deref(),
+                confirmed_fingerprint
+            ),
+            (Some(expected), Some(actual)) if expected == actual
+        )
+    }
+
+    /// Apply the synthesized partial desired state only if validation passed,
+    /// confirmation matches when required, and the freshly observed state still
+    /// matches the preview digest. Only managed keys in `partial.patch` are
+    /// diffed, applied, and verified.
+    pub fn apply_if_confirmed(
+        &self,
+        confirmed_fingerprint: Option<&str>,
+        mut ops: Operations<'_>,
+    ) -> Outcome {
+        if self.status == SynthesisStatus::Rejected {
+            let reason = if self.errors.is_empty() {
+                "intent synthesis was rejected".to_owned()
+            } else {
+                self.errors.join("; ")
+            };
+            return failed(Phase::Diff, reason);
+        }
+        let (Some(partial), Some(plan_preview)) = (&self.partial, &self.preview) else {
+            let reason = if self.errors.is_empty() {
+                "no synthesized partial desired state available".to_owned()
+            } else {
+                self.errors.join("; ")
+            };
+            return failed(Phase::Diff, reason);
+        };
+        if !self.can_apply(confirmed_fingerprint) {
+            return failed(
+                Phase::Diff,
+                "explicit confirmation fingerprint required before apply".to_owned(),
+            );
+        }
+        let observed = match (ops.observe)() {
+            Ok(observed) => observed,
+            Err(message) => return failed(Phase::Observe, message),
+        };
+        if state_digest(&observed) != plan_preview.current_digest {
+            return failed(
+                Phase::Observe,
+                "observed state changed since preview; confirmation fingerprint is stale"
+                    .to_owned(),
+            );
+        }
+        let planned = match planned_change(&partial.patch, &observed, ops.diff.as_deref_mut()) {
+            Ok(planned) => planned,
+            Err(message) => return failed(Phase::Diff, message),
+        };
+        let Some(diff) = planned else {
+            return Outcome::Unchanged { observed };
+        };
+        if let Err(message) = (ops.apply)(&diff) {
+            return failed(Phase::Apply, message);
+        }
+        let after = match ops.verify.as_mut() {
+            Some(verify) => verify(&partial.patch),
+            None => (ops.observe)(),
+        };
+        let observed_after = match after {
+            Ok(observed) => observed,
+            Err(message) => return failed(Phase::Verify, message),
+        };
+        match planned_change(&partial.patch, &observed_after, ops.diff.as_deref_mut()) {
+            Ok(None) => Outcome::Changed {
+                diff,
+                observed: observed_after,
+            },
+            Ok(Some(remaining_diff)) => Outcome::VerificationFailed {
+                desired: partial.patch.clone(),
+                observed: observed_after,
+                remaining_diff,
+            },
+            Err(message) => failed(Phase::Diff, message),
+        }
+    }
+}
+
+/// Validate an untrusted partial JSON patch against `schema`,
+/// `protected_fields`, and `min_confidence`, merge it over `current_state`
+/// without wiping omitted fields, and compute a read-only [`ReconcilePreview`].
+///
+/// This function never performs any mutating apply step. When `would_change` is
+/// `true`, `requires_confirmation` is set and a deterministic SHA-256
+/// `confirmation_fingerprint` is returned binding the observed state digest,
+/// desired state digest, diff, and managed keys.
+pub fn synthesize_partial_desired_state(
+    current_state: &Value,
+    candidate_patch: &Value,
+    schema: &ValueSchema,
+    protected_fields: &[&str],
+    confidence: f64,
+    min_confidence: f64,
+) -> IntentSynthesisPlan {
+    if !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
+        return IntentSynthesisPlan::rejected(
+            confidence,
+            min_confidence,
+            format!("confidence must be a finite number in [0.0, 1.0], got {confidence}"),
+        );
+    }
+    if !min_confidence.is_finite() || !(0.0..=1.0).contains(&min_confidence) {
+        return IntentSynthesisPlan::rejected(
+            confidence,
+            min_confidence,
+            format!("min_confidence must be a finite number in [0.0, 1.0], got {min_confidence}"),
+        );
+    }
+
+    let partial = match PartialDesiredState::merge(
+        current_state,
+        candidate_patch,
+        schema,
+        protected_fields,
+    ) {
+        Ok(partial) => partial,
+        Err(message) => return IntentSynthesisPlan::rejected(confidence, min_confidence, message),
+    };
+
+    if confidence < min_confidence {
+        return IntentSynthesisPlan {
+            status: SynthesisStatus::NeedsConfirmation,
+            confidence,
+            min_confidence,
+            requires_confirmation: true,
+            confirmation_fingerprint: None,
+            partial: None,
+            preview: None,
+            errors: vec![format!(
+                "confidence {confidence:.3} is below minimum threshold {min_confidence:.3}"
+            )],
+        };
+    }
+
+    let diff = structural_diff(&partial.patch, current_state);
+    let preview = preview_with_diff(&partial.desired, current_state, diff);
+    let requires_confirmation = preview.would_change;
+    let confirmation_fingerprint = requires_confirmation.then(|| {
+        state_digest(&json!({
+            "current_digest": preview.current_digest,
+            "desired_digest": preview.desired_digest,
+            "diff": preview.diff,
+            "managed_keys": partial.managed_keys,
+        }))
+    });
+    let status = if requires_confirmation {
+        SynthesisStatus::NeedsConfirmation
+    } else {
+        SynthesisStatus::Ready
+    };
+
+    IntentSynthesisPlan {
+        status,
+        confidence,
+        min_confidence,
+        requires_confirmation,
+        confirmation_fingerprint,
+        partial: Some(partial),
+        preview: Some(preview),
+        errors: Vec::new(),
+    }
+}
+
+/// Closed [`ValueSchema`] describing a systemd unit's reconcilable state.
+pub fn systemd_unit_state_schema() -> ValueSchema {
+    let text_field = |enum_values: Option<Vec<&str>>| ValueSchema {
+        kind: OutputType::Text,
+        scalar_only: false,
+        additional_properties: None,
+        min_properties: None,
+        max_properties: None,
+        nonempty: true,
+        nullable: false,
+        items: None,
+        min_items: None,
+        fields: BTreeMap::new(),
+        required: Vec::new(),
+        enum_values: enum_values.map(|values| values.into_iter().map(str::to_owned).collect()),
+        single_line: true,
+        minimum: None,
+        pattern: None,
+    };
+
+    let mut fields = BTreeMap::new();
+    fields.insert("unit".to_owned(), text_field(None));
+    fields.insert(
+        "enabled".to_owned(),
+        text_field(Some(vec!["enabled", "disabled", "masked"])),
+    );
+    fields.insert(
+        "active".to_owned(),
+        text_field(Some(vec!["active", "inactive"])),
+    );
+
+    ValueSchema {
+        kind: OutputType::Record,
+        scalar_only: false,
+        additional_properties: None,
+        min_properties: None,
+        max_properties: None,
+        nonempty: false,
+        nullable: false,
+        items: None,
+        min_items: None,
+        fields,
+        required: vec!["unit".to_owned()],
+        enum_values: None,
+        single_line: false,
+        minimum: None,
+        pattern: None,
+    }
+}
+
+/// Validate a partial JSON patch against [`systemd_unit_state_schema`] and
+/// convert it into a [`SystemdUnitDesired`].
+///
+/// Omitted `enabled` / `active` fields become `None` so downstream
+/// [`preview_systemd_unit`] and [`reconcile_systemd_unit`] leave them unmanaged.
+/// Attempting to retarget `unit` to a different unit name is rejected.
+pub fn systemd_desired_from_partial_json(
+    current: &SystemdUnitState,
+    candidate_patch: &Value,
+    protected_fields: &[&str],
+) -> OperationResult<SystemdUnitDesired> {
+    let schema = systemd_unit_state_schema();
+    let partial = PartialDesiredState::merge(
+        &current.to_value(),
+        candidate_patch,
+        &schema,
+        protected_fields,
+    )?;
+    let patch_obj = partial
+        .patch
+        .as_object()
+        .ok_or_else(|| "expected JSON object for partial systemd desired state".to_owned())?;
+    if let Some(target_unit) = patch_obj.get("unit").and_then(Value::as_str) {
+        if target_unit != current.unit {
+            return Err(format!(
+                "partial systemd desired state cannot retarget unit from {:?} to {target_unit:?}",
+                current.unit
+            ));
+        }
+    }
+    Ok(SystemdUnitDesired {
+        unit: current.unit.clone(),
+        enabled: patch_obj
+            .get("enabled")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        active: patch_obj
+            .get("active")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+fn is_protected_field(path: &str, protected_fields: &[&str]) -> bool {
+    protected_fields.iter().any(|rule| {
+        if path == *rule || path.starts_with(&format!("{rule}.")) {
+            return true;
+        }
+        if !rule.contains('.') {
+            return path.split('.').any(|segment| segment == *rule);
+        }
+        false
+    })
+}
+
+fn validate_partial_record(
+    value: &Value,
+    schema: &ValueSchema,
+    protected_fields: &[&str],
+    prefix: &str,
+    depth: usize,
+) -> OperationResult<()> {
+    if depth >= MAX_DIFF_DEPTH {
+        return Err(format!(
+            "partial desired state exceeds maximum nesting depth {MAX_DIFF_DEPTH}"
+        ));
+    }
+    let object = value.as_object().ok_or_else(|| {
+        format!(
+            "expected JSON object at {:?}, got {}",
+            prefix,
+            json_kind(value)
+        )
+    })?;
+    for (key, item) in object {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        if is_protected_field(&path, protected_fields) {
+            return Err(format!(
+                "protected field {path:?} cannot be modified by intent synthesis"
+            ));
+        }
+        let field_schema = schema
+            .fields
+            .get(key)
+            .or(schema.additional_properties.as_deref())
+            .ok_or_else(|| format!("undeclared field {path:?}"))?;
+        if field_schema.kind == OutputType::Record {
+            if item.is_null() && field_schema.nullable {
+                continue;
+            }
+            if !item.is_object() {
+                return Err(format!(
+                    "expected JSON object for field {path:?}, got {}",
+                    json_kind(item)
+                ));
+            }
+            validate_partial_record(item, field_schema, protected_fields, &path, depth + 1)?;
+        } else {
+            if field_schema.kind == OutputType::List && item.is_array() {
+                // Ensure nested records inside replaced lists also cannot touch protected fields.
+                validate_protected_in_value(item, protected_fields, &path, depth + 1)?;
+            }
+            validate_json_value(
+                field_schema.kind,
+                field_schema.additional_properties.as_deref(),
+                field_schema.min_properties,
+                field_schema.max_properties,
+                field_schema.nonempty,
+                field_schema.scalar_only,
+                field_schema.items.as_deref(),
+                &field_schema.fields,
+                &field_schema.required,
+                field_schema.enum_values.as_deref(),
+                field_schema.single_line,
+                field_schema.pattern,
+                field_schema.nullable,
+                field_schema.minimum.as_ref(),
+                item,
+            )
+            .map_err(|error| format!("invalid field {path:?}: {error}"))?;
+            validate_min_items_json(field_schema, item, &path)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_protected_in_value(
+    value: &Value,
+    protected_fields: &[&str],
+    prefix: &str,
+    depth: usize,
+) -> OperationResult<()> {
+    if depth >= MAX_DIFF_DEPTH {
+        return Err(format!(
+            "partial desired state exceeds maximum nesting depth {MAX_DIFF_DEPTH}"
+        ));
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                if is_protected_field(&path, protected_fields) {
+                    return Err(format!(
+                        "protected field {path:?} cannot be modified by intent synthesis"
+                    ));
+                }
+                validate_protected_in_value(item, protected_fields, &path, depth + 1)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_protected_in_value(item, protected_fields, prefix, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_min_items_json(schema: &ValueSchema, value: &Value, path: &str) -> OperationResult<()> {
+    if schema.nullable && value.is_null() {
+        return Ok(());
+    }
+    match (schema.kind, value) {
+        (OutputType::List, Value::Array(items)) => {
+            if let Some(min_items) = schema.min_items {
+                if items.len() < min_items {
+                    return Err(format!(
+                        "invalid field {path:?}: list requires at least {min_items} items, got {}",
+                        items.len()
+                    ));
+                }
+            }
+            if let Some(item_schema) = schema.items.as_deref() {
+                for (index, item) in items.iter().enumerate() {
+                    let item_path = format!("{path}[{index}]");
+                    validate_min_items_json(item_schema, item, &item_path)?;
+                }
+            }
+        }
+        (OutputType::Record, Value::Object(map)) => {
+            for (key, item) in map {
+                if let Some(field_schema) = schema
+                    .fields
+                    .get(key)
+                    .or(schema.additional_properties.as_deref())
+                {
+                    let field_path = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    validate_min_items_json(field_schema, item, &field_path)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn deep_merge_objects(target: &mut Value, patch: &Value, depth: usize) -> OperationResult<()> {
+    if depth >= MAX_DIFF_DEPTH {
+        return Err(format!(
+            "partial desired state exceeds maximum nesting depth {MAX_DIFF_DEPTH}"
+        ));
+    }
+    match (target, patch) {
+        (Value::Object(target_map), Value::Object(patch_map)) => {
+            for (key, patch_value) in patch_map {
+                match target_map.get_mut(key) {
+                    Some(existing) if existing.is_object() && patch_value.is_object() => {
+                        deep_merge_objects(existing, patch_value, depth + 1)?;
+                    }
+                    _ => {
+                        target_map.insert(key.clone(), patch_value.clone());
+                    }
+                }
+            }
+            Ok(())
+        }
+        (target, patch) => {
+            *target = patch.clone();
+            Ok(())
+        }
+    }
+}
+
+fn validate_required_fields(
+    value: &Value,
+    schema: &ValueSchema,
+    prefix: &str,
+    depth: usize,
+) -> OperationResult<()> {
+    if depth >= MAX_DIFF_DEPTH {
+        return Ok(());
+    }
+    if schema.kind != OutputType::Record {
+        return Ok(());
+    }
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    for name in &schema.required {
+        if !object.contains_key(name) {
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            return Err(format!(
+                "merged desired state is missing required field {path:?}"
+            ));
+        }
+    }
+    for (key, field_schema) in &schema.fields {
+        if field_schema.kind == OutputType::Record {
+            if let Some(child) = object.get(key) {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                validate_required_fields(child, field_schema, &path, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_managed_keys(value: &Value, prefix: &str, out: &mut BTreeSet<String>, depth: usize) {
+    if depth >= MAX_DIFF_DEPTH {
+        if !prefix.is_empty() {
+            out.insert(prefix.to_owned());
+        }
+        return;
+    }
+    if let Value::Object(map) = value {
+        if map.is_empty() && !prefix.is_empty() {
+            out.insert(prefix.to_owned());
+            return;
+        }
+        for (key, item) in map {
+            let path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            if item.is_object() {
+                collect_managed_keys(item, &path, out, depth + 1);
+            } else {
+                out.insert(path);
+            }
+        }
+    } else if !prefix.is_empty() {
+        out.insert(prefix.to_owned());
     }
 }
 

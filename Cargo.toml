@@ -135,6 +135,10 @@ inherits = "release"
 
 # Explicit size-first build; unlike release, this profile does not unwind panics.
 # Build with `cargo build --profile min --target x86_64-unknown-linux-musl`.
+# Issue #241: static musl builds currently use musl's default allocator because no
+# external global allocator crate (e.g. mimalloc/jemalloc/snmalloc/rpmalloc/talc)
+# is locked in Cargo.lock; only `bumpalo` is present as a transitive arena crate.
+# Adding a feature-gated musl global allocator requires an online Cargo.lock update.
 [profile.min]
 inherits = "release"
 opt-level = "z"

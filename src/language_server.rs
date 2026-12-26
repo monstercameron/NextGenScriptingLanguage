@@ -22,6 +22,32 @@ const MAX_TOTAL_DOCUMENT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_OPEN_DOCUMENTS: usize = 256;
 const MAX_CONTENT_CHANGES: usize = 128;
 const MAX_RENAME_EDITS: usize = 10_000;
+const MAX_WORKSPACE_SYMBOL_FILES: usize = 256;
+const MAX_WORKSPACE_SYMBOL_FILE_BYTES: usize = 256 * 1024;
+const MAX_WORKSPACE_SYMBOL_DEPTH: usize = 8;
+const MAX_WORKSPACE_SYMBOLS: usize = 500;
+
+const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "keyword",
+    "string",
+    "number",
+    "variable",
+    "function",
+    "parameter",
+    "operator",
+    "comment",
+];
+const SEMANTIC_TOKEN_MODIFIERS: &[&str] = &["executeApplet", "executeBinding"];
+const SEMANTIC_TOKEN_KEYWORD: u32 = 0;
+const SEMANTIC_TOKEN_STRING: u32 = 1;
+const SEMANTIC_TOKEN_NUMBER: u32 = 2;
+const SEMANTIC_TOKEN_VARIABLE: u32 = 3;
+const SEMANTIC_TOKEN_FUNCTION: u32 = 4;
+const SEMANTIC_TOKEN_PARAMETER: u32 = 5;
+const SEMANTIC_TOKEN_OPERATOR: u32 = 6;
+const SEMANTIC_TOKEN_COMMENT: u32 = 7;
+const SEMANTIC_MOD_APPLET: u32 = 1 << 0;
+const SEMANTIC_MOD_BINDING: u32 = 1 << 1;
 
 #[derive(Debug, Clone)]
 struct Document {
@@ -128,6 +154,15 @@ pub fn run_with_io<R: Read, W: Write>(reader: R, writer: W, registry: Registry) 
                         "documentSymbolProvider": true,
                         "foldingRangeProvider": true,
                         "documentLinkProvider": { "resolveProvider": false },
+                        "semanticTokensProvider": {
+                            "legend": {
+                                "tokenTypes": SEMANTIC_TOKEN_TYPES,
+                                "tokenModifiers": SEMANTIC_TOKEN_MODIFIERS
+                            },
+                            "full": true
+                        },
+                        "signatureHelpProvider": { "triggerCharacters": [" ", ","] },
+                        "workspaceSymbolProvider": true,
                         "inlayHintProvider": true,
                         "codeLensProvider": { "resolveProvider": false },
                     "workspace": { "workspaceFolders": { "supported": true, "changeNotifications": true } }
@@ -326,6 +361,14 @@ pub fn run_with_io<R: Read, W: Write>(reader: R, writer: W, registry: Registry) 
             "textDocument/documentSymbol" => Some(document_symbols(&params, &documents)),
             "textDocument/foldingRange" => Some(folding_ranges(&params, &documents)),
             "textDocument/documentLink" => Some(document_links(&params, &documents)),
+            "textDocument/semanticTokens/full" => {
+                Some(semantic_tokens(&params, &documents, &registry))
+            }
+            "textDocument/signatureHelp" => {
+                let manifests = registry.manifests()?;
+                Some(signature_help(&params, &documents, &registry, &manifests))
+            }
+            "workspace/symbol" => Some(workspace_symbols(&params, &documents, &workspace)),
             "textDocument/inlayHint" => Some(if inlay_hints_enabled {
                 inlay_hints(&params, &documents)
             } else {
@@ -3843,9 +3886,11 @@ fn document_symbols(params: &JsonValue, documents: &BTreeMap<String, Document>) 
     json!(document_symbols_in(&document.text))
 }
 
-/// One Function symbol per reusable program definition (its labelled steps are
-/// children) and one Key symbol per labelled top-level step. Labels inside nested
-/// blocks are not reported. Symbols are ordered by their line.
+/// One Function symbol per reusable program definition (its labelled steps,
+/// bindings, and control-flow blocks are children), one Key symbol per labelled
+/// step, one Variable symbol per `as NAME` binding, and one Object symbol per
+/// `if`/`for`/`while`/`try`/`with temporary` block containing its nested steps.
+/// Symbols are ordered by their line.
 fn document_symbols_in(source: &str) -> Vec<JsonValue> {
     let Ok(raw) = crate::parser::parse_raw(source) else {
         return Vec::new();
@@ -3877,14 +3922,14 @@ fn document_symbols_in(source: &str) -> Vec<JsonValue> {
                 "kind": 12,
                 "range": range,
                 "selectionRange": selection,
-                "children": labelled_step_symbols(source, &definition.steps)
+                "children": collect_step_symbols(source, &definition.steps, 0, definition.steps.len())
                     .into_iter()
                     .map(|(_, symbol)| symbol)
                     .collect::<Vec<_>>(),
             }),
         ));
     }
-    symbols.extend(labelled_step_symbols(source, &raw.steps));
+    symbols.extend(collect_step_symbols(source, &raw.steps, 0, raw.steps.len()));
     symbols.sort_by_key(|(line, _)| *line);
     symbols.into_iter().map(|(_, symbol)| symbol).collect()
 }
@@ -3980,29 +4025,44 @@ fn document_links(params: &JsonValue, documents: &BTreeMap<String, Document>) ->
     json!(document_links_in(&document.text, &directory))
 }
 
-/// One link per `run program file "PATH"` (or `then program file "PATH"`) statement
-/// whose quoted path names an existing file. The path is resolved against the
-/// document's directory, as the runtime resolves it, and the link covers the text
-/// between the quotes. Paths containing a backslash are skipped because their escapes
-/// are not decoded here, and a missing file gets no link rather than a dead one.
+/// One link per `run program file "PATH"`, `then program file "PATH"`,
+/// `read "PATH"`, or `read file "PATH"` statement whose quoted path names an
+/// existing file. The path is resolved against the document's directory, as the
+/// runtime resolves it, and the link covers the text between the quotes. Paths
+/// containing a backslash are skipped because their escapes are not decoded here,
+/// and a missing file gets no link rather than a dead one.
 fn document_links_in(source: &str, directory: &Path) -> Vec<JsonValue> {
     let words = lexical_words(source);
     let mut links = Vec::new();
-    for index in 0..words.len().saturating_sub(3) {
-        let statement_start = index == 0 || words[index - 1].line != words[index].line;
-        if !statement_start
-            || words[index].quoted
-            || !matches!(
-                &source[words[index].text_start..words[index].text_end],
-                "run" | "then"
-            )
-            || !word_eq(source, &words, index + 1, "program")
-            || !word_eq(source, &words, index + 2, "file")
-            || !words[index + 3].quoted
-        {
+    for index in 0..words.len() {
+        let statement_start = index == 0
+            || words[index - 1].line != words[index].line
+            || (!words[index - 1].quoted
+                && source[words[index - 1].text_start..words[index - 1].text_end].ends_with(':'));
+        if !statement_start || words[index].quoted {
             continue;
         }
-        let quoted = &words[index + 3];
+        let head = &source[words[index].text_start..words[index].text_end];
+        let quoted_index = if matches!(head, "run" | "then")
+            && word_eq(source, &words, index + 1, "program")
+            && word_eq(source, &words, index + 2, "file")
+            && words.get(index + 3).is_some_and(|word| word.quoted)
+        {
+            index + 3
+        } else if head == "read" && words.get(index + 1).is_some_and(|word| word.quoted) {
+            index + 1
+        } else if head == "read"
+            && word_eq(source, &words, index + 1, "file")
+            && words.get(index + 2).is_some_and(|word| word.quoted)
+        {
+            index + 2
+        } else {
+            continue;
+        };
+        let quoted = &words[quoted_index];
+        if quoted.line != words[index].line {
+            continue;
+        }
         let raw = source
             .get(quoted.text_start..quoted.text_end)
             .unwrap_or_default();
@@ -4026,6 +4086,1128 @@ fn document_links_in(source: &str, directory: &Path) -> Vec<JsonValue> {
         }));
     }
     links
+}
+
+fn semantic_tokens(
+    params: &JsonValue,
+    documents: &BTreeMap<String, Document>,
+    registry: &Registry,
+) -> JsonValue {
+    let Some(uri) = params
+        .pointer("/textDocument/uri")
+        .and_then(JsonValue::as_str)
+    else {
+        return json!({ "data": [] });
+    };
+    let Some(document) = documents.get(uri) else {
+        return json!({ "data": [] });
+    };
+    json!({ "data": semantic_tokens_in(&document.text, registry) })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawSemanticKind {
+    Word,
+    String,
+    Number,
+    Operator,
+    Comment,
+}
+
+struct RawSemanticToken {
+    start: usize,
+    end: usize,
+    kind: RawSemanticKind,
+}
+
+fn tokenize_semantic_line(line: &str, line_abs: usize) -> Vec<RawSemanticToken> {
+    let bytes = line.as_bytes();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b' ' || byte == b'\t' || byte == b'\r' {
+            index += 1;
+            continue;
+        }
+        if byte == b'#' {
+            tokens.push(RawSemanticToken {
+                start: line_abs + index,
+                end: line_abs + bytes.len(),
+                kind: RawSemanticKind::Comment,
+            });
+            break;
+        }
+        if byte == b'"' {
+            let start = index;
+            index += 1;
+            let mut escaped = false;
+            while index < bytes.len() {
+                let current = bytes[index];
+                index += 1;
+                if escaped {
+                    escaped = false;
+                } else if current == b'\\' {
+                    escaped = true;
+                } else if current == b'"' {
+                    break;
+                }
+            }
+            tokens.push(RawSemanticToken {
+                start: line_abs + start,
+                end: line_abs + index,
+                kind: RawSemanticKind::String,
+            });
+            continue;
+        }
+        if matches!(
+            byte,
+            b'[' | b']' | b'{' | b'}' | b'(' | b')' | b',' | b':' | b'+' | b'*' | b'/'
+        ) {
+            tokens.push(RawSemanticToken {
+                start: line_abs + index,
+                end: line_abs + index + 1,
+                kind: RawSemanticKind::Operator,
+            });
+            index += 1;
+            continue;
+        }
+        if matches!(byte, b'=' | b'!' | b'<' | b'>') {
+            let start = index;
+            index += 1;
+            if index < bytes.len() && bytes[index] == b'=' {
+                index += 1;
+            }
+            tokens.push(RawSemanticToken {
+                start: line_abs + start,
+                end: line_abs + index,
+                kind: RawSemanticKind::Operator,
+            });
+            continue;
+        }
+        if byte == b'-' && index + 1 < bytes.len() && bytes[index + 1] == b'>' {
+            tokens.push(RawSemanticToken {
+                start: line_abs + index,
+                end: line_abs + index + 2,
+                kind: RawSemanticKind::Operator,
+            });
+            index += 2;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() {
+            let current = bytes[index];
+            if matches!(
+                current,
+                b' ' | b'\t'
+                    | b'\r'
+                    | b'#'
+                    | b'"'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'('
+                    | b')'
+                    | b','
+                    | b':'
+                    | b'='
+                    | b'!'
+                    | b'<'
+                    | b'>'
+                    | b'+'
+                    | b'*'
+                    | b'/'
+            ) {
+                break;
+            }
+            index += 1;
+        }
+        let text = &line[start..index];
+        let kind = if text == "-" {
+            RawSemanticKind::Operator
+        } else if is_number_literal(text) {
+            RawSemanticKind::Number
+        } else {
+            RawSemanticKind::Word
+        };
+        tokens.push(RawSemanticToken {
+            start: line_abs + start,
+            end: line_abs + index,
+            kind,
+        });
+    }
+    tokens
+}
+
+fn is_number_literal(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty() {
+        return false;
+    }
+    if let Some((whole, frac)) = digits.split_once('.') {
+        !whole.is_empty()
+            && !frac.is_empty()
+            && whole.bytes().all(|byte| byte.is_ascii_digit())
+            && frac.bytes().all(|byte| byte.is_ascii_digit())
+    } else {
+        digits.bytes().all(|byte| byte.is_ascii_digit())
+    }
+}
+
+fn is_semantic_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "define"
+            | "a"
+            | "program"
+            | "named"
+            | "accept"
+            | "as"
+            | "described"
+            | "default"
+            | "from"
+            | "one"
+            | "of"
+            | "with"
+            | "and"
+            | "or"
+            | "not"
+            | "is"
+            | "in"
+            | "if"
+            | "otherwise"
+            | "for"
+            | "each"
+            | "while"
+            | "repeat"
+            | "times"
+            | "try"
+            | "catch"
+            | "finally"
+            | "break"
+            | "continue"
+            | "return"
+            | "exit"
+            | "fail"
+            | "message"
+            | "status"
+            | "run"
+            | "then"
+            | "pipe"
+            | "to"
+            | "read"
+            | "stdin"
+            | "save"
+            | "append"
+            | "parse"
+            | "encode"
+            | "take"
+            | "at"
+            | "use"
+            | "value"
+            | "bytes"
+            | "folder"
+            | "environment"
+            | "set"
+            | "unset"
+            | "temporary"
+            | "file"
+            | "directory"
+            | "parallel"
+            | "race"
+            | "limit"
+            | "spawn"
+            | "inspect"
+            | "await"
+            | "cancel"
+            | "on"
+            | "interrupt"
+            | "launch"
+            | "detached"
+            | "hand"
+            | "over"
+            | "interactively"
+            | "keep"
+            | "retry"
+            | "cache"
+            | "discard"
+            | "stderr"
+            | "stdout"
+            | "merged"
+            | "appended"
+            | "without"
+            | "output"
+            | "succeeds"
+            | "fails"
+            | "listen"
+            | "every"
+            | "when"
+            | "whenever"
+            | "schedule"
+            | "produce"
+            | "true"
+            | "false"
+            | "null"
+            | "text"
+            | "integer"
+            | "boolean"
+            | "json"
+            | "path"
+            | "list"
+            | "unsigned"
+            | "record"
+            | "capture"
+            | "public"
+            | "matching"
+            | "contains"
+            | "starts"
+            | "ends"
+            | "result"
+    )
+}
+
+fn is_invocation_suffix_word(word: &str) -> bool {
+    matches!(
+        word,
+        "keep"
+            | "retry"
+            | "cache"
+            | "discard"
+            | "stdin"
+            | "stderr"
+            | "stdout"
+            | "environment"
+            | "without"
+            | "output"
+    )
+}
+
+fn semantic_tokens_in(source: &str, registry: &Registry) -> Vec<u32> {
+    let mut known_programs = BTreeSet::<String>::new();
+    for symbol in program_symbols(source) {
+        known_programs.insert(symbol.name);
+    }
+    let mut known_bindings = BTreeSet::<String>::new();
+    for input in collect_inputs(source) {
+        known_bindings.insert(input.name);
+    }
+    for binding in collect_bindings(source, usize::MAX) {
+        known_bindings.insert(binding.name);
+    }
+    let positions = SourcePositions::new(source);
+    let mut encoded_entries = Vec::<(usize, usize, usize, u32, u32)>::new();
+    let mut absolute = 0usize;
+    for (line_index, raw_line) in source.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let tokens = tokenize_semantic_line(line, absolute);
+        let mut classified = vec![(SEMANTIC_TOKEN_VARIABLE, 0u32); tokens.len()];
+        let word_indices: Vec<usize> = tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(i, token)| (token.kind == RawSemanticKind::Word).then_some(i))
+            .collect();
+        let word_text = |idx: usize| &source[tokens[idx].start..tokens[idx].end];
+
+        // Start by assigning literal/operator/comment kinds and default word kinds.
+        for (i, token) in tokens.iter().enumerate() {
+            classified[i] = match token.kind {
+                RawSemanticKind::String => (SEMANTIC_TOKEN_STRING, 0),
+                RawSemanticKind::Number => (SEMANTIC_TOKEN_NUMBER, 0),
+                RawSemanticKind::Operator => (SEMANTIC_TOKEN_OPERATOR, 0),
+                RawSemanticKind::Comment => (SEMANTIC_TOKEN_COMMENT, 0),
+                RawSemanticKind::Word => {
+                    let text = &source[token.start..token.end];
+                    if is_semantic_keyword(text) {
+                        (SEMANTIC_TOKEN_KEYWORD, 0)
+                    } else if known_bindings.contains(text) {
+                        (SEMANTIC_TOKEN_VARIABLE, SEMANTIC_MOD_BINDING)
+                    } else if known_programs.contains(text) {
+                        (SEMANTIC_TOKEN_FUNCTION, 0)
+                    } else {
+                        (SEMANTIC_TOKEN_VARIABLE, 0)
+                    }
+                }
+            };
+        }
+
+        // Handle leading `label:` prefix.
+        let mut stmt_start = 0usize;
+        if tokens.len() >= 2
+            && tokens[0].kind == RawSemanticKind::Word
+            && tokens[1].kind == RawSemanticKind::Operator
+            && &source[tokens[1].start..tokens[1].end] == ":"
+        {
+            classified[0] = (SEMANTIC_TOKEN_VARIABLE, 0);
+            stmt_start = 2;
+        }
+
+        // Walk statement-level token roles using token indices starting at `stmt_start`.
+        let stmt_words: Vec<usize> = word_indices
+            .iter()
+            .copied()
+            .filter(|&i| i >= stmt_start)
+            .collect();
+        let w = |pos: usize| stmt_words.get(pos).map(|&i| word_text(i));
+
+        if w(0) == Some("define")
+            && w(1) == Some("a")
+            && w(2) == Some("program")
+            && w(3) == Some("named")
+        {
+            if let Some(&name_idx) = stmt_words.get(4) {
+                classified[name_idx] = (SEMANTIC_TOKEN_FUNCTION, 0);
+                known_programs.insert(word_text(name_idx).to_owned());
+            }
+        } else if w(0) == Some("accept") {
+            if let Some(&name_idx) = stmt_words.get(1) {
+                classified[name_idx] = (SEMANTIC_TOKEN_VARIABLE, SEMANTIC_MOD_BINDING);
+                known_bindings.insert(word_text(name_idx).to_owned());
+            }
+        } else if w(0) == Some("for") && w(1) == Some("each") {
+            if let Some(&name_idx) = stmt_words.get(2) {
+                classified[name_idx] = (SEMANTIC_TOKEN_VARIABLE, SEMANTIC_MOD_BINDING);
+                known_bindings.insert(word_text(name_idx).to_owned());
+            }
+        } else if w(0) == Some("parallel") && w(1) == Some("for") && w(2) == Some("each") {
+            if let Some(&name_idx) = stmt_words.get(3) {
+                classified[name_idx] = (SEMANTIC_TOKEN_VARIABLE, SEMANTIC_MOD_BINDING);
+                known_bindings.insert(word_text(name_idx).to_owned());
+            }
+        } else if w(0) == Some("catch") {
+            if let Some(&name_idx) = stmt_words.get(1) {
+                classified[name_idx] = (SEMANTIC_TOKEN_VARIABLE, SEMANTIC_MOD_BINDING);
+                known_bindings.insert(word_text(name_idx).to_owned());
+            }
+        } else {
+            // Detect invocation head (including `if run` / `while run`).
+            let head_pos = if matches!(w(0), Some("if" | "while")) && w(1) == Some("run") {
+                Some(2usize)
+            } else if w(0) == Some("pipe") && w(1) == Some("to") {
+                Some(2usize)
+            } else if w(0) == Some("hand") && w(1) == Some("over") && w(2) == Some("to") {
+                Some(3usize)
+            } else if w(0) == Some("launch") && w(1) == Some("detached") {
+                Some(2usize)
+            } else if matches!(w(0), Some("run" | "then" | "interactively")) {
+                Some(1usize)
+            } else {
+                None
+            };
+
+            if let Some(op_start_pos) = head_pos {
+                let is_direct = tokens
+                    .get(
+                        op_start_pos
+                            .checked_sub(1)
+                            .and_then(|prev| stmt_words.get(prev))
+                            .map_or(stmt_start, |&idx| idx + 1),
+                    )
+                    .is_some_and(|token| token.kind == RawSemanticKind::String);
+                let is_then_transfer = w(0) == Some("then")
+                    && matches!(
+                        w(op_start_pos),
+                        Some("parse" | "encode" | "save" | "append" | "capture")
+                    );
+                let is_program_call = w(op_start_pos) == Some("program");
+                let mut cursor_pos = op_start_pos;
+                if is_program_call {
+                    if w(op_start_pos + 1) == Some("file") {
+                        cursor_pos = op_start_pos + 2;
+                    } else if let Some(&name_idx) = stmt_words.get(op_start_pos + 1) {
+                        classified[name_idx] = (SEMANTIC_TOKEN_FUNCTION, 0);
+                        cursor_pos = op_start_pos + 2;
+                    }
+                } else if !is_direct && !is_then_transfer {
+                    let mut op_indices = Vec::new();
+                    while let Some(&tok_idx) = stmt_words.get(cursor_pos) {
+                        let text = word_text(tok_idx);
+                        if matches!(text, "with" | "as" | "and" | "succeeds" | "fails") {
+                            break;
+                        }
+                        op_indices.push(tok_idx);
+                        cursor_pos += 1;
+                    }
+                    if !op_indices.is_empty() {
+                        let operation = op_indices
+                            .iter()
+                            .map(|&idx| word_text(idx))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let is_applet = registry.resolve(&operation).is_ok()
+                            || operation.contains('.')
+                            || !known_programs.contains(&operation);
+                        let mods = if is_applet { SEMANTIC_MOD_APPLET } else { 0 };
+                        for idx in op_indices {
+                            classified[idx] = (SEMANTIC_TOKEN_FUNCTION, mods);
+                        }
+                    }
+                }
+
+                // Walk `with <param> <value> (and <param> <value>)*` and `as <binding>`.
+                let mut brace_depth = 0usize;
+                let mut bracket_depth = 0usize;
+                let mut expect_param = false;
+                let mut expect_binding = false;
+                let mut in_with_clause = false;
+                let mut seen_first_param = false;
+                let mut in_suffix = false;
+                let start_tok = if is_direct || is_then_transfer {
+                    stmt_words.get(op_start_pos).copied().unwrap_or(stmt_start)
+                } else {
+                    stmt_words.get(cursor_pos).copied().unwrap_or(tokens.len())
+                };
+                for idx in start_tok..tokens.len() {
+                    let token = &tokens[idx];
+                    if token.kind == RawSemanticKind::Comment {
+                        break;
+                    }
+                    if token.kind == RawSemanticKind::Operator {
+                        match &source[token.start..token.end] {
+                            "[" => bracket_depth += 1,
+                            "]" => bracket_depth = bracket_depth.saturating_sub(1),
+                            "{" => brace_depth += 1,
+                            "}" => brace_depth = brace_depth.saturating_sub(1),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if brace_depth > 0 || bracket_depth > 0 {
+                        continue;
+                    }
+                    if token.kind != RawSemanticKind::Word {
+                        expect_param = false;
+                        continue;
+                    }
+                    let text = &source[token.start..token.end];
+                    if expect_binding {
+                        if !is_binding_keyword(text) && is_completion_binding_word(text) {
+                            classified[idx] = (SEMANTIC_TOKEN_VARIABLE, SEMANTIC_MOD_BINDING);
+                        }
+                        expect_binding = false;
+                        continue;
+                    }
+                    if expect_param {
+                        if is_invocation_suffix_word(text) && !is_direct && seen_first_param {
+                            in_suffix = true;
+                            classified[idx] = (SEMANTIC_TOKEN_KEYWORD, 0);
+                            expect_param = false;
+                            continue;
+                        }
+                        classified[idx] = (SEMANTIC_TOKEN_PARAMETER, 0);
+                        seen_first_param = true;
+                        expect_param = false;
+                        continue;
+                    }
+                    if text == "with" && !in_suffix {
+                        in_with_clause = true;
+                        expect_param = true;
+                        classified[idx] = (SEMANTIC_TOKEN_KEYWORD, 0);
+                    } else if text == "and" && in_with_clause && !in_suffix {
+                        expect_param = true;
+                        classified[idx] = (SEMANTIC_TOKEN_KEYWORD, 0);
+                    } else if text == "as" {
+                        expect_binding = true;
+                        expect_param = false;
+                        classified[idx] = (SEMANTIC_TOKEN_KEYWORD, 0);
+                    }
+                }
+            } else {
+                // Non-invocation statements: mark trailing `as <binding>` declarations.
+                let mut pos = 0usize;
+                while pos < stmt_words.len() {
+                    if word_text(stmt_words[pos]) == "as" {
+                        if let Some(&next_idx) = stmt_words.get(pos + 1) {
+                            let next = word_text(next_idx);
+                            if !is_binding_keyword(next) && is_completion_binding_word(next) {
+                                classified[next_idx] =
+                                    (SEMANTIC_TOKEN_VARIABLE, SEMANTIC_MOD_BINDING);
+                            }
+                        }
+                    }
+                    pos += 1;
+                }
+            }
+        }
+
+        for (i, token) in tokens.iter().enumerate() {
+            if token.end <= token.start {
+                continue;
+            }
+            let pos = positions.position(source, token.start);
+            let len_utf16 = source[token.start..token.end].encode_utf16().count();
+            if len_utf16 == 0 {
+                continue;
+            }
+            let (token_type, token_mods) = classified[i];
+            encoded_entries.push((line_index, pos.character, len_utf16, token_type, token_mods));
+        }
+        absolute += raw_line.len() + 1;
+    }
+
+    encoded_entries.sort_by_key(|&(line, start, _, _, _)| (line, start));
+    let mut data = Vec::with_capacity(encoded_entries.len() * 5);
+    let mut prev_line = 0usize;
+    let mut prev_start = 0usize;
+    for (line, start, len, token_type, token_mods) in encoded_entries {
+        let delta_line = line - prev_line;
+        let delta_start = if delta_line == 0 {
+            start - prev_start
+        } else {
+            start
+        };
+        data.push(delta_line as u32);
+        data.push(delta_start as u32);
+        data.push(len as u32);
+        data.push(token_type);
+        data.push(token_mods);
+        prev_line = line;
+        prev_start = start;
+    }
+    data
+}
+
+struct SignatureParam {
+    name: String,
+    kind: String,
+    required: bool,
+    documentation: Option<String>,
+}
+
+fn signature_help(
+    params: &JsonValue,
+    documents: &BTreeMap<String, Document>,
+    registry: &Registry,
+    manifests: &[&crate::manifest::Manifest],
+) -> JsonValue {
+    let Some((uri, position)) = text_document_position(params) else {
+        return JsonValue::Null;
+    };
+    let Some(document) = documents.get(uri) else {
+        return JsonValue::Null;
+    };
+    let Some(offset) = position_to_byte(&document.text, position) else {
+        return JsonValue::Null;
+    };
+    signature_help_in(&document.text, offset, registry, manifests).unwrap_or(JsonValue::Null)
+}
+
+fn signature_help_in(
+    source: &str,
+    offset: usize,
+    registry: &Registry,
+    manifests: &[&crate::manifest::Manifest],
+) -> Option<JsonValue> {
+    let position = position_for_byte(source, offset);
+    let (line_start, line_end) = line_bounds(source, position.line)?;
+    let full_line = source.get(line_start..line_end)?;
+    let code_line = crate::parser::strip_comment(full_line);
+    let max_offset = line_start + code_line.len();
+    if offset > max_offset {
+        return None;
+    }
+    let mut cursor = offset.saturating_sub(line_start).min(code_line.len());
+    // Extend cursor to the end of an identifier word so placing the caret inside a
+    // parameter name still identifies that parameter.
+    let bytes = code_line.as_bytes();
+    while cursor < bytes.len()
+        && (bytes[cursor].is_ascii_alphanumeric() || matches!(bytes[cursor], b'_' | b'-' | b'.'))
+    {
+        cursor += 1;
+    }
+    let prefix = &code_line[..cursor];
+    let ends_with_space = prefix.ends_with(|ch: char| ch.is_whitespace());
+    let raw_tokens = tokenize_semantic_line(prefix, 0);
+
+    // Strip leading `label:`.
+    let mut start = 0usize;
+    if raw_tokens.len() >= 2
+        && raw_tokens[0].kind == RawSemanticKind::Word
+        && raw_tokens[1].kind == RawSemanticKind::Operator
+        && &prefix[raw_tokens[1].start..raw_tokens[1].end] == ":"
+    {
+        start = 2;
+    }
+
+    // Collect top-level tokens (ignoring tokens nested inside `[...]` or `{...}`).
+    let mut top_tokens = Vec::<&RawSemanticToken>::new();
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    for token in &raw_tokens[start..] {
+        if token.kind == RawSemanticKind::Operator {
+            match &prefix[token.start..token.end] {
+                "[" => {
+                    bracket_depth += 1;
+                    continue;
+                }
+                "]" => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    continue;
+                }
+                "{" => {
+                    brace_depth += 1;
+                    continue;
+                }
+                "}" => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if bracket_depth == 0 && brace_depth == 0 {
+            top_tokens.push(token);
+        }
+    }
+    let tok_word = |index: usize| {
+        top_tokens.get(index).and_then(|token| {
+            (token.kind == RawSemanticKind::Word).then(|| &prefix[token.start..token.end])
+        })
+    };
+
+    // Match invocation head.
+    let head_len = if matches!(tok_word(0), Some("if" | "while")) && tok_word(1) == Some("run") {
+        2
+    } else if tok_word(0) == Some("pipe") && tok_word(1) == Some("to") {
+        2
+    } else if matches!(tok_word(0), Some("run" | "then" | "interactively")) {
+        1
+    } else {
+        return None;
+    };
+    let direct = top_tokens
+        .get(head_len)
+        .is_some_and(|token| token.kind == RawSemanticKind::String);
+
+    let mut op_end = head_len;
+    if !direct {
+        while op_end < top_tokens.len() {
+            if matches!(
+                tok_word(op_end),
+                Some("with" | "as" | "and" | "succeeds" | "fails")
+            ) {
+                break;
+            }
+            op_end += 1;
+        }
+    }
+    if !direct && op_end == head_len {
+        return None;
+    }
+    let with_pos = if direct { head_len + 1 } else { op_end };
+    if tok_word(with_pos) != Some("with") {
+        return None;
+    }
+    let operation = if direct {
+        String::new()
+    } else {
+        top_tokens[head_len..op_end]
+            .iter()
+            .filter_map(|token| {
+                (token.kind == RawSemanticKind::Word).then(|| &prefix[token.start..token.end])
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    // Resolve signature label, documentation, and parameter list.
+    let (sig_name, sig_doc, mut sig_params) = if direct {
+        (
+            "command".to_owned(),
+            Some("Direct executable invocation.".to_owned()),
+            vec![SignatureParam {
+                name: "arguments".to_owned(),
+                kind: "list".to_owned(),
+                required: true,
+                documentation: Some("Argument list passed directly to the executable.".to_owned()),
+            }],
+        )
+    } else if let Some(program_name) = operation.strip_prefix("program ") {
+        let parsed = crate::parser::parse(source).ok().or_else(|| {
+            // While editing, other lines in the buffer may be incomplete; extract
+            // just the matching `define a program named <name>` block to resolve its inputs.
+            let header = format!("define a program named {program_name}");
+            let lines: Vec<&str> = source.lines().collect();
+            let start = lines.iter().position(|line| line.trim() == header)?;
+            let mut snippet = String::from(lines[start]);
+            snippet.push('\n');
+            for line in &lines[start + 1..] {
+                if line.starts_with(' ') || line.starts_with('\t') || line.trim().is_empty() {
+                    snippet.push_str(line);
+                    snippet.push('\n');
+                } else {
+                    break;
+                }
+            }
+            crate::parser::parse(&snippet).ok()
+        })?;
+        let definition = parsed.definitions.get(program_name)?;
+        let params = definition
+            .inputs
+            .iter()
+            .map(|input| SignatureParam {
+                name: input.name.clone(),
+                kind: input_type_label(&input.kind).to_owned(),
+                required: input.default.is_none() && input.source.is_none(),
+                documentation: input.description.clone(),
+            })
+            .collect::<Vec<_>>();
+        (
+            format!("program {program_name}"),
+            Some(format!(
+                "Reusable program defined at line {}.",
+                definition.line
+            )),
+            params,
+        )
+    } else {
+        let manifest = registry.resolve(&operation).ok().or_else(|| {
+            manifests.iter().copied().find(|manifest| {
+                manifest.name == operation
+                    || manifest.contract()["phrases"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(JsonValue::as_str)
+                        .any(|phrase| phrase == operation)
+            })
+        })?;
+        let contract = manifest.contract();
+        let required: BTreeSet<&str> = contract
+            .pointer("/parameters_schema/required")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(JsonValue::as_str)
+            .collect();
+        let mut params = Vec::new();
+        if let Some(properties) = contract
+            .pointer("/parameters_schema/properties")
+            .and_then(JsonValue::as_object)
+        {
+            for (name, schema) in properties {
+                let kind = schema
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("value")
+                    .to_owned();
+                let documentation = schema
+                    .get("description")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                params.push(SignatureParam {
+                    name: name.clone(),
+                    kind,
+                    required: required.contains(name.as_str()),
+                    documentation,
+                });
+            }
+        }
+        let doc = contract
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned);
+        (manifest.name.clone(), doc, params)
+    };
+
+    // Required parameters first, then optional; sorted by name within each group.
+    sig_params.sort_by(|left, right| {
+        right
+            .required
+            .cmp(&left.required)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+
+    // Split `with ... and ...` segments before the cursor.
+    let mut segments = Vec::<Option<&str>>::new();
+    let mut current_param: Option<&str> = None;
+    let mut expecting_param = true;
+    for token in &top_tokens[with_pos + 1..] {
+        if token.kind == RawSemanticKind::Word {
+            let text = &prefix[token.start..token.end];
+            if text == "as" && !expecting_param {
+                return None;
+            }
+            if text == "and" {
+                segments.push(current_param.take());
+                expecting_param = true;
+                continue;
+            }
+            if expecting_param {
+                if is_invocation_suffix_word(text) && !segments.is_empty() {
+                    return None;
+                }
+                current_param = Some(text);
+                expecting_param = false;
+                continue;
+            }
+        } else if expecting_param {
+            expecting_param = false;
+        }
+    }
+    segments.push(current_param);
+
+    // Determine active parameter index.
+    let active_parameter = if sig_params.is_empty() {
+        0
+    } else if let Some(Some(active_name)) = segments.last().copied() {
+        sig_params
+            .iter()
+            .position(|param| param.name == active_name)
+            .or_else(|| {
+                (!ends_with_space)
+                    .then(|| {
+                        sig_params
+                            .iter()
+                            .position(|param| param.name.starts_with(active_name))
+                    })
+                    .flatten()
+            })
+            .unwrap_or(0)
+    } else {
+        let supplied: BTreeSet<&str> = segments
+            .iter()
+            .take(segments.len().saturating_sub(1))
+            .filter_map(|segment| *segment)
+            .collect();
+        sig_params
+            .iter()
+            .position(|param| !supplied.contains(param.name.as_str()))
+            .unwrap_or_else(|| sig_params.len().saturating_sub(1))
+    };
+
+    let formatted_params: Vec<String> = sig_params
+        .iter()
+        .map(|param| {
+            let opt = if param.required { "" } else { "?" };
+            format!("{}{opt}: {}", param.name, param.kind)
+        })
+        .collect();
+    let label = if formatted_params.is_empty() {
+        format!("run {sig_name}")
+    } else {
+        format!("run {sig_name} with {}", formatted_params.join(" and "))
+    };
+    let parameters_json: Vec<JsonValue> = sig_params
+        .iter()
+        .zip(formatted_params.iter())
+        .map(|(param, param_label)| {
+            let mut item = json!({ "label": param_label });
+            if let Some(doc) = &param.documentation {
+                item["documentation"] = json!({ "kind": "markdown", "value": doc });
+            }
+            item
+        })
+        .collect();
+    let mut signature = json!({
+        "label": label,
+        "parameters": parameters_json,
+    });
+    if let Some(doc) = sig_doc {
+        signature["documentation"] = json!({ "kind": "markdown", "value": doc });
+    }
+    Some(json!({
+        "signatures": [signature],
+        "activeSignature": 0,
+        "activeParameter": active_parameter,
+    }))
+}
+
+fn workspace_symbols(
+    params: &JsonValue,
+    documents: &BTreeMap<String, Document>,
+    workspace: &Workspace,
+) -> JsonValue {
+    let query = params
+        .get("query")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    let mut symbols = Vec::new();
+    let mut seen_paths = BTreeSet::<PathBuf>::new();
+
+    for (uri, document) in documents {
+        if let Some(path) = local_file_path(uri) {
+            let canonical = fs::canonicalize(&path).unwrap_or(path);
+            seen_paths.insert(canonical);
+        }
+        collect_workspace_symbols_in(uri, &document.text, &query, &mut symbols);
+        if symbols.len() >= MAX_WORKSPACE_SYMBOLS {
+            symbols.truncate(MAX_WORKSPACE_SYMBOLS);
+            return json!(symbols);
+        }
+    }
+
+    if workspace.explicitly_configured {
+        let mut files = Vec::new();
+        for root in &workspace.roots {
+            collect_workspace_program_files(root, 0, &mut files);
+            if files.len() >= MAX_WORKSPACE_SYMBOL_FILES {
+                break;
+            }
+        }
+        files.sort();
+        for path in files.into_iter().take(MAX_WORKSPACE_SYMBOL_FILES) {
+            let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen_paths.contains(&canonical) {
+                continue;
+            }
+            seen_paths.insert(canonical);
+            let Ok(metadata) = fs::metadata(&path) else {
+                continue;
+            };
+            if !metadata.is_file() || metadata.len() > MAX_WORKSPACE_SYMBOL_FILE_BYTES as u64 {
+                continue;
+            }
+            let Ok(source) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(uri) = url::Url::from_file_path(&path) else {
+                continue;
+            };
+            collect_workspace_symbols_in(uri.as_str(), &source, &query, &mut symbols);
+            if symbols.len() >= MAX_WORKSPACE_SYMBOLS {
+                symbols.truncate(MAX_WORKSPACE_SYMBOLS);
+                break;
+            }
+        }
+    }
+
+    json!(symbols)
+}
+
+fn collect_workspace_program_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > MAX_WORKSPACE_SYMBOL_DEPTH || out.len() >= MAX_WORKSPACE_SYMBOL_FILES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_WORKSPACE_SYMBOL_FILES {
+            break;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            let name = entry.file_name();
+            if matches!(
+                name.to_str(),
+                Some(".git" | "target" | "node_modules" | ".jj")
+            ) {
+                continue;
+            }
+            collect_workspace_program_files(&path, depth + 1, out);
+        } else if file_type.is_file()
+            && path.extension().and_then(|ext| ext.to_str()) == Some("program")
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn collect_workspace_symbols_in(
+    uri: &str,
+    source: &str,
+    query_lower: &str,
+    out: &mut Vec<JsonValue>,
+) {
+    let Ok(raw) = crate::parser::parse_raw(source) else {
+        return;
+    };
+    let matches_query =
+        |name: &str| query_lower.is_empty() || name.to_lowercase().contains(query_lower);
+
+    // Reusable program definitions (kind 12 = Function) and their declared inputs.
+    for (name, definition) in raw
+        .definitions
+        .iter()
+        .filter(|(name, _)| !name.starts_with(crate::parser::PROGRAM_FILE_PREFIX))
+    {
+        if out.len() >= MAX_WORKSPACE_SYMBOLS {
+            return;
+        }
+        if matches_query(name) {
+            if let Some(line) = definition.line.checked_sub(1) {
+                if let Some(range) = definition_name_range(source, line, name)
+                    .or_else(|| lines_range(source, line, line))
+                {
+                    out.push(json!({
+                        "name": name,
+                        "kind": 12,
+                        "location": { "uri": uri, "range": range },
+                    }));
+                }
+            }
+        }
+        for input in &definition.inputs {
+            if out.len() >= MAX_WORKSPACE_SYMBOLS {
+                return;
+            }
+            if matches_query(&input.name) {
+                if let Some(line) = input.line.checked_sub(1) {
+                    if let Some(range) = lines_range(source, line, line) {
+                        out.push(json!({
+                            "name": input.name,
+                            "kind": 13,
+                            "containerName": name,
+                            "location": { "uri": uri, "range": range },
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    // Top-level declared inputs (kind 13 = Variable).
+    for input in &raw.inputs {
+        if out.len() >= MAX_WORKSPACE_SYMBOLS {
+            return;
+        }
+        if matches_query(&input.name) {
+            if let Some(line) = input.line.checked_sub(1) {
+                if let Some(range) = lines_range(source, line, line) {
+                    out.push(json!({
+                        "name": input.name,
+                        "kind": 13,
+                        "location": { "uri": uri, "range": range },
+                    }));
+                }
+            }
+        }
+    }
+
+    // Top-level step labels (kind 20 = Key).
+    let mut index = 0usize;
+    while index < raw.steps.len() {
+        if out.len() >= MAX_WORKSPACE_SYMBOLS {
+            return;
+        }
+        let step = &raw.steps[index];
+        if let Some(label) = step.label.as_deref() {
+            if matches_query(label) {
+                if let Some(line) = step.line.checked_sub(1) {
+                    if let Some(range) = lines_range(source, line, line) {
+                        out.push(json!({
+                            "name": label,
+                            "kind": 20,
+                            "location": { "uri": uri, "range": range },
+                        }));
+                    }
+                }
+            }
+        }
+        if let Some(closing) = block_closing_index(&raw.steps, index) {
+            index = closing + 1;
+        } else {
+            index += 1;
+        }
+    }
 }
 
 /// Inlay hints for the request's range. Only the client's opt-in (see `run_with_io`)
@@ -4099,25 +5281,203 @@ fn inlay_hints_in(source: &str) -> Vec<(usize, JsonValue)> {
     hints
 }
 
-fn labelled_step_symbols(source: &str, steps: &[crate::ast::Step]) -> Vec<(usize, JsonValue)> {
-    steps
-        .iter()
-        .filter_map(|step| {
-            let label = step.label.as_deref()?;
-            let line = step.line.checked_sub(1)?;
-            let range = lines_range(source, line, line)?;
-            Some((
-                line,
-                json!({
-                    "name": label,
-                    "kind": 20,
-                    "range": range,
-                    "selectionRange": range,
-                    "children": [],
-                }),
-            ))
-        })
-        .collect()
+fn block_closing_index(steps: &[crate::ast::Step], index: usize) -> Option<usize> {
+    let step = steps.get(index)?;
+    let end = match &step.kind {
+        crate::ast::StepKind::If { end, .. }
+        | crate::ast::StepKind::IfCommand { end, .. }
+        | crate::ast::StepKind::Loop { end, .. }
+        | crate::ast::StepKind::Try { end, .. }
+        | crate::ast::StepKind::TempScope { end, .. } => *end,
+        _ => return None,
+    };
+    let closing = index.checked_add(end)?.checked_sub(1)?;
+    let marker = steps.get(closing)?;
+    let closes = match &step.kind {
+        crate::ast::StepKind::If { .. } | crate::ast::StepKind::IfCommand { .. } => {
+            matches!(marker.kind, crate::ast::StepKind::EndIf)
+        }
+        crate::ast::StepKind::Loop { .. } => {
+            matches!(marker.kind, crate::ast::StepKind::EndLoop { .. })
+        }
+        crate::ast::StepKind::Try { .. } => matches!(marker.kind, crate::ast::StepKind::EndTry),
+        crate::ast::StepKind::TempScope { .. } => {
+            matches!(marker.kind, crate::ast::StepKind::EndTempScope { .. })
+        }
+        _ => false,
+    };
+    (closes && closing >= index + 1).then_some(closing)
+}
+
+fn step_binding_names(kind: &crate::ast::StepKind) -> Vec<&str> {
+    fn push_call<'a>(call: &'a crate::ast::Invocation, out: &mut Vec<&'a str>) {
+        if let Some(binding) = call.binding.as_deref() {
+            out.push(binding);
+        }
+        if let Some(status) = call.status_binding.as_deref() {
+            out.push(status);
+        }
+        if let Some(result) = call.result_binding.as_deref() {
+            out.push(result);
+        }
+    }
+    let mut names = Vec::new();
+    match kind {
+        crate::ast::StepKind::Invoke { call, .. }
+        | crate::ast::StepKind::CallProgram { call, .. } => push_call(call, &mut names),
+        crate::ast::StepKind::TaskGroup {
+            binding,
+            tasks,
+            each,
+            ..
+        } => {
+            names.push(binding.as_str());
+            if let Some(each) = each {
+                names.push(each.binding.as_str());
+            }
+            for call in tasks {
+                push_call(call, &mut names);
+            }
+        }
+        crate::ast::StepKind::SpawnJob { name, stages } => {
+            names.push(name.as_str());
+            for stage in stages {
+                push_call(&stage.call, &mut names);
+            }
+        }
+        crate::ast::StepKind::InspectJob { binding, .. }
+        | crate::ast::StepKind::Catch { binding, .. }
+        | crate::ast::StepKind::TempScope { binding, .. }
+        | crate::ast::StepKind::CaptureBytes { binding }
+        | crate::ast::StepKind::ParseJson { binding }
+        | crate::ast::StepKind::BindValue { binding, .. }
+        | crate::ast::StepKind::TakeJson { binding, .. }
+        | crate::ast::StepKind::TakeJsonDynamic { binding, .. } => names.push(binding.as_str()),
+        crate::ast::StepKind::AwaitJob {
+            status_binding,
+            result_binding,
+            ..
+        } => {
+            if let Some(status) = status_binding.as_deref() {
+                names.push(status);
+            }
+            if let Some(result) = result_binding.as_deref() {
+                names.push(result);
+            }
+        }
+        crate::ast::StepKind::Read { binding, .. }
+        | crate::ast::StepKind::ReadStdin { binding }
+        | crate::ast::StepKind::ReadCallInput { binding } => {
+            if let Some(binding) = binding.as_deref() {
+                names.push(binding);
+            }
+        }
+        crate::ast::StepKind::Loop {
+            kind: crate::ast::LoopKind::ForEach { binding, .. },
+            ..
+        } => names.push(binding.as_str()),
+        _ => {}
+    }
+    names
+}
+
+fn binding_symbol_json(source: &str, line: usize, name: &str) -> Option<JsonValue> {
+    let range = lines_range(source, line, line)?;
+    let selection = binding_name_location(source, line + 1, name)
+        .map(|loc| range_from_offsets(source, loc.start, loc.end))
+        .unwrap_or_else(|| range.clone());
+    Some(json!({
+        "name": name,
+        "kind": 13,
+        "range": range,
+        "selectionRange": selection,
+        "children": [],
+    }))
+}
+
+fn collect_step_symbols(
+    source: &str,
+    steps: &[crate::ast::Step],
+    start: usize,
+    stop: usize,
+) -> Vec<(usize, JsonValue)> {
+    let mut symbols = Vec::new();
+    let mut index = start;
+    while index < stop {
+        let step = &steps[index];
+        let Some(line) = step.line.checked_sub(1) else {
+            index += 1;
+            continue;
+        };
+        if let Some(label) = step.label.as_deref() {
+            if let Some(range) = lines_range(source, line, line) {
+                symbols.push((
+                    line,
+                    json!({
+                        "name": label,
+                        "kind": 20,
+                        "range": range,
+                        "selectionRange": range,
+                        "children": [],
+                    }),
+                ));
+            }
+        }
+        if let Some(closing) = block_closing_index(steps, index) {
+            let block_stop = closing.min(stop);
+            let mut children = Vec::new();
+            for binding in step_binding_names(&step.kind) {
+                if let Some(symbol) = binding_symbol_json(source, line, binding) {
+                    children.push((line, symbol));
+                }
+            }
+            children.extend(collect_step_symbols(source, steps, index + 1, block_stop));
+            children.sort_by_key(|(child_line, _)| *child_line);
+            let last_line = steps
+                .get(block_stop.saturating_sub(1))
+                .and_then(|last| last.line.checked_sub(1))
+                .map_or(line, |last| last.max(line));
+            let name = line_bounds(source, line)
+                .and_then(|(s, e)| source.get(s..e))
+                .map(|text| crate::parser::strip_comment(text).trim().to_owned())
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| match &step.kind {
+                    crate::ast::StepKind::If { .. } | crate::ast::StepKind::IfCommand { .. } => {
+                        "if".to_owned()
+                    }
+                    crate::ast::StepKind::Loop { .. } => "loop".to_owned(),
+                    crate::ast::StepKind::Try { .. } => "try".to_owned(),
+                    _ => "block".to_owned(),
+                });
+            if let (Some(range), Some(selection)) = (
+                lines_range(source, line, last_line),
+                lines_range(source, line, line),
+            ) {
+                symbols.push((
+                    line,
+                    json!({
+                        "name": name,
+                        "kind": 19,
+                        "range": range,
+                        "selectionRange": selection,
+                        "children": children
+                            .into_iter()
+                            .map(|(_, symbol)| symbol)
+                            .collect::<Vec<_>>(),
+                    }),
+                ));
+            }
+            index = block_stop + 1;
+            continue;
+        }
+        for binding in step_binding_names(&step.kind) {
+            if let Some(symbol) = binding_symbol_json(source, line, binding) {
+                symbols.push((line, symbol));
+            }
+        }
+        index += 1;
+    }
+    symbols
 }
 
 /// The range of the name word that follows `named` on a definition's line.

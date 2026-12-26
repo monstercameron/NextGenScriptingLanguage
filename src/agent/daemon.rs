@@ -9,9 +9,15 @@
 //! if the client disconnects. A program that takes the terminal is declined before it
 //! produces output, and the client runs it itself.
 //!
-//! A forked run dies with its daemon on Linux (`PR_SET_PDEATHSIG`, SIGKILL), so an abrupt
-//! daemon death does not leave the run untracked (#820). Other Unix platforms have no such
-//! hook here, and a run's own children are not contained on any platform.
+//! A forked run is tied to its daemon on every Unix platform (#820): the daemon catches
+//! `SIGTERM`/`SIGINT` and shuts down active runs cleanly, and each forked run holds the
+//! read end of a close-on-exec pipe whose write end is kept only by the daemon parent.
+//! On Linux/Android `PR_SET_PDEATHSIG(SIGTERM)` delivers `SIGTERM` immediately on abrupt
+//! daemon death; on other Unix platforms (including macOS) a watchdog thread sends
+//! `SIGTERM` on pipe EOF. In both cases the watchdog escalates to `SIGKILL` after
+//! `KILL_GRACE`. `SIGTERM` lets the runner cancel and tear down its owned child process
+//! groups cleanly; deliberately escaped process groups and children orphaned if a runner
+//! ignores `SIGTERM` until `SIGKILL` remain outside that guarantee.
 //!
 //! Every client path checks the socket directory and the socket before it connects, and
 //! checks the peer's uid after it connects.
@@ -560,14 +566,19 @@ mod imp {
             wake,
             ownership_fd: ownership.file.as_raw_fd(),
         };
+        // Installed after `server` (which owns `wake`) so Rust drops the stop handlers
+        // before `CHILD_WAKE` is cleared, even during unwind.
+        let stop_signals = StopSignals::install().context("installing daemon stop handlers")?;
         loop {
             server.wait_for_activity();
             server.reap();
-            if server.accept_pending() == Flow::Stop {
+            if stop_requested() || server.accept_pending() == Flow::Stop {
                 break;
             }
         }
         server.shutdown();
+        drop(stop_signals);
+        drop(server);
         drop(_guard);
         drop(ownership);
         Ok(())
@@ -720,9 +731,15 @@ mod imp {
         None
     }
 
-    /// SIGCHLD handler: wakes the parent's poll. A full pipe drops the byte, which is harmless
-    /// because a wake is already pending.
-    extern "C" fn on_child_exit(_signal: libc::c_int) {
+    /// Set by the SIGTERM/SIGINT handler so the daemon shuts down cleanly.
+    static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    fn stop_requested() -> bool {
+        STOP_REQUESTED.load(Ordering::SeqCst)
+    }
+
+    /// Wake the parent's poll via the shared wake pipe. Safe to call from a signal handler.
+    fn wake_parent() {
         let fd = CHILD_WAKE.load(Ordering::SeqCst);
         if fd < 0 {
             return;
@@ -738,6 +755,66 @@ mod imp {
         if let (Some(slot), Some(saved)) = (slot, saved) {
             // SAFETY: restores the value read above.
             unsafe { *slot = saved };
+        }
+    }
+
+    /// SIGCHLD handler: wakes the parent's poll. A full pipe drops the byte, which is harmless
+    /// because a wake is already pending.
+    extern "C" fn on_child_exit(_signal: libc::c_int) {
+        wake_parent();
+    }
+
+    /// SIGTERM/SIGINT handler: requests graceful shutdown and wakes the parent's poll so
+    /// active forwarded runners are terminated and reaped before the daemon exits.
+    extern "C" fn on_stop_signal(_signal: libc::c_int) {
+        STOP_REQUESTED.store(true, Ordering::SeqCst);
+        wake_parent();
+    }
+
+    /// Installs SIGTERM and SIGINT handlers that request clean daemon teardown.
+    /// Must be constructed after `ChildWake` and dropped before it.
+    struct StopSignals;
+
+    impl StopSignals {
+        fn install() -> io::Result<Self> {
+            STOP_REQUESTED.store(false, Ordering::SeqCst);
+            let signals = [libc::SIGTERM, libc::SIGINT];
+            for (index, &signal) in signals.iter().enumerate() {
+                // SAFETY: the action is fully initialized, and its handler only performs
+                // async-signal-safe calls (atomic store and nonblocking 1-byte pipe write).
+                let result = unsafe {
+                    let mut action: libc::sigaction = mem::zeroed();
+                    action.sa_sigaction =
+                        on_stop_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                    action.sa_flags = libc::SA_RESTART;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    libc::sigaction(signal, &action, ptr::null_mut())
+                };
+                if result != 0 {
+                    let error = io::Error::last_os_error();
+                    for &prev in &signals[..index] {
+                        // SAFETY: restoring the default disposition is always valid.
+                        unsafe {
+                            libc::signal(prev, libc::SIG_DFL);
+                        }
+                    }
+                    STOP_REQUESTED.store(false, Ordering::SeqCst);
+                    return Err(error);
+                }
+            }
+            Ok(Self)
+        }
+    }
+
+    impl Drop for StopSignals {
+        fn drop(&mut self) {
+            for signal in [libc::SIGTERM, libc::SIGINT] {
+                // SAFETY: restoring the default disposition is always valid.
+                unsafe {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+            }
+            STOP_REQUESTED.store(false, Ordering::SeqCst);
         }
     }
 
@@ -783,10 +860,12 @@ mod imp {
         }
     }
 
-    /// A forked run and the client connection that receives its events.
+    /// A forked run, the client connection that receives its events, and the sole write
+    /// end of the parent-death pipe watched by that run.
     struct Child {
         pid: libc::pid_t,
         connection: UnixStream,
+        parent_death_write: OwnedFd,
         kill_at: Option<Instant>,
     }
 
@@ -850,6 +929,9 @@ mod imp {
 
         fn accept_pending(&mut self) -> Flow {
             loop {
+                if stop_requested() {
+                    return Flow::Stop;
+                }
                 match self.listener.accept() {
                     Ok((stream, _)) => {
                         if self.handle(stream) == Flow::Stop {
@@ -924,6 +1006,14 @@ mod imp {
                     Flow::Stop
                 }
                 Some("run") => {
+                    if stop_requested() {
+                        let _ = descriptors;
+                        let _ = write_line(
+                            &mut stream,
+                            &json!({"event": "fallback", "reason": "daemon is stopping"}),
+                        );
+                        return Flow::Stop;
+                    }
                     // Same-UID peers can have stricter OS confinement than this process,
                     // and no peer comparison can prove two processes share it: chroot
                     // without new namespaces, Landlock and other unobservable
@@ -1017,12 +1107,29 @@ mod imp {
                 );
                 return;
             }
+            let (death_read, death_write) = match create_parent_death_pipe() {
+                Ok(pair) => pair,
+                Err(error) => {
+                    let _ = write_line(
+                        &mut stream,
+                        &json!({"ok": false, "error": format!("cannot create parent-death pipe: {error}")}),
+                    );
+                    return;
+                }
+            };
             (self.prepare)(&run.argv);
-            // The child closes these: the other clients' connections and the wake pipe.
+            // The child closes these: the other clients' connections, sibling parent-death
+            // write ends (so no sibling keeps another run's pipe open), the wake pipe, and
+            // the ownership lock fd.
             let held: Vec<RawFd> = self
                 .children
                 .iter()
-                .map(|child| child.connection.as_raw_fd())
+                .flat_map(|child| {
+                    [
+                        child.connection.as_raw_fd(),
+                        child.parent_death_write.as_raw_fd(),
+                    ]
+                })
                 .chain([
                     self.wake.read.as_raw_fd(),
                     self.wake.write.as_raw_fd(),
@@ -1034,6 +1141,8 @@ mod imp {
                 held,
                 descriptors,
                 connection: stream,
+                death_read,
+                death_write,
                 run: self.run,
                 registry: self.registry.clone(),
                 request: run,
@@ -1055,13 +1164,16 @@ mod imp {
                 run_child(setup);
             }
             trace_stage("daemon-fork-end");
-            // Parent: the descriptors belong to the child now, so close the parent's copies.
+            // Parent: the descriptors and pipe read end belong to the child now, so close
+            // the parent's copies while retaining the sole write end for this run.
             drop(setup.descriptors);
+            drop(setup.death_read);
             let mut connection = setup.connection;
             let _ = write_line(&mut connection, &json!({"event": "started", "pid": pid}));
             self.children.push(Child {
                 pid,
                 connection,
+                parent_death_write: setup.death_write,
                 kill_at: None,
             });
         }
@@ -1252,21 +1364,45 @@ mod imp {
         held: Vec<RawFd>,
         descriptors: Vec<OwnedFd>,
         connection: UnixStream,
+        death_read: OwnedFd,
+        death_write: OwnedFd,
         run: RunCallback,
         registry: Registry,
         request: RunRequest,
         daemon_pid: libc::pid_t,
     }
 
-    /// Make a run die with the daemon that forked it (#820). On Linux this is
-    /// `PR_SET_PDEATHSIG`, which sends SIGKILL when the parent thread exits, whether it exits
-    /// normally or is killed. The daemon can die between fork and this call, so the parent
-    /// pid is checked after arming and a run whose daemon is already gone must not start.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn arm_parent_death_signal(daemon_pid: libc::pid_t) -> io::Result<()> {
-        // SAFETY: prctl with PR_SET_PDEATHSIG takes a signal number and no pointers.
-        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) } != 0 {
+    /// Create a close-on-exec pipe tying a forked run to its daemon parent (#820).
+    /// Only the daemon retains the write end; siblings close it after fork so EOF
+    /// fires as soon as the daemon exits or is killed on every Unix platform.
+    fn create_parent_death_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: pipe writes two new descriptors into fds.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both descriptors were just returned by pipe and are uniquely owned here.
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: both descriptors were just returned by pipe and are uniquely owned here.
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        crate::platform::unix_ffi::set_close_on_exec(read.as_raw_fd())?;
+        crate::platform::unix_ffi::set_close_on_exec(write.as_raw_fd())?;
+        Ok((read, write))
+    }
+
+    /// Tie a forked run to the daemon that forked it (#820). On Linux/Android this arms
+    /// `PR_SET_PDEATHSIG(SIGTERM)` so the runner cancels and tears down its child process
+    /// groups even if the daemon is killed abruptly. Because the daemon can die between
+    /// `fork` and this call, the parent pid is checked afterwards on every Unix platform;
+    /// the pipe-EOF watchdog started right before execution covers abrupt daemon death on
+    /// non-Linux Unix (including macOS) and `SIGKILL` escalation everywhere.
+    fn arm_parent_death_signal(daemon_pid: libc::pid_t) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // SAFETY: prctl with PR_SET_PDEATHSIG takes a signal number and no pointers.
+            if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
         // SAFETY: getppid has no preconditions and cannot fail.
         if unsafe { libc::getppid() } != daemon_pid {
@@ -1275,9 +1411,38 @@ mod imp {
         Ok(())
     }
 
-    /// No parent-death hook on this Unix: a run outlives an abruptly killed daemon here.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn arm_parent_death_signal(_daemon_pid: libc::pid_t) -> io::Result<()> {
+    /// Watch `death_read` for EOF, which happens only when the daemon parent exits or is
+    /// killed. On non-Linux Unix (where `PR_SET_PDEATHSIG` is unavailable), send `SIGTERM`
+    /// immediately so the runner cancels and tears down its owned child process groups.
+    /// On all Unix platforms, escalate to `SIGKILL` after `KILL_GRACE` if the runner is
+    /// still alive.
+    fn spawn_parent_death_watchdog(death_read: OwnedFd) -> io::Result<()> {
+        let self_pid = std::process::id() as libc::pid_t;
+        std::thread::Builder::new()
+            .name("daemon-parent-watch".to_owned())
+            .spawn(move || {
+                let mut byte = 0u8;
+                loop {
+                    // SAFETY: byte is a valid one-byte buffer and death_read is uniquely owned.
+                    let count = unsafe {
+                        libc::read(death_read.as_raw_fd(), ptr::addr_of_mut!(byte).cast(), 1)
+                    };
+                    if count == 0 {
+                        break;
+                    }
+                    if count < 0 && io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+                        break;
+                    }
+                }
+                drop(death_read);
+                // On Linux/Android, PR_SET_PDEATHSIG(SIGTERM) already delivered the polite
+                // signal immediately; avoid sending a second SIGTERM that would force-abort
+                // active cleanup scopes.
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                signal_child(self_pid, libc::SIGTERM);
+                std::thread::sleep(KILL_GRACE);
+                signal_child(self_pid, libc::SIGKILL);
+            })?;
         Ok(())
     }
 
@@ -1289,6 +1454,8 @@ mod imp {
             held,
             descriptors,
             connection: inherited,
+            death_read,
+            death_write,
             run,
             registry,
             request,
@@ -1304,6 +1471,13 @@ mod imp {
             Err(error) => fail(&format!("could not keep the client connection: {error}")),
         };
         drop(inherited);
+        let parent_death_read = match duplicate_high(death_read.as_raw_fd()) {
+            Ok(fd) => fd,
+            Err(error) => fail(&format!("could not keep the daemon-death pipe: {error}")),
+        };
+        drop(death_read);
+        // The child must not retain the write end, or it would prevent its own EOF.
+        drop(death_write);
         let mut stdio = Vec::with_capacity(3);
         for descriptor in &descriptors {
             match duplicate_high(descriptor.as_raw_fd()) {
@@ -1349,6 +1523,18 @@ mod imp {
             // Declined before any output: the client runs the program under its own settings.
             context.decline(&reason);
             std::process::exit(0);
+        }
+        // Started after single-threaded fd, signal, cwd, env, and limit setup completes.
+        if let Err(error) = spawn_parent_death_watchdog(parent_death_read) {
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                context.decline(&format!("cannot watch daemon lifetime: {error}"));
+                std::process::exit(0);
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let _ = error;
+            }
         }
         trace_stage("child-run-begin");
         let status = (run)(&request.argv, &mut context);
@@ -1428,9 +1614,17 @@ mod imp {
 
     fn wait_blocking(pid: libc::pid_t) -> Option<i32> {
         let mut raw: libc::c_int = 0;
-        // SAFETY: raw is a valid out-pointer for waitpid.
-        let result = unsafe { libc::waitpid(pid, &mut raw, 0) };
-        (result == pid).then(|| exit_status(raw))
+        loop {
+            // SAFETY: raw is a valid out-pointer for waitpid.
+            let result = unsafe { libc::waitpid(pid, &mut raw, 0) };
+            if result == pid {
+                return Some(exit_status(raw));
+            }
+            if result < 0 && io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
     }
 
     /// The shell convention for a wait status: the exit code, or 128 plus the signal.
@@ -1857,6 +2051,30 @@ mod imp {
                 );
                 Forwarding::Ran(1)
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod parent_death_pipe_tests {
+        use super::create_parent_death_pipe;
+        use std::os::fd::AsRawFd;
+
+        #[test]
+        fn parent_death_pipe_sets_cloexec_and_reports_eof() {
+            let (read, write) = create_parent_death_pipe().unwrap();
+            for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+                // SAFETY: F_GETFD reads only this descriptor's flags.
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                assert!(flags >= 0);
+                assert_ne!(flags & libc::FD_CLOEXEC, 0, "pipe fd must be close-on-exec");
+            }
+            drop(write);
+            let mut byte = 0u8;
+            let count = {
+                // SAFETY: byte is a valid one-byte buffer and read is uniquely owned here.
+                unsafe { libc::read(read.as_raw_fd(), std::ptr::addr_of_mut!(byte).cast(), 1) }
+            };
+            assert_eq!(count, 0, "closing the write end must yield EOF");
         }
     }
 

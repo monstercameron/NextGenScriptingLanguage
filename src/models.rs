@@ -2986,6 +2986,514 @@ where
     }
 }
 
+/// Default minimum percent confidence applied when `LabelTreeOptions::minimums`
+/// does not specify a threshold for a deeper level.
+pub const LABEL_TREE_DEFAULT_MINIMUM: u8 = 0;
+
+/// Strict validation and threshold options for `route_label_tree_traced` and
+/// `route_label_tree_with_fixture_dir` (issue #379).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelTreeOptions {
+    /// Per-level minimum confidence percentages (0..=100), indexed from level 1.
+    /// Deeper levels not listed fall back to `default_minimum`.
+    pub minimums: Vec<u8>,
+    /// Fallback minimum confidence (0..=100) for levels absent from `minimums`.
+    pub default_minimum: u8,
+    /// Maximum allowed tree depth (must be in `1..=LABEL_TREE_MAX_DEPTH`).
+    pub max_depth: usize,
+    /// Maximum allowed children per node before adding `none`
+    /// (must be in `1..=LABEL_TREE_MAX_WIDTH`). Defaults to
+    /// `LABEL_TREE_MAX_WIDTH - 1` so adding `none` keeps every `jev.classify`
+    /// call within `MAX_LIST_ITEMS`.
+    pub max_branching: usize,
+    /// Reject duplicate leaf label ids anywhere in the tree.
+    pub reject_duplicate_leaves: bool,
+    /// Reject nodes that declare an explicit empty `children: []` array.
+    pub reject_empty_branches: bool,
+    /// Reject nodes whose `id` repeats an ancestor `id` along the same path.
+    pub reject_cycles: bool,
+}
+
+impl Default for LabelTreeOptions {
+    fn default() -> Self {
+        Self {
+            minimums: Vec::new(),
+            default_minimum: LABEL_TREE_DEFAULT_MINIMUM,
+            max_depth: LABEL_TREE_MAX_DEPTH,
+            max_branching: LABEL_TREE_MAX_WIDTH - 1,
+            reject_duplicate_leaves: true,
+            reject_empty_branches: true,
+            reject_cycles: true,
+        }
+    }
+}
+
+impl LabelTreeOptions {
+    /// Return the minimum percent confidence threshold for a 1-based `level`.
+    pub fn minimum_for_level(&self, level: usize) -> u8 {
+        self.minimums
+            .get(level.saturating_sub(1))
+            .copied()
+            .unwrap_or(self.default_minimum)
+    }
+}
+
+/// Trace record for one evaluated level inside a hierarchical label-tree route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LevelDecision {
+    /// One-based level index.
+    pub level: usize,
+    /// Closed candidate set offered at this level, always ending with `none`.
+    pub candidates: Vec<String>,
+    /// Chosen label, or `none` on fail-closed fallback (including out-of-set answers).
+    pub chosen: String,
+    /// Percent confidence reported for this level (0..=100).
+    pub confidence: u8,
+    /// Minimum percent confidence required at this level.
+    pub minimum: u8,
+    /// True only when `chosen` is a non-`none` candidate with `confidence >= minimum`.
+    pub accepted: bool,
+    /// Outcome reason: `accepted`, `none`, `low_confidence`, or `out_of_set`.
+    pub reason: String,
+    /// Cumulative accepted path through this level (unchanged if rejected).
+    pub path: Vec<String>,
+}
+
+/// Cumulative trace returned by `route_label_tree_traced` and
+/// `route_label_tree_with_fixture_dir`. Fails closed to `label == "none"` when
+/// any level returns `none`, falls below its threshold, or answers out of set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteTrace {
+    /// Accepted node ids along the route, root-most first.
+    pub path: Vec<String>,
+    /// One decision record per evaluated level, in traversal order.
+    pub level_decisions: Vec<LevelDecision>,
+    /// True only when every level was accepted and a leaf was reached.
+    pub accepted: bool,
+    /// Reached leaf id when `accepted`; otherwise the fail-closed escape `none`.
+    pub label: String,
+    /// Reached leaf id when `accepted`; `None` otherwise.
+    pub leaf: Option<String>,
+    /// Overall reason: `accepted`, `none`, `low_confidence`, or `out_of_set`.
+    pub reason: String,
+    /// One-based level where routing stopped, if not accepted.
+    pub failed_level: Option<usize>,
+    /// Legacy stop kind when stopped by `none` or `low_confidence`.
+    pub stop: Option<RouteStop>,
+    /// Percent confidence of every evaluated level, accepted or not.
+    pub confidences: Vec<u8>,
+    /// Product of accepted level confidences as a heuristic (not calibrated).
+    pub leaf_confidence: Option<f64>,
+    /// Number of per-level classify calls performed (`level_decisions.len()`).
+    pub call_count: usize,
+}
+
+impl RouteTrace {
+    /// Render this trace as deterministic JSON for records, logs, or explain output.
+    pub fn to_json(&self) -> Value {
+        let decisions: Vec<Value> = self
+            .level_decisions
+            .iter()
+            .map(|decision| {
+                json!({
+                    "level": decision.level,
+                    "candidates": decision.candidates,
+                    "chosen": decision.chosen,
+                    "confidence": decision.confidence,
+                    "minimum": decision.minimum,
+                    "accepted": decision.accepted,
+                    "reason": decision.reason,
+                    "path": decision.path,
+                })
+            })
+            .collect();
+        json!({
+            "path": self.path,
+            "level_decisions": decisions,
+            "accepted": self.accepted,
+            "label": self.label,
+            "leaf": self.leaf,
+            "reason": self.reason,
+            "failed_level": self.failed_level,
+            "confidences": self.confidences,
+            "leaf_confidence": self.leaf_confidence,
+            "call_count": self.call_count,
+        })
+    }
+}
+
+fn validate_label_tree_options(options: &LabelTreeOptions) -> Result<()> {
+    if options.default_minimum > 100 || options.minimums.iter().any(|&minimum| minimum > 100) {
+        bail!("per-level minimum confidence must be between 0 and 100");
+    }
+    if options.max_depth == 0 || options.max_depth > LABEL_TREE_MAX_DEPTH {
+        bail!("max_depth must be between 1 and {LABEL_TREE_MAX_DEPTH}");
+    }
+    if options.max_branching == 0 || options.max_branching > LABEL_TREE_MAX_WIDTH {
+        bail!("max_branching must be between 1 and {LABEL_TREE_MAX_WIDTH}");
+    }
+    Ok(())
+}
+
+fn parse_strict_label_children(
+    node: &Value,
+    level: usize,
+    options: &LabelTreeOptions,
+    ancestors: &mut Vec<String>,
+    seen_leaves: &mut BTreeSet<String>,
+) -> Result<Vec<LabelNode>> {
+    let Some(children_value) = node.get("children") else {
+        return Ok(Vec::new());
+    };
+    let children = children_value
+        .as_array()
+        .ok_or_else(|| anyhow!("label tree children must be an array"))?;
+    if children.is_empty() {
+        if options.reject_empty_branches {
+            bail!("level {level} has an empty children branch");
+        }
+        return Ok(Vec::new());
+    }
+    if level > options.max_depth {
+        bail!("label tree is deeper than {} levels", options.max_depth);
+    }
+    if children.len() > options.max_branching {
+        bail!(
+            "level {level} has {} children; the limit is {}",
+            children.len(),
+            options.max_branching
+        );
+    }
+    let mut seen_siblings = BTreeSet::new();
+    let mut parsed = Vec::with_capacity(children.len());
+    for child in children {
+        let id = child
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("every label needs a string id"))?;
+        validate_label(id)?;
+        if id == LABEL_TREE_NONE {
+            bail!("level {level} uses the reserved label id {LABEL_TREE_NONE}");
+        }
+        if !seen_siblings.insert(id) {
+            bail!("level {level} repeats a label id");
+        }
+        if options.reject_cycles && ancestors.iter().any(|ancestor| ancestor == id) {
+            bail!("label tree contains a cycle on label id {id}");
+        }
+        let description = child
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty() && !text.contains('\0'))
+            .ok_or_else(|| anyhow!("level {level} label descriptions must be nonempty text"))?;
+        ancestors.push(id.to_owned());
+        let grand_children =
+            parse_strict_label_children(child, level + 1, options, ancestors, seen_leaves)?;
+        ancestors.pop();
+        if grand_children.is_empty()
+            && options.reject_duplicate_leaves
+            && !seen_leaves.insert(id.to_owned())
+        {
+            bail!("label tree repeats duplicate leaf label {id}");
+        }
+        parsed.push(LabelNode {
+            id: id.to_owned(),
+            description: description.to_owned(),
+            children: grand_children,
+        });
+    }
+    Ok(parsed)
+}
+
+fn parse_strict_label_tree(tree: &Value, options: &LabelTreeOptions) -> Result<Vec<LabelNode>> {
+    validate_label_tree_options(options)?;
+    if !tree.is_object() {
+        bail!("label tree root must be a JSON object");
+    }
+    if tree.get("id").and_then(Value::as_str) == Some(LABEL_TREE_NONE) {
+        bail!("label tree root uses the reserved label id {LABEL_TREE_NONE}");
+    }
+    let mut ancestors = Vec::new();
+    let mut seen_leaves = BTreeSet::new();
+    let top = parse_strict_label_children(tree, 1, options, &mut ancestors, &mut seen_leaves)?;
+    if top.is_empty() {
+        bail!("label tree has no labels");
+    }
+    Ok(top)
+}
+
+/// Validate a label tree and `options` without running any classifier call.
+pub fn validate_label_tree(tree: &Value, options: &LabelTreeOptions) -> Result<()> {
+    let _ = parse_strict_label_tree(tree, options)?;
+    Ok(())
+}
+
+/// Route an input through a validated label tree with full per-level trace
+/// output, default threshold fallback, and fail-closed fallback to `none` on
+/// `none`, below-threshold confidence, or an out-of-set classifier label.
+///
+/// Unlike `route_label_tree`, this function enforces `options` (including
+/// duplicate leaf checks, empty branch rejection, cycle detection, and tighter
+/// branching/depth bounds), falls back to `options.default_minimum` for omitted
+/// levels, and turns an out-of-set label into a fail-closed `none` trace with
+/// `reason == "out_of_set"`.
+pub fn route_label_tree_traced<F>(
+    tree: &Value,
+    options: &LabelTreeOptions,
+    mut classify: F,
+) -> Result<RouteTrace>
+where
+    F: FnMut(usize, &[String], &BTreeMap<String, String>) -> Result<LevelAnswer>,
+{
+    let top = parse_strict_label_tree(tree, options)?;
+    let mut trace = RouteTrace {
+        path: Vec::new(),
+        level_decisions: Vec::new(),
+        accepted: false,
+        label: LABEL_TREE_NONE.to_owned(),
+        leaf: None,
+        reason: LABEL_TREE_NONE.to_owned(),
+        failed_level: None,
+        stop: None,
+        confidences: Vec::new(),
+        leaf_confidence: None,
+        call_count: 0,
+    };
+    let mut children: &[LabelNode] = &top;
+    let mut level = 1usize;
+    let mut product = 1.0f64;
+    loop {
+        let minimum = options.minimum_for_level(level);
+        let mut labels: Vec<String> = children.iter().map(|child| child.id.clone()).collect();
+        labels.push(LABEL_TREE_NONE.to_owned());
+        let mut criteria: BTreeMap<String, String> = children
+            .iter()
+            .map(|child| (child.id.clone(), child.description.clone()))
+            .collect();
+        criteria.insert(
+            LABEL_TREE_NONE.to_owned(),
+            "none of the labels above fits the input".to_owned(),
+        );
+        let answer = classify(level, &labels, &criteria)?;
+        if answer.confidence > 100 {
+            bail!("classifier confidence must be between 0 and 100 at level {level}");
+        }
+        trace.confidences.push(answer.confidence);
+        if !labels.contains(&answer.label) {
+            trace.level_decisions.push(LevelDecision {
+                level,
+                candidates: labels,
+                chosen: LABEL_TREE_NONE.to_owned(),
+                confidence: answer.confidence,
+                minimum,
+                accepted: false,
+                reason: "out_of_set".to_owned(),
+                path: trace.path.clone(),
+            });
+            trace.reason = "out_of_set".to_owned();
+            trace.failed_level = Some(level);
+            trace.call_count = trace.level_decisions.len();
+            return Ok(trace);
+        }
+        if answer.label == LABEL_TREE_NONE {
+            trace.level_decisions.push(LevelDecision {
+                level,
+                candidates: labels,
+                chosen: LABEL_TREE_NONE.to_owned(),
+                confidence: answer.confidence,
+                minimum,
+                accepted: false,
+                reason: LABEL_TREE_NONE.to_owned(),
+                path: trace.path.clone(),
+            });
+            trace.reason = LABEL_TREE_NONE.to_owned();
+            trace.failed_level = Some(level);
+            trace.stop = Some(RouteStop::None);
+            trace.call_count = trace.level_decisions.len();
+            return Ok(trace);
+        }
+        if answer.confidence < minimum {
+            trace.level_decisions.push(LevelDecision {
+                level,
+                candidates: labels,
+                chosen: answer.label,
+                confidence: answer.confidence,
+                minimum,
+                accepted: false,
+                reason: "low_confidence".to_owned(),
+                path: trace.path.clone(),
+            });
+            trace.reason = "low_confidence".to_owned();
+            trace.failed_level = Some(level);
+            trace.stop = Some(RouteStop::BelowThreshold);
+            trace.call_count = trace.level_decisions.len();
+            return Ok(trace);
+        }
+        let Some(node) = children.iter().find(|child| child.id == answer.label) else {
+            trace.level_decisions.push(LevelDecision {
+                level,
+                candidates: labels,
+                chosen: LABEL_TREE_NONE.to_owned(),
+                confidence: answer.confidence,
+                minimum,
+                accepted: false,
+                reason: "out_of_set".to_owned(),
+                path: trace.path.clone(),
+            });
+            trace.reason = "out_of_set".to_owned();
+            trace.failed_level = Some(level);
+            trace.call_count = trace.level_decisions.len();
+            return Ok(trace);
+        };
+        trace.path.push(node.id.clone());
+        product *= f64::from(answer.confidence) / 100.0;
+        trace.level_decisions.push(LevelDecision {
+            level,
+            candidates: labels,
+            chosen: node.id.clone(),
+            confidence: answer.confidence,
+            minimum,
+            accepted: true,
+            reason: "accepted".to_owned(),
+            path: trace.path.clone(),
+        });
+        if node.children.is_empty() {
+            trace.accepted = true;
+            trace.label = node.id.clone();
+            trace.leaf = Some(node.id.clone());
+            trace.reason = "accepted".to_owned();
+            trace.leaf_confidence = Some(product);
+            trace.call_count = trace.level_decisions.len();
+            return Ok(trace);
+        }
+        children = &node.children;
+        level += 1;
+    }
+}
+
+/// Canonical semantic request produced for one label-tree level classification
+/// call. Its canonical SHA-256 hash matches the `--fixture-dir` file name used
+/// by `route_label_tree_with_fixture_dir`.
+pub fn label_tree_level_request(
+    question: &str,
+    state: Value,
+    criteria: &BTreeMap<String, String>,
+    minimum: u8,
+    model: Option<&str>,
+) -> Value {
+    json!({
+        "provider": Provider::Jev.as_str(),
+        "kind": Kind::Classify.as_str(),
+        "model": model.unwrap_or(JEV_DEFAULT_MODEL),
+        "state": state,
+        "question": question,
+        "minimum": minimum,
+        "criteria": criteria,
+    })
+}
+
+/// Route an input through a validated label tree using deterministic offline
+/// fixtures in `fixture_dir` (one `jev.classify` fixture per evaluated level).
+///
+/// Never reads credentials or performs network I/O. When `budget` is provided,
+/// each evaluated level reserves one call and settles reported token usage.
+pub fn route_label_tree_with_fixture_dir(
+    tree: &Value,
+    options: &LabelTreeOptions,
+    question: &str,
+    input: &str,
+    fixture_dir: &str,
+    model: Option<&str>,
+    budget: Option<&RunModelBudget>,
+) -> Result<RouteTrace> {
+    let question = nonempty(question, "question")?;
+    let fixture_dir = nonempty(fixture_dir, "fixture-dir")?;
+    let model_name = match model {
+        Some(value) => nonempty(value, "model")?,
+        None => JEV_DEFAULT_MODEL.to_owned(),
+    };
+    route_label_tree_traced(tree, options, |level, _labels, criteria| {
+        if criteria.len() > MAX_LIST_ITEMS {
+            bail!(
+                "level {level} has {} labels including {LABEL_TREE_NONE}; classify allows at most {MAX_LIST_ITEMS}",
+                criteria.len()
+            );
+        }
+        let minimum = options.minimum_for_level(level);
+        let criteria_json = serde_json::to_string(criteria).context("encoding level criteria")?;
+        let args = vec![
+            "classify".to_owned(),
+            "--provider".to_owned(),
+            Provider::Jev.as_str().to_owned(),
+            "--model".to_owned(),
+            model_name.clone(),
+            "--question".to_owned(),
+            question.clone(),
+            "--criteria".to_owned(),
+            criteria_json,
+            "--minimum".to_owned(),
+            minimum.to_string(),
+            "--fixture-dir".to_owned(),
+            fixture_dir.clone(),
+        ];
+        let reservation = match budget {
+            Some(budget) => Some(budget.reserve(CallEstimate { max_tokens: 0 })?),
+            None => None,
+        };
+        let started = Instant::now();
+        let mut reader = input.as_bytes();
+        let mut output = Vec::new();
+        if let Err(error) = run(&args, &mut reader, &mut output) {
+            if let (Some(budget), Some(reservation)) = (budget, reservation) {
+                if error.downcast_ref::<FixtureMiss>().is_some()
+                    || matches!(
+                        error.downcast_ref::<ModelFailure>(),
+                        Some(ModelFailure(FailureClass::Configuration))
+                    )
+                {
+                    budget.release(reservation);
+                } else {
+                    budget.settle(reservation, CallOutcome::Uncertain, started.elapsed());
+                }
+            }
+            return Err(error);
+        }
+        let parsed: Value = match serde_json::from_slice(&output) {
+            Ok(value) => value,
+            Err(error) => {
+                if let (Some(budget), Some(reservation)) = (budget, reservation) {
+                    budget.settle(reservation, CallOutcome::Uncertain, started.elapsed());
+                }
+                return Err(error).context("parsing fixture classify output");
+            }
+        };
+        if let (Some(budget), Some(reservation)) = (budget, reservation) {
+            let total_tokens = parsed
+                .get("usage")
+                .and_then(|usage| usage.get("total_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            budget.settle(
+                reservation,
+                CallOutcome::Reported { total_tokens },
+                started.elapsed(),
+            );
+        }
+        let label = parsed
+            .get("label")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("fixture classify output is missing label"))?
+            .to_owned();
+        let confidence_raw = parsed
+            .get("confidence_percent")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("fixture classify output is missing confidence_percent"))?;
+        let confidence = u8::try_from(confidence_raw)
+            .context("classifier confidence must be between 0 and 100")?;
+        Ok(LevelAnswer { label, confidence })
+    })
+}
+
 /// Largest closed label set one logprob decision accepts. Chat Completions caps
 /// `top_logprobs` at 20 and the first token's top list must hold every alias, so
 /// a larger set is an error rather than a silently truncated one.

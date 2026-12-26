@@ -188,3 +188,48 @@ My highest-level definition of 10/10 quality:
 > A human can describe a complex application clearly, an AI can generate it reliably, the compiler can validate it completely, and the Rust runtime can execute it safely and efficiently—without requiring either the human or the AI to manage low-level implementation details.
 
 That's the standard I'd use to guide the language's evolution.
+
+## Current evidence ledger (0.9.0-rc.5 post-issue-campaign baseline)
+
+The machine-readable ledger lives in [refinement-scorecard.json](refinement-scorecard.json)
+(append-only history preserved: `2026-10-13` `execute 0.4.5` at **4.12/10**,
+`2026-10-18` `4e27d85 / 0.9.0-rc.5` at **4.70/10**, and the current
+`2026-12-26` `0.9.0-rc.5` post-issue-campaign baseline at **5.16/10**).
+
+> [!IMPORTANT]
+> The `2026-12-26` baseline is a **pre-adversarial-Neon-review self-assessment**,
+> not an independent certification. Independent Gemini Neon adversary, security,
+> and performance critic rounds remain pending, and no dimension is awarded
+> `8/10` or higher until external and adversarial gates close.
+
+| Dimension | Weight | 2026-10-13 | 2026-10-18 | 2026-12-26 (self) | Primary verified evidence / key remaining gap |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Readability | 8% | 7 | 6 | 6 | [grammar.md](grammar.md) parser-checked examples; no nonprogrammer comprehension study yet |
+| AI generation efficiency | 15% | 3 | 4 | 5 | Ranked applet search and schemas in [applet-contracts.md](applet-contracts.md); held-out 100-script benchmark still pending |
+| Declarative expressiveness | 12% | 5 | 5 | 5 | Typed CSV/JSON/graph contracts ([csv.md](csv.md), [graph.md](graph.md)); `produce` runtime check and full 444-command Omarchy report pending |
+| Reactive programming | 10% | 4 | 5 | 5 | Streaming `execute.graph-event/1` JSONL ([graph.md](graph.md), [streaming.md](streaming.md)); physical Omarchy dock hardware pending |
+| Composability | 10% | 4 | 5 | 5 | Versioned modules ([program-modules.md](program-modules.md)) and surface snapshot; OneShot-only exports, remote event ports open |
+| Type safety | 10% | 4 | 5 | 5 | Recursive JSON schemas and 35 versioned schemas ([stability.md](stability.md)); `produce` runtime check and Neon probing pending |
+| Error handling | 7% | 5 | 5 | 6 | Per-item `checkpoint resolve`, repeat-interrupt abort, Windows dir-flush reporting ([../CHANGELOG.md](../CHANGELOG.md)); 50-trial power-loss lab pending |
+| Scalability | 7% | 3 | 4 | 4 | Unbounded event streaming and Wave 11 `#542` element-log ceilings; 3+ retained Linux CI sample JSONs (`#518`) pending |
+| Determinism | 7% | 4 | 4 | 5 | Journal v6, keyed HMAC input digests, locked `resolutions.jsonl` ([internals/checkpoint-format.md](internals/checkpoint-format.md)); power-loss lab pending |
+| Security | 6% | 2 | 3 | 5 | Enforced `# execute-policy:`, default `Untrusted` mode, SSRF/loopback guards, sealed audit, 16 fuzz targets ([threat-model.md](threat-model.md)); default Bash trust model, Windows sandbox, `#414`, H1/H14 open |
+| Developer experience | 5% | 4 | 5 | 6 | LSP code lenses/inlay hints/rename ([language-server.md](language-server.md)) and 35 schemas; external AUR/Flathub publishing pending ([releases.md](releases.md)) |
+| Runtime efficiency | 3% | 5 | 6 | 6 | Tightened non-null budgets and 22-scenario Bash/dash harness ([../benchmarks/README.md](../benchmarks/README.md)); online static `musl` allocator vendoring and `#518` CI samples pending |
+
+**Weighted score:** `4.12/10` (2026-10-13) → `4.70/10` (2026-10-18) → **`5.16/10` (2026-12-26 pre-adversarial-Neon-review self-assessment)**.
+
+Open external gates tracked in [production-readiness.md](production-readiness.md),
+[platforms.md](platforms.md), and [refinement-scorecard.json](refinement-scorecard.json):
+
+- Physical Omarchy dock, Hyprland, Wayland, and Quickshell hardware certification.
+- External AUR submission and Flathub publishing (PKGBUILDs are unsubmitted; Flatpak is deprecated sandbox-only).
+- Online static `musl` allocator vendoring.
+- Held-out 100-script AI generation benchmark with token, repair, latency, and cost accounting.
+- 50-trial hard-reset Windows power-loss durability lab.
+- 3+ retained Linux CI latency sample JSONs to unpin `linux-latency-budget.json` (`#518`).
+- Independent Gemini Neon adversary, security, and performance critic rounds.
+
+Prior independent review notes live in [refinement.md](refinement.md).
+Schema, history preservation, evidence-path existence, and rubric alignment are
+checked by `tests/issue_255_rubric_campaign.rs`.

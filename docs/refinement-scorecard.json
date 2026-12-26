@@ -1,42 +1,61 @@
 {
- "date": "2026-10-18",
- "release": "4e27d85 (execute 0.9.0-rc.5)",
- "reviewer_model": "claude-opus-5-5 (independent subagent)",
+ "date": "2026-12-26",
+ "release": "execute 0.9.0-rc.5 (untagged post-issue-campaign source baseline)",
+ "reviewer_model": "self-assessment (pre-adversarial-Neon-review baseline; independent Gemini Neon critic rounds pending)",
+ "review_stage": "pre_adversarial_neon_self_assessment",
  "rubric": "language-quality-rubric.md",
- "scope_choice": "Keep the Unix glue language small; dimensions judged by the scoped 8/10 definitions in issues #243-#254",
- "status": "rubric-8 campaign round 1: no dimension at 8",
- "rounds": 1,
- "binary_under_test": "target/release/execute.exe (Windows 11 ARM64, built 2026-10-17 22:47 local, before the last perf-only commits to HEAD); Linux numbers from CI run 39101832218 at 4e27d85",
+ "scope_choice": "Keep the Unix glue language small; dimensions judged by the scoped definitions in docs/language-quality-rubric.md and issues #243-#254",
+ "status": "rubric-campaign 0.9.0-rc.5 post-issue-campaign self-assessment: pre-adversarial Neon review baseline; no dimension at 8+",
+ "rounds": 2,
+ "binary_under_test": "Source tree at execute 0.9.0-rc.5 (Cargo.toml); no new release tag or published package yet (latest published release remains 0.9.0-rc.4). Linux budget baselines from CI 39101832218 and commit 234c1fc; macOS arm64 bash-compare snapshot in benchmarks/bash-compare-macos-arm64-20261027.json.",
  "dimensions": [
   {
    "name": "Readability",
    "weight_percent": 8,
-   "initial_score": 7,
+   "initial_score": 6,
    "final_score": 6,
    "evidence": [
-    "Simple pipelines read as prose (README quickstart, docs/language.md 'Reading a program' table)",
-    "jq inside 193/384 example programs; models/* each carry 3 near-identical jq calls a non-programmer cannot read",
-    "Playground demos spawn printf to set a variable 108 times in 29 of 30 demos (web/examples.json)",
-    "7 playground dashboards are one printf JSON template with %s/%d (web/examples.json incident-command:50, cert-expiry:65)",
-    "web-traffic demo: 'tally' helper = grep -F, count lines, parse json, take integer, encode, compare as text \"0\"; ranking by textual sort -r of uniq -c",
-    "examples/omarchy-rewrites/10-theme-set-vscode.program:87-100 builds a 3-field record in 13 lines although {\"path\": path} literals work",
-    "explain prints Rust Debug: 'if Reference(\"greeting\") contains String(\"x\")' (repro, #223)"
+    "Simple pipelines read as prose; docs/language.md and docs/grammar.md document execute 1 version headers, raw triple-quoted blocks, and # execute-description / # execute-example headers",
+    "Every ```program block in docs/grammar.md is parsed against the real parser by tests/lane_a_grammar_doc.rs",
+    "docs/platforms.md and docs/stability.md document platform tiers and compatibility promises without overstating readiness"
+   ],
+   "evidence_paths": [
+    "docs/language.md",
+    "docs/grammar.md",
+    "docs/platforms.md",
+    "docs/stability.md",
+    "tests/lane_a_grammar_doc.rs"
+   ],
+   "remaining_gaps": [
+    "No independent nonprogrammer comprehension study has been executed",
+    "Legacy examples and Omarchy rewrites still invoke jq/awk/sed where higher-level native aggregation is absent",
+    "Independent Gemini Neon adversarial readability re-scoring is pending"
    ]
   },
   {
    "name": "AI generation efficiency",
    "weight_percent": 15,
-   "initial_score": 3,
-   "final_score": 4,
+   "initial_score": 4,
+   "final_score": 5,
    "evidence": [
-    "Grammar page is EBNF and every program block is parsed by tests/lane_a_grammar_doc.rs",
-    "351/354 example programs and 30/30 playground demos pass check",
-    "check --json reports ok:true, exit 0 with five error diagnostics on a program run accepts (repro, #102, #101)",
-    "check rejects 'and stderr to FILE' that run accepts (repro, #123)",
-    "Undefined name: code check_failed, no span, no suggestion (repro, filed #258)",
-    "0/131 manifests carry a description; 'applets inspect \"uppercase text\"' -> unknown applet (filed #259)",
-    "then text.upper fails ('requires parameter text') while then text.lines works (filed #260)",
-    "No held-out benchmark; the public pilot is 3 tasks, 6 cases (benchmarks/ai_productivity/public_pilot_2026_10_15/summary.md, #242)"
+    "docs/grammar.md is checked against flow::parser and GRAMMAR_FORMS by tests/lane_a_grammar_doc.rs",
+    "docs/applet-contracts.md documents ranked applet search (execute applets search), compact --names/--signatures views, description summaries, and structured JSON discovery schemas",
+    "docs/production-readiness.md records 256 total @execute-applet manifests and 128 recognized native port-planning applets",
+    "docs/stability.md pins model-eval-report.v1.schema.json, applet-search.v1.schema.json, and applet-matches.v1.schema.json alongside stated-stable diagnostic codes",
+    "benchmarks/ai_productivity/public_pilot_2026_10_15/summary.md records the small 3-task, 6-case public pilot (Execute 6/0/0, Bash 4/0/2 + replacement 2/0/0, Nushell 2/4/0) explicitly marked non-held-out"
+   ],
+   "evidence_paths": [
+    "docs/grammar.md",
+    "docs/applet-contracts.md",
+    "docs/production-readiness.md",
+    "docs/stability.md",
+    "tests/lane_a_grammar_doc.rs",
+    "benchmarks/ai_productivity/public_pilot_2026_10_15/summary.md"
+   ],
+   "remaining_gaps": [
+    "No held-out 100-script comparative benchmark with token, repair-loop, latency, and cost measurements",
+    "Public pilot covers only 3 tasks and 6 cases; token use, tool calls, cost, and inference latency are unavailable",
+    "Independent Gemini Neon adversarial AI-authoring evaluation is pending"
    ]
   },
   {
@@ -45,147 +64,265 @@
    "initial_score": 5,
    "final_score": 5,
    "evidence": [
-    "Object literals take bound references: json.stringify with value {\"path\": path} works (repro); text.render templates exist",
-    "json.get/set/map/filter, number.*, csv/yaml/toml/ini parse and stringify are in-process",
-    "No aggregation: counting, summing, grouping and ranking go to awk (17 programs) or complex jq (222 calls) (#235)",
-    "170 jq -n --arg calls in 76 programs only build an object from variables",
-    "Naming a constant needs an applet call (filed #261)",
-    "Failure records carry kind/status/signal but no errno class (#238)"
+    "In-process typed CSV (docs/csv.md), JSON/JSONC, arithmetic, path, text, regex/glob, systemd, apt/dpkg/snap, dbus, gsettings/dconf, lua, and sudo applet contracts documented in docs/applet-contracts.md and docs/production-readiness.md",
+    "Declarative graph topologies documented in docs/graph.md with typed ports and bounded queues",
+    "Core applet contract and structured JSON behavior covered by tests/contract_schema.rs and tests/structured_json.rs"
+   ],
+   "evidence_paths": [
+    "docs/csv.md",
+    "docs/graph.md",
+    "docs/applet-contracts.md",
+    "docs/production-readiness.md",
+    "tests/contract_schema.rs",
+    "tests/structured_json.rs"
+   ],
+   "remaining_gaps": [
+    "produce output declaration in execute 1 is not yet validated against runtime return values (docs/grammar.md)",
+    "Full 444-command upstream Omarchy port report still requires running tools/omarchy_port_report.py against a pinned Omarchy checkout (only 10 repository fixtures analyzed locally)",
+    "Complex aggregation and grouping workflows still rely on external jq/awk helpers in several programs",
+    "Independent Gemini Neon adversarial expressiveness review is pending"
    ]
   },
   {
    "name": "Reactive programming",
    "weight_percent": 10,
-   "initial_score": 4,
+   "initial_score": 5,
    "final_score": 5,
    "evidence": [
-    "listen to / whenever, every, on schedule with missed-tick policies, stream from, dbus/hypr/tail.follow sources, service generate (docs/language.md Listener and schedule semantics)",
-    "Backpressure through the producer pipe; try/catch inside a handler isolates a bad record (repro)",
-    "Unhandled handler failure ends the service; one trigger per file",
-    "and stdout to stderr loses 'one' on timeout (repro, #211); stderr to FILE loses stderr on timeout (#140)",
-    "Early-exit consumer: Windows prints 'applet \"seq\" failed (exit code: 3328)' yet exits 0; Unix fails the group (#137, #174)",
-    "Trickling daemon client stalls the daemon (#191)"
+    "Persistent graphs stream execute.graph-event/1 JSONL lines with flush-per-event, SIGPIPE 141 cancellation, queued-event delivery before worker failure, and daemon decline rules (docs/graph.md, CHANGELOG.md)",
+    "Persistent native streams and live-control socket/named-pipe API documented in docs/streaming.md and docs/live-control.md",
+    "Bounded fan-out/merge/queue policies and structured parallel/race task scopes tested by tests/graph_runtime.rs and tests/structured_tasks.rs"
+   ],
+   "evidence_paths": [
+    "docs/graph.md",
+    "docs/streaming.md",
+    "docs/live-control.md",
+    "CHANGELOG.md",
+    "tests/graph_runtime.rs",
+    "tests/structured_tasks.rs"
+   ],
+   "remaining_gaps": [
+    "Physical Omarchy dock, Hyprland, Wayland, and Quickshell hardware acceptance remains pending (no live desktop certification)",
+    "Listener sources on remote, worker, builtin, and stdin backends, event joins, and general structured streaming remain open (docs/thesis-progress.md)",
+    "Independent Gemini Neon adversarial event-trace and concurrency review is pending"
    ]
   },
   {
    "name": "Composability",
    "weight_percent": 10,
-   "initial_score": 4,
+   "initial_score": 5,
    "final_score": 5,
    "evidence": [
-    "Reusable programs, run program file, versioned program modules with locks, typed applet contracts and typed graph ports",
-    "Program-call results are bytes: playground tally returns encoded JSON compared as text (#237)",
-    "for each over a parsed JSON string array cannot pass item to argv ('reference item contains json') without take (repro)",
-    "Labels on run program dropped (#105); module bodies invisible to explain and the gate (#216); bare module manifest fails (#141)"
+    "Versioned local program modules with dependency locks, SemVer ranges, and typed finite exports documented in docs/program-modules.md and tested by tests/program_modules.rs",
+    "Applet contract v1 schemas and typed port matching covered by tests/contract_schema.rs and tests/typed_contracts.rs",
+    "Shipped applet names, parameters, and parameter types pinned against drift by tests/issue_420_applet_surface.rs"
+   ],
+   "evidence_paths": [
+    "docs/program-modules.md",
+    "tests/program_modules.rs",
+    "tests/contract_schema.rs",
+    "tests/typed_contracts.rs",
+    "tests/issue_420_applet_surface.rs"
+   ],
+   "remaining_gaps": [
+    "Program module exports remain OneShot-only with no independent event/multi-output module ABI or remote package installer",
+    "Remote applet event streams (execute.applet/1) are not yet wired into graph applet event outputs (docs/audit-resolution.md)",
+    "Screen component definitions remain grammatically distinct from ordinary reusable programs",
+    "Independent Gemini Neon adversarial composability review is pending"
    ]
   },
   {
    "name": "Type safety",
    "weight_percent": 10,
-   "initial_score": 4,
+   "initial_score": 5,
    "final_score": 5,
    "evidence": [
-    "check validates parameter names, manifest types, typed inputs, both branches and per-path result types before effects",
-    "number.add result passed to text.upper's text passes check, fails at run (repro, filed #257)",
-    "if <integer> is \"3\" passes check, fails at run (repro, filed #257)",
-    "json.filter equals 1 misses 1.0 and 1e0 (repro, #200); /a/x on an array is status 2 not absence (repro, #199)",
-    "0755 literal passes check and runs as 755 (repro, #189); temporary-scope leak (#213)"
+    "Recursive list and closed-record JSON schemas with one_of variants, octal/hex string constraints, csv.stringify static table checks, list of integer / list of json inputs, and nonempty number.min/number.max contracts documented in CHANGELOG.md",
+    "Typed contracts, conditions, loops, and structured JSON semantics verified by tests/contract_schema.rs, tests/typed_contracts.rs, tests/conditions.rs, tests/loops.rs, and tests/structured_json.rs",
+    "35 versioned JSON schemas under docs/schemas/ checked against docs/stability.md by tests/issue_420_stability_policy.rs"
+   ],
+   "evidence_paths": [
+    "CHANGELOG.md",
+    "docs/stability.md",
+    "tests/contract_schema.rs",
+    "tests/typed_contracts.rs",
+    "tests/conditions.rs",
+    "tests/loops.rs",
+    "tests/structured_json.rs",
+    "tests/issue_420_stability_policy.rs"
+   ],
+   "remaining_gaps": [
+    "produce declarations are parsed and recorded but not yet runtime-checked against final values (docs/grammar.md)",
+    "First-class path, duration, decimal, timestamp, enum, and user-defined record input types remain absent (docs/audit-resolution.md L05)",
+    "Independent Gemini Neon adversarial type-soundness probing is pending"
    ]
   },
   {
    "name": "Error handling",
    "weight_percent": 7,
    "initial_score": 5,
-   "final_score": 5,
+   "final_score": 6,
    "evidence": [
-    "try/catch/finally, on exit, on interrupt drain, retry with backoff gated by effect certainty, exit/fail, typed failure records",
-    "Caught failure record has stdout_captured:false; the command's 'partial-out' is neither printed nor captured (repro, #233)",
-    "on exit looping 60 times: 'cleanup step budget of 128 exceeded', exit 1, main output dropped (repro, #205)",
-    "Resume of a checkpointed program with on exit: 'try end without active try' (repro, #160)",
-    "io_error carries errno only inside message text (repro, #238); stderr truncated at 8 KiB (#139)",
-    "Main CI: omarchy rewrite test expects status 9 from a failed notification, gets 0 (run 39101779516)"
+    "Structured per-stage execution records, catch bindings, and outcome routing covered by tests/execution_results.rs",
+    "Per-item uncertain-node and element resolution (execute checkpoint resolve) and repeat-interrupt immediate cleanup abort (exit 128 + signal) documented in CHANGELOG.md",
+    "Windows file publishes now pin parent directory and flush directory handles, reporting published-but-unsynced instead of silently masking errors (CHANGELOG.md)",
+    "Failpoint crash-consistency matrix and randomized parser/journal property tests in tests/crash_consistency.rs and tests/crash_properties.rs"
+   ],
+   "evidence_paths": [
+    "CHANGELOG.md",
+    "tests/execution_results.rs",
+    "tests/crash_consistency.rs",
+    "tests/crash_properties.rs"
+   ],
+   "remaining_gaps": [
+    "No universal cross-backend transaction or rollback protocol for arbitrary external effects (scoped participant contracts only)",
+    "Windows directory-flush durability awaits the 50-trial hard-reset power-loss lab (CHANGELOG.md)",
+    "Independent Gemini Neon adversarial fault-injection round is pending"
    ]
   },
   {
    "name": "Scalability",
    "weight_percent": 7,
-   "initial_score": 3,
+   "initial_score": 4,
    "final_score": 4,
    "evidence": [
-    "Native pipes stream: count.lines over 57 MB at 10.7 MB peak; 100 MB pipe at parity with bash (CI)",
-    "Flat 20,000-statement program checks in 0.20 s",
-    "Bracketed continuation parse: 5k items 0.32 s, 10k 1.11 s, 20k 4.02 s (repro, #107)",
-    "check --json on N bad lines: 5k 0.40 s, 10k 1.29 s, 20k 4.71 s (repro, #172)",
-    "8.1 MB JSON parse peaks at 128 MB; json.map refuses a 120,000-item array at 326 MB (repro, filed #262)",
-    "Open quadratic paths #202, #203, #204, #206, #167; unbounded --record #188"
+    "Persistent graph --events jsonl streaming avoids the finite document's 100,000-event and 64 MiB collected-output caps (docs/graph.md)",
+    "Wave 11 #542 element-log size ceilings (<= 65536 bytes, <= 328 B/element, >= 5x reduction vs legacy elements.jsonl) added to tools/linux-bench-budget.json and tools/linux-latency-budget.json",
+    "Interleaved paired latency harness tests live in tools/test_paired_latency.py"
+   ],
+   "evidence_paths": [
+    "docs/graph.md",
+    "tools/linux-bench-budget.json",
+    "tools/linux-latency-budget.json",
+    "tools/test_paired_latency.py"
+   ],
+   "remaining_gaps": [
+    "Scenarios lacking retained Linux CI sample JSONs (for_each_10000, checkpointed loop, parallel_limit_8, parallel_each_10000) still carry conservative tightened ceilings pending 3+ retained CI samples (#518)",
+    "Sustained multi-hour desktop/process-tree memory and CPU profiles remain incomplete (docs/production-readiness.md)",
+    "Independent Gemini Neon performance stress review is pending"
    ]
   },
   {
    "name": "Determinism",
    "weight_percent": 7,
    "initial_score": 4,
-   "final_score": 4,
+   "final_score": 5,
    "evidence": [
-    "Journal v5, per-element checkpoints, keyed digests, content-derived step ids, documented interval/cron semantics",
-    "Resume of a first-statement for each over an input fails: 'undefined result \"items\"' even with --input (repro, filed #256)",
-    "on exit + resume broken (repro, #160)",
-    "Resume re-runs committed elements after edits (#142, #144); graph identity includes line numbers (#154); label edits refuse resume (#186)",
-    "Native checks red on every main push since 7bbbc07 (2026-10-17): 17 omarchy rewrite output/status mismatches vs bash (#80)"
+    "Checkpoint journal version 6 marks in-flight element kind (for_each / parallel_for_each) while reading program journals 1-6 and graph journals 5-6 (docs/internals/checkpoint-format.md)",
+    "Keyed HMAC input digests (what-if.key) with single-migration legacy handling and locked per-item resolution records (resolutions.jsonl v1)",
+    "Runtime-secret checkpoint refusal verified by tests/runtime_secret_checkpoint.rs; crash/replay invariants covered by tests/crash_consistency.rs and tests/crash_properties.rs",
+    "Omarchy port comparison harness checks exit status, stdout, stderr, fake-call log, and file tree byte-for-byte (tools/port_compare.py, examples/omarchy-ports/README.md)"
+   ],
+   "evidence_paths": [
+    "docs/internals/checkpoint-format.md",
+    "tests/runtime_secret_checkpoint.rs",
+    "tests/crash_consistency.rs",
+    "tests/crash_properties.rs",
+    "tools/port_compare.py",
+    "examples/omarchy-ports/README.md"
+   ],
+   "remaining_gaps": [
+    "Windows directory-flush rename durability has not yet completed the 50-trial hard-reset power-loss lab",
+    "Physical Omarchy dock/desktop replay determinism remains unverified outside fake backends",
+    "Independent Gemini Neon adversarial determinism review is pending"
    ]
   },
   {
    "name": "Security",
    "weight_percent": 6,
-   "initial_score": 2,
-   "final_score": 3,
+   "initial_score": 3,
+   "final_score": 5,
    "evidence": [
-    "Threat model lists H1-H19 with severities; opt-in capability and data-flow policies; what-if/confirm fingerprints; LD_*/DYLD_* refused; secret prompts withheld; Security and Fuzz CI green at HEAD",
-    "No least privilege by default: Bash trust model (README Security model); # execute-policy: allow none still writes at run (repro, filed #263)",
-    "Environment input value written to --record trace.jsonl (repro, #110)",
-    "explain --json executables omit the listen producer 'sh' (repro, #169)",
-    "fail with message passes ESC]0; and ESC[31m raw (repro, #121) despite threat-model H17",
-    "check accepts U+202E/U+2066 in source (repro, #207); modules bypass gate and confirm (#215, #216)"
+    "Leading # execute-policy: headers are now enforced by run/resume before effects (#263), verified by tests/lane_x2_policy_header.rs and tests/issue_252_security_rubric.rs",
+    "Capability policies default native children to ExecutionMode::Untrusted requiring OS confinement (#369), verified by tests/lane_v8_untrusted.rs and tests/capability_policy.rs",
+    "Two-layer SSRF guard and local-model loopback restriction (#376) verified by tests/ssrf_guard.rs; model data-flow policy and default sink checks (#375) verified by tests/issue_375_model_dataflow.rs and tests/security_dataflow_runtime.rs",
+    "Terminal control/bidi escaping, schedule-state O_NOFOLLOW private atomic writes (#492/#539), and program directory symlink-escape refusal verified by tests/issue_252_security_rubric.rs; manifest content-hash and ownership gate (#450) verified by tests/manifest_trust.rs; secret redaction verified by tests/security_redaction.rs; cache checks verified by tests/cache_security.rs",
+    "Run-record policy audit hash-chain and v2 audit_mac/record_mac seals plus GitHub Actions job-log hardening documented in CHANGELOG.md and docs/threat-model.md",
+    "16 libFuzzer regression replays (tests/fuzz_regressions.rs) and cross-platform // SAFETY: enforcement (tools/check_unsafe.py)"
+   ],
+   "evidence_paths": [
+    "docs/threat-model.md",
+    "docs/security-dataflow.md",
+    "tests/issue_252_security_rubric.rs",
+    "tests/lane_v8_untrusted.rs",
+    "tests/lane_x2_policy_header.rs",
+    "tests/ssrf_guard.rs",
+    "tests/issue_375_model_dataflow.rs",
+    "tests/security_dataflow_runtime.rs",
+    "tests/capability_policy.rs",
+    "tests/manifest_trust.rs",
+    "tests/security_redaction.rs",
+    "tests/cache_security.rs",
+    "tests/fuzz_regressions.rs",
+    "tools/check_unsafe.py"
+   ],
+   "remaining_gaps": [
+    "Without a policy, Execute still uses Bash's trust model (no default sandbox)",
+    "Windows untrusted native execution is refused because Job Objects are not an access-control sandbox",
+    "Run-record audit chain and seals remain unanchored same-user keys (#414); H1 ancestor-directory races and H14 exact-value redaction remain open in docs/threat-model.md",
+    "Independent Gemini Neon security adversary audit is pending"
    ]
   },
   {
    "name": "Developer experience",
    "weight_percent": 5,
-   "initial_score": 4,
-   "final_score": 5,
+   "initial_score": 5,
+   "final_score": 6,
    "evidence": [
-    "check, explain, inspect, help, what-if/confirm, record/show-run/replay, test, run-parts, LSP (completion, hover, rename, quick fixes), playground",
-    "Typo quick fix: 'did you mean \"run\"?' with a machine-applicable edit (repro)",
-    "check --json ok:true with errors (repro, #102); check rejects run-valid forms (#101, #123)",
-    "LSP exits on one malformed frame (repro, #175); test and repair reject --help (repro, #183)",
-    "Generated usage omits the -- that flags need (repro, #212)",
-    "Native checks failing on main for 40 consecutive pushes (#80)"
+    "Stdio LSP covers incremental sync, diagnostics, formatting, completion, signature hover, scope-aware definition/references/hover, inlay hints, effect-plan code lenses, and validated rename (docs/language-server.md)",
+    "Machine-readable explain, what-if/confirm fingerprints, and stability policy verified by tests/agent_explain_json.rs, tests/what_if_confirm.rs, and tests/issue_420_stability_policy.rs",
+    "35 versioned JSON schemas under docs/schemas/ plus check-result.schema.json catalogued in docs/stability.md"
+   ],
+   "evidence_paths": [
+    "docs/language-server.md",
+    "docs/stability.md",
+    "docs/releases.md",
+    "tests/agent_explain_json.rs",
+    "tests/what_if_confirm.rs",
+    "tests/issue_420_stability_policy.rs"
+   ],
+   "remaining_gaps": [
+    "External AUR and Flathub publishing remain pending (PKGBUILDs are not submitted to the AUR; Flatpak is deprecated sandbox-only per docs/releases.md)",
+    "execute 2 and execute migrate are specified in docs/versioning.md but not yet implemented",
+    "No observed human authoring/debugging study and independent Gemini Neon DX review is pending"
    ]
   },
   {
    "name": "Runtime efficiency",
    "weight_percent": 3,
-   "initial_score": 5,
+   "initial_score": 6,
    "final_score": 6,
    "evidence": [
-    "x86_64 release vs bash: startup 0.98x, one command 1.04x, 5-stage 1.10x, builtin loop 0.56x, spawn loop 0.82x, upper 1.36x, JSON 0.73x, 100 MB pipe 1.02x (CI 39101832218)",
-    "core-musl-min x86_64: startup 0.72x, RSS 2.7 MB vs 3.5 MB; loses text upper 1.70x and JSON 1.11x",
-    "Release RSS 5.9 MB vs bash 3.5 MB; binary 7.2 MB vs 1.45 MB",
-    "Every budget in tools/linux-bench-budget.json and linux-latency-budget.json is null (#153)",
-    "README benchmark table is from 234c1fc and shows JSON 23.53 ms vs today's 6.12 ms"
+    "Every budget in tools/linux-bench-budget.json and tools/linux-latency-budget.json is now populated with tightened numeric ceilings and vs-bash ratio gates (closing #153 null budgets)",
+    "tools/bash_compare.py compares 22 Bash/dash workloads with bootstrap 95% CIs and cachegrind instruction-regression gating, verified by tests/test_bash_compare.py",
+    "Local macOS arm64 22-scenario report retained in benchmarks/bash-compare-macos-arm64-20261027.json and indexed in benchmarks/README.md"
+   ],
+   "evidence_paths": [
+    "tools/linux-bench-budget.json",
+    "tools/linux-latency-budget.json",
+    "tools/bash_compare.py",
+    "tests/test_bash_compare.py",
+    "benchmarks/README.md",
+    "benchmarks/bash-compare-macos-arm64-20261027.json"
+   ],
+   "remaining_gaps": [
+    "Execute still trails Bash on startup, peak RSS, and binary size (benchmarks/README.md, CHANGELOG.md)",
+    "Online static musl allocator vendoring remains pending",
+    "one_line and ten_step latency rows remain pinned pending 3+ retained Linux CI sample JSONs (#518); cachegrind CI timeout and doubled per-variant build cost are still unverified on Linux CI",
+    "Independent Gemini Neon performance critic round is pending"
    ]
   }
  ],
- "weighted_initial": 4.12,
- "weighted_final": 4.7,
- "issues_filed_this_round": [
-  256,
-  257,
-  258,
-  259,
-  260,
-  261,
-  262,
-  263
+ "weighted_initial": 4.7,
+ "weighted_final": 5.16,
+ "pending_external_gates": [
+  "Physical Omarchy dock, Hyprland, Wayland, and Quickshell hardware certification",
+  "External AUR submission and Flathub publishing (PKGBUILDs unsubmitted; Flatpak deprecated sandbox-only)",
+  "Online static musl allocator vendoring",
+  "Held-out 100-script AI generation benchmark with token, repair, latency, and cost accounting",
+  "50-trial hard-reset Windows power-loss durability lab for directory-flush rename persistence",
+  "3+ retained Linux CI latency sample JSONs to unpin linux-latency-budget.json (#518)",
+  "Independent Gemini Neon adversary, security, and performance critic rounds"
  ],
  "evidence_required_before_any_10": true,
  "history": [
@@ -277,6 +414,197 @@
    "tests_passed": 142,
    "known_regressions_resolved": 5,
    "review_result": "No surviving P1/P2 defect found in re-reviewed paths; not a proof of defect absence",
+   "evidence_required_before_any_10": true
+  },
+  {
+   "date": "2026-10-18",
+   "release": "4e27d85 (execute 0.9.0-rc.5)",
+   "reviewer_model": "claude-opus-5-5 (independent subagent)",
+   "rubric": "language-quality-rubric.md",
+   "scope_choice": "Keep the Unix glue language small; dimensions judged by the scoped 8/10 definitions in issues #243-#254",
+   "status": "rubric-8 campaign round 1: no dimension at 8",
+   "rounds": 1,
+   "binary_under_test": "target/release/execute.exe (Windows 11 ARM64, built 2026-10-17 22:47 local, before the last perf-only commits to HEAD); Linux numbers from CI run 39101832218 at 4e27d85",
+   "dimensions": [
+    {
+     "name": "Readability",
+     "weight_percent": 8,
+     "initial_score": 7,
+     "final_score": 6,
+     "evidence": [
+      "Simple pipelines read as prose (README quickstart, docs/language.md 'Reading a program' table)",
+      "jq inside 193/384 example programs; models/* each carry 3 near-identical jq calls a non-programmer cannot read",
+      "Playground demos spawn printf to set a variable 108 times in 29 of 30 demos (web/examples.json)",
+      "7 playground dashboards are one printf JSON template with %s/%d (web/examples.json incident-command:50, cert-expiry:65)",
+      "web-traffic demo: 'tally' helper = grep -F, count lines, parse json, take integer, encode, compare as text \"0\"; ranking by textual sort -r of uniq -c",
+      "examples/omarchy-rewrites/10-theme-set-vscode.program:87-100 builds a 3-field record in 13 lines although {\"path\": path} literals work",
+      "explain prints Rust Debug: 'if Reference(\"greeting\") contains String(\"x\")' (repro, #223)"
+     ]
+    },
+    {
+     "name": "AI generation efficiency",
+     "weight_percent": 15,
+     "initial_score": 3,
+     "final_score": 4,
+     "evidence": [
+      "Grammar page is EBNF and every program block is parsed by tests/lane_a_grammar_doc.rs",
+      "351/354 example programs and 30/30 playground demos pass check",
+      "check --json reports ok:true, exit 0 with five error diagnostics on a program run accepts (repro, #102, #101)",
+      "check rejects 'and stderr to FILE' that run accepts (repro, #123)",
+      "Undefined name: code check_failed, no span, no suggestion (repro, filed #258)",
+      "0/131 manifests carry a description; 'applets inspect \"uppercase text\"' -> unknown applet (filed #259)",
+      "then text.upper fails ('requires parameter text') while then text.lines works (filed #260)",
+      "No held-out benchmark; the public pilot is 3 tasks, 6 cases (benchmarks/ai_productivity/public_pilot_2026_10_15/summary.md, #242)"
+     ]
+    },
+    {
+     "name": "Declarative expressiveness",
+     "weight_percent": 12,
+     "initial_score": 5,
+     "final_score": 5,
+     "evidence": [
+      "Object literals take bound references: json.stringify with value {\"path\": path} works (repro); text.render templates exist",
+      "json.get/set/map/filter, number.*, csv/yaml/toml/ini parse and stringify are in-process",
+      "No aggregation: counting, summing, grouping and ranking go to awk (17 programs) or complex jq (222 calls) (#235)",
+      "170 jq -n --arg calls in 76 programs only build an object from variables",
+      "Naming a constant needs an applet call (filed #261)",
+      "Failure records carry kind/status/signal but no errno class (#238)"
+     ]
+    },
+    {
+     "name": "Reactive programming",
+     "weight_percent": 10,
+     "initial_score": 4,
+     "final_score": 5,
+     "evidence": [
+      "listen to / whenever, every, on schedule with missed-tick policies, stream from, dbus/hypr/tail.follow sources, service generate (docs/language.md Listener and schedule semantics)",
+      "Backpressure through the producer pipe; try/catch inside a handler isolates a bad record (repro)",
+      "Unhandled handler failure ends the service; one trigger per file",
+      "and stdout to stderr loses 'one' on timeout (repro, #211); stderr to FILE loses stderr on timeout (#140)",
+      "Early-exit consumer: Windows prints 'applet \"seq\" failed (exit code: 3328)' yet exits 0; Unix fails the group (#137, #174)",
+      "Trickling daemon client stalls the daemon (#191)"
+     ]
+    },
+    {
+     "name": "Composability",
+     "weight_percent": 10,
+     "initial_score": 4,
+     "final_score": 5,
+     "evidence": [
+      "Reusable programs, run program file, versioned program modules with locks, typed applet contracts and typed graph ports",
+      "Program-call results are bytes: playground tally returns encoded JSON compared as text (#237)",
+      "for each over a parsed JSON string array cannot pass item to argv ('reference item contains json') without take (repro)",
+      "Labels on run program dropped (#105); module bodies invisible to explain and the gate (#216); bare module manifest fails (#141)"
+     ]
+    },
+    {
+     "name": "Type safety",
+     "weight_percent": 10,
+     "initial_score": 4,
+     "final_score": 5,
+     "evidence": [
+      "check validates parameter names, manifest types, typed inputs, both branches and per-path result types before effects",
+      "number.add result passed to text.upper's text passes check, fails at run (repro, filed #257)",
+      "if <integer> is \"3\" passes check, fails at run (repro, filed #257)",
+      "json.filter equals 1 misses 1.0 and 1e0 (repro, #200); /a/x on an array is status 2 not absence (repro, #199)",
+      "0755 literal passes check and runs as 755 (repro, #189); temporary-scope leak (#213)"
+     ]
+    },
+    {
+     "name": "Error handling",
+     "weight_percent": 7,
+     "initial_score": 5,
+     "final_score": 5,
+     "evidence": [
+      "try/catch/finally, on exit, on interrupt drain, retry with backoff gated by effect certainty, exit/fail, typed failure records",
+      "Caught failure record has stdout_captured:false; the command's 'partial-out' is neither printed nor captured (repro, #233)",
+      "on exit looping 60 times: 'cleanup step budget of 128 exceeded', exit 1, main output dropped (repro, #205)",
+      "Resume of a checkpointed program with on exit: 'try end without active try' (repro, #160)",
+      "io_error carries errno only inside message text (repro, #238); stderr truncated at 8 KiB (#139)",
+      "Main CI: omarchy rewrite test expects status 9 from a failed notification, gets 0 (run 39101779516)"
+     ]
+    },
+    {
+     "name": "Scalability",
+     "weight_percent": 7,
+     "initial_score": 3,
+     "final_score": 4,
+     "evidence": [
+      "Native pipes stream: count.lines over 57 MB at 10.7 MB peak; 100 MB pipe at parity with bash (CI)",
+      "Flat 20,000-statement program checks in 0.20 s",
+      "Bracketed continuation parse: 5k items 0.32 s, 10k 1.11 s, 20k 4.02 s (repro, #107)",
+      "check --json on N bad lines: 5k 0.40 s, 10k 1.29 s, 20k 4.71 s (repro, #172)",
+      "8.1 MB JSON parse peaks at 128 MB; json.map refuses a 120,000-item array at 326 MB (repro, filed #262)",
+      "Open quadratic paths #202, #203, #204, #206, #167; unbounded --record #188"
+     ]
+    },
+    {
+     "name": "Determinism",
+     "weight_percent": 7,
+     "initial_score": 4,
+     "final_score": 4,
+     "evidence": [
+      "Journal v5, per-element checkpoints, keyed digests, content-derived step ids, documented interval/cron semantics",
+      "Resume of a first-statement for each over an input fails: 'undefined result \"items\"' even with --input (repro, filed #256)",
+      "on exit + resume broken (repro, #160)",
+      "Resume re-runs committed elements after edits (#142, #144); graph identity includes line numbers (#154); label edits refuse resume (#186)",
+      "Native checks red on every main push since 7bbbc07 (2026-10-17): 17 omarchy rewrite output/status mismatches vs bash (#80)"
+     ]
+    },
+    {
+     "name": "Security",
+     "weight_percent": 6,
+     "initial_score": 2,
+     "final_score": 3,
+     "evidence": [
+      "Threat model lists H1-H19 with severities; opt-in capability and data-flow policies; what-if/confirm fingerprints; LD_*/DYLD_* refused; secret prompts withheld; Security and Fuzz CI green at HEAD",
+      "No least privilege by default: Bash trust model (README Security model); # execute-policy: allow none still writes at run (repro, filed #263)",
+      "Environment input value written to --record trace.jsonl (repro, #110)",
+      "explain --json executables omit the listen producer 'sh' (repro, #169)",
+      "fail with message passes ESC]0; and ESC[31m raw (repro, #121) despite threat-model H17",
+      "check accepts U+202E/U+2066 in source (repro, #207); modules bypass gate and confirm (#215, #216)"
+     ]
+    },
+    {
+     "name": "Developer experience",
+     "weight_percent": 5,
+     "initial_score": 4,
+     "final_score": 5,
+     "evidence": [
+      "check, explain, inspect, help, what-if/confirm, record/show-run/replay, test, run-parts, LSP (completion, hover, rename, quick fixes), playground",
+      "Typo quick fix: 'did you mean \"run\"?' with a machine-applicable edit (repro)",
+      "check --json ok:true with errors (repro, #102); check rejects run-valid forms (#101, #123)",
+      "LSP exits on one malformed frame (repro, #175); test and repair reject --help (repro, #183)",
+      "Generated usage omits the -- that flags need (repro, #212)",
+      "Native checks failing on main for 40 consecutive pushes (#80)"
+     ]
+    },
+    {
+     "name": "Runtime efficiency",
+     "weight_percent": 3,
+     "initial_score": 5,
+     "final_score": 6,
+     "evidence": [
+      "x86_64 release vs bash: startup 0.98x, one command 1.04x, 5-stage 1.10x, builtin loop 0.56x, spawn loop 0.82x, upper 1.36x, JSON 0.73x, 100 MB pipe 1.02x (CI 39101832218)",
+      "core-musl-min x86_64: startup 0.72x, RSS 2.7 MB vs 3.5 MB; loses text upper 1.70x and JSON 1.11x",
+      "Release RSS 5.9 MB vs bash 3.5 MB; binary 7.2 MB vs 1.45 MB",
+      "Every budget in tools/linux-bench-budget.json and linux-latency-budget.json is null (#153)",
+      "README benchmark table is from 234c1fc and shows JSON 23.53 ms vs today's 6.12 ms"
+     ]
+    }
+   ],
+   "weighted_initial": 4.12,
+   "weighted_final": 4.7,
+   "issues_filed_this_round": [
+    256,
+    257,
+    258,
+    259,
+    260,
+    261,
+    262,
+    263
+   ],
    "evidence_required_before_any_10": true
   }
  ]

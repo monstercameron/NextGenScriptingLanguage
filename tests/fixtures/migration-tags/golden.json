@@ -1,0 +1,362 @@
+{
+  "boot_dd_stub.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/boot/efi/EFI/BOOT/BOOTX64.EFI"],
+      "services": []
+    },
+    "risk_floor": "boot-or-auth-sensitive",
+    "tags": ["boot", "sudo", "writes:/boot"]
+  },
+  "curl_download_opt.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/opt/tool/bin/tool", "/tmp/tool.tar.gz"],
+      "services": []
+    },
+    "risk_floor": "system-config",
+    "tags": ["network", "sudo", "writes:/opt"]
+  },
+  "dracut_uki_rebuild.sh": {
+    "affected": {
+      "packages": [],
+      "paths": [],
+      "services": []
+    },
+    "risk_floor": "boot-or-auth-sensitive",
+    "tags": ["boot", "sudo"]
+  },
+  "echo_only_notice.sh": {
+    "affected": {
+      "packages": [],
+      "paths": [],
+      "services": []
+    },
+    "risk_floor": "none",
+    "tags": []
+  },
+  "efi_bootctl_install.sh": {
+    "affected": {
+      "packages": [],
+      "paths": [],
+      "services": []
+    },
+    "risk_floor": "boot-or-auth-sensitive",
+    "tags": ["boot", "sudo"]
+  },
+  "etc_cleanup_recursive.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/etc/skel/obsolete"],
+      "services": []
+    },
+    "risk_floor": "system-config",
+    "tags": ["rm-recursive", "sudo", "writes:/etc"]
+  },
+  "etc_env_heredoc_comment.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/etc/environment"],
+      "services": []
+    },
+    "risk_floor": "system-config",
+    "tags": ["sudo", "writes:/etc"]
+  },
+  "etc_sysctl_tweaks.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/etc/sysctl.d/99-omarchy.conf"],
+      "services": []
+    },
+    "risk_floor": "system-config",
+    "tags": ["sudo", "writes:/etc"]
+  },
+  "git_clone_plugins.sh": {
+    "affected": {
+      "packages": [],
+      "paths": [],
+      "services": []
+    },
+    "risk_floor": "none",
+    "tags": ["network"]
+  },
+  "git_pull_dotfiles.sh": {
+    "affected": {
+      "packages": [],
+      "paths": [],
+      "services": []
+    },
+    "risk_floor": "none",
+    "tags": ["network"]
+  },
+  "grub_mkconfig_update.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/boot/grub/custom.cfg"],
+      "services": []
+    },
+    "risk_floor": "boot-or-auth-sensitive",
+    "tags": ["boot", "sudo", "writes:/boot"]
+  },
+  "initramfs_luks.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/etc/vconsole.conf"],
+      "services": []
+    },
+    "risk_floor": "boot-or-auth-sensitive",
+    "tags": ["boot", "sudo", "writes:/etc"]
+  },
+  "limine_cmdline.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/etc/default/limine"],
+      "services": []
+    },
+    "risk_floor": "boot-or-auth-sensitive",
+    "tags": ["boot", "sudo", "writes:/etc"]
+  },
+  "opt_app_extract.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/opt/omarchy-tool", "/opt/omarchy-tool/current", "/opt/omarchy-tool/old"],
+      "services": []
+    },
+    "risk_floor": "system-config",
+    "tags": ["rm-recursive", "sudo", "writes:/opt"]
+  },
+  "pacman_remove_orphans.sh": {
+    "affected": {
+      "packages": ["bar", "foo"],
+      "paths": [],
+      "services": []
+    },
+    "risk_floor": "package-change",
+    "tags": ["package-remove", "sudo"]
+  },
+  "pacman_replace_pkg.sh": {
+    "affected": {
+      "packages": ["newpkg", "oldpkg"],
+      "paths": [],
+      "services": []
+    },
+    "risk_floor": "package-change",
+    "tags": ["package-install", "package-remove", "sudo"]
+  },
+  "pacman_sync_kernel_headers.sh": {
+    "affected": {
+      "packages": ["dkms", "linux-headers"],
+      "paths": [],
+      "services": []
+    },
+    "risk_floor": "package-change",
+    "tags": ["package-install", "sudo"]
+  },
+  "pam_faillock_tune.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/etc/pam.d/system-auth"],
+      "services": []
+    },
+    "risk_floor": "boot-or-auth-sensitive",
+    "tags": ["pam", "sudo", "writes:/etc"]
+  },
+  "pam_lid_gate.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/etc/pam.d/polkit-1", "/etc/pam.d/sudo"],
+      "services": []
+    },
+    "risk_floor": "boot-or-auth-sensitive",
+    "tags": ["pam", "sudo", "writes:/etc"]
+  },
+  "pam_u2f_config.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/etc/pam.d/sudo"],
+      "services": []
+    },
+    "risk_floor": "boot-or-auth-sensitive",
+    "tags": ["pam", "reboot-required", "sudo", "writes:/etc"]
+  },
+  "paru_aur_update.sh": {
+    "affected": {
+      "packages": ["hyprpanel"],
+      "paths": [],
+      "services": []
+    },
+    "risk_floor": "package-change",
+    "tags": ["package-install"]
+  },
+  "pkg_add_tools.sh": {
+    "affected": {
+      "packages": ["bat", "fd", "ripgrep"],
+      "paths": [],
+      "services": []
+    },
+    "risk_floor": "package-change",
+    "tags": ["package-install"]
+  },
+  "pkg_drop_legacy.sh": {
+    "affected": {
+      "packages": ["legacy-applet", "old-theme"],
+      "paths": [],
+      "services": []
+    },
+    "risk_floor": "package-change",
+    "tags": ["package-remove"]
+  },
+  "plain_copy.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["~/.config/waybar", "~/.config/waybar/config.jsonc"],
+      "services": []
+    },
+    "risk_floor": "user-config-only",
+    "tags": ["user-config:~/.config/waybar"]
+  },
+  "readonly_sed_check.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/tmp/hosts"],
+      "services": []
+    },
+    "risk_floor": "none",
+    "tags": []
+  },
+  "systemd_daemon_reload_reboot.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/etc/systemd/system/omarchy.service"],
+      "services": []
+    },
+    "risk_floor": "system-config",
+    "tags": ["reboot-required", "sudo", "systemd-unit", "writes:/etc"]
+  },
+  "systemd_enable_bluetooth.sh": {
+    "affected": {
+      "packages": [],
+      "paths": [],
+      "services": ["bluetooth.service"]
+    },
+    "risk_floor": "none",
+    "tags": ["sudo", "systemd-unit"]
+  },
+  "systemd_restart_network.sh": {
+    "affected": {
+      "packages": [],
+      "paths": [],
+      "services": ["NetworkManager.service", "sshd.service"]
+    },
+    "risk_floor": "none",
+    "tags": ["sudo", "systemd-unit"]
+  },
+  "systemd_user_pipewire.sh": {
+    "affected": {
+      "packages": [],
+      "paths": [],
+      "services": ["pipewire-pulse.service", "pipewire.service"]
+    },
+    "risk_floor": "none",
+    "tags": ["systemd-unit"]
+  },
+  "unresolved_var_and_snapper_notice.sh": {
+    "affected": {
+      "packages": [],
+      "paths": [],
+      "services": []
+    },
+    "risk_floor": "none",
+    "tags": []
+  },
+  "user_alacritty_sed_inplace.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["~/.config/alacritty/alacritty.toml"],
+      "services": []
+    },
+    "risk_floor": "user-config-only",
+    "tags": ["user-config:~/.config/alacritty"]
+  },
+  "user_bashrc_redirect.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["~/.bashrc"],
+      "services": []
+    },
+    "risk_floor": "user-config-only",
+    "tags": ["user-config:~/.bashrc"]
+  },
+  "user_cache_cleanup.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["~/.cache/omarchy-icons"],
+      "services": []
+    },
+    "risk_floor": "user-config-only",
+    "tags": ["rm-recursive", "user-config:~/.cache"]
+  },
+  "user_hypr_config.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["~/.config/hypr", "~/.config/hypr/local.conf"],
+      "services": []
+    },
+    "risk_floor": "user-config-only",
+    "tags": ["user-config:~/.config/hypr"]
+  },
+  "user_local_share_migrate.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["~/.local/share/omarchy"],
+      "services": []
+    },
+    "risk_floor": "user-config-only",
+    "tags": ["user-config:~/.local/share"]
+  },
+  "usr_local_bin_symlink.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/usr/local/bin/helper"],
+      "services": []
+    },
+    "risk_floor": "system-config",
+    "tags": ["sudo", "writes:/usr"]
+  },
+  "usr_share_fonts.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/usr/share/fonts/omarchy/foo.ttf"],
+      "services": []
+    },
+    "risk_floor": "system-config",
+    "tags": ["sudo", "writes:/usr"]
+  },
+  "var_lib_state_chown.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/var/lib/omarchy", "/var/log/omarchy-migrate.log"],
+      "services": []
+    },
+    "risk_floor": "system-config",
+    "tags": ["sudo", "writes:/var"]
+  },
+  "wget_theme_asset.sh": {
+    "affected": {
+      "packages": [],
+      "paths": ["/tmp/bg.png", "~/Pictures", "~/Pictures/bg.png"],
+      "services": []
+    },
+    "risk_floor": "user-config-only",
+    "tags": ["network", "user-config:~/Pictures"]
+  },
+  "yay_aur_install.sh": {
+    "affected": {
+      "packages": ["walker-bin"],
+      "paths": [],
+      "services": []
+    },
+    "risk_floor": "package-change",
+    "tags": ["package-install"]
+  }
+}

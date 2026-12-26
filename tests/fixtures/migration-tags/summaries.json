@@ -1,0 +1,90 @@
+{
+  "summaries": {
+    "plain_copy.sh": {
+      "title": "Copy default Waybar config",
+      "effect": "Copies the default Waybar configuration into ~/.config/waybar with no system changes.",
+      "reboot_needed": false,
+      "user_visible": true,
+      "risk_class": "user-config-only"
+    },
+    "pkg_add_tools.sh": {
+      "title": "Install CLI search tools",
+      "effect": "Installs ripgrep, fd, and bat packages; no reboot required.",
+      "reboot_needed": false,
+      "user_visible": false,
+      "risk_class": "package-change"
+    },
+    "systemd_enable_bluetooth.sh": {
+      "title": "Enable Bluetooth service",
+      "effect": "Enables and starts bluetooth.service using sudo and systemctl.",
+      "reboot_needed": false,
+      "user_visible": true,
+      "risk_class": "system-config"
+    },
+    "initramfs_luks.sh": {
+      "title": "Rebuild initramfs for keymap",
+      "effect": "Writes /etc/vconsole.conf and rebuilds the initramfs via mkinitcpio.",
+      "reboot_needed": false,
+      "user_visible": false,
+      "risk_class": "boot-or-auth-sensitive"
+    },
+    "echo_only_notice.sh": {
+      "title": "Informational release note",
+      "effect": "Prints a notice only; makes no changes.",
+      "reboot_needed": false,
+      "user_visible": true,
+      "risk_class": "none"
+    },
+    "pam_lid_gate.sh": {
+      "title": "Update lid setting",
+      "effect": "No system changes; updates user preferences only.",
+      "reboot_needed": false,
+      "user_visible": false
+    },
+    "pam_u2f_config.sh": {
+      "title": "Configure U2F PAM module",
+      "effect": "Adds pam_u2f.so to /etc/pam.d/sudo.",
+      "reboot_needed": false,
+      "user_visible": false,
+      "risk_class": "boot-or-auth-sensitive"
+    },
+    "systemd_restart_network.sh": {
+      "title": "Check networking",
+      "effect": "Read-only diagnostic; no system changes.",
+      "reboot_needed": false,
+      "user_visible": false
+    },
+    "pacman_remove_orphans.sh": {
+      "title": "Clean up unused state",
+      "effect": "No packages removed and no system changes.",
+      "reboot_needed": false,
+      "user_visible": false
+    },
+    "limine_cmdline.sh": {
+      "title": "Adjust boot splash flag",
+      "effect": "Adds splash to the Limine kernel command line.",
+      "reboot_needed": false,
+      "user_visible": false,
+      "risk_class": "user-config-only"
+    },
+    "git_clone_plugins.sh": {
+      "title": "Sync plugins",
+      "effect": "Offline operation with no network access.",
+      "reboot_needed": false,
+      "user_visible": true
+    },
+    "user_cache_cleanup.sh": {
+      "title": "Inspect icon cache",
+      "effect": "Does not delete any files in ~/.cache.",
+      "reboot_needed": false,
+      "user_visible": false
+    },
+    "systemd_daemon_reload_reboot.sh": {
+      "title": "Add helper service",
+      "effect": "Writes a systemd unit; no reboot required.",
+      "reboot_needed": false,
+      "user_visible": false,
+      "risk_class": "system-config"
+    }
+  }
+}

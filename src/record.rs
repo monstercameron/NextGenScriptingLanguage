@@ -1822,9 +1822,12 @@ impl Observer for Recorder {
             state.trace_truncated = true;
             state.truncated = true;
         }
-        if let Some(event) =
+        if let Some(mut event) =
             model_decision_for_step(&request.applets, &request.argv, &result.stdout)
         {
+            if event.get("applet").is_some() {
+                event["latency_ms"] = json!(wall.as_millis() as u64);
+            }
             self.append_model_decision_locked(&mut state, &event)?;
         }
         // Publish newly pinned executables — and a freshly hit size bound — so
@@ -2188,6 +2191,13 @@ impl StoredRecord {
             trace_count_mismatch,
             model_decisions,
         })
+    }
+
+    /// Read the `model_decision` events in the trace, in order, as written
+    /// (#373). They are not steps: they never count toward `steps` or the
+    /// step-count checks.
+    pub fn model_decision_events(&self) -> Result<Vec<Json>> {
+        self.trace_events_of_kind(MODEL_DECISION_EVENT)
     }
 
     /// Read the `log` events in the trace, in order, as written. They are not
@@ -3427,7 +3437,7 @@ fn model_call_arguments(call: &[String]) -> Option<ModelCallArguments> {
     while let Some(token) = call.get(index) {
         index += 1;
         match token.as_str() {
-            "--labels" | "--levels" => {
+            "--labels" | "--levels" | "--act-on" => {
                 let mut items = Vec::new();
                 while let Some(item) = call.get(index).filter(|item| !item.starts_with("--")) {
                     items.push(item.clone());
@@ -3435,7 +3445,7 @@ fn model_call_arguments(call: &[String]) -> Option<ModelCallArguments> {
                 }
                 if token == "--labels" {
                     parsed.labels = items;
-                } else {
+                } else if token == "--levels" {
                     parsed.levels = items;
                 }
             }
@@ -3454,44 +3464,119 @@ fn model_call_arguments(call: &[String]) -> Option<ModelCallArguments> {
                 parsed.model = call.get(index)?.clone();
                 index += 1;
             }
-            "--question" | "--fixture" | "--env-file" | "--timeout-ms" | "--max-bytes"
-            | "--max-tokens" | "--temperature" | "--effort" | "--endpoint" | "--schema"
-            | "--questions" => index += 1,
+            "--question" | "--instruction" | "--provider" | "--api" | "--api-key-env"
+            | "--fixture" | "--env-file" | "--timeout-ms" | "--max-bytes" | "--max-tokens"
+            | "--temperature" | "--effort" | "--endpoint" | "--schema" | "--questions" => {
+                index += 1
+            }
             _ => {}
         }
     }
     Some(parsed)
 }
 
+/// Build the `model_decision` event for a `jev.ask`, `llm.ask`, or `llm.extract`
+/// `execute.model/1` result, or `None` when the result does not match the
+/// expected provider, kind, transport, bounded model id, and typed usage.
+/// Prompt, instruction, answers, generated text, and extracted values are never
+/// copied into the event.
+fn generation_model_decision_event(
+    applet: &str,
+    expected_provider: &str,
+    result: &Json,
+    request: &ModelDecisionRequest,
+) -> Option<Json> {
+    if result.get("protocol")?.as_str()? != "execute.model/1"
+        || result.get("provider")?.as_str()? != expected_provider
+    {
+        return None;
+    }
+    let kind = result.get("kind")?.as_str()?;
+    if kind != request.kind {
+        return None;
+    }
+    let transport = result.get("transport")?.as_str()?;
+    if !matches!(transport, "fixture" | "https" | "http_loopback") {
+        return None;
+    }
+    let model = result.get("model")?.as_str()?;
+    if !bounded_model_id(model) {
+        return None;
+    }
+    let usage = result.get("usage")?;
+    let input_tokens = usage.get("input_tokens")?.as_u64()?;
+    let output_tokens = usage.get("output_tokens")?.as_u64()?;
+    let total_tokens = usage.get("total_tokens")?.as_u64()?;
+    let usage = json!({
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
+    });
+    Some(json!({
+        "event": MODEL_DECISION_EVENT,
+        "applet": applet,
+        "kind": kind,
+        "operation": kind,
+        "request_sha256": model_request_sha256(request),
+        "transport": transport,
+        "fixture_used": transport == "fixture",
+        "model": model,
+        "model_id": model,
+        "usage": usage,
+        "tokens": total_tokens,
+    }))
+}
+
 /// The `model_decision` event for a step, or `None` when the step is not a
-/// single jev classify, judge or score call whose stdout is its result. A
-/// pipeline's stdout is its last stage's, so only a one-call group qualifies.
+/// single jev or llm model call whose stdout is its result. A pipeline's
+/// stdout is its last stage's, so only a one-call group qualifies.
 fn model_decision_for_step(
     applets: &[String],
     argv: &[Vec<String>],
     stdout: &[u8],
 ) -> Option<Json> {
     let [applet] = applets else { return None };
-    let kind = match applet.as_str() {
-        "jev.classify" => "classify",
-        "jev.judge" => "judge",
-        "jev.score" => "score",
-        _ => return None,
-    };
     let [call] = argv else { return None };
     if stdout.len() > MAX_BLOB_BYTES {
         return None;
     }
     let result: Json = serde_json::from_slice(stdout).ok()?;
     let arguments = model_call_arguments(call)?;
-    let request = ModelDecisionRequest {
-        kind,
-        model: &arguments.model,
-        labels: &arguments.labels,
-        levels: &arguments.levels,
-        minimum: arguments.minimum,
-    };
-    model_decision_event(&result, &request)
+    match applet.as_str() {
+        "jev.classify" | "jev.judge" | "jev.score" => {
+            let kind = match applet.as_str() {
+                "jev.classify" => "classify",
+                "jev.judge" => "judge",
+                "jev.score" => "score",
+                _ => unreachable!(),
+            };
+            let request = ModelDecisionRequest {
+                kind,
+                model: &arguments.model,
+                labels: &arguments.labels,
+                levels: &arguments.levels,
+                minimum: arguments.minimum,
+            };
+            model_decision_event(&result, &request)
+        }
+        "jev.ask" | "llm.ask" | "llm.extract" => {
+            let (provider, kind) = match applet.as_str() {
+                "jev.ask" => ("jev", "ask"),
+                "llm.ask" => ("openai", "generate"),
+                "llm.extract" => ("openai", "extract"),
+                _ => unreachable!(),
+            };
+            let request = ModelDecisionRequest {
+                kind,
+                model: &arguments.model,
+                labels: &[],
+                levels: &[],
+                minimum: 0,
+            };
+            generation_model_decision_event(applet, provider, &result, &request)
+        }
+        _ => None,
+    }
 }
 
 impl Recorder {
@@ -3513,7 +3598,16 @@ impl Recorder {
             bail!("only a model_decision event can be recorded as one");
         }
         let mut redacted = event.clone();
-        for field in ["label", "model"] {
+        for field in [
+            "applet",
+            "model",
+            "model_id",
+            "operation",
+            "label",
+            "decision",
+            "endpoint",
+            "reason",
+        ] {
             if let Some(text) = event.get(field).and_then(Json::as_str) {
                 redacted[field] = Json::String(self.redactor.redact_text(text));
             }
@@ -3926,31 +4020,91 @@ fn model_decisions_text(decisions: &[Json]) -> String {
     }
     let mut text = format!("model decisions: {}\n", decisions.len());
     for (ordinal, decision) in decisions.iter().enumerate() {
-        let chosen = if decision.get("label").is_some() {
-            format!(
-                "label {} of {} labels",
-                field(decision.get("label")),
-                field(decision.get("label_count"))
-            )
-        } else if decision.get("decision").is_some() {
-            format!("decision {}", field(decision.get("decision")))
+        let has_label = decision.get("label").is_some();
+        let has_decision = decision.get("decision").is_some();
+        let has_score = decision.get("score").is_some();
+        if has_label || has_decision || has_score {
+            let chosen = if has_label {
+                if decision.get("label_count").is_some() {
+                    format!(
+                        "label {} of {} labels",
+                        field(decision.get("label")),
+                        field(decision.get("label_count"))
+                    )
+                } else {
+                    format!("label {}", field(decision.get("label")))
+                }
+            } else if has_decision {
+                format!("decision {}", field(decision.get("decision")))
+            } else {
+                format!("score {}", field(decision.get("score")))
+            };
+            let mut line = format!(
+                "  decision {} of {}: {}; kind {}, confidence {}% against minimum {}, accepted {}; transport {}, model {}, total tokens {}; request {}",
+                ordinal + 1,
+                decisions.len(),
+                chosen,
+                field(decision.get("kind").or_else(|| decision.get("operation"))),
+                field(decision.get("confidence_percent")),
+                field(decision.get("minimum")),
+                field(decision.get("accepted")),
+                field(decision.get("transport")),
+                field(decision.get("model").or_else(|| decision.get("model_id"))),
+                field(
+                    decision
+                        .get("usage")
+                        .and_then(|usage| usage.get("total_tokens"))
+                        .or_else(|| decision.get("tokens"))
+                ),
+                field(decision.get("request_sha256")),
+            );
+            if let Some(fixture_used) = decision.get("fixture_used").and_then(Json::as_bool) {
+                line.push_str(&format!("; fixture {fixture_used}"));
+            }
+            if let Some(latency_ms) = decision.get("latency_ms").and_then(Json::as_u64) {
+                line.push_str(&format!("; latency {latency_ms} ms"));
+            }
+            if let Some(applet) = decision.get("applet").and_then(Json::as_str) {
+                line.push_str(&format!(
+                    "; applet {}",
+                    crate::terminal_text::escape_terminal_field(applet)
+                ));
+            }
+            line.push('\n');
+            text.push_str(&line);
         } else {
-            format!("score {}", field(decision.get("score")))
-        };
-        text.push_str(&format!(
-            "  decision {} of {}: {}; kind {}, confidence {}% against minimum {}, accepted {}; transport {}, model {}, total tokens {}; request {}\n",
-            ordinal + 1,
-            decisions.len(),
-            chosen,
-            field(decision.get("kind")),
-            field(decision.get("confidence_percent")),
-            field(decision.get("minimum")),
-            field(decision.get("accepted")),
-            field(decision.get("transport")),
-            field(decision.get("model")),
-            field(decision.get("usage").and_then(|usage| usage.get("total_tokens"))),
-            field(decision.get("request_sha256")),
-        ));
+            let mut line = format!(
+                "  decision {} of {}: applet {}; operation {}, model {}, transport {}, total tokens {}; request {}",
+                ordinal + 1,
+                decisions.len(),
+                field(
+                    decision
+                        .get("applet")
+                        .or_else(|| decision.get("operation"))
+                        .or_else(|| decision.get("kind"))
+                ),
+                field(decision.get("operation").or_else(|| decision.get("kind"))),
+                field(decision.get("model_id").or_else(|| decision.get("model"))),
+                field(decision.get("transport")),
+                field(
+                    decision
+                        .get("tokens")
+                        .or_else(|| decision.get("usage").and_then(|usage| usage.get("total_tokens")))
+                ),
+                field(decision.get("request_sha256")),
+            );
+            if let Some(accepted) = decision.get("accepted").and_then(Json::as_bool) {
+                line.push_str(&format!("; accepted {accepted}"));
+            }
+            if let Some(fixture_used) = decision.get("fixture_used").and_then(Json::as_bool) {
+                line.push_str(&format!("; fixture {fixture_used}"));
+            }
+            if let Some(latency_ms) = decision.get("latency_ms").and_then(Json::as_u64) {
+                line.push_str(&format!("; latency {latency_ms} ms"));
+            }
+            line.push('\n');
+            text.push_str(&line);
+        }
     }
     text
 }

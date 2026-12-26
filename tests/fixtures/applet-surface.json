@@ -452,6 +452,56 @@
   "head": {
     "lines": "integer"
   },
+  "http.download": {
+    "allow_loopback_http": "boolean",
+    "dry_run": "boolean",
+    "expected_sha256": "string",
+    "fixture_response": "json",
+    "headers": "json",
+    "honor_retry_after": "boolean",
+    "max_bytes": "integer",
+    "max_redirects": "integer",
+    "max_retries": "integer",
+    "max_retry_after_ms": "integer",
+    "path": "string",
+    "resume": "boolean",
+    "secret_headers": "list<string>",
+    "timeout_ms": "integer",
+    "url": "string"
+  },
+  "http.get": {
+    "allow_loopback_http": "boolean",
+    "dry_run": "boolean",
+    "fixture_response": "json",
+    "headers": "json",
+    "honor_retry_after": "boolean",
+    "max_bytes": "integer",
+    "max_redirects": "integer",
+    "max_retries": "integer",
+    "max_retry_after_ms": "integer",
+    "parse_json": "boolean",
+    "secret_headers": "list<string>",
+    "timeout_ms": "integer",
+    "url": "string"
+  },
+  "http.request": {
+    "allow_loopback_http": "boolean",
+    "body": "string",
+    "dry_run": "boolean",
+    "fixture_response": "json",
+    "headers": "json",
+    "honor_retry_after": "boolean",
+    "json_body": "json",
+    "max_bytes": "integer",
+    "max_redirects": "integer",
+    "max_retries": "integer",
+    "max_retry_after_ms": "integer",
+    "method": "string",
+    "parse_json": "boolean",
+    "secret_headers": "list<string>",
+    "timeout_ms": "integer",
+    "url": "string"
+  },
   "hypr.activewindow": {},
   "hypr.clients": {},
   "hypr.dispatch": {
@@ -513,6 +563,20 @@
     "language": "string",
     "plural_key": "string",
     "values": "record"
+  },
+  "inhibit.acquire": {
+    "dry_run": "boolean",
+    "mode": "string",
+    "what": "list<string>",
+    "who": "string",
+    "why": "string"
+  },
+  "inhibit.list": {
+    "dry_run": "boolean"
+  },
+  "inhibit.release": {
+    "dry_run": "boolean",
+    "id": "string"
   },
   "ini.parse": {
     "text": "string"

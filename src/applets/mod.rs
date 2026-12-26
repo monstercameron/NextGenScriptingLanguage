@@ -24,6 +24,7 @@ mod hash;
 mod http;
 mod hypr;
 mod i18n;
+mod inhibit;
 mod ini;
 mod journal;
 mod jsonc;
@@ -512,6 +513,9 @@ pub fn execute_with_context(
         "http.request" => http::request(args, input, context),
         "http.get" => http::get(args, context),
         "http.download" => http::download(args, cwd, context),
+        "inhibit.acquire" => inhibit::acquire(args, context),
+        "inhibit.release" => inhibit::release(args, context),
+        "inhibit.list" => inhibit::list(args, context),
         _ => Err(AppletError::failed(
             "unknown_operation",
             format!("unknown operation {operation:?}"),

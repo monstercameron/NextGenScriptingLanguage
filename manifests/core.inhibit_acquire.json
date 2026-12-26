@@ -1,0 +1,274 @@
+{
+  "name": "inhibit.acquire",
+  "description": "Acquires a process-owned logind inhibitor lock (via systemd-inhibit) for the requested events until inhibit.release is called or this process exits. Pass dry_run true to validate inputs and return the planned argv without spawning systemd-inhibit.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "what": {
+      "type": "list",
+      "items": "string",
+      "required": true,
+      "min_items": 1,
+      "description": "Non-empty list of logind inhibitor types to hold: shutdown, sleep, idle, handle-power-key, handle-suspend-key, handle-hibernate-key, or handle-lid-switch."
+    },
+    "who": {
+      "type": "string",
+      "description": "Human-readable holder name shown by systemd-inhibit --list; defaults to execute."
+    },
+    "why": {
+      "type": "string",
+      "required": true,
+      "description": "Human-readable reason why the inhibitor is held."
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "block",
+        "delay"
+      ],
+      "description": "Inhibitor mode: block (default) refuses the operation, delay postpones it briefly."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Validate parameters and return the planned systemd-inhibit argv without acquiring a lock; defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "inhibit.acquire"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "planned"
+          ]
+        },
+        "acquired": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "text"
+        },
+        "what": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "who": {
+          "type": "text"
+        },
+        "why": {
+          "type": "text"
+        },
+        "mode": {
+          "type": "text",
+          "enum": [
+            "block",
+            "delay"
+          ]
+        },
+        "backend": {
+          "type": "text",
+          "enum": [
+            "dry_run",
+            "fd",
+            "systemd-inhibit"
+          ]
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "outcome",
+        "acquired",
+        "dry_run",
+        "id",
+        "what",
+        "who",
+        "why",
+        "mode",
+        "backend",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "systemd.control"
+    ],
+    "effects": [
+      "systemd.control"
+    ],
+    "ports": {
+      "inputs": {
+        "what": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            },
+            "min_items": 1
+          },
+          "delivery": "single"
+        },
+        "who": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "why": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "mode": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "block",
+              "delay"
+            ]
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "planned"
+                ]
+              },
+              "acquired": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "id": {
+                "type": "text"
+              },
+              "what": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "who": {
+                "type": "text"
+              },
+              "why": {
+                "type": "text"
+              },
+              "mode": {
+                "type": "text",
+                "enum": [
+                  "block",
+                  "delay"
+                ]
+              },
+              "backend": {
+                "type": "text",
+                "enum": [
+                  "dry_run",
+                  "fd",
+                  "systemd-inhibit"
+                ]
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "outcome",
+              "acquired",
+              "dry_run",
+              "id",
+              "what",
+              "who",
+              "why",
+              "mode",
+              "backend",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "acquire inhibitor",
+    "hold sleep inhibitor"
+  ],
+  "examples": [
+    {
+      "program": "run inhibit.acquire with what [\"sleep\", \"idle\"] and who \"execute\" and why \"update running\" and mode \"block\" and dry_run true as result",
+      "expected_output": {
+        "outcome": "planned",
+        "acquired": false,
+        "dry_run": true,
+        "id": "dry-run",
+        "what": [
+          "sleep",
+          "idle"
+        ],
+        "who": "execute",
+        "why": "update running",
+        "mode": "block",
+        "backend": "dry_run",
+        "argv": [
+          "systemd-inhibit",
+          "--what=sleep:idle",
+          "--who=execute",
+          "--why=update running",
+          "--mode=block",
+          "--",
+          "sleep",
+          "infinity"
+        ]
+      }
+    }
+  ]
+}

@@ -126,6 +126,10 @@ struct Row {
     /// Omitted from JSON when absent so plans without sudo session steps stay
     /// compatible with strict `explain.v1`/`explain.v2` schemas.
     sudo_session: Option<&'static str>,
+    /// Action for an `inhibit.*` applet call: `"acquire"`, `"release"`, or `"list"`.
+    /// Omitted from JSON when absent so plans without inhibitor steps stay
+    /// compatible with strict `explain.v1`/`explain.v2` schemas.
+    inhibit: Option<&'static str>,
     /// True when the row invokes an elevated applet helper or requires root elevation.
     /// Omitted from JSON when false so plans without elevated calls stay compatible with
     /// strict `explain.v1`/`explain.v2` schemas.
@@ -229,6 +233,9 @@ impl Row {
         }
         if let Some(action) = self.sudo_session {
             row["sudo_session"] = json!(action);
+        }
+        if let Some(action) = self.inhibit {
+            row["inhibit"] = json!(action);
         }
         if self.elevated {
             row["elevated"] = json!(true);
@@ -2066,6 +2073,7 @@ impl Walker<'_> {
             ]);
             row.applet = Some(call.operation.clone());
             row.sudo_session = sudo_session_action(&call.operation);
+            row.inhibit = inhibit_action(&call.operation);
             row.resolved = Some(false);
             row.undeclared = true;
             self.push_slot_row(row, slot);
@@ -2079,6 +2087,7 @@ impl Walker<'_> {
         row.resolved = Some(true);
         row.applet = Some(manifest.name_for(call).to_owned());
         row.sudo_session = sudo_session_action(manifest.name_for(call));
+        row.inhibit = inhibit_action(manifest.name_for(call));
         row.binary = Some(manifest.binary_for(call).to_owned());
         row.builtin = Some(manifest.builtin.is_some());
         row.process = Some(
@@ -3097,6 +3106,15 @@ fn sudo_session_action(applet: &str) -> Option<&'static str> {
     }
 }
 
+fn inhibit_action(applet: &str) -> Option<&'static str> {
+    match applet {
+        "inhibit.acquire" => Some("acquire"),
+        "inhibit.release" => Some("release"),
+        "inhibit.list" => Some("list"),
+        _ => None,
+    }
+}
+
 /// Whether a row is a privileged step: an elevated applet call, `sudo.authorize`,
 /// an elevator, or a wrapper that can run another program. An invocation whose
 /// binary is unknown is privileged, so an unclassified step cannot pass as
@@ -3236,6 +3254,7 @@ fn summary_object(program_path: &str, rows: &[Row], legacy: bool) -> Json {
     let mut irreversible_effects = BTreeSet::new();
     let mut elevated_entries = Vec::new();
     let mut sudo_entries = Vec::new();
+    let mut inhibit_entries = Vec::new();
     let mut write_paths = Vec::new();
     let mut runtime_write_paths = 0usize;
     let mut escaping_write_paths = 0usize;
@@ -3293,6 +3312,37 @@ fn summary_object(program_path: &str, rows: &[Row], legacy: bool) -> Json {
                 }
             }
             sudo_entries.push(entry);
+        }
+        if let Some(action) = row.inhibit {
+            let mut entry = json!({
+                "step_id": row.id,
+                "line": row.line,
+                "applet": row.applet,
+                "action": action,
+            });
+            if action == "acquire" {
+                if let Some(params) = row.parameters.as_ref().and_then(Json::as_object) {
+                    if let Some(what) = params.get("what") {
+                        entry["what"] = what.clone();
+                    }
+                    if let Some(why) = params.get("why") {
+                        entry["why"] = why.clone();
+                    }
+                    if let Some(who) = params.get("who") {
+                        entry["who"] = who.clone();
+                    }
+                    let mode = match params.get("mode") {
+                        None => Some("block"),
+                        Some(Json::String(value)) if value == "block" => Some("block"),
+                        Some(Json::String(value)) if value == "delay" => Some("delay"),
+                        _ => None,
+                    };
+                    if let Some(mode) = mode {
+                        entry["mode"] = json!(mode);
+                    }
+                }
+            }
+            inhibit_entries.push(entry);
         }
         if row.undeclared {
             undeclared += 1;
@@ -3375,6 +3425,12 @@ fn summary_object(program_path: &str, rows: &[Row], legacy: bool) -> Json {
         plan["summary"]["sudo_session"] = json!(true);
         plan["summary"]["sudo_session_events"] = json!(sudo_entries.len());
         plan["sudo_session"] = Json::Array(sudo_entries);
+    }
+    // Published only when at least one step invokes an `inhibit.*` applet, so
+    // plans without inhibitors remain valid under strict explain.v1/explain.v2 schemas.
+    if !inhibit_entries.is_empty() {
+        plan["summary"]["inhibitors"] = json!(inhibit_entries.len());
+        plan["inhibitors"] = Json::Array(inhibit_entries);
     }
     plan
 }

@@ -1,0 +1,247 @@
+{
+  "name": "inhibit.list",
+  "description": "Lists active process-owned inhibitor handles held in the runtime inhibitor registry, along with the systemd-inhibit --list argv.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "dry_run": {
+      "type": "boolean",
+      "description": "Return a deterministic planned empty listing without reading active registry state; defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "inhibit.list"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "planned"
+          ]
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "count": {
+          "type": "integer"
+        },
+        "inhibitors": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "id": {
+                "type": "text"
+              },
+              "what": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "who": {
+                "type": "text"
+              },
+              "why": {
+                "type": "text"
+              },
+              "mode": {
+                "type": "text",
+                "enum": [
+                  "block",
+                  "delay"
+                ]
+              },
+              "backend": {
+                "type": "text",
+                "enum": [
+                  "dry_run",
+                  "fd",
+                  "systemd-inhibit"
+                ]
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "what",
+              "who",
+              "why",
+              "mode",
+              "backend",
+              "dry_run",
+              "argv"
+            ]
+          }
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "outcome",
+        "dry_run",
+        "count",
+        "inhibitors",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "systemd.inspect"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "planned"
+                ]
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "count": {
+                "type": "integer"
+              },
+              "inhibitors": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "id": {
+                      "type": "text"
+                    },
+                    "what": {
+                      "type": "list",
+                      "items": {
+                        "type": "text"
+                      }
+                    },
+                    "who": {
+                      "type": "text"
+                    },
+                    "why": {
+                      "type": "text"
+                    },
+                    "mode": {
+                      "type": "text",
+                      "enum": [
+                        "block",
+                        "delay"
+                      ]
+                    },
+                    "backend": {
+                      "type": "text",
+                      "enum": [
+                        "dry_run",
+                        "fd",
+                        "systemd-inhibit"
+                      ]
+                    },
+                    "dry_run": {
+                      "type": "boolean"
+                    },
+                    "argv": {
+                      "type": "list",
+                      "items": {
+                        "type": "text"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "what",
+                    "who",
+                    "why",
+                    "mode",
+                    "backend",
+                    "dry_run",
+                    "argv"
+                  ]
+                }
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "outcome",
+              "dry_run",
+              "count",
+              "inhibitors",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "list inhibitors",
+    "show active inhibitors"
+  ],
+  "examples": [
+    {
+      "program": "run inhibit.list with dry_run true as result",
+      "expected_output": {
+        "outcome": "planned",
+        "dry_run": true,
+        "count": 0,
+        "inhibitors": [],
+        "argv": [
+          "systemd-inhibit",
+          "--list",
+          "--no-pager"
+        ]
+      }
+    }
+  ]
+}

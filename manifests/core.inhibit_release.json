@@ -1,0 +1,135 @@
+{
+  "name": "inhibit.release",
+  "description": "Releases a process-owned logind inhibitor handle by ID. Releasing an unknown handle is idempotent and returns released false with outcome absent.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "id": {
+      "type": "string",
+      "required": true,
+      "description": "Identifier of the active inhibitor handle returned by inhibit.acquire."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Validate the inhibitor ID without mutating the active inhibitor registry; defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "inhibit.release"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "absent",
+            "planned"
+          ]
+        },
+        "released": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "text"
+        }
+      },
+      "required": [
+        "outcome",
+        "released",
+        "dry_run",
+        "id"
+      ]
+    },
+    "capabilities": [
+      "systemd.control"
+    ],
+    "effects": [
+      "systemd.control"
+    ],
+    "ports": {
+      "inputs": {
+        "id": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "absent",
+                  "planned"
+                ]
+              },
+              "released": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "id": {
+                "type": "text"
+              }
+            },
+            "required": [
+              "outcome",
+              "released",
+              "dry_run",
+              "id"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "release inhibitor",
+    "drop sleep inhibitor"
+  ],
+  "examples": [
+    {
+      "program": "run inhibit.release with id \"inhibit-1\" and dry_run true as result",
+      "expected_output": {
+        "outcome": "planned",
+        "released": false,
+        "dry_run": true,
+        "id": "inhibit-1"
+      }
+    }
+  ]
+}

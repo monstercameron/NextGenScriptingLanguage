@@ -22,13 +22,12 @@
 //! Every client path checks the socket directory and the socket before it connects, and
 //! checks the peer's uid after it connects.
 //!
-//! The accept stall: the parent reads each request on its accepting thread, with a
-//! 2 s total deadline (`IO_TIMEOUT`). A client that connects and trickles bytes cannot
-//! extend that deadline; other clients wait in the listen queue for at most 2 s. The
-//! parent must stay single-threaded because it forks,
-//! and fork in a multithreaded process is unsafe, so the read cannot move to a thread.
-//! Only processes of the same user can connect, so the stall is a delay a user can cause
-//! to themselves, not a denial of service across users.
+//! The daemon splits connection handling from `fork()` (#564): the accepting process
+//! hands every accepted socket immediately to a bounded worker pool so slow/silent clients
+//! (`IO_TIMEOUT`) and manifest preparation never stall the accept loop. A dedicated
+//! single-threaded zygote child process is forked before any worker threads spawn, so
+//! every per-run `fork()` still executes in a strictly single-threaded process. Only
+//! processes of the same user can connect.
 
 use crate::manifest::Registry;
 use anyhow::{anyhow, bail, Result};
@@ -326,6 +325,25 @@ pub enum Forwarding {
     Cold { note: Option<String> },
 }
 
+/// Transport backing the daemon endpoint on the current platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportKind {
+    UnixSocket,
+    Unsupported,
+}
+
+/// Reports which daemon IPC transport this build provides.
+pub const fn transport_kind() -> TransportKind {
+    #[cfg(unix)]
+    {
+        TransportKind::UnixSocket
+    }
+    #[cfg(not(unix))]
+    {
+        TransportKind::Unsupported
+    }
+}
+
 const USAGE: &str = "usage: execute daemon serve|status|stop [--socket PATH]";
 
 /// `execute daemon ...`. `run` is the callback a forked child calls for each request, and
@@ -430,21 +448,32 @@ mod imp {
     use crate::ipc::transport::{read_message, write_message};
     use anyhow::{anyhow, bail, Context};
     use serde_json::json;
+    use std::collections::VecDeque;
     use std::ffi::OsString;
     use std::fmt;
-    use std::fs::{self, DirBuilder, Permissions};
+    use std::fs::{self, DirBuilder, File, Permissions};
     use std::io::{self, ErrorKind, Read, Write};
     use std::mem;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     const IO_TIMEOUT: Duration = Duration::from_secs(2);
     const MAX_CONFIGURED_RUNS: usize = 4096;
+    const MIN_IO_WORKERS: usize = 8;
+    const MAX_IO_WORKERS: usize = 64;
+    const MAX_PENDING_CONNECTIONS: usize = 256;
+
+    fn io_worker_limit(max_runs: usize) -> usize {
+        max_runs
+            .saturating_add(4)
+            .clamp(MIN_IO_WORKERS, MAX_IO_WORKERS)
+    }
 
     fn concurrent_run_limit() -> Result<usize> {
         match std::env::var("EXECUTE_DAEMON_MAX_RUNS") {
@@ -709,13 +738,63 @@ mod imp {
             .set_nonblocking(true)
             .context("making the listener nonblocking")?;
         let _guard = SocketGuard::new(socket.to_owned())?;
-        let wake = ChildWake::install().context("installing the child-exit wake")?;
-        let mut server = Server {
-            prepare,
-            listener,
-            run,
-            registry,
-            children: Vec::new(),
+        // Create IPC channels and fork the single-threaded zygote BEFORE spawning any
+        // worker threads, so every per-run fork() executes in a strictly single-threaded
+        // process while the acceptor dispatches socket I/O to a bounded worker pool (#564).
+        let (cmd_tx, cmd_rx) = UnixStream::pair().context("creating zygote command channel")?;
+        crate::platform::unix_ffi::set_close_on_exec(cmd_tx.as_raw_fd())
+            .context("marking zygote command writer close-on-exec")?;
+        crate::platform::unix_ffi::set_close_on_exec(cmd_rx.as_raw_fd())
+            .context("marking zygote command reader close-on-exec")?;
+        cmd_tx
+            .set_write_timeout(Some(IO_TIMEOUT))
+            .context("setting zygote command write timeout")?;
+        let (event_read, event_write) =
+            create_parent_death_pipe().context("creating zygote event pipe")?;
+        crate::platform::unix_ffi::set_nonblocking(event_write.as_raw_fd())
+            .context("making zygote event writer nonblocking")?;
+        let (zygote_death_read, zygote_death_write) =
+            create_parent_death_pipe().context("creating zygote lifetime pipe")?;
+        crate::platform::unix_ffi::set_nonblocking(zygote_death_read.as_raw_fd())
+            .context("making zygote lifetime reader nonblocking")?;
+        let acceptor_pid = std::process::id() as libc::pid_t;
+        let ownership_fd = ownership.file.as_raw_fd();
+        let listener_fd = listener.as_raw_fd();
+        // SAFETY: no threads exist yet; the zygote closes inherited acceptor fds and never returns from run_zygote.
+        let zygote_pid = unsafe { libc::fork() };
+        if zygote_pid < 0 {
+            bail!(
+                "forking daemon zygote failed: {}",
+                io::Error::last_os_error()
+            );
+        }
+        if zygote_pid == 0 {
+            drop(cmd_tx);
+            drop(event_read);
+            drop(zygote_death_write);
+            // SAFETY: listener_fd and ownership_fd are parent-owned and closed in the zygote so it holds neither.
+            unsafe {
+                libc::close(listener_fd);
+                libc::close(ownership_fd);
+            }
+            run_zygote(ZygoteSetup {
+                cmd_rx,
+                event_write: File::from(event_write),
+                zygote_death_read: File::from(zygote_death_read),
+                run,
+                registry,
+                prepare,
+                max_runs,
+                acceptor_pid,
+            });
+        }
+        drop(cmd_rx);
+        drop(event_write);
+        drop(zygote_death_read);
+        let accept_wake = WakePipe::install_acceptor().context("installing the acceptor wake")?;
+        let stop_signals = StopSignals::install().context("installing daemon stop handlers")?;
+        let shared = Arc::new(AcceptorState {
+            cmd_tx: Mutex::new(cmd_tx),
             max_runs,
             started: Instant::now(),
             started_unix_ms: std::time::SystemTime::now()
@@ -723,23 +802,59 @@ mod imp {
                 .map_or(0, |elapsed| {
                     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
                 }),
-            served: 0,
-            wake,
-            ownership_fd: ownership.file.as_raw_fd(),
-        };
-        // Installed after `server` (which owns `wake`) so Rust drops the stop handlers
-        // before `CHILD_WAKE` is cleared, even during unwind.
-        let stop_signals = StopSignals::install().context("installing daemon stop handlers")?;
-        loop {
-            server.wait_for_activity();
-            server.reap();
-            if stop_requested() || server.accept_pending() == Flow::Stop {
+            served: AtomicU64::new(0),
+            active_runs: AtomicUsize::new(0),
+        });
+        let event_runs = Arc::clone(&shared);
+        let event_reader = thread::Builder::new()
+            .name("daemon-zygote-events".to_owned())
+            .spawn(move || {
+                let mut reader = File::from(event_read);
+                let mut buf = [0u8; 4];
+                while reader.read_exact(&mut buf).is_ok() {
+                    let count = u32::from_le_bytes(buf) as usize;
+                    event_runs.active_runs.store(count, Ordering::SeqCst);
+                }
+            })
+            .context("spawning zygote event reader")?;
+        let pool = WorkerPool::new(
+            io_worker_limit(max_runs),
+            MAX_PENDING_CONNECTIONS,
+            Arc::clone(&shared),
+        )
+        .context("starting daemon connection worker pool")?;
+        while !stop_requested() {
+            accept_wake.wait_with_listener(listener.as_raw_fd());
+            if stop_requested() {
                 break;
             }
+            loop {
+                if stop_requested() {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        trace_stage("daemon-accept");
+                        pool.submit(stream);
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(10));
+                        break;
+                    }
+                }
+            }
         }
-        server.shutdown();
+        // Stop accepting and drain worker threads before closing the zygote command
+        // channel so no in-flight request can race teardown.
+        drop(pool);
+        drop(shared);
+        signal_child(zygote_pid, libc::SIGTERM);
+        drop(zygote_death_write);
+        let _ = wait_blocking(zygote_pid);
+        let _ = event_reader.join();
         drop(stop_signals);
-        drop(server);
+        drop(accept_wake);
         drop(_guard);
         drop(ownership);
         Ok(())
@@ -941,8 +1056,7 @@ mod imp {
             STOP_REQUESTED.store(false, Ordering::SeqCst);
             let signals = [libc::SIGTERM, libc::SIGINT];
             for (index, &signal) in signals.iter().enumerate() {
-                // SAFETY: the action is fully initialized, and its handler only performs
-                // async-signal-safe calls (atomic store and nonblocking 1-byte pipe write).
+                // SAFETY: action is initialized; handler uses only async-signal-safe atomic store and nonblocking write.
                 let result = unsafe {
                     let mut action: libc::sigaction = mem::zeroed();
                     action.sa_sigaction =
@@ -992,8 +1106,7 @@ mod imp {
             read.set_nonblocking(true)?;
             write.set_nonblocking(true)?;
             CHILD_WAKE.store(write.as_raw_fd(), Ordering::SeqCst);
-            // SAFETY: the action is fully initialized, and its handler only performs
-            // async-signal-safe calls.
+            // SAFETY: action is initialized and its handler only performs async-signal-safe calls.
             let installed = unsafe {
                 let mut action: libc::sigaction = mem::zeroed();
                 action.sa_sigaction =
@@ -1021,6 +1134,387 @@ mod imp {
         }
     }
 
+    /// Request graceful daemon shutdown and wake the acceptor loop immediately.
+    fn request_stop() {
+        STOP_REQUESTED.store(true, Ordering::SeqCst);
+        wake_parent();
+    }
+
+    /// Wake pipe used by the acceptor process for stop requests and signals.
+    struct WakePipe {
+        read: UnixStream,
+        _write: UnixStream,
+    }
+
+    impl WakePipe {
+        fn install_acceptor() -> io::Result<Self> {
+            let (read, write) = UnixStream::pair()?;
+            read.set_nonblocking(true)?;
+            write.set_nonblocking(true)?;
+            crate::platform::unix_ffi::set_close_on_exec(read.as_raw_fd())?;
+            crate::platform::unix_ffi::set_close_on_exec(write.as_raw_fd())?;
+            CHILD_WAKE.store(write.as_raw_fd(), Ordering::SeqCst);
+            Ok(Self {
+                read,
+                _write: write,
+            })
+        }
+
+        fn wait_with_listener(&self, listener_fd: RawFd) {
+            let mut descriptors = [
+                libc::pollfd {
+                    fd: listener_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.read.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: descriptors is a valid array of two pollfd entries for the call.
+            unsafe {
+                libc::poll(descriptors.as_mut_ptr(), 2, POLL_MILLIS);
+            }
+            let mut sink = [0u8; 64];
+            while matches!((&self.read).read(&mut sink), Ok(count) if count > 0) {}
+        }
+    }
+
+    impl Drop for WakePipe {
+        fn drop(&mut self) {
+            CHILD_WAKE.store(-1, Ordering::SeqCst);
+        }
+    }
+
+    struct AcceptorState {
+        cmd_tx: Mutex<UnixStream>,
+        max_runs: usize,
+        started: Instant,
+        started_unix_ms: u64,
+        served: AtomicU64,
+        active_runs: AtomicUsize,
+    }
+
+    impl AcceptorState {
+        fn status_reply(&self) -> Value {
+            with_identity(
+                json!({
+                    "ok": true,
+                    "protocol": PROTOCOL,
+                    "running": true,
+                    "pid": std::process::id(),
+                    "uptime_ms": u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "requests_served": self.served.load(Ordering::SeqCst),
+                    "runs": self.active_runs.load(Ordering::SeqCst),
+                    "max_runs": self.max_runs,
+                }),
+                self.started_unix_ms,
+            )
+        }
+    }
+
+    struct PoolState {
+        queue: VecDeque<UnixStream>,
+        closed: bool,
+        max_queue: usize,
+    }
+
+    /// Bounded worker pool decoupling client socket I/O from the accept loop (#564).
+    struct WorkerPool {
+        state: Arc<(Mutex<PoolState>, Condvar)>,
+        handles: Vec<thread::JoinHandle<()>>,
+    }
+
+    impl WorkerPool {
+        fn new(workers: usize, max_queue: usize, shared: Arc<AcceptorState>) -> io::Result<Self> {
+            let state = Arc::new((
+                Mutex::new(PoolState {
+                    queue: VecDeque::with_capacity(max_queue.min(64)),
+                    closed: false,
+                    max_queue,
+                }),
+                Condvar::new(),
+            ));
+            let mut handles = Vec::with_capacity(workers);
+            for index in 0..workers {
+                let pool_state = Arc::clone(&state);
+                let worker_shared = Arc::clone(&shared);
+                let handle = thread::Builder::new()
+                    .name(format!("daemon-io-{index}"))
+                    .spawn(move || loop {
+                        let stream = {
+                            let (lock, cvar) = &*pool_state;
+                            let mut guard = match lock.lock() {
+                                Ok(guard) => guard,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            while guard.queue.is_empty() && !guard.closed {
+                                guard = match cvar.wait(guard) {
+                                    Ok(guard) => guard,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                            }
+                            match guard.queue.pop_front() {
+                                Some(stream) => stream,
+                                None => break,
+                            }
+                        };
+                        handle_client(stream, &worker_shared);
+                    })?;
+                handles.push(handle);
+            }
+            Ok(Self { state, handles })
+        }
+
+        fn submit(&self, mut stream: UnixStream) -> bool {
+            let (lock, cvar) = &*self.state;
+            let accepted = {
+                let mut guard = match lock.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if !guard.closed && guard.queue.len() < guard.max_queue {
+                    guard.queue.push_back(stream);
+                    cvar.notify_one();
+                    return true;
+                }
+                false
+            };
+            let _ = accepted;
+            let _ = stream.set_nonblocking(true);
+            let _ = write_line(
+                &mut stream,
+                &json!({"event": "fallback", "reason": "daemon connection pool is busy"}),
+            );
+            false
+        }
+    }
+
+    impl Drop for WorkerPool {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.state;
+            {
+                let mut guard = match lock.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.closed = true;
+            }
+            cvar.notify_all();
+            for handle in self.handles.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Answer one connection on a bounded worker thread so slow/silent clients cannot
+    /// block the accept loop or unrelated `ping`/`status`/`stop` requests.
+    fn handle_client(mut stream: UnixStream, shared: &AcceptorState) {
+        if stream.set_nonblocking(false).is_err()
+            || stream.set_read_timeout(Some(IO_TIMEOUT)).is_err()
+            || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err()
+        {
+            trace_stage("daemon-setup-failed");
+            return;
+        }
+        if !peer_is_owner(&stream) {
+            trace_stage("daemon-peer-refused");
+            let _ = write_line(
+                &mut stream,
+                &json!({"ok": false, "error": "peer is not the daemon's owner"}),
+            );
+            return;
+        }
+        let (request, raw_line, descriptors) = match receive_request_raw(&stream) {
+            Ok(received) => received,
+            Err(RecvError::Closed) => {
+                trace_stage("daemon-request-closed");
+                let _ = write_line(
+                    &mut stream,
+                    &json!({"ok": false, "error": "the connection closed before the request ended"}),
+                );
+                return;
+            }
+            Err(RecvError::Other(detail)) => {
+                trace_stage(&format!("daemon-request-error {detail}"));
+                let _ = write_line(&mut stream, &json!({"ok": false, "error": detail}));
+                return;
+            }
+        };
+        trace_stage("daemon-request-read");
+        if request["protocol"] != PROTOCOL {
+            let _ = write_line(
+                &mut stream,
+                &json!({"ok": false, "error": "unsupported protocol"}),
+            );
+            return;
+        }
+        shared.served.fetch_add(1, Ordering::SeqCst);
+        match request["op"].as_str() {
+            Some("ping") => {
+                let _ = write_line(
+                    &mut stream,
+                    &with_identity(
+                        json!({"ok": true, "protocol": PROTOCOL, "pid": std::process::id()}),
+                        shared.started_unix_ms,
+                    ),
+                );
+            }
+            Some("status") => {
+                let _ = write_line(&mut stream, &shared.status_reply());
+            }
+            Some("stop") => {
+                let _ = write_line(
+                    &mut stream,
+                    &json!({"ok": true, "protocol": PROTOCOL, "stopping": true}),
+                );
+                request_stop();
+            }
+            Some("run") => {
+                if stop_requested() {
+                    let _ = descriptors;
+                    let _ = write_line(
+                        &mut stream,
+                        &json!({"event": "fallback", "reason": "daemon is stopping"}),
+                    );
+                    return;
+                }
+                // Same-UID peers can have stricter OS confinement than this process,
+                // and no peer comparison can prove two processes share it: chroot
+                // without new namespaces, Landlock and other unobservable
+                // restrictions, per-thread credentials, and non-Linux platforms
+                // leave no complete attestation. Without explicit acceptance at
+                // both ends, refuse before preparing or forking. The client's
+                // acceptance flag arrives from the client, so a sandboxed peer
+                // could assert it; forwarding additionally needs this daemon's
+                // operator to have opted in.
+                let accepted = request["accept_daemon_context"] == true;
+                if !(accepted && daemon_accepts_foreign_context()) {
+                    let _ = descriptors;
+                    let _ = write_line(
+                        &mut stream,
+                        &json!({"event": "fallback", "reason": "client confinement cannot be preserved"}),
+                    );
+                    return;
+                }
+                let run = match RunRequest::from_json(&request) {
+                    Ok(run) => run,
+                    Err(detail) => {
+                        let _ = write_line(&mut stream, &json!({"ok": false, "error": detail}));
+                        return;
+                    }
+                };
+                // Never serve a client from a different build: after an upgrade this daemon
+                // would otherwise keep running its old code and preloaded manifests. Decline
+                // as a fallback so the client runs locally and shows the restart note.
+                if let Some(reason) = current_identity_mismatch(
+                    run.execute_version.as_deref(),
+                    run.binary_sha256.as_deref(),
+                    run.binary_metadata.as_ref(),
+                ) {
+                    let _ =
+                        write_line(&mut stream, &json!({"event": "fallback", "reason": reason}));
+                    return;
+                }
+                if descriptors.len() != 3 {
+                    let _ = write_line(
+                        &mut stream,
+                        &json!({"ok": false, "error": "a run needs exactly three descriptors"}),
+                    );
+                    return;
+                }
+                let handoff_fds = [
+                    stream.as_raw_fd(),
+                    descriptors[0].as_raw_fd(),
+                    descriptors[1].as_raw_fd(),
+                    descriptors[2].as_raw_fd(),
+                ];
+                let send_result = {
+                    let cmd_tx = match shared.cmd_tx.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    send_with_fds(&cmd_tx, &raw_line, &handoff_fds)
+                };
+                if let Err(error) = send_result {
+                    let _ = write_line(
+                        &mut stream,
+                        &json!({
+                            "event": "fallback",
+                            "reason": format!("daemon zygote unavailable: {error}"),
+                        }),
+                    );
+                }
+                // Drop `stream` and `descriptors` immediately so the zygote owns the sole
+                // server-side copy of the client connection and stdio descriptors.
+            }
+            _ => {
+                let _ = write_line(
+                    &mut stream,
+                    &json!({"ok": false, "error": "unknown operation"}),
+                );
+            }
+        }
+    }
+
+    struct ZygoteSetup {
+        cmd_rx: UnixStream,
+        event_write: File,
+        zygote_death_read: File,
+        run: RunCallback,
+        registry: Registry,
+        prepare: PrepareHook,
+        max_runs: usize,
+        acceptor_pid: libc::pid_t,
+    }
+
+    /// Entry point for the single-threaded zygote child process. Never returns.
+    fn run_zygote(setup: ZygoteSetup) -> ! {
+        if arm_parent_death_signal(setup.acceptor_pid).is_err() {
+            std::process::exit(0);
+        }
+        let wake = match ChildWake::install() {
+            Ok(wake) => wake,
+            Err(error) => fail(&format!("installing child-exit wake in zygote: {error}")),
+        };
+        let stop_signals = match StopSignals::install() {
+            Ok(signals) => signals,
+            Err(error) => fail(&format!("installing stop signals in zygote: {error}")),
+        };
+        let mut server = ZygoteServer {
+            cmd_rx: setup.cmd_rx,
+            event_write: setup.event_write,
+            zygote_death_read: setup.zygote_death_read,
+            run: setup.run,
+            registry: setup.registry,
+            children: Vec::with_capacity(setup.max_runs.min(64)),
+            max_runs: setup.max_runs,
+            last_reported_runs: 0,
+            wake,
+            prepare: setup.prepare,
+        };
+        loop {
+            let (cmd_ready, parent_dead) = server.wait_for_activity();
+            server.reap();
+            server.sync_active_runs();
+            if stop_requested() || parent_dead {
+                break;
+            }
+            if cmd_ready && server.receive_one_command() == Flow::Stop {
+                break;
+            }
+            server.reap();
+            server.sync_active_runs();
+        }
+        server.shutdown();
+        server.sync_active_runs();
+        drop(stop_signals);
+        drop(server);
+        std::process::exit(0);
+    }
+
     /// A forked run, the client connection that receives its events, and the sole write
     /// end of the parent-death pipe watched by that run.
     struct Child {
@@ -1036,27 +1530,31 @@ mod imp {
         Gone,
     }
 
-    struct Server {
-        listener: UnixListener,
+    struct ZygoteServer {
+        cmd_rx: UnixStream,
+        event_write: File,
+        zygote_death_read: File,
         run: RunCallback,
         registry: Registry,
         children: Vec<Child>,
         max_runs: usize,
-        started: Instant,
-        started_unix_ms: u64,
-        served: u64,
+        last_reported_runs: usize,
         wake: ChildWake,
         prepare: PrepareHook,
-        ownership_fd: RawFd,
     }
 
-    impl Server {
-        /// Block for at most one poll interval, unless a connection or a child's client
-        /// has something to say.
-        fn wait_for_activity(&self) {
-            let mut descriptors = Vec::with_capacity(self.children.len() + 2);
+    impl ZygoteServer {
+        /// Wait for a forwarded run command, acceptor exit, child exit, client disconnect,
+        /// or pending event-pipe writability. Returns `(cmd_ready, parent_dead)`.
+        fn wait_for_activity(&mut self) -> (bool, bool) {
+            let mut descriptors = Vec::with_capacity(self.children.len() + 4);
             descriptors.push(libc::pollfd {
-                fd: self.listener.as_raw_fd(),
+                fd: self.cmd_rx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            descriptors.push(libc::pollfd {
+                fd: self.zygote_death_read.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             });
@@ -1065,6 +1563,13 @@ mod imp {
                 events: libc::POLLIN,
                 revents: 0,
             });
+            if self.last_reported_runs != self.children.len() {
+                descriptors.push(libc::pollfd {
+                    fd: self.event_write.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                });
+            }
             // A client that hung up stays readable at end of file, so it is left out of the
             // wait; its run is being terminated.
             for child in self.children.iter().filter(|child| child.kill_at.is_none()) {
@@ -1082,148 +1587,57 @@ mod imp {
                     POLL_MILLIS,
                 );
             }
+            let cmd_ready = descriptors[0].revents != 0;
+            let parent_dead = if descriptors[1].revents != 0 {
+                let mut byte = [0u8; 1];
+                match (&self.zygote_death_read).read(&mut byte) {
+                    Ok(0) => true,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+                    Err(_) => true,
+                    Ok(_) => false,
+                }
+            } else {
+                false
+            };
             // Drain every pending wake. Reaping happens after this, so an exit that set a byte
             // before the drain is seen by the reap that follows it.
             let mut sink = [0u8; 64];
             while matches!((&self.wake.read).read(&mut sink), Ok(count) if count > 0) {}
+            (cmd_ready, parent_dead)
         }
 
-        fn accept_pending(&mut self) -> Flow {
-            loop {
-                if stop_requested() {
-                    return Flow::Stop;
-                }
-                match self.listener.accept() {
-                    Ok((stream, _)) => {
-                        if self.handle(stream) == Flow::Stop {
-                            return Flow::Stop;
-                        }
-                    }
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => return Flow::Continue,
-                    Err(_) => {
-                        std::thread::sleep(Duration::from_millis(10));
-                        return Flow::Continue;
-                    }
-                }
+        /// Publish the current active-run count to the acceptor over the atomic event pipe.
+        fn sync_active_runs(&mut self) {
+            let current = self.children.len();
+            if current == self.last_reported_runs {
+                return;
+            }
+            let bytes = (current.min(u32::MAX as usize) as u32).to_le_bytes();
+            if matches!((&self.event_write).write(&bytes), Ok(4)) {
+                self.last_reported_runs = current;
             }
         }
 
-        /// Answer one connection. A connection from another user, or one that does not send
-        /// a valid request, is refused and does not stop the daemon.
-        fn handle(&mut self, mut stream: UnixStream) -> Flow {
-            trace_stage("daemon-accept");
-            if stream.set_nonblocking(false).is_err()
-                || stream.set_read_timeout(Some(IO_TIMEOUT)).is_err()
-                || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err()
-            {
-                trace_stage("daemon-setup-failed");
-                return Flow::Continue;
-            }
-            if !peer_is_owner(&stream) {
-                trace_stage("daemon-peer-refused");
-                let _ = write_line(
-                    &mut stream,
-                    &json!({"ok": false, "error": "peer is not the daemon's owner"}),
-                );
-                return Flow::Continue;
-            }
-            let (request, descriptors) = match receive_request(&stream) {
-                Ok(received) => received,
-                Err(detail) => {
-                    trace_stage(&format!("daemon-request-error {detail}"));
-                    let _ = write_line(&mut stream, &json!({"ok": false, "error": detail}));
-                    return Flow::Continue;
-                }
+        fn receive_one_command(&mut self) -> Flow {
+            let (request, mut descriptors) = match receive_request_raw(&self.cmd_rx) {
+                Ok((request, _, descriptors)) => (request, descriptors),
+                Err(RecvError::Closed) => return Flow::Stop,
+                Err(RecvError::Other(_)) => return Flow::Continue,
             };
-            trace_stage("daemon-request-read");
-            if request["protocol"] != PROTOCOL {
-                let _ = write_line(
-                    &mut stream,
-                    &json!({"ok": false, "error": "unsupported protocol"}),
-                );
+            if descriptors.len() != 4 {
                 return Flow::Continue;
             }
-            self.served += 1;
-            match request["op"].as_str() {
-                Some("ping") => {
-                    let _ = write_line(
-                        &mut stream,
-                        &with_identity(
-                            json!({"ok": true, "protocol": PROTOCOL, "pid": std::process::id()}),
-                            self.started_unix_ms,
-                        ),
-                    );
-                    Flow::Continue
-                }
-                Some("status") => {
-                    let _ = write_line(&mut stream, &self.status_reply());
-                    Flow::Continue
-                }
-                Some("stop") => {
-                    let _ = write_line(
-                        &mut stream,
-                        &json!({"ok": true, "protocol": PROTOCOL, "stopping": true}),
-                    );
-                    Flow::Stop
-                }
-                Some("run") => {
-                    if stop_requested() {
-                        let _ = descriptors;
-                        let _ = write_line(
-                            &mut stream,
-                            &json!({"event": "fallback", "reason": "daemon is stopping"}),
-                        );
-                        return Flow::Stop;
-                    }
-                    // Same-UID peers can have stricter OS confinement than this process,
-                    // and no peer comparison can prove two processes share it: chroot
-                    // without new namespaces, Landlock and other unobservable
-                    // restrictions, per-thread credentials, and non-Linux platforms
-                    // leave no complete attestation. Without explicit acceptance at
-                    // both ends, refuse before preparing or forking. The client's
-                    // acceptance flag arrives from the client, so a sandboxed peer
-                    // could assert it; forwarding additionally needs this daemon's
-                    // operator to have opted in.
-                    let accepted = request["accept_daemon_context"] == true;
-                    if accepted && daemon_accepts_foreign_context() {
-                        self.start_run(stream, &request, descriptors);
-                        return Flow::Continue;
-                    }
-                    let _ = descriptors;
-                    let _ = write_line(
-                        &mut stream,
-                        &json!({"event": "fallback", "reason": "client confinement cannot be preserved"}),
-                    );
-                    Flow::Continue
-                }
-                _ => {
-                    let _ = write_line(
-                        &mut stream,
-                        &json!({"ok": false, "error": "unknown operation"}),
-                    );
-                    Flow::Continue
-                }
-            }
-        }
-
-        fn status_reply(&self) -> Value {
-            with_identity(
-                json!({
-                    "ok": true,
-                    "protocol": PROTOCOL,
-                    "running": true,
-                    "pid": std::process::id(),
-                    "uptime_ms": u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    "requests_served": self.served,
-                    "runs": self.children.len(),
-                    "max_runs": self.max_runs,
-                }),
-                self.started_unix_ms,
-            )
+            let stdio = descriptors.split_off(1);
+            let Some(client_fd) = descriptors.pop() else {
+                return Flow::Continue;
+            };
+            let stream = UnixStream::from(client_fd);
+            self.start_run(stream, &request, stdio);
+            Flow::Continue
         }
 
         /// Fork a child for a run request. The child takes over the client's stdio and
-        /// environment and never returns. The parent closes its copies of the descriptors,
+        /// environment and never returns. The zygote closes its copies of the descriptors,
         /// keeps the connection, and reports the child's pid.
         fn start_run(
             &mut self,
@@ -1238,17 +1652,6 @@ mod imp {
                     return;
                 }
             };
-            // Never serve a client from a different build: after an upgrade this daemon
-            // would otherwise keep running its old code and preloaded manifests. Decline
-            // as a fallback so the client runs locally and shows the restart note.
-            if let Some(reason) = current_identity_mismatch(
-                run.execute_version.as_deref(),
-                run.binary_sha256.as_deref(),
-                run.binary_metadata.as_ref(),
-            ) {
-                let _ = write_line(&mut stream, &json!({"event": "fallback", "reason": reason}));
-                return;
-            }
             if descriptors.len() != 3 {
                 let _ = write_line(
                     &mut stream,
@@ -1279,10 +1682,13 @@ mod imp {
                     return;
                 }
             };
+            // Warm manifest caches in the single-threaded zygote right before fork so every
+            // forked child inherits parsed registries via copy-on-write without stalling the
+            // acceptor thread.
             (self.prepare)(&run.argv);
             // The child closes these: the other clients' connections, sibling parent-death
             // write ends (so no sibling keeps another run's pipe open), the wake pipe, and
-            // the ownership lock fd.
+            // zygote IPC descriptors.
             let held: Vec<RawFd> = self
                 .children
                 .iter()
@@ -1295,11 +1701,12 @@ mod imp {
                 .chain([
                     self.wake.read.as_raw_fd(),
                     self.wake.write.as_raw_fd(),
-                    self.ownership_fd,
+                    self.cmd_rx.as_raw_fd(),
+                    self.event_write.as_raw_fd(),
+                    self.zygote_death_read.as_raw_fd(),
                 ])
                 .collect();
             let setup = ChildSetup {
-                listener_fd: self.listener.as_raw_fd(),
                 held,
                 descriptors,
                 connection: stream,
@@ -1311,8 +1718,7 @@ mod imp {
                 daemon_pid: std::process::id() as libc::pid_t,
             };
             trace_stage("daemon-fork-begin");
-            // SAFETY: the parent is single-threaded, so the child is a copy of one thread
-            // and inherits no lock held elsewhere. The child never returns from run_child.
+            // SAFETY: the zygote is strictly single-threaded and the child never returns from run_child.
             let pid = unsafe { libc::fork() };
             if pid < 0 {
                 let mut connection = setup.connection;
@@ -1326,18 +1732,24 @@ mod imp {
                 run_child(setup);
             }
             trace_stage("daemon-fork-end");
-            // Parent: the descriptors and pipe read end belong to the child now, so close
-            // the parent's copies while retaining the sole write end for this run.
+            // Parent (zygote): the descriptors and pipe read end belong to the child now, so
+            // close the parent's copies while retaining the sole write end for this run.
             drop(setup.descriptors);
             drop(setup.death_read);
-            let mut connection = setup.connection;
-            let _ = write_line(&mut connection, &json!({"event": "started", "pid": pid}));
+            debug_assert!(self.children.len() < self.max_runs);
             self.children.push(Child {
                 pid,
-                connection,
+                connection: setup.connection,
                 parent_death_write: setup.death_write,
                 kill_at: None,
             });
+            self.sync_active_runs();
+            if let Some(child) = self.children.last_mut() {
+                let _ = write_line(
+                    &mut child.connection,
+                    &json!({"event": "started", "pid": pid}),
+                );
+            }
         }
 
         /// Collect finished runs and report their status. A run whose client has hung up
@@ -1369,6 +1781,12 @@ mod imp {
                     }
                 }
             }
+            let shrink_threshold = self.max_runs.saturating_mul(2).max(64);
+            if self.children.capacity() > shrink_threshold
+                && self.children.len().saturating_mul(4) <= self.children.capacity()
+            {
+                self.children.shrink_to(self.children.len().max(16));
+            }
         }
 
         /// Stop every run and wait for them: terminate, then kill what remains.
@@ -1379,12 +1797,14 @@ mod imp {
             let deadline = Instant::now() + KILL_GRACE;
             while !self.children.is_empty() && Instant::now() < deadline {
                 self.reap();
-                std::thread::sleep(Duration::from_millis(20));
+                self.sync_active_runs();
+                thread::sleep(Duration::from_millis(20));
             }
             for child in self.children.drain(..) {
                 signal_child(child.pid, libc::SIGKILL);
                 let _ = wait_blocking(child.pid);
             }
+            self.sync_active_runs();
         }
     }
 
@@ -1527,7 +1947,6 @@ mod imp {
 
     /// Everything the child needs, moved into it by the fork.
     struct ChildSetup {
-        listener_fd: RawFd,
         held: Vec<RawFd>,
         descriptors: Vec<OwnedFd>,
         connection: UnixStream,
@@ -1617,7 +2036,6 @@ mod imp {
     fn run_child(setup: ChildSetup) -> ! {
         trace_stage("child-start");
         let ChildSetup {
-            listener_fd,
             held,
             descriptors,
             connection: inherited,
@@ -1653,10 +2071,8 @@ mod imp {
             }
         }
         drop(descriptors);
-        // SAFETY: these descriptors were inherited from the parent and the child does not
-        // use them; closing them keeps other clients' connections from staying open here.
+        // SAFETY: these descriptors were inherited from the zygote and are unused by this child.
         unsafe {
-            libc::close(listener_fd);
             for fd in held {
                 libc::close(fd);
             }
@@ -1804,9 +2220,28 @@ mod imp {
         }
     }
 
+    enum RecvError {
+        Closed,
+        Other(String),
+    }
+
     /// Receive one request line and any descriptors sent with it. The descriptors are
     /// owned from the moment they arrive, so an error here closes them.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn receive_request(stream: &UnixStream) -> std::result::Result<(Value, Vec<OwnedFd>), String> {
+        receive_request_raw(stream)
+            .map(|(request, _, descriptors)| (request, descriptors))
+            .map_err(|error| match error {
+                RecvError::Closed => "the connection closed before the request ended".to_owned(),
+                RecvError::Other(detail) => detail,
+            })
+    }
+
+    /// Receive one request line (preserving the raw framed JSON line including `\n`) and any
+    /// descriptors sent with it. Distinguishes clean EOF (`RecvError::Closed`) from errors.
+    fn receive_request_raw(
+        stream: &UnixStream,
+    ) -> std::result::Result<(Value, Vec<u8>, Vec<OwnedFd>), RecvError> {
         let deadline = Instant::now() + IO_TIMEOUT;
         let mut buffer = Vec::new();
         let mut descriptors = Vec::new();
@@ -1814,7 +2249,7 @@ mod imp {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err("reading the request timed out".to_owned());
+                return Err(RecvError::Other("reading the request timed out".to_owned()));
             }
             let mut descriptor = libc::pollfd {
                 fd: stream.as_raw_fd(),
@@ -1828,14 +2263,16 @@ mod imp {
             // SAFETY: descriptor points to one initialized pollfd and remains live for the call.
             let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
             if ready == 0 {
-                return Err("reading the request timed out".to_owned());
+                return Err(RecvError::Other("reading the request timed out".to_owned()));
             }
             if ready < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() == ErrorKind::Interrupted {
                     continue;
                 }
-                return Err(format!("waiting for the request failed: {error}"));
+                return Err(RecvError::Other(format!(
+                    "waiting for the request failed: {error}"
+                )));
             }
             let mut control = [0u64; CONTROL_WORDS];
             let mut iov = libc::iovec {
@@ -1851,13 +2288,18 @@ mod imp {
             // SAFETY: every pointer in message refers to a live local buffer for the call.
             let received = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut message, 0) };
             if received < 0 {
-                return Err(format!(
+                return Err(RecvError::Other(format!(
                     "reading the request failed: {}",
                     io::Error::last_os_error()
-                ));
+                )));
             }
             if received == 0 {
-                return Err("the connection closed before the request ended".to_owned());
+                if buffer.is_empty() {
+                    return Err(RecvError::Closed);
+                }
+                return Err(RecvError::Other(
+                    "the connection closed before the request ended".to_owned(),
+                ));
             }
             collect_descriptors(&message, &mut descriptors);
             buffer.extend_from_slice(&chunk[..received as usize]);
@@ -1865,7 +2307,7 @@ mod imp {
                 break;
             }
             if buffer.len() > MAX_HEADER_BYTES {
-                return Err("the request is too large".to_owned());
+                return Err(RecvError::Other("the request is too large".to_owned()));
             }
         }
         let end = buffer
@@ -1873,15 +2315,15 @@ mod imp {
             .position(|byte| *byte == b'\n')
             .unwrap_or(buffer.len());
         let request = serde_json::from_slice(&buffer[..end])
-            .map_err(|_| "the request is not JSON".to_owned())?;
-        Ok((request, descriptors))
+            .map_err(|_| RecvError::Other("the request is not JSON".to_owned()))?;
+        buffer.truncate(end + 1);
+        Ok((request, buffer, descriptors))
     }
 
     /// Take the descriptors from the first control message, which is the only kind a
     /// client sends with a request.
     fn collect_descriptors(message: &libc::msghdr, out: &mut Vec<OwnedFd>) {
-        // SAFETY: CMSG_FIRSTHDR reads only the msghdr it is given and returns a pointer
-        // into the control buffer that recvmsg filled, or null.
+        // SAFETY: CMSG_FIRSTHDR reads only `message` and returns null or a pointer into its control buffer.
         let header = unsafe { libc::CMSG_FIRSTHDR(message) };
         if header.is_null() {
             return;
@@ -1905,8 +2347,7 @@ mod imp {
         for index in 0..count {
             // SAFETY: index is within the descriptors the kernel delivered.
             let fd = unsafe { data.add(index).read_unaligned() };
-            // SAFETY: each delivered descriptor is ours from here on, and is wrapped at once
-            // so that an error path closes it.
+            // SAFETY: each delivered descriptor is uniquely owned here and wrapped immediately so errors close it.
             out.push(unsafe { OwnedFd::from_raw_fd(fd) });
             // The descriptor was just received and is owned above; a failed flag change only
             // leaves it inheritable, as the call did before the wrapper.
@@ -1914,11 +2355,18 @@ mod imp {
         }
     }
 
-    /// Write a request and send this process's stdin, stdout and stderr with it.
-    fn send_with_stdio(stream: &UnixStream, bytes: &[u8]) -> io::Result<()> {
-        let descriptors: [RawFd; 3] =
-            [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO];
-        let payload = mem::size_of_val(&descriptors) as libc::c_uint;
+    /// Write a message and pass `descriptors` alongside its first bytes via `SCM_RIGHTS`.
+    fn send_with_fds(stream: &UnixStream, bytes: &[u8], descriptors: &[RawFd]) -> io::Result<()> {
+        if descriptors.is_empty() {
+            let mut writer: &UnixStream = stream;
+            return writer.write_all(bytes);
+        }
+        let payload_bytes = descriptors
+            .len()
+            .checked_mul(mem::size_of::<RawFd>())
+            .ok_or_else(|| io::Error::other("control message too large"))?;
+        let payload = libc::c_uint::try_from(payload_bytes)
+            .map_err(|_| io::Error::other("control message too large"))?;
         // SAFETY: CMSG_SPACE and CMSG_LEN are arithmetic on their argument.
         let space = unsafe { libc::CMSG_SPACE(payload) } as usize;
         if space > mem::size_of::<[u64; CONTROL_WORDS]>() {
@@ -1935,7 +2383,7 @@ mod imp {
         message.msg_iovlen = 1 as _;
         message.msg_control = control.as_mut_ptr().cast();
         message.msg_controllen = space as _;
-        // SAFETY: the control buffer holds `space` bytes: one header and three descriptors.
+        // SAFETY: the control buffer holds `space` bytes: one header and `descriptors.len()` fds.
         unsafe {
             let header = libc::CMSG_FIRSTHDR(&message);
             if header.is_null() {
@@ -1961,6 +2409,13 @@ mod imp {
             writer.write_all(&bytes[sent..])?;
         }
         Ok(())
+    }
+
+    /// Write a request and send this process's stdin, stdout and stderr with it.
+    fn send_with_stdio(stream: &UnixStream, bytes: &[u8]) -> io::Result<()> {
+        let descriptors: [RawFd; 3] =
+            [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO];
+        send_with_fds(stream, bytes, &descriptors)
     }
 
     /// The environment to send, without the daemon selector and context acceptance. A

@@ -13,6 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Entries kept at once. When a new entry arrives beyond this, the least recently used goes.
 const CAPACITY: usize = 8;
@@ -24,20 +25,45 @@ pub enum Source {
     Catalog(PathBuf),
 }
 
-/// File names, resolved origins and content digests for the source used by the registry.
+/// Content fingerprint for a manifest source: its canonical root (if any) and every
+/// manifest file's name, canonical path, and SHA-256 digest. Used for both explicit
+/// manifest sources and the daemon's preloaded plain-run registry (#447).
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Stamp(Vec<(OsString, PathBuf, [u8; 32])>);
+pub struct ManifestFingerprint {
+    source: Option<Source>,
+    files: Vec<(OsString, PathBuf, [u8; 32])>,
+}
+
+impl ManifestFingerprint {
+    /// Fingerprint for an absent default manifest directory.
+    pub fn empty() -> Self {
+        Self {
+            source: None,
+            files: Vec::new(),
+        }
+    }
+
+    /// The per-file `(name, canonical_path, sha256)` entries in this fingerprint.
+    pub fn files(&self) -> &[(OsString, PathBuf, [u8; 32])] {
+        &self.files
+    }
+}
 
 struct Entry {
     source: Source,
-    stamp: Stamp,
-    registry: Registry,
+    fingerprint: ManifestFingerprint,
+    registry: Arc<Registry>,
 }
 
 thread_local! {
     // Least recently used first. Each process has its own copy: the daemon parent fills it, and
     // its forked runs inherit it. Nothing else touches it, so no lock is needed.
     static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+    // Cached `(ManifestFingerprint, Arc<Registry>)` for the daemon's plain-run default
+    // manifest registry. Re-fingerprinted before every forwarded run so added, removed,
+    // or modified manifests reload automatically instead of serving a stale snapshot (#447).
+    static PRELOADED: RefCell<Option<(ManifestFingerprint, Arc<Registry>)>> =
+        const { RefCell::new(None) };
     // Off until the daemon parent enables it, so a cold run loads its manifests exactly as before.
     static ENABLED: Cell<bool> = const { Cell::new(false) };
 }
@@ -56,16 +82,17 @@ pub fn load(source: Source, build: impl FnOnce() -> Result<Registry>) -> Result<
         return build();
     }
     let Ok(current) = stamp(&source) else {
+        evict(&source);
         return build();
     };
     if let Some(copy) = with_hit(&source, &current, Registry::detached) {
         return Ok(copy);
     }
     let built = build()?;
-    if built.loaded_file_fingerprint() == Some(current.0.as_slice())
+    if built.loaded_file_fingerprint() == Some(current.files())
         && stamp(&source).is_ok_and(|after| after == current)
     {
-        keep(source, current, built.detached());
+        keep(source, current, Arc::new(built.detached()));
     }
     Ok(built)
 }
@@ -75,18 +102,86 @@ pub fn load(source: Source, build: impl FnOnce() -> Result<Registry>) -> Result<
 pub fn warm(source: Source, build: impl FnOnce() -> Result<Registry>) -> Result<()> {
     enable();
     let Ok(current) = stamp(&source) else {
+        evict(&source);
         return Ok(());
     };
     if with_hit(&source, &current, |_| ()).is_some() {
         return Ok(());
     }
     let built = build()?;
-    if built.loaded_file_fingerprint() == Some(current.0.as_slice())
+    if built.loaded_file_fingerprint() == Some(current.files())
         && stamp(&source).is_ok_and(|after| after == current)
     {
-        keep(source, current, built);
+        keep(source, current, Arc::new(built));
     }
     Ok(())
+}
+
+/// The daemon's preloaded plain-run registry for `default_dir` (canonical path, or `None`
+/// when no default manifest directory exists). With the cache on, re-fingerprints the
+/// manifest tree and reuses the cached `Arc<Registry>` (detached for fresh host state)
+/// only while its fingerprint matches; otherwise drops the stale entry and reloads (#447).
+pub fn load_preloaded(
+    default_dir: Option<PathBuf>,
+    build: impl FnOnce() -> Result<Registry>,
+) -> Result<Arc<Registry>> {
+    if !ENABLED.with(Cell::get) {
+        return Ok(Arc::new(build()?));
+    }
+    let Ok(current) = stamp_default(default_dir.as_deref()) else {
+        clear_preloaded();
+        return Ok(Arc::new(build()?));
+    };
+    if let Some(copy) = with_preloaded_hit(&current, |registry| Arc::new(registry.detached())) {
+        return Ok(copy);
+    }
+    let built = Arc::new(build()?);
+    if preloaded_matches_build(&built, &current)
+        && stamp_default(default_dir.as_deref()).is_ok_and(|after| after == current)
+    {
+        store_preloaded(current, Arc::new(built.detached()));
+    }
+    Ok(built)
+}
+
+/// Refreshes the daemon parent's preloaded plain-run registry before a fork. A failure
+/// drops any stale cached entry and is returned to the caller, which may ignore it so the
+/// forked run reports the real error itself (#447).
+pub fn warm_preloaded(
+    default_dir: Option<PathBuf>,
+    build: impl FnOnce() -> Result<Registry>,
+) -> Result<()> {
+    enable();
+    let Ok(current) = stamp_default(default_dir.as_deref()) else {
+        clear_preloaded();
+        return Ok(());
+    };
+    if with_preloaded_hit(&current, |_| ()).is_some() {
+        return Ok(());
+    }
+    let built = build()?;
+    if preloaded_matches_build(&built, &current)
+        && stamp_default(default_dir.as_deref()).is_ok_and(|after| after == current)
+    {
+        store_preloaded(current, Arc::new(built));
+    }
+    Ok(())
+}
+
+/// File-backed registries report the exact bytes they loaded; bundled registries have
+/// no loaded-file fingerprint because they verify against the compiled-in index.
+fn preloaded_matches_build(built: &Registry, current: &ManifestFingerprint) -> bool {
+    match built.loaded_file_fingerprint() {
+        Some(loaded) => loaded == current.files(),
+        None => true,
+    }
+}
+
+fn stamp_default(default_dir: Option<&Path>) -> std::io::Result<ManifestFingerprint> {
+    match default_dir {
+        Some(path) => stamp(&Source::Directory(path.to_path_buf())),
+        None => Ok(ManifestFingerprint::empty()),
+    }
 }
 
 /// Hash every manifest under a directory tree, or the bytes of one catalog. The
@@ -94,7 +189,7 @@ pub fn warm(source: Source, build: impl FnOnce() -> Result<Registry>) -> Result<
 /// a stale entry when a manifest changes anywhere under the tree (#447).
 /// Symlinked directories are not descended into; symlinked manifests keep the
 /// previous behavior of missing the registry fingerprint, so they never cache.
-fn stamp(source: &Source) -> std::io::Result<Stamp> {
+fn stamp(source: &Source) -> std::io::Result<ManifestFingerprint> {
     match source {
         Source::Directory(path) => {
             let mut files = Vec::new();
@@ -117,13 +212,19 @@ fn stamp(source: &Source) -> std::io::Result<Stamp> {
                 }
             }
             files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            Ok(Stamp(files))
+            Ok(ManifestFingerprint {
+                source: Some(source.clone()),
+                files,
+            })
         }
-        Source::Catalog(path) => Ok(Stamp(vec![(
-            path.file_name().unwrap_or_default().to_owned(),
-            fs::canonicalize(path)?,
-            digest(path)?,
-        )])),
+        Source::Catalog(path) => Ok(ManifestFingerprint {
+            source: Some(source.clone()),
+            files: vec![(
+                path.file_name().unwrap_or_default().to_owned(),
+                fs::canonicalize(path)?,
+                digest(path)?,
+            )],
+        }),
     }
 }
 
@@ -148,17 +249,17 @@ fn digest(path: &Path) -> std::io::Result<[u8; 32]> {
     flow::manifest::fingerprint_exact(&mut file, metadata.len())
 }
 
-/// Applies `use_entry` to the cached registry for `source` when its stamp still matches, and
-/// marks it most recently used. A stale entry is dropped.
+/// Applies `use_entry` to the cached registry for `source` when its fingerprint still matches,
+/// and marks it most recently used. A stale entry is dropped.
 fn with_hit<R>(
     source: &Source,
-    current: &Stamp,
+    current: &ManifestFingerprint,
     use_entry: impl FnOnce(&Registry) -> R,
 ) -> Option<R> {
     ENTRIES.with(|entries| {
         let mut entries = entries.borrow_mut();
         let index = entries.iter().position(|entry| &entry.source == source)?;
-        if &entries[index].stamp != current {
+        if &entries[index].fingerprint != current {
             entries.remove(index);
             return None;
         }
@@ -169,20 +270,55 @@ fn with_hit<R>(
     })
 }
 
+fn evict(source: &Source) {
+    ENTRIES.with(|entries| {
+        entries.borrow_mut().retain(|entry| &entry.source != source);
+    });
+}
+
 /// Keeps `registry` for `source`, replacing any entry for it, and evicts the least recently
 /// used entries beyond `CAPACITY`.
-fn keep(source: Source, stamp: Stamp, registry: Registry) {
+fn keep(source: Source, fingerprint: ManifestFingerprint, registry: Arc<Registry>) {
     ENTRIES.with(|entries| {
         let mut entries = entries.borrow_mut();
         entries.retain(|entry| entry.source != source);
         entries.push(Entry {
             source,
-            stamp,
+            fingerprint,
             registry,
         });
         while entries.len() > CAPACITY {
             entries.remove(0);
         }
+    });
+}
+
+fn with_preloaded_hit<R>(
+    current: &ManifestFingerprint,
+    use_entry: impl FnOnce(&Arc<Registry>) -> R,
+) -> Option<R> {
+    PRELOADED.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let matches = slot
+            .as_ref()
+            .is_some_and(|(fingerprint, _)| fingerprint == current);
+        if !matches {
+            *slot = None;
+            return None;
+        }
+        slot.as_ref().map(|(_, registry)| use_entry(registry))
+    })
+}
+
+fn store_preloaded(fingerprint: ManifestFingerprint, registry: Arc<Registry>) {
+    PRELOADED.with(|slot| {
+        *slot.borrow_mut() = Some((fingerprint, registry));
+    });
+}
+
+fn clear_preloaded() {
+    PRELOADED.with(|slot| {
+        *slot.borrow_mut() = None;
     });
 }
 
@@ -578,5 +714,146 @@ mod tests {
         let second = load(source, || Registry::load(directory.path())).unwrap();
         assert_eq!(second.host_state::<Marker>().0, 0);
         assert_eq!(first.host_state::<Marker>().0, 7);
+    }
+
+    #[test]
+    fn preloaded_registry_caches_until_manifests_are_added_modified_or_removed() {
+        let directory = manifest_dir(&["alpha"]);
+        let canonical = fs::canonicalize(directory.path()).unwrap();
+        let mut builds = 0;
+        for _ in 0..3 {
+            let registry = load_preloaded(Some(canonical.clone()), || {
+                builds += 1;
+                Registry::load(directory.path())
+            })
+            .unwrap();
+            assert_eq!(names(&registry), vec!["alpha".to_owned()]);
+        }
+        assert_eq!(
+            builds, 1,
+            "unchanged preloaded directory must reuse its cached Arc<Registry>"
+        );
+
+        // Adding a manifest reloads immediately.
+        write_manifest(directory.path(), "beta");
+        let added = load_preloaded(Some(canonical.clone()), || {
+            builds += 1;
+            Registry::load(directory.path())
+        })
+        .unwrap();
+        assert_eq!(builds, 2);
+        assert_eq!(names(&added), vec!["alpha".to_owned(), "beta".to_owned()]);
+
+        // Same-size edit with restored mtime reloads immediately.
+        let path = directory.path().join("beta.json");
+        let before_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let original = fs::read_to_string(&path).unwrap();
+        let changed = original.replace("beta", "brav");
+        assert_eq!(changed.len(), original.len());
+        fs::write(&path, changed).unwrap();
+        restore_modified_time(&path, before_mtime);
+        let modified = load_preloaded(Some(canonical.clone()), || {
+            builds += 1;
+            Registry::load(directory.path())
+        })
+        .unwrap();
+        assert_eq!(builds, 3);
+        assert_eq!(
+            names(&modified),
+            vec!["alpha".to_owned(), "brav".to_owned()]
+        );
+
+        // Removing a manifest reloads immediately.
+        fs::remove_file(&path).unwrap();
+        let removed = load_preloaded(Some(canonical.clone()), || {
+            builds += 1;
+            Registry::load(directory.path())
+        })
+        .unwrap();
+        assert_eq!(builds, 4);
+        assert_eq!(names(&removed), vec!["alpha".to_owned()]);
+
+        // A failing reload drops the stale entry rather than serving it again.
+        write_manifest(directory.path(), "gamma");
+        assert!(
+            load_preloaded(Some(canonical.clone()), || anyhow::bail!("reload failed")).is_err()
+        );
+        let recovered = load_preloaded(Some(canonical), || {
+            builds += 1;
+            Registry::load(directory.path())
+        })
+        .unwrap();
+        assert_eq!(builds, 5);
+        assert_eq!(
+            names(&recovered),
+            vec!["alpha".to_owned(), "gamma".to_owned()]
+        );
+    }
+
+    #[test]
+    fn preloaded_registry_tracks_absent_to_present_transitions_and_isolates_host_state() {
+        #[derive(Default)]
+        struct Marker(u32);
+        let directory = manifest_dir(&["alpha"]);
+        let canonical = fs::canonicalize(directory.path()).unwrap();
+        clear_preloaded();
+        let mut builds = 0;
+        let empty = load_preloaded(None, || {
+            builds += 1;
+            Ok(Registry::default())
+        })
+        .unwrap();
+        assert!(names(&empty).is_empty());
+        assert_eq!(builds, 1);
+
+        let present = load_preloaded(Some(canonical.clone()), || {
+            builds += 1;
+            Registry::load(directory.path())
+        })
+        .unwrap();
+        assert_eq!(names(&present), vec!["alpha".to_owned()]);
+        assert_eq!(builds, 2);
+
+        present.set_host_state(Marker(42));
+        let second = load_preloaded(Some(canonical), || {
+            builds += 1;
+            Registry::load(directory.path())
+        })
+        .unwrap();
+        assert_eq!(builds, 2);
+        assert_eq!(second.host_state::<Marker>().0, 0);
+        assert_eq!(present.host_state::<Marker>().0, 42);
+
+        let empty_again = load_preloaded(None, || {
+            builds += 1;
+            Ok(Registry::default())
+        })
+        .unwrap();
+        assert!(names(&empty_again).is_empty());
+        assert_eq!(builds, 3);
+    }
+
+    #[test]
+    fn preloaded_warm_and_aba_guard() {
+        let directory = manifest_dir(&["alpha"]);
+        let canonical = fs::canonicalize(directory.path()).unwrap();
+        clear_preloaded();
+        let mut warmed = 0;
+        warm_preloaded(Some(canonical.clone()), || {
+            warmed += 1;
+            let registry = Registry::load(directory.path())?;
+            write_manifest(directory.path(), "beta");
+            Ok(registry)
+        })
+        .unwrap();
+        assert_eq!(warmed, 1);
+        let mut reloaded = false;
+        let loaded = load_preloaded(Some(canonical), || {
+            reloaded = true;
+            Registry::load(directory.path())
+        })
+        .unwrap();
+        assert!(reloaded, "ABA change during preloaded warm must not cache");
+        assert_eq!(names(&loaded), vec!["alpha".to_owned(), "beta".to_owned()]);
     }
 }

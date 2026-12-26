@@ -42,21 +42,135 @@ pub const PROTOCOL: &str = "execute.daemon/1";
 /// `ping`/`status` so a client never silently forwards to a daemon from another build.
 pub const EXECUTE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Executable file metadata paired with the SHA-256 digest so a swapped binary is
+/// detected even across same-version reinstalls (#447).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BinaryMetadata {
+    size: u64,
+    modified_unix_ms: Option<u64>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl BinaryMetadata {
+    fn from_fs(metadata: &std::fs::Metadata) -> Self {
+        let modified_unix_ms = metadata.modified().ok().and_then(|time| {
+            time.duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        });
+        Self {
+            size: metadata.len(),
+            modified_unix_ms,
+            #[cfg(unix)]
+            dev: {
+                use std::os::unix::fs::MetadataExt;
+                metadata.dev()
+            },
+            #[cfg(unix)]
+            ino: {
+                use std::os::unix::fs::MetadataExt;
+                metadata.ino()
+            },
+        }
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn to_json(&self) -> Value {
+        #[cfg(unix)]
+        {
+            json!({
+                "size": self.size,
+                "modified_unix_ms": self.modified_unix_ms,
+                "dev": self.dev,
+                "ino": self.ino,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            json!({
+                "size": self.size,
+                "modified_unix_ms": self.modified_unix_ms,
+            })
+        }
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn from_json(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let size = object.get("size")?.as_u64()?;
+        let modified_unix_ms = match object.get("modified_unix_ms") {
+            Some(Value::Null) | None => None,
+            Some(value) => Some(value.as_u64()?),
+        };
+        #[cfg(unix)]
+        let (dev, ino) = (object.get("dev")?.as_u64()?, object.get("ino")?.as_u64()?);
+        Some(Self {
+            size,
+            modified_unix_ms,
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BinaryIdentity {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    exe_path: Option<PathBuf>,
+    sha256: Option<String>,
+    metadata: Option<BinaryMetadata>,
+}
+
+fn open_current_exe() -> Option<(std::fs::File, Option<PathBuf>)> {
+    let exe_path = std::env::current_exe().ok();
+    // On Linux, /proc/self/exe still opens the running binary's inode even after
+    // an upgrade unlinks or replaces the path on disk (#447).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(file) = std::fs::File::open("/proc/self/exe") {
+        return Some((file, exe_path));
+    }
+    let path = exe_path?;
+    let file = std::fs::File::open(&path).ok()?;
+    Some((file, Some(path)))
+}
+
+fn binary_identity() -> &'static BinaryIdentity {
+    static IDENTITY: std::sync::OnceLock<BinaryIdentity> = std::sync::OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        let Some((mut file, exe_path)) = open_current_exe() else {
+            return BinaryIdentity {
+                exe_path: None,
+                sha256: None,
+                metadata: None,
+            };
+        };
+        let metadata = file
+            .metadata()
+            .ok()
+            .map(|meta| BinaryMetadata::from_fs(&meta));
+        let sha256 = hash_reader(&mut file);
+        BinaryIdentity {
+            exe_path,
+            sha256,
+            metadata,
+        }
+    })
+}
+
 /// SHA-256 of the running executable, computed once per process. `None` when the
 /// executable cannot be located or read; identity checks treat that as a mismatch.
 pub fn binary_sha256() -> Option<String> {
-    static HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    HASH.get_or_init(|| {
-        let path = std::env::current_exe().ok()?;
-        hash_file(&path)
-    })
-    .clone()
+    binary_identity().sha256.clone()
 }
 
-fn hash_file(path: &Path) -> Option<String> {
+fn hash_reader(file: &mut std::fs::File) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 8192];
     loop {
@@ -69,52 +183,96 @@ fn hash_file(path: &Path) -> Option<String> {
     Some(format!("{:x}", hasher.finalize()))
 }
 
+/// Whether the executable path recorded at startup no longer matches the running
+/// binary's metadata on disk (for example, after an in-place upgrade).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn binary_replaced(identity: &BinaryIdentity) -> bool {
+    let (Some(path), Some(startup_meta)) = (&identity.exe_path, &identity.metadata) else {
+        return false;
+    };
+    match std::fs::metadata(path) {
+        Ok(current) => BinaryMetadata::from_fs(&current) != *startup_meta,
+        Err(_) => true,
+    }
+}
+
 /// Why a run from a client with this identity must not be served by a daemon with the
 /// given identity, or `None` when they are the same build. A missing client version or
-/// hash (an older client), or an unhashable daemon binary, is a mismatch: an upgraded
-/// client must never keep running on a daemon started from the old binary.
+/// hash (an older client), an unhashable daemon binary, or mismatched executable
+/// metadata is a mismatch: an upgraded client must never keep running on a daemon
+/// started from the old binary.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn identity_mismatch(
     client_version: Option<&str>,
     client_binary_sha256: Option<&str>,
+    client_metadata: Option<&Value>,
     own_version: &str,
     own_binary_sha256: Option<&str>,
+    own_metadata: Option<&BinaryMetadata>,
 ) -> Option<String> {
     match (client_version, client_binary_sha256, own_binary_sha256) {
         (Some(version), Some(hash), Some(own_hash))
-            if version == own_version && hash == own_hash =>
-        {
-            None
+            if version == own_version && hash == own_hash => {}
+        _ => {
+            return Some(format!(
+                "daemon is running a different execute build (daemon execute_version={own_version}, \
+                 client execute_version={}); restart the daemon with `execute daemon stop` \
+                 and `execute daemon serve`",
+                client_version.unwrap_or("missing")
+            ));
         }
-        _ => Some(format!(
-            "daemon is running a different execute build (daemon execute_version={own_version}, \
-             client execute_version={}); restart the daemon with `execute daemon stop` \
-             and `execute daemon serve`",
-            client_version.unwrap_or("missing")
-        )),
     }
+    if let Some(raw_metadata) = client_metadata {
+        let Some(parsed) = BinaryMetadata::from_json(raw_metadata) else {
+            return Some(format!(
+                "daemon is running a different execute build (daemon execute_version={own_version}, \
+                 invalid client binary_metadata); restart the daemon with `execute daemon stop` \
+                 and `execute daemon serve`"
+            ));
+        };
+        if own_metadata != Some(&parsed) {
+            return Some(format!(
+                "daemon is running a different execute build (daemon execute_version={own_version}, \
+                 executable metadata mismatch); restart the daemon with `execute daemon stop` \
+                 and `execute daemon serve`"
+            ));
+        }
+    }
+    None
 }
 
-/// [`identity_mismatch`] against this process's own version and binary hash.
+/// [`identity_mismatch`] against this process's own version, binary hash, and metadata.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn current_identity_mismatch(
     client_version: Option<&str>,
     client_binary_sha256: Option<&str>,
+    client_metadata: Option<&Value>,
 ) -> Option<String> {
+    let identity = binary_identity();
     identity_mismatch(
         client_version,
         client_binary_sha256,
+        client_metadata,
         EXECUTE_VERSION,
-        binary_sha256().as_deref(),
+        identity.sha256.as_deref(),
+        identity.metadata.as_ref(),
     )
 }
 
-/// Add this daemon's identity and start time to a `ping`/`status` reply object.
+/// Add this daemon's identity, executable metadata, and start time to a `ping`/`status` reply.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn with_identity(mut value: Value, started_unix_ms: u64) -> Value {
+    let identity = binary_identity();
     if let Some(object) = value.as_object_mut() {
         object.insert("execute_version".to_owned(), json!(EXECUTE_VERSION));
-        object.insert("binary_sha256".to_owned(), json!(binary_sha256()));
+        object.insert("binary_sha256".to_owned(), json!(identity.sha256));
+        if let Some(metadata) = &identity.metadata {
+            object.insert("binary_metadata".to_owned(), metadata.to_json());
+        }
+        object.insert(
+            "binary_replaced".to_owned(),
+            json!(binary_replaced(identity)),
+        );
         object.insert("started_unix_ms".to_owned(), json!(started_unix_ms));
     }
     value
@@ -254,9 +412,9 @@ fn not_running(socket: &Path, reason: Option<String>) -> Value {
 #[cfg(unix)]
 mod imp {
     use super::{
-        binary_sha256, current_identity_mismatch, not_running, with_identity, Forwarding, Path,
-        PathBuf, PrepareHook, Registry, Result, RunCallback, RunContext, Value, EXECUTE_VERSION,
-        PROTOCOL,
+        binary_identity, current_identity_mismatch, not_running, with_identity, BinaryMetadata,
+        Forwarding, Path, PathBuf, PrepareHook, Registry, Result, RunCallback, RunContext, Value,
+        EXECUTE_VERSION, PROTOCOL,
     };
     use crate::ipc::peer::peer_is_owner;
 
@@ -516,6 +674,9 @@ mod imp {
         prepare: PrepareHook,
     ) -> Result<()> {
         let max_runs = concurrent_run_limit()?;
+        // Capture executable hash and metadata eagerly before any later upgrade can
+        // unlink or replace the binary on disk (#447).
+        let _ = binary_identity();
         let directory = socket
             .parent()
             .ok_or_else(|| anyhow!("socket path {} has no directory", socket.display()))?;
@@ -1083,6 +1244,7 @@ mod imp {
             if let Some(reason) = current_identity_mismatch(
                 run.execute_version.as_deref(),
                 run.binary_sha256.as_deref(),
+                run.binary_metadata.as_ref(),
             ) {
                 let _ = write_line(&mut stream, &json!({"event": "fallback", "reason": reason}));
                 return;
@@ -1256,10 +1418,11 @@ mod imp {
         env: Vec<(String, String)>,
         umask: u32,
         limits: Vec<Limit>,
-        /// The client's execute version and binary hash. Missing on older clients,
-        /// which the identity check treats as a different build.
+        /// The client's execute version, binary hash, and optional executable metadata.
+        /// Missing version/hash on older clients is treated as a different build.
         execute_version: Option<String>,
         binary_sha256: Option<String>,
+        binary_metadata: Option<Value>,
     }
 
     impl RunRequest {
@@ -1320,6 +1483,10 @@ mod imp {
                 limits,
                 execute_version: request["execute_version"].as_str().map(str::to_owned),
                 binary_sha256: request["binary_sha256"].as_str().map(str::to_owned),
+                binary_metadata: request
+                    .get("binary_metadata")
+                    .filter(|value| !value.is_null())
+                    .cloned(),
             })
         }
     }
@@ -1929,12 +2096,14 @@ mod imp {
                 note: Some("could not set up the daemon connection; running here".to_owned()),
             };
         }
+        let identity = binary_identity();
         let header = json!({
             "protocol": PROTOCOL,
             "op": "run",
             "accept_daemon_context": true,
             "execute_version": EXECUTE_VERSION,
-            "binary_sha256": binary_sha256(),
+            "binary_sha256": identity.sha256,
+            "binary_metadata": identity.metadata.as_ref().map(BinaryMetadata::to_json),
             "argv": arguments,
             "cwd": cwd,
             "env": environment,
@@ -2387,14 +2556,46 @@ mod imp {
 
 #[cfg(test)]
 mod identity_tests {
-    use super::{binary_sha256, identity_mismatch, with_identity, EXECUTE_VERSION};
+    use super::{binary_sha256, identity_mismatch, with_identity, BinaryMetadata, EXECUTE_VERSION};
     use serde_json::json;
+
+    fn sample_metadata() -> BinaryMetadata {
+        BinaryMetadata {
+            size: 1234,
+            modified_unix_ms: Some(1_700_000_000_000),
+            #[cfg(unix)]
+            dev: 10,
+            #[cfg(unix)]
+            ino: 20,
+        }
+    }
 
     #[test]
     fn a_matching_client_is_served_and_any_difference_is_declined() {
         let own = Some("a".repeat(64));
+        let own_meta = sample_metadata();
+        let meta_json = own_meta.to_json();
         assert_eq!(
-            identity_mismatch(Some("1.0"), own.as_deref(), "1.0", own.as_deref()),
+            identity_mismatch(
+                Some("1.0"),
+                own.as_deref(),
+                Some(&meta_json),
+                "1.0",
+                own.as_deref(),
+                Some(&own_meta),
+            ),
+            None
+        );
+        // Raw requests without binary_metadata remain compatible when version and hash match.
+        assert_eq!(
+            identity_mismatch(
+                Some("1.0"),
+                own.as_deref(),
+                None,
+                "1.0",
+                own.as_deref(),
+                Some(&own_meta),
+            ),
             None
         );
         for (version, hash, own_hash) in [
@@ -2404,8 +2605,43 @@ mod identity_tests {
             (Some("1.0"), None, own.as_deref()),
             (Some("1.0"), own.as_deref(), None),
         ] {
-            let reason = identity_mismatch(version, hash, "1.0", own_hash)
+            let reason = identity_mismatch(version, hash, None, "1.0", own_hash, Some(&own_meta))
                 .expect("a different or missing identity must be declined");
+            assert!(reason.contains("restart the daemon"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn executable_metadata_mismatch_is_declined() {
+        let own = Some("a".repeat(64));
+        let own_meta = sample_metadata();
+        let mut wrong_size = own_meta.clone();
+        wrong_size.size += 1;
+        let mut wrong_mtime = own_meta.clone();
+        wrong_mtime.modified_unix_ms = Some(1_700_000_000_001);
+        #[cfg(unix)]
+        let wrong_ino = {
+            let mut m = own_meta.clone();
+            m.ino += 1;
+            m
+        };
+        let mut cases = vec![
+            wrong_size.to_json(),
+            wrong_mtime.to_json(),
+            json!({"size": "bad"}),
+        ];
+        #[cfg(unix)]
+        cases.push(wrong_ino.to_json());
+        for client_meta in cases {
+            let reason = identity_mismatch(
+                Some("1.0"),
+                own.as_deref(),
+                Some(&client_meta),
+                "1.0",
+                own.as_deref(),
+                Some(&own_meta),
+            )
+            .expect("mismatched or malformed executable metadata must be declined");
             assert!(reason.contains("restart the daemon"), "{reason}");
         }
     }
@@ -2426,5 +2662,7 @@ mod identity_tests {
         assert_eq!(reply["started_unix_ms"], 1_700_000_000_000_u64);
         let hash = reply["binary_sha256"].as_str().expect("hash reported");
         assert_eq!(hash.len(), 64);
+        assert!(reply["binary_metadata"]["size"].as_u64().unwrap() > 0);
+        assert_eq!(reply["binary_replaced"], false);
     }
 }

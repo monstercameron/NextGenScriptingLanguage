@@ -313,9 +313,13 @@ fn daemon_forward(arguments: &[String]) -> Option<i32> {
 /// The entry point of a daemon child: the run as the normal path does it. A program that
 /// may take the terminal is declined before it runs, so the client runs it instead.
 /// Run a forwarded request. A plain `run` with no manifest or policy selectors uses the
-/// daemon's preloaded registry through the finite-check snapshot seam. Every other request
-/// takes the normal path, which loads its own registry.
-fn execute_forwarded(arguments: Vec<String>, registry: &Registry) -> Result<()> {
+/// daemon's preloaded registry through the finite-check snapshot seam after re-checking its
+/// manifest fingerprint (#447). Every other request takes the normal path, which loads its
+/// own registry.
+fn execute_forwarded(
+    arguments: Vec<String>,
+    preloaded: Result<std::sync::Arc<Registry>>,
+) -> Result<()> {
     FORWARDED_RUN_CHILD.store(true, std::sync::atomic::Ordering::Relaxed);
     flow::security::install_panic_hook("daemon-run", None);
     let Some(args) = parse_args(&arguments)? else {
@@ -329,23 +333,57 @@ fn execute_forwarded(arguments: Vec<String>, registry: &Registry) -> Result<()> 
     if !plain_run {
         return execute_arguments(arguments);
     }
+    let registry = preloaded?.detached();
     let source = fs::read_to_string(&args.file)
         .with_context(|| format!("could not read workflow {}", args.file.display()))?;
-    execute_workflow(
-        args,
-        Some(FiniteCheckSnapshot {
-            source,
-            registry: registry.clone(),
-        }),
-    )
+    execute_workflow(args, Some(FiniteCheckSnapshot { source, registry }))
+}
+
+fn resolve_default_manifest_dir() -> Option<PathBuf> {
+    default_manifest_candidates()
+        .into_iter()
+        .find(|path| path.is_dir())
+}
+
+fn build_default_daemon_registry(default_dir: Option<&Path>) -> Result<Registry> {
+    let registry = match default_dir {
+        Some(path) => Registry::load_default_directory_only(path, ManifestCheck::Lazy)?,
+        None => Registry::default(),
+    };
+    registry.manifests()?;
+    Ok(registry)
+}
+
+fn load_preloaded_daemon_registry() -> Result<std::sync::Arc<Registry>> {
+    let default_dir = resolve_default_manifest_dir();
+    let canonical = default_dir.as_deref().map(cache_key);
+    manifest_cache::load_preloaded(canonical, || {
+        build_default_daemon_registry(default_dir.as_deref())
+    })
+}
+
+fn warm_preloaded_daemon_registry() -> Result<()> {
+    let default_dir = resolve_default_manifest_dir();
+    let canonical = default_dir.as_deref().map(cache_key);
+    manifest_cache::warm_preloaded(canonical, || {
+        build_default_daemon_registry(default_dir.as_deref())
+    })
+}
+
+fn uses_preloaded_manifests(arguments: &[String]) -> bool {
+    let Ok(Some(args)) = parse_args(arguments) else {
+        return false;
+    };
+    args.command == "run" && args.manifest_dir.is_none() && args.manifest_catalog.is_none()
 }
 
 /// The registry a daemon serves from: the default manifests, loaded and fully parsed
-/// before the first request, so each forked run inherits the parsed applets.
+/// before the first request and cached against their content fingerprint so each forked
+/// run inherits the parsed applets and reloads automatically on changes (#447).
 fn preload_daemon_registry() -> Result<Registry> {
-    let registry = load_registry(None, None, ManifestCheck::Lazy)?;
-    registry.manifests()?;
-    Ok(registry)
+    manifest_cache::enable();
+    let registry = load_preloaded_daemon_registry()?;
+    Ok(registry.detached())
 }
 
 fn forwarded_run(arguments: &[String], context: &mut flow::agent::daemon::RunContext) -> i32 {
@@ -354,20 +392,27 @@ fn forwarded_run(arguments: &[String], context: &mut flow::agent::daemon::RunCon
         return 0;
     }
     if streams_graph_events(arguments) {
-        // An event stream holds the client's stdout open indefinitely and a
+        // An event stream holds the client's stdout open and a
         // closed pipe reader is its normal stop; the daemon's captured run
         // protocol cannot serve either, so the client streams it directly.
         context.decline("graph event streams run on the client");
         return 0;
     }
-    if implicit_graph_stream(arguments, context.registry()) {
-        // Same as above for a persistent graph without an explicit flag: the
-        // default for persistent nodes is `--events jsonl`, so the daemon
-        // would inherit an indefinite stream. Declining runs it on the client.
-        context.decline("graph event streams run on the client");
-        return 0;
+    let preloaded = if uses_preloaded_manifests(arguments) {
+        load_preloaded_daemon_registry()
+    } else {
+        Ok(std::sync::Arc::new(context.registry().clone()))
+    };
+    if let Ok(ref registry) = preloaded {
+        if implicit_graph_stream(arguments, registry) {
+            // Same as above for a persistent graph without an explicit flag: the
+            // default for persistent nodes is `--events jsonl`, so the daemon
+            // would inherit an indefinite stream. Declining runs it on the client.
+            context.decline("graph event streams run on the client");
+            return 0;
+        }
     }
-    match execute_forwarded(arguments.to_vec(), context.registry()) {
+    match execute_forwarded(arguments.to_vec(), preloaded) {
         Ok(()) => 0,
         Err(error) => report_error(&error),
     }
@@ -4318,7 +4363,8 @@ fn warm_forwarded_manifests(arguments: &[String]) {
                 })
             })
         }
-        _ => Ok(()),
+        (None, None) => warm_preloaded_daemon_registry(),
+        (Some(_), Some(_)) => Ok(()),
     };
 }
 

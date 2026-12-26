@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "id": "execute.bridge",
+  "name": "Execute Bridge",
+  "version": "0.1.0",
+  "author": "Execute",
+  "description": "Generic Omarchy shell bridge rendering Execute protocol v1/v2 widgets inside bar-widget, panel, overlay, and service surfaces.",
+  "kinds": [
+    "service",
+    "bar-widget",
+    "panel",
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "ExecuteBridge.qml",
+    "barWidget": "ExecuteBridge.qml",
+    "panel": "ExecuteBridge.qml",
+    "overlay": "ExecuteBridge.qml"
+  },
+  "barWidget": {
+    "displayName": "Execute",
+    "description": "Program-owned Execute widgets rendered inside the Omarchy bar",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  },
+  "execute": {
+    "protocol": "execute.renderer",
+    "protocolMinimum": 1,
+    "protocolMaximum": 2,
+    "renderer": "quickshell-qml",
+    "bridgeId": "execute.bridge",
+    "transport": "ndjson-ipc",
+    "backends": [
+      "omarchy:bar-widget",
+      "omarchy:panel",
+      "omarchy:overlay",
+      "omarchy:service"
+    ],
+    "components": [
+      "text",
+      "button",
+      "surface",
+      "row",
+      "column",
+      "label",
+      "icon",
+      "image",
+      "progress",
+      "slider",
+      "list",
+      "toggle"
+    ],
+    "signals": [
+      "clicked",
+      "changed",
+      "activated",
+      "selection_changed",
+      "toggled"
+    ],
+    "capabilities": [
+      "desktop.render",
+      "ipc.request"
+    ],
+    "maxFrameBytes": 1048576,
+    "maxWidgets": 256,
+    "maxQueuedEvents": 256,
+    "themeSingleton": "qs.Commons.Color",
+    "styleSingleton": "qs.Commons.Style"
+  }
+}

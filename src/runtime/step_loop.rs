@@ -3,6 +3,629 @@
 
 use super::*;
 
+#[cfg(unix)]
+const STREAM_TEXT_CHUNK_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
+const STREAM_UTF8_CARRY_BYTES: usize = 3;
+
+#[cfg(unix)]
+struct StreamTextRequest<'a> {
+    call: &'a Invocation,
+    manifest: &'a Manifest,
+    input: Input,
+    bindings: &'a BTreeMap<String, Value>,
+    options: &'a RunOptions,
+    signals: &'a Signals,
+    registry: &'a Registry,
+}
+
+#[cfg(unix)]
+struct DeadlineFileReader<'a> {
+    file: File,
+    original_flags: libc::c_int,
+    signals: &'a Signals,
+    deadline: Option<Instant>,
+}
+
+#[cfg(unix)]
+impl<'a> DeadlineFileReader<'a> {
+    fn new(file: File, signals: &'a Signals, deadline: Option<Instant>) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        let original_flags = crate::platform::unix_ffi::set_nonblocking(file.as_raw_fd())?;
+        Ok(Self {
+            file,
+            original_flags,
+            signals,
+            deadline,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DeadlineFileReader<'_> {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        let _ =
+            crate::platform::unix_ffi::set_status_flags(self.file.as_raw_fd(), self.original_flags);
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Read for DeadlineFileReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let fd = self.file.as_raw_fd();
+        loop {
+            if self.signals.cancelled.load(Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "workflow cancelled by signal",
+                ));
+            }
+            let poll_deadline = crate::fs_io::fs_deadline(self.signals.fs_timeout, self.deadline);
+            let now = Instant::now();
+            if now >= poll_deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out reading file",
+                ));
+            }
+            let wait_ms = poll_deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(20) as i32;
+            match crate::platform::unix_ffi::poll_one(fd, libc::POLLIN, wait_ms) {
+                Ok((_, revents)) if revents & libc::POLLNVAL != 0 => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "file is not open for reading",
+                    ));
+                }
+                Ok((0, _)) => continue,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+            match self.file.read(buf) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct StreamStdoutSink<'a> {
+    signals: &'a Signals,
+    deadline: Option<Instant>,
+    buffer: Vec<u8>,
+    escaper: Option<crate::terminal_text::TerminalEscaper>,
+    escaped: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl<'a> StreamStdoutSink<'a> {
+    fn new(signals: &'a Signals, deadline: Option<Instant>) -> Self {
+        let escaper = crate::terminal_text::stdout_is_terminal()
+            .then(crate::terminal_text::TerminalEscaper::default);
+        Self {
+            signals,
+            deadline,
+            buffer: Vec::with_capacity(STREAM_TEXT_CHUNK_BYTES),
+            escaper,
+            escaped: Vec::new(),
+        }
+    }
+
+    fn write_all(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            let room = STREAM_TEXT_CHUNK_BYTES.saturating_sub(self.buffer.len());
+            let take = room.min(bytes.len());
+            self.buffer.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.buffer.len() >= STREAM_TEXT_CHUNK_BYTES {
+                self.flush_buffer()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_buffer(&mut self) -> Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let to_write = if let Some(escaper) = self.escaper.as_mut() {
+            self.escaped.clear();
+            escaper.push(&self.buffer, &mut self.escaped);
+            self.buffer.clear();
+            if self.escaped.is_empty() {
+                return Ok(());
+            }
+            std::mem::take(&mut self.escaped)
+        } else {
+            std::mem::take(&mut self.buffer)
+        };
+        stdio::write_with_deadline_owned_reusing(
+            &self.signals.output_writers,
+            1,
+            to_write,
+            &self.signals.cancelled,
+            self.deadline,
+        )
+        .context("could not stream workflow stdout")
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.flush_buffer()?;
+        if let Some(mut escaper) = self.escaper.take() {
+            let mut tail = Vec::new();
+            escaper.finish(&mut tail);
+            if !tail.is_empty() {
+                stdio::write_with_deadline_owned_reusing(
+                    &self.signals.output_writers,
+                    1,
+                    tail,
+                    &self.signals.cancelled,
+                    self.deadline,
+                )
+                .context("could not stream workflow stdout")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn stream_utf8_error(index: usize, error_len: Option<usize>) -> anyhow::Error {
+    let detail = match error_len {
+        Some(length) => format!("invalid utf-8 sequence of {length} bytes from index {index}"),
+        None => format!("incomplete utf-8 byte sequence from index {index}"),
+    };
+    anyhow!("invalid_request: stdin must be UTF-8: {detail}")
+}
+
+#[cfg(unix)]
+fn stream_split_utf8(bytes: &[u8], start: usize) -> Result<(&str, &[u8])> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok((text, &[])),
+        Err(error) => {
+            let valid = error.valid_up_to();
+            if let Some(length) = error.error_len() {
+                return Err(stream_utf8_error(start + valid, Some(length)));
+            }
+            let text = std::str::from_utf8(&bytes[..valid]).map_err(|error| {
+                stream_utf8_error(start + error.valid_up_to(), error.error_len())
+            })?;
+            Ok((text, &bytes[valid..]))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn stream_check_budget(signals: &Signals, deadline: Option<Instant>) -> Result<()> {
+    check_deadline(deadline)?;
+    if signals.is_cancelled() {
+        bail!("workflow cancelled by signal");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn stream_read_chunk(
+    reader: &mut dyn std::io::Read,
+    buf: &mut [u8],
+    signals: &Signals,
+    deadline: Option<Instant>,
+) -> Result<usize> {
+    loop {
+        stream_check_budget(signals, deadline)?;
+        match reader.read(buf) {
+            Ok(read) => return Ok(read),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                if signals.is_cancelled() {
+                    bail!("workflow cancelled by signal");
+                }
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(anyhow::Error::from(error).context(CommandTimedOut));
+            }
+            Err(error) => return Err(anyhow::Error::from(error).context("reading applet input")),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct StreamLowerState {
+    prev_cased: bool,
+    pending_sigma: Option<(bool, Vec<u8>)>,
+}
+
+#[cfg(unix)]
+impl StreamLowerState {
+    fn push_str(&mut self, text: &str, out: &mut Vec<u8>) {
+        if text.is_empty() {
+            return;
+        }
+        if self.pending_sigma.is_none() && text.is_ascii() {
+            let start = out.len();
+            out.extend_from_slice(text.as_bytes());
+            out[start..].make_ascii_lowercase();
+            for byte in text.bytes().rev() {
+                if byte.is_ascii_alphabetic() {
+                    self.prev_cased = true;
+                    break;
+                }
+                if !stream_is_case_ignorable_non_cased(byte as char) {
+                    self.prev_cased = false;
+                    break;
+                }
+            }
+            return;
+        }
+        for character in text.chars() {
+            if character == 'Σ' {
+                if let Some((_, ignorable)) = self.pending_sigma.take() {
+                    out.extend_from_slice("σ".as_bytes());
+                    out.extend_from_slice(&ignorable);
+                }
+                self.pending_sigma = Some((self.prev_cased, Vec::new()));
+                self.prev_cased = true;
+            } else if stream_is_cased(character) {
+                if let Some((_, ignorable)) = self.pending_sigma.take() {
+                    out.extend_from_slice("σ".as_bytes());
+                    out.extend_from_slice(&ignorable);
+                }
+                stream_push_lower_char(character, out);
+                self.prev_cased = true;
+            } else if (self.pending_sigma.is_some() || self.prev_cased)
+                && stream_is_case_ignorable_non_cased(character)
+            {
+                if let Some((_, ignorable)) = self.pending_sigma.as_mut() {
+                    stream_push_lower_char(character, ignorable);
+                } else {
+                    stream_push_lower_char(character, out);
+                }
+            } else {
+                if let Some((before_cased, ignorable)) = self.pending_sigma.take() {
+                    out.extend_from_slice(if before_cased {
+                        "ς".as_bytes()
+                    } else {
+                        "σ".as_bytes()
+                    });
+                    out.extend_from_slice(&ignorable);
+                }
+                stream_push_lower_char(character, out);
+                self.prev_cased = false;
+            }
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        if let Some((before_cased, ignorable)) = self.pending_sigma.take() {
+            out.extend_from_slice(if before_cased {
+                "ς".as_bytes()
+            } else {
+                "σ".as_bytes()
+            });
+            out.extend_from_slice(&ignorable);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn stream_push_lower_char(character: char, out: &mut Vec<u8>) {
+    if character.is_ascii() {
+        out.push(character.to_ascii_lowercase() as u8);
+    } else {
+        let mut encoded = [0u8; 4];
+        for mapped in character.to_lowercase() {
+            out.extend_from_slice(mapped.encode_utf8(&mut encoded).as_bytes());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn stream_is_cased(character: char) -> bool {
+    if character.is_ascii_alphabetic() {
+        return true;
+    }
+    if matches!(character, ' ' | '\t' | '\n' | '\r' | '0'..='9') {
+        return false;
+    }
+    if character == 'Σ' {
+        return true;
+    }
+    let mut buf = [0u8; 6];
+    let len = character.encode_utf8(&mut buf).len();
+    let sigma = 'Σ'.encode_utf8(&mut buf[len..]).len();
+    let probe = std::str::from_utf8(&buf[..len + sigma]).expect("valid UTF-8 probe");
+    probe.to_lowercase().ends_with('ς')
+}
+
+#[cfg(unix)]
+fn stream_is_case_ignorable_non_cased(character: char) -> bool {
+    if character.is_ascii_alphabetic() || matches!(character, ' ' | '\t' | '\n' | '\r' | '0'..='9')
+    {
+        return false;
+    }
+    let mut buf = [0u8; 7];
+    buf[0] = b'a';
+    let len = character.encode_utf8(&mut buf[1..]).len();
+    let sigma = 'Σ'.encode_utf8(&mut buf[1 + len..]).len();
+    let probe = std::str::from_utf8(&buf[..1 + len + sigma]).expect("valid UTF-8 probe");
+    probe.to_lowercase().ends_with('ς')
+}
+
+/// Stream an eligible unbound `in_process` text applet (`text.upper`, `text.lower`,
+/// `text.replace`, `text.trim_final_lf`) from `Input::File` or `Input::Stdin` directly to
+/// stdout in fixed 64 KiB chunks without imposing the 16 MiB capture buffer limit.
+///
+/// Mirrors the chunked streaming semantics in `src/applets/text.rs` (kept private there
+/// because `src/applets/mod.rs` does not re-export `mod text`). Returns `Ok(None)` when the
+/// call was fully streamed, or `Ok(Some(input))` to fall back to the normal buffered path.
+#[cfg(unix)]
+fn try_stream_in_process_text(request: StreamTextRequest<'_>) -> Result<Option<Input>> {
+    let StreamTextRequest {
+        call,
+        manifest,
+        input,
+        bindings,
+        options,
+        signals,
+        registry,
+    } = request;
+    let operation = manifest.name_for(call);
+    let arguments = resolved_json_arguments_skipping(call, manifest, bindings, None)?;
+    if arguments.contains_key("text") {
+        return Ok(Some(input));
+    }
+    let replace_args = if operation == "text.replace" {
+        let Some(old) = arguments.get("old").and_then(serde_json::Value::as_str) else {
+            return Ok(Some(input));
+        };
+        let Some(new) = arguments.get("new").and_then(serde_json::Value::as_str) else {
+            return Ok(Some(input));
+        };
+        if old.is_empty() || old.len() > STREAM_TEXT_CHUNK_BYTES {
+            return Ok(Some(input));
+        }
+        Some((old, new))
+    } else {
+        None
+    };
+
+    crate::security::authorize_declared_filesystem_write(
+        registry,
+        manifest,
+        &signals.sensitivity_floor(),
+    )?;
+
+    let command_deadline = options
+        .command_timeout
+        .map(|timeout| {
+            Instant::now()
+                .checked_add(timeout)
+                .context("command timeout is too large")
+        })
+        .transpose()?;
+    let deadline = match (signals.deadline, command_deadline) {
+        (Some(total), Some(command)) => Some(total.min(command)),
+        (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+        (None, None) => None,
+    };
+    stream_check_budget(signals, deadline)?;
+
+    let mut file_reader;
+    let mut stdin_reader;
+    let reader: &mut dyn std::io::Read = match input {
+        Input::File(file) => {
+            file_reader = DeadlineFileReader::new(file, signals, deadline)?;
+            &mut file_reader
+        }
+        Input::Stdin => {
+            stdin_reader = stdio::StdinStream::new(signals, deadline);
+            &mut stdin_reader
+        }
+        other => return Ok(Some(other)),
+    };
+
+    let mut sink = StreamStdoutSink::new(signals, deadline);
+    let mut buf = vec![0u8; STREAM_TEXT_CHUNK_BYTES + STREAM_UTF8_CARRY_BYTES];
+    let mut carry = 0usize;
+    let mut consumed = 0usize;
+    match operation {
+        "text.upper" => {
+            let mut mapped = Vec::with_capacity(STREAM_TEXT_CHUNK_BYTES);
+            let mut encoded = [0u8; 4];
+            loop {
+                let read = stream_read_chunk(
+                    reader,
+                    &mut buf[carry..carry + STREAM_TEXT_CHUNK_BYTES],
+                    signals,
+                    deadline,
+                )?;
+                if read == 0 {
+                    break;
+                }
+                let filled = carry + read;
+                let (text, tail) = stream_split_utf8(&buf[..filled], consumed)?;
+                let tail_len = tail.len();
+                mapped.clear();
+                if text.is_ascii() {
+                    mapped.extend_from_slice(text.as_bytes());
+                    mapped.make_ascii_uppercase();
+                } else {
+                    for character in text.chars() {
+                        if character.is_ascii() {
+                            mapped.push(character.to_ascii_uppercase() as u8);
+                        } else {
+                            for upper in character.to_uppercase() {
+                                mapped
+                                    .extend_from_slice(upper.encode_utf8(&mut encoded).as_bytes());
+                            }
+                        }
+                    }
+                }
+                if !mapped.is_empty() {
+                    sink.write_all(&mapped)?;
+                }
+                consumed += filled - tail_len;
+                buf.copy_within(filled - tail_len..filled, 0);
+                carry = tail_len;
+            }
+            if carry > 0 {
+                return Err(stream_utf8_error(consumed, None));
+            }
+        }
+        "text.lower" => {
+            let mut state = StreamLowerState::default();
+            let mut mapped = Vec::with_capacity(STREAM_TEXT_CHUNK_BYTES);
+            loop {
+                let read = stream_read_chunk(
+                    reader,
+                    &mut buf[carry..carry + STREAM_TEXT_CHUNK_BYTES],
+                    signals,
+                    deadline,
+                )?;
+                if read == 0 {
+                    break;
+                }
+                let filled = carry + read;
+                let (text, tail) = stream_split_utf8(&buf[..filled], consumed)?;
+                let tail_len = tail.len();
+                mapped.clear();
+                state.push_str(text, &mut mapped);
+                if !mapped.is_empty() {
+                    sink.write_all(&mapped)?;
+                }
+                consumed += filled - tail_len;
+                buf.copy_within(filled - tail_len..filled, 0);
+                carry = tail_len;
+            }
+            if carry > 0 {
+                return Err(stream_utf8_error(consumed, None));
+            }
+            mapped.clear();
+            state.finish(&mut mapped);
+            if !mapped.is_empty() {
+                sink.write_all(&mapped)?;
+            }
+        }
+        "text.replace" => {
+            let (old, new) = replace_args.expect("validated above");
+            let needle = old.as_bytes();
+            let replacement = new.as_bytes();
+            let finder = memchr::memmem::Finder::new(needle);
+            let mut pending = Vec::<u8>::with_capacity(STREAM_TEXT_CHUNK_BYTES + needle.len());
+            let mut work = 0usize;
+            loop {
+                let read = stream_read_chunk(
+                    reader,
+                    &mut buf[carry..carry + STREAM_TEXT_CHUNK_BYTES],
+                    signals,
+                    deadline,
+                )?;
+                if read == 0 {
+                    break;
+                }
+                let filled = carry + read;
+                let (text, tail) = stream_split_utf8(&buf[..filled], consumed)?;
+                let tail_len = tail.len();
+                pending.extend_from_slice(text.as_bytes());
+                let mut pos = 0usize;
+                while pos + needle.len() <= pending.len() {
+                    work += 1;
+                    if work == 256 {
+                        work = 0;
+                        stream_check_budget(signals, deadline)?;
+                    }
+                    if let Some(rel) = finder.find(&pending[pos..]) {
+                        if rel > 0 {
+                            sink.write_all(&pending[pos..pos + rel])?;
+                        }
+                        if !replacement.is_empty() {
+                            sink.write_all(replacement)?;
+                        }
+                        pos += rel + needle.len();
+                    } else {
+                        let safe_end = pending.len() - (needle.len() - 1);
+                        sink.write_all(&pending[pos..safe_end])?;
+                        pos = safe_end;
+                        break;
+                    }
+                }
+                if pos > 0 {
+                    let remaining = pending.len() - pos;
+                    pending.copy_within(pos.., 0);
+                    pending.truncate(remaining);
+                }
+                consumed += filled - tail_len;
+                buf.copy_within(filled - tail_len..filled, 0);
+                carry = tail_len;
+            }
+            if carry > 0 {
+                return Err(stream_utf8_error(consumed, None));
+            }
+            if !pending.is_empty() {
+                sink.write_all(&pending)?;
+            }
+        }
+        "text.trim_final_lf" => {
+            let mut trailing_lf = false;
+            loop {
+                let read = stream_read_chunk(
+                    reader,
+                    &mut buf[carry..carry + STREAM_TEXT_CHUNK_BYTES],
+                    signals,
+                    deadline,
+                )?;
+                if read == 0 {
+                    break;
+                }
+                let filled = carry + read;
+                let (text, tail) = stream_split_utf8(&buf[..filled], consumed)?;
+                let tail_len = tail.len();
+                if !text.is_empty() {
+                    if trailing_lf {
+                        sink.write_all(b"\n")?;
+                        trailing_lf = false;
+                    }
+                    if let Some(rest) = text.strip_suffix('\n') {
+                        if !rest.is_empty() {
+                            sink.write_all(rest.as_bytes())?;
+                        }
+                        trailing_lf = true;
+                    } else {
+                        sink.write_all(text.as_bytes())?;
+                    }
+                }
+                consumed += filled - tail_len;
+                buf.copy_within(filled - tail_len..filled, 0);
+                carry = tail_len;
+            }
+            if carry > 0 {
+                return Err(stream_utf8_error(consumed, None));
+            }
+        }
+        _ => unreachable!("filtered by eligibility check"),
+    }
+    sink.finish()?;
+    stream_check_budget(signals, deadline)?;
+    Ok(None)
+}
+
 fn task_group_presentation_bindings(
     bindings: &std::collections::BTreeMap<String, Value>,
     presentations: &std::collections::BTreeMap<String, (Value, Value)>,
@@ -2664,6 +3287,61 @@ pub(super) fn run_finite_state(run: FiniteRun<'_>, start: FiniteStart<'_>) -> Re
                                 .expect("invocation group is nonempty");
                             terminal.0 = &sensitive_output_call;
                         }
+                        #[cfg(unix)]
+                        let stream_text_eligible = !call.cache
+                            && stream_top
+                            && redirect.is_none()
+                            && journal.is_none()
+                            && !handoff
+                            && !sensitive_terminal_output
+                            && !observe::is_installed(signals)
+                            && !observe::captures_streamed_stdout(signals)
+                            && !observe::suppresses_terminal_output(signals, step.line)
+                            && !options.trace
+                            && !crate::github_actions::enabled()
+                            && calls.len() == 1
+                            && manifest.execution_backend() == AppletBackend::InProcess
+                            && manifest.build_unavailable_message().is_none()
+                            && call.binding.is_none()
+                            && call.result_binding.is_none()
+                            && call.status_binding.is_none()
+                            && !crate::ast::has_stdout_consumer(&program.steps, index + 1)
+                            && matches!(input, Input::File(_) | Input::Stdin)
+                            && matches!(
+                                manifest.name_for(call),
+                                "text.upper" | "text.lower" | "text.replace" | "text.trim_final_lf"
+                            );
+                        #[cfg(unix)]
+                        let input = if stream_text_eligible {
+                            match try_stream_in_process_text(StreamTextRequest {
+                                call,
+                                manifest,
+                                input,
+                                bindings: &bindings,
+                                options,
+                                signals,
+                                registry,
+                            })? {
+                                None => {
+                                    execution_history.push_outcome(
+                                        step.line,
+                                        manifest.name_for(call),
+                                        &manifest.outcome_for(0),
+                                        None,
+                                        None,
+                                        &[],
+                                    );
+                                    data = Input::Empty;
+                                    pipeline_sensitive = false;
+                                    pending_environment_sensitive = false;
+                                    check_deadline(signals.deadline)?;
+                                    return Ok(());
+                                }
+                                Some(input) => input,
+                            }
+                        } else {
+                            input
+                        };
                         let (mut bytes, status, stdout_captured, stages, typed_json) = if call.cache
                         {
                             let input = input.materialize(

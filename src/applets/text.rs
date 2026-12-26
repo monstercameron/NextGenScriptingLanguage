@@ -657,6 +657,343 @@ pub(crate) fn upper_stream(
     check_text_size(produced)
 }
 
+/// Streaming form of [`lower`]. The input is read in pieces of at most
+/// `chunk_size` bytes; incomplete UTF-8 characters are carried across piece
+/// boundaries, and an uppercase Greek sigma (`Σ`) is held (along with any
+/// following case-ignorable non-cased characters) until a non-case-ignorable
+/// character or end of input resolves Unicode `Final_Sigma`. The concatenated
+/// output matches [`lower`] byte-for-byte. Errors and byte limits match the
+/// buffered path; unlike the buffered path, earlier pieces may already be
+/// written to `output` when an error is returned.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn lower_stream(
+    args: &Map<String, Value>,
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+    context: &ExecutionContext<'_>,
+    chunk_size: usize,
+) -> Result<(), AppletError> {
+    if args.contains_key("text") {
+        let text = text_input(args, &[])?;
+        let mapped = if text.is_ascii() {
+            crate::bytes::ascii_case_string(text, false)
+        } else {
+            text.to_lowercase()
+        };
+        check_text_size(mapped.len())?;
+        return write_output(output, mapped.as_bytes());
+    }
+    let chunk_size = chunk_size.max(1);
+    let mut buf = vec![0u8; chunk_size + UTF8_CARRY_BYTES];
+    let mut carry = 0usize;
+    let mut consumed = 0usize;
+    let mut produced = 0usize;
+    let mut state = LowerState::default();
+    let mut mapped = Vec::new();
+    loop {
+        context.checkpoint()?;
+        let read = match input.read(&mut buf[carry..carry + chunk_size]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io_error(error, "reading applet input")),
+        };
+        let filled = carry + read;
+        let (text, tail) = split_utf8(&buf[..filled], consumed)?;
+        let tail_len = tail.len();
+        mapped.clear();
+        state.push_str(text, &mut mapped);
+        if !mapped.is_empty() {
+            emit(output, &mapped, &mut produced)?;
+        }
+        consumed += filled - tail_len;
+        buf.copy_within(filled - tail_len..filled, 0);
+        carry = tail_len;
+    }
+    if carry > 0 {
+        return Err(utf8_error(consumed, None));
+    }
+    mapped.clear();
+    state.finish(&mut mapped);
+    if !mapped.is_empty() {
+        emit(output, &mapped, &mut produced)?;
+    }
+    check_text_size(produced)
+}
+
+#[derive(Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct LowerState {
+    prev_cased: bool,
+    /// Pending uppercase Greek sigma (U+03A3): `(before_cased, ignorable_utf8)`.
+    pending_sigma: Option<(bool, Vec<u8>)>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl LowerState {
+    fn push_str(&mut self, text: &str, out: &mut Vec<u8>) {
+        if text.is_empty() {
+            return;
+        }
+        if self.pending_sigma.is_none() && text.is_ascii() {
+            let start = out.len();
+            out.extend_from_slice(text.as_bytes());
+            out[start..].make_ascii_lowercase();
+            for byte in text.bytes().rev() {
+                if byte.is_ascii_alphabetic() {
+                    self.prev_cased = true;
+                    break;
+                }
+                if !is_case_ignorable_non_cased(byte as char) {
+                    self.prev_cased = false;
+                    break;
+                }
+            }
+            return;
+        }
+        for character in text.chars() {
+            if character == 'Σ' {
+                if let Some((_, ignorable)) = self.pending_sigma.take() {
+                    out.extend_from_slice("σ".as_bytes());
+                    out.extend_from_slice(&ignorable);
+                }
+                self.pending_sigma = Some((self.prev_cased, Vec::new()));
+                self.prev_cased = true;
+            } else if is_cased(character) {
+                if let Some((_, ignorable)) = self.pending_sigma.take() {
+                    out.extend_from_slice("σ".as_bytes());
+                    out.extend_from_slice(&ignorable);
+                }
+                push_lower_char(character, out);
+                self.prev_cased = true;
+            } else if (self.pending_sigma.is_some() || self.prev_cased)
+                && is_case_ignorable_non_cased(character)
+            {
+                if let Some((_, ignorable)) = self.pending_sigma.as_mut() {
+                    push_lower_char(character, ignorable);
+                } else {
+                    push_lower_char(character, out);
+                }
+            } else {
+                if let Some((before_cased, ignorable)) = self.pending_sigma.take() {
+                    out.extend_from_slice(if before_cased {
+                        "ς".as_bytes()
+                    } else {
+                        "σ".as_bytes()
+                    });
+                    out.extend_from_slice(&ignorable);
+                }
+                push_lower_char(character, out);
+                self.prev_cased = false;
+            }
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        if let Some((before_cased, ignorable)) = self.pending_sigma.take() {
+            out.extend_from_slice(if before_cased {
+                "ς".as_bytes()
+            } else {
+                "σ".as_bytes()
+            });
+            out.extend_from_slice(&ignorable);
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn push_lower_char(character: char, out: &mut Vec<u8>) {
+    if character.is_ascii() {
+        out.push(character.to_ascii_lowercase() as u8);
+    } else {
+        let mut encoded = [0u8; 4];
+        for mapped in character.to_lowercase() {
+            out.extend_from_slice(mapped.encode_utf8(&mut encoded).as_bytes());
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn is_cased(character: char) -> bool {
+    if character.is_ascii_alphabetic() {
+        return true;
+    }
+    if matches!(character, ' ' | '\t' | '\n' | '\r' | '0'..='9') {
+        return false;
+    }
+    if character == 'Σ' {
+        return true;
+    }
+    let mut buf = [0u8; 6];
+    let len = character.encode_utf8(&mut buf).len();
+    let sigma = 'Σ'.encode_utf8(&mut buf[len..]).len();
+    let probe = std::str::from_utf8(&buf[..len + sigma]).expect("valid UTF-8 probe");
+    probe.to_lowercase().ends_with('ς')
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn is_case_ignorable_non_cased(character: char) -> bool {
+    if character.is_ascii_alphabetic() || matches!(character, ' ' | '\t' | '\n' | '\r' | '0'..='9')
+    {
+        return false;
+    }
+    let mut buf = [0u8; 7];
+    buf[0] = b'a';
+    let len = character.encode_utf8(&mut buf[1..]).len();
+    let sigma = 'Σ'.encode_utf8(&mut buf[1 + len..]).len();
+    let probe = std::str::from_utf8(&buf[..1 + len + sigma]).expect("valid UTF-8 probe");
+    probe.to_lowercase().ends_with('ς')
+}
+
+/// Streaming form of [`replace`] for non-overlapping literal replacements.
+/// Reads in pieces of at most `chunk_size` bytes, carrying both an incomplete
+/// UTF-8 tail (at most three bytes) and a trailing overlap of at most
+/// `old.len() - 1` validated bytes so matches spanning chunk boundaries are
+/// replaced identically to the buffered path. Errors and byte limits match the
+/// buffered path; unlike the buffered path, earlier pieces may already be
+/// written to `output` when an error is returned.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn replace_stream(
+    args: &Map<String, Value>,
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+    context: &ExecutionContext<'_>,
+    chunk_size: usize,
+) -> Result<(), AppletError> {
+    if args.contains_key("text") {
+        let value = replace(args, &[], context)?;
+        let Value::String(text) = value else {
+            unreachable!("replace returns a string");
+        };
+        return write_output(output, text.as_bytes());
+    }
+    let from = required_text(args, "old")?;
+    let to = required_text(args, "new")?;
+    if from.is_empty() {
+        return Err(invalid("args.old cannot be empty"));
+    }
+    check_text_size(to.len())?;
+    let needle = from.as_bytes();
+    let replacement = to.as_bytes();
+    let finder = memchr::memmem::Finder::new(needle);
+    let chunk_size = chunk_size.max(1);
+    let mut buf = vec![0u8; chunk_size + UTF8_CARRY_BYTES];
+    let mut carry = 0usize;
+    let mut consumed = 0usize;
+    let mut produced = 0usize;
+    let mut pending = Vec::<u8>::new();
+    let mut work = 0usize;
+    loop {
+        context.checkpoint()?;
+        let read = match input.read(&mut buf[carry..carry + chunk_size]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io_error(error, "reading applet input")),
+        };
+        let filled = carry + read;
+        let (text, tail) = split_utf8(&buf[..filled], consumed)?;
+        let tail_len = tail.len();
+        pending.extend_from_slice(text.as_bytes());
+        let mut pos = 0usize;
+        while pos + needle.len() <= pending.len() {
+            tick(context, &mut work)?;
+            if let Some(rel) = finder.find(&pending[pos..]) {
+                if rel > 0 {
+                    emit(output, &pending[pos..pos + rel], &mut produced)?;
+                }
+                if !replacement.is_empty() {
+                    emit(output, replacement, &mut produced)?;
+                }
+                pos += rel + needle.len();
+            } else {
+                let safe_end = pending.len() - (needle.len() - 1);
+                emit(output, &pending[pos..safe_end], &mut produced)?;
+                pos = safe_end;
+                break;
+            }
+        }
+        if pos > 0 {
+            let remaining = pending.len() - pos;
+            pending.copy_within(pos.., 0);
+            pending.truncate(remaining);
+        }
+        consumed += filled - tail_len;
+        buf.copy_within(filled - tail_len..filled, 0);
+        carry = tail_len;
+    }
+    if carry > 0 {
+        return Err(utf8_error(consumed, None));
+    }
+    if !pending.is_empty() {
+        emit(output, &pending, &mut produced)?;
+    }
+    check_text_size(consumed)?;
+    check_text_size(produced)
+}
+
+/// Streaming form of [`trim_final_lf`]. Reads in pieces of at most
+/// `chunk_size` bytes, carrying only an incomplete UTF-8 tail (at most three
+/// bytes) and a single trailing `\r`/`\n` flag so at most one final LF is
+/// removed at end of input. Errors and byte limits match the buffered path;
+/// unlike the buffered path, earlier pieces may already be written to `output`
+/// when an error is returned.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn trim_final_lf_stream(
+    args: &Map<String, Value>,
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+    context: &ExecutionContext<'_>,
+    chunk_size: usize,
+) -> Result<(), AppletError> {
+    if args.contains_key("text") {
+        let value = trim_final_lf(args, &[])?;
+        let Value::String(text) = value else {
+            unreachable!("trim_final_lf returns a string");
+        };
+        return write_output(output, text.as_bytes());
+    }
+    let chunk_size = chunk_size.max(1);
+    let mut buf = vec![0u8; chunk_size + UTF8_CARRY_BYTES];
+    let mut carry = 0usize;
+    let mut consumed = 0usize;
+    let mut produced = 0usize;
+    let mut trailing_lf = false;
+    loop {
+        context.checkpoint()?;
+        let read = match input.read(&mut buf[carry..carry + chunk_size]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io_error(error, "reading applet input")),
+        };
+        let filled = carry + read;
+        let (text, tail) = split_utf8(&buf[..filled], consumed)?;
+        let tail_len = tail.len();
+        if !text.is_empty() {
+            if trailing_lf {
+                emit(output, b"\n", &mut produced)?;
+                trailing_lf = false;
+            }
+            if let Some(rest) = text.strip_suffix('\n') {
+                if !rest.is_empty() {
+                    emit(output, rest.as_bytes(), &mut produced)?;
+                }
+                trailing_lf = true;
+            } else {
+                emit(output, text.as_bytes(), &mut produced)?;
+            }
+        }
+        consumed += filled - tail_len;
+        buf.copy_within(filled - tail_len..filled, 0);
+        carry = tail_len;
+    }
+    if carry > 0 {
+        return Err(utf8_error(consumed, None));
+    }
+    check_text_size(consumed)
+}
+
 /// Append the uppercase UTF-8 of `text`. ASCII maps bytewise, exactly as
 /// [`str::to_ascii_uppercase`] does, and other characters use their Unicode
 /// mapping, which may change the byte length.
@@ -1161,15 +1498,234 @@ mod tests {
     }
 
     #[test]
-    fn lower_is_not_chunk_safe_because_of_final_sigma() {
-        // The final-sigma rule looks at the neighbours of a capital sigma, so a
-        // piece boundary inside a word changes the result. Uppercase has no such
-        // rule, which is why only upper is streamed.
+    fn lower_is_not_chunk_safe_without_final_sigma_carry() {
+        // Naive independent chunk lowercasing differs on final sigma, which is
+        // why `lower_stream` carries `prev_cased` and any pending `Σ` with
+        // following case-ignorable characters across chunk boundaries.
         assert_eq!("AΣ".to_lowercase(), "aς");
         assert_eq!(
             format!("{}{}", "A".to_lowercase(), "Σ".to_lowercase()),
             "aσ"
         );
+    }
+
+    fn buffered_lower(input: &[u8]) -> Result<Vec<u8>, (&'static str, String)> {
+        match lower(&Map::new(), input) {
+            Ok(Value::String(text)) => Ok(text.into_bytes()),
+            Ok(other) => panic!("lower returned {other:?}"),
+            Err(error) => Err((error.code, error.message)),
+        }
+    }
+
+    fn buffered_replace(
+        input: &[u8],
+        old: &str,
+        new: &str,
+    ) -> Result<Vec<u8>, (&'static str, String)> {
+        let args = Map::from_iter([
+            ("old".to_owned(), Value::String(old.to_owned())),
+            ("new".to_owned(), Value::String(new.to_owned())),
+        ]);
+        match replace(&args, input, &ExecutionContext::unrestricted()) {
+            Ok(Value::String(text)) => Ok(text.into_bytes()),
+            Ok(other) => panic!("replace returned {other:?}"),
+            Err(error) => Err((error.code, error.message)),
+        }
+    }
+
+    fn buffered_trim_final_lf(input: &[u8]) -> Result<Vec<u8>, (&'static str, String)> {
+        match trim_final_lf(&Map::new(), input) {
+            Ok(Value::String(text)) => Ok(text.into_bytes()),
+            Ok(other) => panic!("trim_final_lf returned {other:?}"),
+            Err(error) => Err((error.code, error.message)),
+        }
+    }
+
+    fn run_stream_parity(
+        input: &[u8],
+        expected: Result<Vec<u8>, (&'static str, String)>,
+        run_once: impl Fn(&mut dyn Read, &mut dyn Write, usize) -> Result<(), AppletError>,
+        prefix_fn: impl Fn(&[u8]) -> Vec<u8>,
+        label: &str,
+    ) {
+        for chunk_size in [1, 2, 3, 7, 64] {
+            for one_byte in [false, true] {
+                let mut sink = Vec::new();
+                let result = if one_byte {
+                    let mut reader = OneByte(input);
+                    run_once(&mut reader, &mut sink, chunk_size)
+                } else {
+                    let mut reader = Cursor::new(input);
+                    run_once(&mut reader, &mut sink, chunk_size)
+                }
+                .map_err(|error| (error.code, error.message));
+                match (&expected, &result) {
+                    (Ok(bytes), Ok(())) => {
+                        assert_eq!(
+                            &sink, bytes,
+                            "{label}: input {input:?}, chunk {chunk_size}, one_byte {one_byte}"
+                        );
+                    }
+                    (Err(expected_error), Err(actual_error)) => {
+                        assert_eq!(
+                            actual_error, expected_error,
+                            "{label}: input {input:?}, chunk {chunk_size}, one_byte {one_byte}"
+                        );
+                        let valid = match std::str::from_utf8(input) {
+                            Ok(_) => input.len(),
+                            Err(error) => error.valid_up_to(),
+                        };
+                        let prefix = prefix_fn(&input[..valid]);
+                        assert!(
+                            prefix.starts_with(&sink),
+                            "{label}: emitted bytes not a prefix of valid output for {input:?}, chunk {chunk_size}"
+                        );
+                    }
+                    _ => panic!(
+                        "{label}: buffered {expected:?} vs streamed {result:?} for {input:?}, chunk {chunk_size}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_lower_matches_buffered_across_chunk_sizes_and_final_sigma() {
+        let context = ExecutionContext::unrestricted();
+        let fixed: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"HELLO WORLD 123".to_vec(),
+            "Straße İΣ AΣ AΣB AΣ'B AΣ' A'Σ Σ ΣΣ AΣΣ Σ'a Σ'\u{0301}a A\u{0301}Σ\u{0301}!"
+                .as_bytes()
+                .to_vec(),
+            "αβγΣ δΣϵ Σ' 'Σ' AΣ_B".as_bytes().to_vec(),
+            b"OK\xFFtail".to_vec(),
+            b"A\xCE\xA3\xE2".to_vec(),
+            b"A\xCE".to_vec(),
+        ];
+        for input in &fixed {
+            run_stream_parity(
+                input,
+                buffered_lower(input),
+                |r, w, chunk| lower_stream(&Map::new(), r, w, &context, chunk),
+                |valid| buffered_lower(valid).expect("valid prefix"),
+                "lower_stream",
+            );
+        }
+        for length in 0..=40 {
+            let valid = mixed_utf8(length);
+            let mut with_sigma = valid.clone();
+            with_sigma.insert(length / 2, b'\'');
+            for ch in "Σ".as_bytes().iter().rev() {
+                with_sigma.insert(length / 2, *ch);
+            }
+            for input in [valid, with_sigma] {
+                run_stream_parity(
+                    &input,
+                    buffered_lower(&input),
+                    |r, w, chunk| lower_stream(&Map::new(), r, w, &context, chunk),
+                    |valid| buffered_lower(valid).expect("valid prefix"),
+                    "lower_stream",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_replace_matches_buffered_across_chunk_sizes_and_utf8_boundaries() {
+        let context = ExecutionContext::unrestricted();
+        let cases: [(&[u8], &str, &str); 10] = [
+            (b"", "a", "b"),
+            (b"abababa", "ababa", "X"),
+            (b"abababacababac", "ababac", "Z"),
+            (b"aaaaaaaa", "aaa", "12"),
+            (b"hello world", "world", ""),
+            ("é😊é😊é".as_bytes(), "😊é", "Ω!"),
+            ("Straße ß Σ".as_bytes(), "ß", "ss"),
+            (b"prefix\r\nmiddle\r\n", "\r\n", "\n"),
+            (b"ok\xFFababa", "aba", "X"),
+            (b"\xC3\xA9\xF0\x9F\x98\x8A\xF0\x9F", "😊", "X"),
+        ];
+        for (input, old, new) in cases {
+            let args = Map::from_iter([
+                ("old".to_owned(), Value::String(old.to_owned())),
+                ("new".to_owned(), Value::String(new.to_owned())),
+            ]);
+            run_stream_parity(
+                input,
+                buffered_replace(input, old, new),
+                |r, w, chunk| replace_stream(&args, r, w, &context, chunk),
+                |valid| buffered_replace(valid, old, new).expect("valid prefix"),
+                "replace_stream",
+            );
+        }
+        // Empty old needle is rejected identically to the buffered path.
+        let bad_args = Map::from_iter([
+            ("old".to_owned(), Value::String(String::new())),
+            ("new".to_owned(), Value::String("x".to_owned())),
+        ]);
+        let mut sink = Vec::new();
+        let err = replace_stream(
+            &bad_args,
+            &mut Cursor::new(b"abc".as_slice()),
+            &mut sink,
+            &context,
+            2,
+        )
+        .expect_err("empty old must be rejected");
+        let expected = buffered_replace(b"abc", "", "x").expect_err("buffered empty old");
+        assert_eq!((err.code, err.message), expected);
+    }
+
+    #[test]
+    fn streaming_trim_final_lf_matches_buffered_across_chunk_sizes() {
+        let context = ExecutionContext::unrestricted();
+        let cases: [&[u8]; 12] = [
+            b"",
+            b"\n",
+            b"\n\n",
+            b"\r",
+            b"\r\n",
+            b"\n\r",
+            b"abc",
+            b"abc\n",
+            b"abc\r\n",
+            b"abc\n\n",
+            "é😊\n".as_bytes(),
+            b"a\r\n\xFF",
+        ];
+        for input in cases {
+            run_stream_parity(
+                input,
+                buffered_trim_final_lf(input),
+                |r, w, chunk| trim_final_lf_stream(&Map::new(), r, w, &context, chunk),
+                |valid| buffered_trim_final_lf(valid).expect("valid prefix"),
+                "trim_final_lf_stream",
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_upper_and_lines_match_across_tiny_and_64_byte_chunks() {
+        let context = ExecutionContext::unrestricted();
+        let input = "a\r\né😊\nStraße\n\nend\r".as_bytes();
+        run_stream_parity(
+            input,
+            buffered_upper(input),
+            |r, w, chunk| upper_stream(&Map::new(), r, w, &context, chunk),
+            |valid| buffered_upper(valid).expect("valid prefix"),
+            "upper_stream",
+        );
+        let expected_lines = buffered_lines(input).expect("buffered lines");
+        for chunk_size in [1, 2, 3, 7, 64] {
+            let mut seen = Vec::new();
+            let mut on_line = |line: &str| -> Result<(), AppletError> {
+                seen.push(line.to_owned());
+                Ok(())
+            };
+            lines_stream(&mut Cursor::new(input), &context, chunk_size, &mut on_line).unwrap();
+            assert_eq!(seen, expected_lines, "lines_stream chunk {chunk_size}");
+        }
     }
 
     fn buffered_lines(input: &[u8]) -> Result<Vec<String>, (&'static str, String)> {

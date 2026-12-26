@@ -923,6 +923,91 @@ pub(super) fn capture_stdin(
         output.extend_from_slice(&chunk[..count]);
     }
 }
+
+/// Incremental reader over inherited stdin without changing its shared open-file-description
+/// flags. Mirrors [`capture_stdin`]: regular files read directly, while pipes, sockets and
+/// terminals poll in bounded slices so reads stay cancellable and deadline-bound.
+pub(super) struct StdinStream<'a> {
+    regular_file: bool,
+    signals: &'a Signals,
+    deadline: Option<Instant>,
+}
+
+impl<'a> StdinStream<'a> {
+    pub(super) fn new(signals: &'a Signals, deadline: Option<Instant>) -> Self {
+        Self {
+            regular_file: stdin_regular_file_size().is_some(),
+            signals,
+            deadline,
+        }
+    }
+}
+
+impl io::Read for StdinStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.signals.cancelled.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "workflow cancelled by signal",
+                ));
+            }
+            if let Err(error) = check_deadline(self.deadline) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, error.to_string()));
+            }
+            if !self.regular_file {
+                let wait = self
+                    .deadline
+                    .map_or(20, |end| poll_timeout_ms(end, Instant::now()));
+                // wait is 20 or poll_timeout_ms(), which lies in 0..=20, so it is a valid bounded timeout.
+                let (ready, revents) = match crate::platform::unix_ffi::poll_one(
+                    libc::STDIN_FILENO,
+                    libc::POLLIN,
+                    wait,
+                ) {
+                    Ok(result) => result,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                };
+                if ready == 0 {
+                    continue;
+                }
+                if self.signals.cancelled.load(Ordering::Relaxed) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "workflow cancelled by signal",
+                    ));
+                }
+                if let Err(error) = check_deadline(self.deadline) {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, error.to_string()));
+                }
+                if revents & libc::POLLNVAL != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "stdin is not an open file descriptor",
+                    ));
+                }
+            }
+            let count =
+                // SAFETY: buf is live for buf.len() bytes; POLLNVAL was checked and poll reported readiness.
+                unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+            if count < 0 {
+                let error = io::Error::last_os_error();
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) {
+                    continue;
+                }
+                return Err(error);
+            }
+            return Ok(count as usize);
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

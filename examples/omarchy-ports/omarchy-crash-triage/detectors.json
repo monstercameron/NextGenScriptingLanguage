@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "issue": 386,
+  "detectors": [
+    {
+      "category": "oom-killed",
+      "priority": 1,
+      "source": "deterministic",
+      "match": "substring-any-lowercase",
+      "phrases": [
+        "out of memory: killed process",
+        "oom-killer",
+        "memory cgroup out of memory",
+        "sigkill",
+        "signal 9 (kill)",
+        "killed by oom"
+      ],
+      "description": "Process terminated by the Linux OOM killer, memory cgroup limit, or SIGKILL under memory pressure."
+    },
+    {
+      "category": "sigsegv-null-deref",
+      "priority": 2,
+      "source": "deterministic",
+      "match": "substring-any-lowercase",
+      "phrases": [
+        "sigsegv",
+        "segmentation fault",
+        "null pointer dereference",
+        "signal 11 (segv)"
+      ],
+      "description": "Process crashed with SIGSEGV, segmentation fault, or null pointer / invalid memory dereference."
+    },
+    {
+      "category": "sigabrt-assert",
+      "priority": 3,
+      "source": "deterministic",
+      "match": "substring-any-lowercase",
+      "phrases": [
+        "sigabrt",
+        "assertion failed",
+        "signal 6 (abrt)",
+        "aborted (core dumped)",
+        "std::terminate"
+      ],
+      "description": "Process aborted with SIGABRT, failed assertion, or unhandled fatal termination."
+    },
+    {
+      "category": "missing-shared-library",
+      "priority": 4,
+      "source": "deterministic",
+      "match": "substring-any-lowercase",
+      "phrases": [
+        "error while loading shared libraries",
+        "cannot open shared object file",
+        "undefined symbol"
+      ],
+      "description": "Dynamic loader failed due to a missing shared library (.so) or unresolved symbol."
+    },
+    {
+      "category": "gpu-wayland-compositor",
+      "priority": 5,
+      "source": "deterministic",
+      "match": "substring-any-lowercase",
+      "phrases": [
+        "vulkan",
+        "vk_error",
+        "wl_display",
+        "wayland compositor",
+        "drm_ioctl",
+        "gpu hang",
+        "nvidia-drm",
+        "amdgpu"
+      ],
+      "description": "Crash involving Vulkan, GPU driver, DRM/kernel graphics module, or Wayland compositor state."
+    },
+    {
+      "category": "permission-sandbox-denial",
+      "priority": 6,
+      "source": "deterministic",
+      "match": "substring-any-lowercase",
+      "phrases": [
+        "permission denied",
+        "seccomp",
+        "sandbox violation",
+        "operation not permitted",
+        "apparmor=\"denied\"",
+        "avc:  denied"
+      ],
+      "description": "Failure or crash caused by permission denial, seccomp, AppArmor/SELinux, or sandbox policy."
+    }
+  ],
+  "closed_model_categories": [
+    "oom-killed",
+    "sigsegv-null-deref",
+    "sigabrt-assert",
+    "missing-shared-library",
+    "gpu-wayland-compositor",
+    "permission-sandbox-denial",
+    "post-update-regression",
+    "third-party-extension",
+    "config-triggered",
+    "upstream-bug",
+    "unknown",
+    "needs-human-handoff"
+  ],
+  "act_on_categories": [
+    "oom-killed",
+    "sigsegv-null-deref",
+    "sigabrt-assert",
+    "missing-shared-library",
+    "gpu-wayland-compositor",
+    "permission-sandbox-denial",
+    "post-update-regression",
+    "third-party-extension",
+    "config-triggered",
+    "upstream-bug",
+    "needs-human-handoff"
+  ],
+  "fallback_category": "unknown",
+  "fallback_handoff": "needs-human-handoff",
+  "minimum_confidence_percent": 85
+}

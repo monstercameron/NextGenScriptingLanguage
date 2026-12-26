@@ -100,32 +100,53 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install LLVM profile tools
+      - name: Install LLVM profile and perf tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends llvm
+          sudo apt-get install -y --no-install-recommends llvm linux-tools-common linux-tools-generic
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" || true
+      - name: Validate PGO plan (dry-run)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/pgo_train.py \
+            --output-dir target \
+            --profraw-dir "$PWD/target/pgo-data" \
+            --profdata "$PWD/target/execute.profdata" \
+            --manifest-dir manifests \
+            --training-runs 5 \
+            --compare-runs 7 \
+            --warmup 1 \
+            --min-speedup-pct 5.0 \
+            --max-size-growth-pct 10.0 \
+            --dry-run \
+            --json-out target/pgo-plan.json
       - name: Train and compare release PGO
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p target/pgo-data
-          cargo build --locked --release --bin execute
-          cp target/release/execute target/execute-pgo-baseline
-          size -A target/execute-pgo-baseline
-          python3 tools/bash_compare.py target/execute-pgo-baseline --manifest-dir manifests --runs 7 --warmup 1 --only startup --only builtin_loop --only spawn_loop --only text_upper --only json_get --only pipeline_5 --json-out target/pgo-baseline.json
-          RUSTFLAGS="-Cprofile-generate=$PWD/target/pgo-data" cargo build --locked --release --bin execute
-          python3 tools/bash_compare.py target/release/execute --manifest-dir manifests --runs 5 --warmup 1 --only startup --only builtin_loop --only spawn_loop --only text_upper --only json_get --only pipeline_5 --json-out target/pgo-training.json
-          for program in examples/*.program; do target/release/execute check "$program"; done
-          printf '{"sample":{"name":"profile","items":[1,2,3]}}\n' | target/release/execute run examples/json-compact.program >/dev/null
+          PGO_GENERATE_FLAG="-Cprofile-generate=$PWD/target/pgo-data"
+          PGO_USE_FLAG="-Cprofile-use=$PWD/target/execute.profdata"
+          python3 tools/pgo_train.py \
+            --output-dir target \
+            --profraw-dir "$PWD/target/pgo-data" \
+            --profdata "$PWD/target/execute.profdata" \
+            --manifest-dir manifests \
+            --training-runs 5 \
+            --compare-runs 7 \
+            --warmup 1 \
+            --min-speedup-pct 5.0 \
+            --max-size-growth-pct 10.0 \
+            --profile-generate-flag "$PGO_GENERATE_FLAG" \
+            --profile-use-flag "$PGO_USE_FLAG" \
+            --json-out target/pgo-report.json \
+            --markdown-out target/pgo-report.md
           test -n "$(find target/pgo-data -name '*.profraw' -print -quit)"
           llvm-profdata merge -o target/execute.profdata target/pgo-data
-          cp target/release/execute target/execute-pgo-instrumented
-          RUSTFLAGS="-Cprofile-use=$PWD/target/execute.profdata -Cllvm-args=-pgo-warn-missing-function" cargo build --locked --release --bin execute
-          cp target/release/execute target/execute-pgo
-          size -A target/execute-pgo
-          python3 tools/bash_compare.py target/execute-pgo --manifest-dir manifests --runs 7 --warmup 1 --only startup --only builtin_loop --only spawn_loop --only text_upper --only json_get --only pipeline_5 --json-out target/pgo-trained.json
-          for program in examples/*.program; do target/execute-pgo check "$program"; done
-          python3 tools/compare_latency.py --baseline target/execute-pgo-baseline --candidate target/execute-pgo --baseline-label baseline --candidate-label pgo --manifest-dir manifests --runs 7 --warmup 1 --json-out target/pgo-paired-latency.json
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat target/pgo-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
           python3 tools/bolt_profile.py evaluate \
             --baseline-json target/pgo-baseline.json \
             --candidate-json target/pgo-trained.json \
@@ -142,7 +163,9 @@ jobs:
         if: always()
         with:
           name: codegen-pgo-${{ github.sha }}
-          path: target/pgo-*.json
+          path: |
+            target/pgo-*.json
+            target/pgo-*.md
           if-no-files-found: warn
           retention-days: 30
 

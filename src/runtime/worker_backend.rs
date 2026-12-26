@@ -32,18 +32,27 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::io::AsHandle;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+#[cfg(any(unix, windows))]
+use std::sync::atomic::AtomicU64;
 #[cfg(any(unix, windows))]
 use std::sync::atomic::Ordering;
 #[cfg(any(unix, windows))]
 use std::sync::Condvar;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 const DEFAULT_POOL_CAPACITY: usize = 16;
 /// Upper bound for an explicitly configured worker pool.
 pub const MAX_POOL_CAPACITY: usize = 1024;
+const DEFAULT_MAX_PER_IDENTITY: usize = 8;
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(any(unix, windows))]
+const MAX_IDENTITY_CACHE_ENTRIES: usize = 1024;
+#[cfg(any(unix, windows))]
+const MAX_POLICY_CACHE_ENTRIES: usize = 1024;
 #[cfg(any(unix, windows))]
 const MAX_POOL_WAIT: Duration = Duration::from_secs(30);
 /// Bounded fallback wait for observing an unnotified `cancelled` flag while
@@ -68,6 +77,7 @@ pub(crate) struct WorkerLaunch {
     pub cwd: PathBuf,
     pub environment: Vec<(OsString, OsString)>,
     policy_fingerprint: Option<[u8; 32]>,
+    policy_token: Weak<Option<crate::capabilities::CapabilityPolicy>>,
     pub startup_arguments: Vec<OsString>,
     #[cfg(any(unix, windows))]
     pub protocol_version: u32,
@@ -102,11 +112,14 @@ impl WorkerLaunch {
             max_frame_bytes,
             max_stderr_bytes,
         } = limits;
+        let policy_before = registry.host_state::<Option<crate::capabilities::CapabilityPolicy>>();
         let policy_fingerprint = crate::capabilities::policy_fingerprint(&registry, &applet_name)?;
         let environment = crate::capabilities::effective_environment(&registry, &applet_name)?;
-        if crate::capabilities::policy_fingerprint(&registry, &applet_name)? != policy_fingerprint {
+        let policy_after = registry.host_state::<Option<crate::capabilities::CapabilityPolicy>>();
+        if !Arc::ptr_eq(&policy_before, &policy_after) {
             bail!("applet capability policy changed while preparing worker launch");
         }
+        let policy_token = Arc::downgrade(&policy_after);
         #[cfg(not(any(unix, windows)))]
         let _ = (protocol_version, timeout, max_frame_bytes, max_stderr_bytes);
         Ok(Self {
@@ -117,6 +130,7 @@ impl WorkerLaunch {
             cwd,
             environment,
             policy_fingerprint,
+            policy_token,
             startup_arguments,
             #[cfg(any(unix, windows))]
             protocol_version,
@@ -292,12 +306,13 @@ impl WorkerKey {
 
     #[cfg(any(unix, windows))]
     fn from_launch(
+        pool: &WorkerPool,
         launch: &WorkerLaunch,
         deadline: Option<Instant>,
         cancelled: &AtomicBool,
     ) -> Result<Self> {
         validate_launch(launch)?;
-        let content_identity = binary_identity(&launch.binary, deadline, cancelled)?;
+        let content_identity = pool.binary_identity(&launch.binary, deadline, cancelled)?;
         let mut environment = launch.environment.clone();
         environment.sort_by(|left, right| left.0.cmp(&right.0));
         for pair in environment.windows(2) {
@@ -319,6 +334,78 @@ impl WorkerKey {
 }
 
 #[cfg(any(unix, windows))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BinaryStatTuple {
+    canonical_path: PathBuf,
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+#[cfg(any(unix, windows))]
+impl BinaryStatTuple {
+    fn from_metadata(canonical_path: PathBuf, metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                canonical_path,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                length: metadata.len(),
+                modified: (metadata.mtime(), metadata.mtime_nsec()),
+                changed: (metadata.ctime(), metadata.ctime_nsec()),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            Self {
+                canonical_path,
+                device: 0,
+                inode: 0,
+                length: metadata.file_size(),
+                modified: (metadata.last_write_time() as i64, 0),
+                changed: (
+                    metadata.creation_time() as i64,
+                    i64::from(metadata.file_attributes()),
+                ),
+            }
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct CachedBinaryIdentity {
+    stat: BinaryStatTuple,
+    digest: [u8; 32],
+    last_used: u64,
+}
+
+#[cfg(any(unix, windows))]
+#[derive(Default)]
+struct BinaryIdentityCache {
+    entries: HashMap<PathBuf, CachedBinaryIdentity>,
+    clock: u64,
+}
+
+#[cfg(any(unix, windows))]
+struct CachedPolicyFingerprint {
+    policy: Weak<Option<crate::capabilities::CapabilityPolicy>>,
+    fingerprint: Option<[u8; 32]>,
+    last_used: u64,
+}
+
+#[cfg(any(unix, windows))]
+#[derive(Default)]
+struct PolicyFingerprintCache {
+    entries: HashMap<(usize, String), CachedPolicyFingerprint>,
+    clock: u64,
+}
+
+#[cfg(any(unix, windows))]
 struct WorkerSlot {
     id: u64,
     key: WorkerKey,
@@ -326,6 +413,8 @@ struct WorkerSlot {
     busy: bool,
     /// Recency tick of the last release; the least recent idle slot is evicted first.
     last_used: u64,
+    /// Monotonic timestamp when this slot became idle (`None` while busy).
+    last_used_at: Option<Instant>,
 }
 
 #[cfg(any(unix, windows))]
@@ -336,16 +425,33 @@ struct PoolState {
     clock: u64,
 }
 
-/// A fixed-size cache of persistent worker processes.
+/// A bounded cache of persistent worker processes.
 ///
 /// The pool is suitable for `Registry::host_state`: cloned registries share
 /// the same pool and dropping the last registry reference drops the pool,
 /// which kills and reaps all retained workers.
+///
+/// When capacity is reached, the pool evicts the least recently released idle
+/// worker. Idle workers may also be retired after an optional idle timeout,
+/// and multiple concurrent worker processes can serve the same identity up to
+/// `max_per_identity`.
 pub struct WorkerPool {
     capacity: usize,
+    max_per_identity: usize,
+    idle_timeout: Option<Duration>,
     #[cfg(any(unix, windows))]
     state: Mutex<PoolState>,
-    sensitivity_history: Mutex<HashMap<WorkerKey, crate::security::SensitivitySet>>,
+    /// Per-slot retained sensitivity labels so retiring one concurrent slot
+    /// for an identity never discards labels held by another live slot.
+    sensitivity_history: Mutex<HashMap<u64, (WorkerKey, crate::security::SensitivitySet)>>,
+    #[cfg(any(unix, windows))]
+    binary_identity_cache: Mutex<BinaryIdentityCache>,
+    #[cfg(any(unix, windows))]
+    binary_hash_count: AtomicU64,
+    #[cfg(any(unix, windows))]
+    policy_fingerprints: Mutex<PolicyFingerprintCache>,
+    #[cfg(any(unix, windows))]
+    policy_fingerprint_computations: AtomicU64,
     #[cfg(any(unix, windows))]
     changed: Condvar,
 }
@@ -359,31 +465,308 @@ impl Default for WorkerPool {
 impl WorkerPool {
     /// Create a pool with an explicit worker process budget.
     ///
-    /// The default pool retains at most 16 workers. Custom capacities must be
-    /// between 1 and [`MAX_POOL_CAPACITY`]. Workers are not evicted to make room
-    /// for a new identity; callers should choose a budget that fits their
-    /// registry's applet launch identities. Install a custom pool with
-    /// `Registry::set_host_state` before the first worker invocation.
+    /// The default pool retains at most 16 workers with up to 8 concurrent
+    /// workers per identity and a 60-second idle timeout. Custom capacities
+    /// must be between 1 and [`MAX_POOL_CAPACITY`]. When full, the least
+    /// recently released idle worker is evicted to admit a new worker. Install
+    /// a custom pool with `Registry::set_host_state` before the first worker
+    /// invocation.
     pub fn with_capacity(capacity: usize) -> Result<Self> {
         if capacity == 0 || capacity > MAX_POOL_CAPACITY {
             bail!("worker pool capacity must be between 1 and {MAX_POOL_CAPACITY}");
         }
         Ok(Self {
             capacity,
+            max_per_identity: capacity.min(DEFAULT_MAX_PER_IDENTITY),
+            idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             #[cfg(any(unix, windows))]
             state: Mutex::new(PoolState::default()),
             sensitivity_history: Mutex::new(HashMap::new()),
+            #[cfg(any(unix, windows))]
+            binary_identity_cache: Mutex::new(BinaryIdentityCache::default()),
+            #[cfg(any(unix, windows))]
+            binary_hash_count: AtomicU64::new(0),
+            #[cfg(any(unix, windows))]
+            policy_fingerprints: Mutex::new(PolicyFingerprintCache::default()),
+            #[cfg(any(unix, windows))]
+            policy_fingerprint_computations: AtomicU64::new(0),
             #[cfg(any(unix, windows))]
             changed: Condvar::new(),
         })
     }
 
+    /// Configure the maximum number of worker processes retained/active for a
+    /// single `(binary, policy)` identity. Setting this to `1` strictly
+    /// serializes concurrent calls for the same identity on one process.
+    #[allow(dead_code)]
+    pub fn with_per_identity_concurrency(mut self, limit: usize) -> Result<Self> {
+        if limit == 0 || limit > self.capacity {
+            bail!(
+                "worker pool per-identity concurrency must be between 1 and pool capacity {}",
+                self.capacity
+            );
+        }
+        self.max_per_identity = limit;
+        Ok(self)
+    }
+
+    /// Configure how long an idle worker may stay retained before eviction.
+    /// Pass `None` to disable time-based idle eviction.
+    #[allow(dead_code)]
+    pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Result<Self> {
+        if timeout.is_some_and(|duration| duration.is_zero()) {
+            bail!("worker pool idle timeout must be positive");
+        }
+        self.idle_timeout = timeout;
+        Ok(self)
+    }
+
+    /// Configured maximum number of worker processes across all identities.
+    #[allow(dead_code)]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Configured maximum number of concurrent worker processes per identity.
+    #[allow(dead_code)]
+    pub fn max_per_identity(&self) -> usize {
+        self.max_per_identity
+    }
+
+    /// Configured idle timeout for retained workers, if any.
+    #[allow(dead_code)]
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        self.idle_timeout
+    }
+
+    /// Evict and reap idle workers that have exceeded `idle_timeout`.
+    /// Returns the number of retired slots.
+    #[allow(dead_code)]
+    pub fn evict_expired_idle(&self) -> usize {
+        #[cfg(not(any(unix, windows)))]
+        {
+            0
+        }
+        #[cfg(any(unix, windows))]
+        {
+            let Some(timeout) = self.idle_timeout else {
+                return 0;
+            };
+            let now = Instant::now();
+            let expired = {
+                let mut state = self.lock_state();
+                let mut expired = Vec::new();
+                for slot in &mut state.slots {
+                    if !slot.busy
+                        && slot
+                            .last_used_at
+                            .is_some_and(|at| now.saturating_duration_since(at) >= timeout)
+                    {
+                        slot.busy = true;
+                        slot.last_used_at = None;
+                        expired.push((slot.id, slot.worker.take()));
+                    }
+                }
+                expired
+            };
+            if expired.is_empty() {
+                return 0;
+            }
+            let count = expired.len();
+            let mut ids = Vec::with_capacity(count);
+            for (id, worker) in expired {
+                drop(worker);
+                self.reset_slot_sensitivity_history(id);
+                ids.push(id);
+            }
+            let mut state = self.lock_state();
+            state.slots.retain(|slot| !ids.contains(&slot.id));
+            self.changed.notify_all();
+            count
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[allow(dead_code)]
+    pub(crate) fn binary_hash_count(&self) -> u64 {
+        self.binary_hash_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(any(unix, windows))]
+    #[allow(dead_code)]
+    pub(crate) fn policy_fingerprint_compute_count(&self) -> u64 {
+        self.policy_fingerprint_computations.load(Ordering::Relaxed)
+    }
+
+    #[cfg(any(unix, windows))]
+    #[allow(dead_code)]
+    pub(crate) fn retained_worker_count(&self) -> usize {
+        self.lock_state()
+            .slots
+            .iter()
+            .filter(|slot| slot.worker.is_some())
+            .count()
+    }
+
     /// Create an empty execution-scoped pool with this pool's validated
-    /// capacity. Service sessions use this to honor registry configuration
+    /// configuration. Service sessions use this to honor registry configuration
     /// without retaining workers or sensitivity history beyond the service.
     #[cfg(feature = "graph")]
     pub(crate) fn isolated_like(&self) -> Self {
-        Self::with_capacity(self.capacity).expect("existing worker pool capacity is valid")
+        Self {
+            capacity: self.capacity,
+            max_per_identity: self.max_per_identity,
+            idle_timeout: self.idle_timeout,
+            ..Self::with_capacity(self.capacity).expect("existing worker pool capacity is valid")
+        }
+    }
+
+    /// Resolve and cache an applet's capability policy fingerprint for this
+    /// pool. Cache entries are bound to the live `Arc<Option<CapabilityPolicy>>`
+    /// instance and immediately invalidated when `Registry::set_host_state`
+    /// installs a new policy.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn policy_fingerprint_for(
+        &self,
+        registry: &crate::manifest::Registry,
+        applet_name: &str,
+    ) -> Result<Option<[u8; 32]>> {
+        let current = registry.host_state::<Option<crate::capabilities::CapabilityPolicy>>();
+        let cache_key = (Arc::as_ptr(&current) as usize, applet_name.to_owned());
+        {
+            let mut cache = self
+                .policy_fingerprints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cache = &mut *cache;
+            if let Some(entry) = cache.entries.get_mut(&cache_key) {
+                if entry
+                    .policy
+                    .upgrade()
+                    .is_some_and(|cached| Arc::ptr_eq(&cached, &current))
+                {
+                    cache.clock = cache.clock.wrapping_add(1);
+                    entry.last_used = cache.clock;
+                    return Ok(entry.fingerprint);
+                }
+            }
+        }
+        self.policy_fingerprint_computations
+            .fetch_add(1, Ordering::Relaxed);
+        let fingerprint = crate::capabilities::policy_fingerprint(registry, applet_name)?;
+        let after = registry.host_state::<Option<crate::capabilities::CapabilityPolicy>>();
+        if Arc::ptr_eq(&current, &after) {
+            let mut cache = self
+                .policy_fingerprints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.entries.len() >= MAX_POLICY_CACHE_ENTRIES
+                && !cache.entries.contains_key(&cache_key)
+            {
+                if let Some(evict_key) = cache
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| key.clone())
+                {
+                    cache.entries.remove(&evict_key);
+                }
+            }
+            cache.clock = cache.clock.wrapping_add(1);
+            let last_used = cache.clock;
+            cache.entries.insert(
+                cache_key,
+                CachedPolicyFingerprint {
+                    policy: Arc::downgrade(&current),
+                    fingerprint,
+                    last_used,
+                },
+            );
+        }
+        Ok(fingerprint)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn binary_identity(
+        &self,
+        binary: &Path,
+        deadline: Option<Instant>,
+        cancelled: &AtomicBool,
+    ) -> Result<[u8; 32]> {
+        let canonical_path = std::fs::canonicalize(binary).with_context(|| {
+            format!(
+                "resolving persistent worker executable {}",
+                binary.display()
+            )
+        })?;
+        let metadata = std::fs::metadata(&canonical_path).with_context(|| {
+            format!(
+                "inspecting persistent worker executable {}",
+                binary.display()
+            )
+        })?;
+        let current_stat = BinaryStatTuple::from_metadata(canonical_path.clone(), &metadata);
+        {
+            let mut cache = self
+                .binary_identity_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cache = &mut *cache;
+            if let Some(entry) = cache.entries.get_mut(&canonical_path) {
+                if entry.stat == current_stat {
+                    cache.clock = cache.clock.wrapping_add(1);
+                    entry.last_used = cache.clock;
+                    return Ok(entry.digest);
+                }
+            }
+        }
+        let mut file = File::open(&canonical_path).with_context(|| {
+            format!("opening persistent worker executable {}", binary.display())
+        })?;
+        let opened_stat = BinaryStatTuple::from_metadata(
+            canonical_path.clone(),
+            &file.metadata().with_context(|| {
+                format!(
+                    "inspecting persistent worker executable {}",
+                    binary.display()
+                )
+            })?,
+        );
+        self.binary_hash_count.fetch_add(1, Ordering::Relaxed);
+        let digest = hash_binary_file(&mut file, deadline, cancelled)?;
+        let after_stat = file
+            .metadata()
+            .ok()
+            .map(|meta| BinaryStatTuple::from_metadata(canonical_path.clone(), &meta));
+        if after_stat.as_ref() == Some(&opened_stat) {
+            let mut cache = self
+                .binary_identity_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.entries.len() >= MAX_IDENTITY_CACHE_ENTRIES
+                && !cache.entries.contains_key(&canonical_path)
+            {
+                if let Some(evict_key) = cache
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| key.clone())
+                {
+                    cache.entries.remove(&evict_key);
+                }
+            }
+            cache.clock = cache.clock.wrapping_add(1);
+            let last_used = cache.clock;
+            cache.entries.insert(
+                canonical_path,
+                CachedBinaryIdentity {
+                    stat: opened_stat,
+                    digest,
+                    last_used,
+                },
+            );
+        }
+        Ok(digest)
     }
 
     pub(crate) const fn supported() -> bool {
@@ -414,7 +797,7 @@ impl WorkerPool {
         // Dispatch computes the full key under the request's deadline and
         // checks that exact process history before transmission.
         let mut sensitivities = crate::security::SensitivitySet::empty();
-        for (key, retained) in history.iter() {
+        for (_, (key, retained)) in history.iter() {
             if key.matches_launch_metadata(launch, &environment) {
                 sensitivities.extend(retained);
             }
@@ -464,10 +847,10 @@ impl WorkerPool {
             check_cancel_deadline(&request.cancelled, deadline)?;
             let request_frame = validate_request(&launch, &request)
                 .map_err(|error| as_worker_error(error, WorkerErrorKind::UnknownError))?;
-            ensure_policy_unchanged(&launch)
+            ensure_policy_unchanged(self, &launch)
                 .map_err(|error| as_worker_error(error, WorkerErrorKind::UnknownError))?;
 
-            let key = WorkerKey::from_launch(&launch, deadline, &request.cancelled)
+            let key = WorkerKey::from_launch(self, &launch, deadline, &request.cancelled)
                 .map_err(|error| as_worker_error(error, WorkerErrorKind::IoError))?;
             let mut lease = self.acquire(key.clone(), &request.cancelled, deadline)?;
             if let Err(error) = check_cancel_deadline(&request.cancelled, deadline) {
@@ -485,7 +868,7 @@ impl WorkerPool {
                         // before the current invocation began. Starting a new
                         // helper here is a new explicit request, not a replay.
                         drop(lease.worker.take());
-                        self.reset_sensitivity_history(&key);
+                        self.reset_slot_sensitivity_history(lease.id);
                     }
                     Err(error) => {
                         lease.invalidate();
@@ -509,6 +892,9 @@ impl WorkerPool {
                 .iter()
                 .any(|label| !request.sensitivity.contains(&label))
             {
+                if lease.worker.is_none() {
+                    lease.invalidate();
+                }
                 return Err(WorkerError::new(
                     WorkerErrorKind::UnknownError,
                     false,
@@ -523,7 +909,7 @@ impl WorkerPool {
 
             let mut spawned_process = false;
             if lease.worker.is_none() {
-                match WorkerProcess::spawn(&launch, &request.spawned) {
+                match WorkerProcess::spawn(self, &launch, &request.spawned) {
                     Ok(worker) => {
                         lease.worker = Some(worker);
                         spawned_process = true;
@@ -544,15 +930,15 @@ impl WorkerPool {
                 lease.invalidate();
                 return Err(error);
             }
-            if let Err(error) = ensure_policy_unchanged(&launch) {
+            if let Err(error) = ensure_policy_unchanged(self, &launch) {
                 lease.invalidate();
                 return Err(as_worker_error(error, WorkerErrorKind::UnknownError));
             }
 
-            // Publish labels while this request owns the serialized slot so
-            // concurrent workflow preflight can account for state about to be
-            // sent to the worker.
-            self.extend_sensitivity_history(&key, &request.sensitivity);
+            // Publish labels while this request owns the slot so concurrent
+            // workflow preflight and same-identity callers account for state
+            // about to be sent to the worker.
+            self.extend_slot_sensitivity_history(lease.id, &key, &request.sensitivity);
 
             let worker = lease
                 .worker
@@ -622,68 +1008,74 @@ impl WorkerPool {
         loop {
             check_cancel_deadline(cancelled, pool_deadline)
                 .context("waiting for persistent worker pool capacity")?;
+            if self.evict_expired_idle() > 0 {
+                continue;
+            }
             let mut state = self.lock_state();
 
-            if let Some(index) = state.slots.iter().position(|slot| slot.key == key) {
-                if state.slots[index].busy {
-                    let wait = pool_deadline
-                        .map(|until| until.saturating_duration_since(Instant::now()))
-                        .unwrap_or(MAX_POOL_WAIT)
-                        .min(IO_POLL_INTERVAL);
-                    let (guard, _) = self
-                        .changed
-                        .wait_timeout(state, wait)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    drop(guard);
-                    continue;
-                }
+            // Prefer reusing the most recently released idle slot for this identity
+            // so warm workers stay hot and colder duplicates expire first.
+            if let Some(index) = state
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| !slot.busy && slot.key == key)
+                .max_by_key(|(_, slot)| slot.last_used)
+                .map(|(index, _)| index)
+            {
                 let id = state.slots[index].id;
                 state.slots[index].busy = true;
+                state.slots[index].last_used_at = None;
                 let worker = state.slots[index].worker.take();
                 return Ok(WorkerLease::new(self, id, worker));
             }
 
-            if state.slots.len() < self.capacity {
-                let id = next_slot_id(&mut state);
-                state.slots.push(WorkerSlot {
-                    id,
-                    key: key.clone(),
-                    worker: None,
-                    busy: true,
-                    last_used: 0,
-                });
-                return Ok(WorkerLease::new(self, id, None));
+            let slots_for_key = state.slots.iter().filter(|slot| slot.key == key).count();
+            if slots_for_key < self.max_per_identity {
+                if state.slots.len() < self.capacity {
+                    let id = next_slot_id(&mut state);
+                    state.slots.push(WorkerSlot {
+                        id,
+                        key: key.clone(),
+                        worker: None,
+                        busy: true,
+                        last_used: 0,
+                        last_used_at: None,
+                    });
+                    return Ok(WorkerLease::new(self, id, None));
+                }
+
+                // The pool is full. Destroy the least recently released idle worker to make
+                // room. The slot stays busy until its process is gone and its labels are
+                // cleared, as in release, so the freed slot never inherits old state.
+                if let Some(index) = least_recently_used_idle(&state) {
+                    let id = state.slots[index].id;
+                    state.slots[index].busy = true;
+                    state.slots[index].last_used_at = None;
+                    let worker = state.slots[index].worker.take();
+                    drop(state);
+                    drop(worker);
+                    self.reset_slot_sensitivity_history(id);
+                    self.remove_slot(id);
+                    continue;
+                }
+
+                // Every slot is serving a request: wait for one to be released, and give up
+                // with a capacity error once the pool's own wait budget has run out.
+                if capacity_until.is_some_and(|until| Instant::now() >= until) {
+                    return Err(WorkerError::new(
+                        WorkerErrorKind::CapacityError,
+                        false,
+                        None,
+                        format!(
+                            "persistent worker pool capacity {} is full; request was not started",
+                            self.capacity
+                        ),
+                    )
+                    .into());
+                }
             }
 
-            // The pool is full. Destroy the least recently released idle worker to make
-            // room. The slot stays busy until its process is gone and its labels are
-            // cleared, as in release, so the freed identity never inherits old state.
-            if let Some(index) = least_recently_used_idle(&state) {
-                let id = state.slots[index].id;
-                let evicted_key = state.slots[index].key.clone();
-                state.slots[index].busy = true;
-                let worker = state.slots[index].worker.take();
-                drop(state);
-                drop(worker);
-                self.reset_sensitivity_history(&evicted_key);
-                self.remove_slot(id);
-                continue;
-            }
-
-            // Every slot is serving a request: wait for one to be released, and give up
-            // with a capacity error once the pool's own wait budget has run out.
-            if capacity_until.is_some_and(|until| Instant::now() >= until) {
-                return Err(WorkerError::new(
-                    WorkerErrorKind::CapacityError,
-                    false,
-                    None,
-                    format!(
-                        "persistent worker pool capacity {} is full; request was not started",
-                        self.capacity
-                    ),
-                )
-                .into());
-            }
             let wait = pool_deadline
                 .map(|until| until.saturating_duration_since(Instant::now()))
                 .unwrap_or(MAX_POOL_WAIT)
@@ -714,17 +1106,23 @@ impl WorkerPool {
 
     #[cfg(any(unix, windows))]
     fn sensitivity_history_for_key(&self, key: &WorkerKey) -> crate::security::SensitivitySet {
-        self.sensitivity_history
+        let history = self
+            .sensitivity_history
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(key)
-            .cloned()
-            .unwrap_or_else(crate::security::SensitivitySet::empty)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut sensitivities = crate::security::SensitivitySet::empty();
+        for (_, (slot_key, retained)) in history.iter() {
+            if slot_key == key {
+                sensitivities.extend(retained);
+            }
+        }
+        sensitivities
     }
 
     #[cfg(any(unix, windows))]
-    fn extend_sensitivity_history(
+    fn extend_slot_sensitivity_history(
         &self,
+        slot_id: u64,
         key: &WorkerKey,
         sensitivities: &crate::security::SensitivitySet,
     ) {
@@ -733,17 +1131,18 @@ impl WorkerPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         history
-            .entry(key.clone())
-            .or_insert_with(crate::security::SensitivitySet::empty)
+            .entry(slot_id)
+            .or_insert_with(|| (key.clone(), crate::security::SensitivitySet::empty()))
+            .1
             .extend(sensitivities);
     }
 
     #[cfg(any(unix, windows))]
-    fn reset_sensitivity_history(&self, key: &WorkerKey) {
+    fn reset_slot_sensitivity_history(&self, slot_id: u64) {
         self.sensitivity_history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(key);
+            .remove(&slot_id);
     }
 
     #[cfg(any(unix, windows))]
@@ -753,10 +1152,12 @@ impl WorkerPool {
             {
                 let mut state = self.lock_state();
                 let tick = next_use_tick(&mut state);
+                let now = Instant::now();
                 if let Some(index) = state.slots.iter().position(|slot| slot.id == id) {
                     state.slots[index].worker = worker;
                     state.slots[index].busy = false;
                     state.slots[index].last_used = tick;
+                    state.slots[index].last_used_at = Some(now);
                 } else {
                     retired = worker;
                 }
@@ -771,16 +1172,8 @@ impl WorkerPool {
         // Keep the slot busy until its process is destroyed and its history
         // removed. A new identity-equivalent process must never inherit old
         // labels, and preflight must never miss labels for a live process.
-        let key = self
-            .lock_state()
-            .slots
-            .iter()
-            .find(|slot| slot.id == id)
-            .map(|slot| slot.key.clone());
         drop(worker);
-        if let Some(key) = key {
-            self.reset_sensitivity_history(&key);
-        }
+        self.reset_slot_sensitivity_history(id);
         let mut state = self.lock_state();
         if let Some(index) = state.slots.iter().position(|slot| slot.id == id) {
             state.slots.remove(index);
@@ -1072,10 +1465,10 @@ struct ExchangeFailure {
 
 #[cfg(any(unix, windows))]
 impl WorkerProcess {
-    fn spawn(launch: &WorkerLaunch, spawned: &AtomicBool) -> Result<Self> {
+    fn spawn(pool: &WorkerPool, launch: &WorkerLaunch, spawned: &AtomicBool) -> Result<Self> {
         use std::process::Stdio;
 
-        ensure_policy_unchanged(launch)?;
+        ensure_policy_unchanged(pool, launch)?;
         crate::security::capture_declared_environment_secrets(
             &launch.registry,
             &launch.applet_name,
@@ -2199,8 +2592,18 @@ fn patch_request_id(frame: &mut Vec<u8>, id: u64) -> std::io::Result<()> {
 }
 
 #[cfg(any(unix, windows))]
-fn ensure_policy_unchanged(launch: &WorkerLaunch) -> Result<()> {
-    if crate::capabilities::policy_fingerprint(&launch.registry, &launch.applet_name)?
+fn ensure_policy_unchanged(pool: &WorkerPool, launch: &WorkerLaunch) -> Result<()> {
+    let current = launch
+        .registry
+        .host_state::<Option<crate::capabilities::CapabilityPolicy>>();
+    if launch
+        .policy_token
+        .upgrade()
+        .is_some_and(|cached| Arc::ptr_eq(&cached, &current))
+    {
+        return Ok(());
+    }
+    if pool.policy_fingerprint_for(&launch.registry, &launch.applet_name)?
         != launch.policy_fingerprint
     {
         bail!("applet capability policy changed after worker launch configuration was prepared");
@@ -2222,13 +2625,11 @@ fn os_str_contains_nul(value: &OsStr) -> bool {
 }
 
 #[cfg(any(unix, windows))]
-fn binary_identity(
-    binary: &PathBuf,
+fn hash_binary_file(
+    file: &mut File,
     deadline: Option<Instant>,
     cancelled: &AtomicBool,
 ) -> Result<[u8; 32]> {
-    let mut file = File::open(binary)
-        .with_context(|| format!("opening persistent worker executable {}", binary.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -2294,6 +2695,7 @@ mod tests {
             cwd: PathBuf::from("."),
             environment: Vec::new(),
             policy_fingerprint: None,
+            policy_token: Weak::new(),
             startup_arguments: Vec::new(),
             protocol_version,
             timeout: Duration::from_secs(10),
@@ -2360,6 +2762,7 @@ mod tests {
                 worker: None,
                 busy: false,
                 last_used: 0,
+                last_used_at: None,
             }],
             next_id: u64::MAX,
             clock: 0,

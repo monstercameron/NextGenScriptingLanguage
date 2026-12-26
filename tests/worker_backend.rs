@@ -706,7 +706,12 @@ fn isolated_pool_forks_capacity_but_not_retained_workers() {
 fn concurrent_calls_for_one_identity_are_serialized_on_one_worker() {
     let _guard = lock_worker_tests();
     let directory = TempDir::new().expect("temporary worker directory");
-    let pool = Arc::new(WorkerPool::with_capacity(4).expect("valid worker capacity"));
+    let pool = Arc::new(
+        WorkerPool::with_capacity(4)
+            .expect("valid worker capacity")
+            .with_per_identity_concurrency(1)
+            .expect("explicit single-worker serialization"),
+    );
     let worker_launch = launch(&directory, "sequence");
     let calls = 12;
     let mut invocations = Vec::new();

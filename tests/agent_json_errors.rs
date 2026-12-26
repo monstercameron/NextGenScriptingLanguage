@@ -153,8 +153,9 @@ fn parse_failure_uses_the_catch_all_code_and_keeps_the_exit_status() {
     assert!(!flagged.status.success());
     assert_eq!(status_code(&plain), status_code(&flagged));
     let object = json_only(&flagged.stderr);
-    assert_eq!(object["code"], "execute_error");
-    assert_eq!(object["category"], "runtime");
+    assert_eq!(object["code"], "applet.unknown");
+    assert_eq!(object["category"], "static");
+    assert_eq!(object["span"]["line"], 1);
     assert_eq!(object["exit_code"], status_code(&flagged).unwrap());
 }
 

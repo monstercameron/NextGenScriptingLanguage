@@ -1460,16 +1460,24 @@ fn load_confirm_report(path: &Path) -> Result<serde_json::Value> {
         .read_to_end(&mut bytes)
         .with_context(|| format!("could not read --confirm-report {}", path.display()))?;
     if bytes.len() as u64 > MAX_CONFIRM_REPORT_BYTES {
-        bail!(
-            "--confirm-report {} is larger than {MAX_CONFIRM_REPORT_BYTES} bytes",
-            path.display()
-        );
+        return Err(anyhow::Error::new(flow::agent::errors::GateFailure::new(
+            flow::agent::errors::CODE_CONFIRM_MISMATCH,
+            "policy",
+            format!(
+                "--confirm-report {} is larger than {MAX_CONFIRM_REPORT_BYTES} bytes",
+                path.display()
+            ),
+        )));
     }
-    let report: serde_json::Value = serde_json::from_slice(&bytes).with_context(|| {
-        format!(
-            "--confirm-report {} is not a JSON what-if report",
-            path.display()
-        )
+    let report: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        anyhow::Error::new(flow::agent::errors::GateFailure::new(
+            flow::agent::errors::CODE_CONFIRM_MISMATCH,
+            "policy",
+            format!(
+                "--confirm-report {} is not a JSON what-if report: {error}",
+                path.display()
+            ),
+        ))
     })?;
     let is_report = report["protocol"]
         .as_str()
@@ -1477,10 +1485,14 @@ fn load_confirm_report(path: &Path) -> Result<serde_json::Value> {
         && report["plan"].is_object()
         && report["settings"].is_object();
     if !is_report {
-        bail!(
-            "--confirm-report {} is not a what-if report (run FILE --what-if --json writes one)",
-            path.display()
-        );
+        return Err(anyhow::Error::new(flow::agent::errors::GateFailure::new(
+            flow::agent::errors::CODE_CONFIRM_MISMATCH,
+            "policy",
+            format!(
+                "--confirm-report {} is not a what-if report (run FILE --what-if --json writes one)",
+                path.display()
+            ),
+        )));
     }
     Ok(report)
 }
@@ -1598,14 +1610,23 @@ fn enforce_policy_header(
     #[cfg(feature = "agent-advisory")]
     {
         flow::agent::policy::enforce_header(source, program, registry, &path.to_string_lossy())
+            .map_err(|error| {
+                anyhow::Error::new(flow::agent::errors::GateFailure::new(
+                    flow::agent::errors::CODE_POLICY_DENIED,
+                    "policy",
+                    format!("{error:#}"),
+                ))
+            })
     }
     #[cfg(not(feature = "agent-advisory"))]
     {
         let _ = (program, registry, path);
         if declares_policy_header(source) {
-            bail!(
-                "this build cannot enforce the program's execute-policy header; rebuild with the agent-advisory feature"
-            );
+            return Err(anyhow::Error::new(flow::agent::errors::GateFailure::new(
+                flow::agent::errors::CODE_POLICY_DENIED,
+                "policy",
+                "this build cannot enforce the program's execute-policy header; rebuild with the agent-advisory feature",
+            )));
         }
         Ok(())
     }
@@ -1661,7 +1682,17 @@ fn execute_workflow(args: Args, finite_check_snapshot: Option<FiniteCheckSnapsho
         None
     } else {
         match args.single_instance.as_deref() {
-            Some(path) => Some(flow::agent::instance::acquire(path)?),
+            Some(path) => Some(flow::agent::instance::acquire(path).map_err(|error| {
+                if error.to_string().contains("another instance holds") {
+                    anyhow::Error::new(flow::agent::errors::GateFailure::new(
+                        flow::agent::errors::CODE_INSTANCE_LOCKED,
+                        "execution",
+                        format!("{error:#}"),
+                    ))
+                } else {
+                    error
+                }
+            })?),
             None => None,
         }
     };
@@ -1715,9 +1746,11 @@ fn execute_workflow(args: Args, finite_check_snapshot: Option<FiniteCheckSnapsho
             && !args.what_if
             && declares_policy_header(&source)
         {
-            bail!(
-                "execute-policy headers are not enforced for graphs yet; remove the header or express the work as a program"
-            );
+            return Err(anyhow::Error::new(flow::agent::errors::GateFailure::new(
+                flow::agent::errors::CODE_POLICY_DENIED,
+                "policy",
+                "execute-policy headers are not enforced for graphs yet; remove the header or express the work as a program",
+            )));
         }
         // A capability policy decides which environment variables a graph may read,
         // before any input is resolved.
@@ -2283,16 +2316,31 @@ fn execute_workflow(args: Args, finite_check_snapshot: Option<FiniteCheckSnapsho
     // program file the program calls, so it is loaded before the program is parsed.
     let cwd = env::current_dir()?;
     let canonical_file = program_resolution_path(&args)?;
-    let program = flow::program_files::parse_source_resolved(
+    let program = match flow::program_files::parse_source_resolved(
         &canonical_file,
         &source,
         Some(flow::program_files::Access {
             registry: &registry,
             cwd: &cwd,
         }),
-    )
-    .with_context(|| format!("could not parse workflow {}", args.file.display()))?;
-    if matches!(args.command, "explain" | "inspect") {
+    ) {
+        Ok(program) => program,
+        Err(error) => {
+            if matches!(args.command, "explain" | "inspect" | "resume")
+                || args.what_if
+                || args.confirm.is_some()
+            {
+                if let Some(failure) =
+                    flow::agent::errors::static_parse_failure(&source, &args.file, &registry)
+                {
+                    return Err(failure.into());
+                }
+            }
+            return Err(error)
+                .with_context(|| format!("could not parse workflow {}", args.file.display()));
+        }
+    };
+    if matches!(args.command, "explain" | "inspect" | "run" | "resume") {
         // The same static errors `check` reports fail here too, with their code and span.
         flow::agent::errors::static_gate(&source, &args.file, &program, &registry)?;
     }
@@ -2409,7 +2457,8 @@ fn execute_workflow(args: Args, finite_check_snapshot: Option<FiniteCheckSnapsho
         bail!("--max-record-bytes applies only to listener programs");
     }
     if capability_policy.is_some() {
-        runtime::validate_with_arguments(&program, &registry, &inputs)?;
+        runtime::validate_with_arguments(&program, &registry, &inputs)
+            .map_err(|error| flow::agent::errors::map_validator_error(&source, error))?;
         if args.command == "explain" || args.what_if {
             flow::capabilities::preflight_plan(&program, &registry, &cwd)?;
         } else if args.record_dir.is_none() {
@@ -2426,7 +2475,8 @@ fn execute_workflow(args: Args, finite_check_snapshot: Option<FiniteCheckSnapsho
         if args.command != "run" {
             bail!("--what-if and --confirm apply only to run");
         }
-        runtime::validate_with_arguments(&program, &registry, &inputs)?;
+        runtime::validate_with_arguments(&program, &registry, &inputs)
+            .map_err(|error| flow::agent::errors::map_validator_error(&source, error))?;
         let path = args.file.to_string_lossy().into_owned();
         let legacy = args.explain_version == Some(1);
         let mut plan = if legacy {
@@ -2498,7 +2548,11 @@ fn execute_workflow(args: Args, finite_check_snapshot: Option<FiniteCheckSnapsho
                         message.push_str(&change);
                     }
                 }
-                bail!("{message}");
+                return Err(anyhow::Error::new(flow::agent::errors::GateFailure::new(
+                    flow::agent::what_if::CHANGED_CODE,
+                    "policy",
+                    message,
+                )));
             }
             // Bind the reviewed bytes to the bytes each spawn launches: every
             // native launch re-hashes against this map before its command is

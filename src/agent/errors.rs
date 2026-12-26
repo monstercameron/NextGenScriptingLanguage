@@ -30,6 +30,18 @@ pub const PROTOCOL: &str = "execute.error/1";
 /// The global flag, matched as a whole argument.
 pub const FLAG: &str = "--json-errors";
 
+/// Stable code for a `--confirm` refusal when the plan fingerprint changed
+/// (matches `agent::what_if::CHANGED_CODE`).
+pub const CODE_PLAN_CHANGED: &str = "plan.changed";
+/// Stable code for an `# execute-policy:` header refusal or violation.
+pub const CODE_POLICY_DENIED: &str = "policy.denied";
+/// Stable code for an invalid or mismatched `--confirm` / `--confirm-report`.
+pub const CODE_CONFIRM_MISMATCH: &str = "confirm.mismatch";
+/// Stable code when a checkpoint directory is locked by another process.
+pub const CODE_CHECKPOINT_LOCKED: &str = "checkpoint.locked";
+/// Stable code when another process holds the `--single-instance` lock file.
+pub const CODE_INSTANCE_LOCKED: &str = "instance.locked";
+
 static REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Remove every `--json-errors` argument and record the request. The remaining
@@ -62,9 +74,39 @@ pub fn enabled() -> bool {
     REQUESTED.load(Ordering::Relaxed)
 }
 
+/// A gate, policy, confirmation, or lock refusal with a stable code and
+/// category.
+#[derive(Debug)]
+pub struct GateFailure {
+    pub code: &'static str,
+    pub category: &'static str,
+    pub message: String,
+}
+
+impl GateFailure {
+    pub fn new(code: &'static str, category: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            category,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for GateFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GateFailure {}
+
 /// The stable `(code, category)` pair for an error chain.
 pub fn classify(error: &anyhow::Error) -> (&'static str, &'static str) {
     use crate::runtime::{AppletInvocationError, CommandFailed};
+    if let Some(failure) = error.downcast_ref::<GateFailure>() {
+        return (failure.code, failure.category);
+    }
     if error.downcast_ref::<CommandFailed>().is_some() {
         return ("command_failed", "process");
     }
@@ -82,6 +124,13 @@ pub fn classify(error: &anyhow::Error) -> (&'static str, &'static str) {
         .is_some()
     {
         return ("policy_denied", "policy");
+    }
+    if error.chain().any(|cause| {
+        let text = cause.to_string();
+        text.contains("checkpoint is already locked")
+            || text.contains("checkpoint is locked by a running process")
+    }) {
+        return (CODE_CHECKPOINT_LOCKED, "execution");
     }
     // RemoteApplicationError has no Display, so anyhow cannot downcast to it.
     // Remote application failures are reported under the generic code.
@@ -132,8 +181,8 @@ impl std::fmt::Display for StaticCheckFailure {
 
 impl std::error::Error for StaticCheckFailure {}
 
-/// Static validation shared by `explain` and `inspect`. The first error
-/// diagnostic fails the command before any output or effect.
+/// Static validation shared by `explain`, `inspect`, `run` and `resume`. The
+/// first error diagnostic fails the command before any output or effect.
 pub fn static_gate(
     source: &str,
     path: &Path,
@@ -152,9 +201,51 @@ pub fn static_gate_without_manifests(
     program: &Program,
     registry: &Registry,
 ) -> anyhow::Result<()> {
-    gate(source, path, program, registry, |diagnostic| {
-        !(diagnostic.code.starts_with("applet.") || diagnostic.code.starts_with("check.program"))
-    })
+    gate(source, path, program, registry, without_manifest_diagnostic)
+}
+
+/// Return the first static error diagnostic for source that failed to parse, so
+/// callers can report the registry code and span instead of `execute_error`.
+pub fn static_parse_failure(
+    source: &str,
+    path: &Path,
+    registry: &Registry,
+) -> Option<StaticCheckFailure> {
+    first_static_failure(source, path, registry, |_| true)
+}
+
+/// Like [`static_parse_failure`], for `help`, which loads no manifests.
+pub fn static_parse_failure_without_manifests(
+    source: &str,
+    path: &Path,
+    registry: &Registry,
+) -> Option<StaticCheckFailure> {
+    first_static_failure(source, path, registry, without_manifest_diagnostic)
+}
+
+/// Convert a validator error with a known static diagnostic into
+/// [`StaticCheckFailure`], leaving other errors unchanged.
+pub fn map_validator_error(source: &str, error: anyhow::Error) -> anyhow::Error {
+    match validator_diagnostic(source, &error) {
+        Some(diagnostic) => StaticCheckFailure { diagnostic }.into(),
+        None => error,
+    }
+}
+
+fn without_manifest_diagnostic(diagnostic: &Diagnostic) -> bool {
+    !(diagnostic.code.starts_with("applet.") || diagnostic.code.starts_with("check.program"))
+}
+
+fn first_static_failure(
+    source: &str,
+    path: &Path,
+    registry: &Registry,
+    keep: impl Fn(&Diagnostic) -> bool,
+) -> Option<StaticCheckFailure> {
+    crate::diagnostics::analyze_source_at(source, Some(path), registry)
+        .into_iter()
+        .find(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error && keep(diagnostic))
+        .map(|diagnostic| StaticCheckFailure { diagnostic })
 }
 
 fn gate(
@@ -164,21 +255,34 @@ fn gate(
     registry: &Registry,
     keep: impl Fn(&Diagnostic) -> bool,
 ) -> anyhow::Result<()> {
-    let first_error = crate::diagnostics::analyze_source_at(source, Some(path), registry)
-        .into_iter()
-        .find(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error && keep(diagnostic));
-    if let Some(diagnostic) = first_error {
-        return Err(StaticCheckFailure { diagnostic }.into());
+    if let Some(failure) = first_static_failure(source, path, registry, keep) {
+        return Err(failure.into());
     }
     // The analyzer does not type every program call's result, but the validator
-    // does. Its condition type error is reported as the static error it is, with
-    // the span of its line. Other validation errors keep their own path.
+    // does. Its condition and loop type errors are reported as the static errors
+    // they are, with the span of their line. Other validation errors keep their
+    // own path.
     if let Err(error) = crate::runtime::validate(program, registry) {
-        if let Some(diagnostic) = condition_type_error(source, &error) {
+        if let Some(diagnostic) = validator_diagnostic(source, &error) {
             return Err(StaticCheckFailure { diagnostic }.into());
         }
     }
     Ok(())
+}
+
+fn validator_diagnostic(source: &str, error: &anyhow::Error) -> Option<Diagnostic> {
+    if let Some(loop_error) = error.downcast_ref::<crate::runtime::ForEachInputTypeError>() {
+        let line = loop_error.line?;
+        return Some(Diagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: "check.type_mismatch".to_owned(),
+            message: loop_error.to_string(),
+            span: crate::diagnostics::source_line_span(source, line),
+            fixes: Vec::new(),
+            related: Vec::new(),
+        });
+    }
+    condition_type_error(source, error)
 }
 
 /// The `check.type_mismatch` diagnostic for a validator error of the form
@@ -252,5 +356,65 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(rendered.trim_end()).unwrap();
         assert_eq!(parsed["message"].as_str().unwrap(), message);
         assert_eq!(parsed["protocol"], super::PROTOCOL);
+    }
+
+    #[test]
+    fn gate_failures_report_stable_codes_and_categories() {
+        for (code, category) in [
+            (super::CODE_PLAN_CHANGED, "policy"),
+            (super::CODE_POLICY_DENIED, "policy"),
+            (super::CODE_CONFIRM_MISMATCH, "policy"),
+            (super::CODE_CHECKPOINT_LOCKED, "execution"),
+            (super::CODE_INSTANCE_LOCKED, "execution"),
+        ] {
+            let error = anyhow::Error::new(super::GateFailure::new(code, category, "refused"));
+            let rendered = super::render(&error, false, 1);
+            let parsed: serde_json::Value = serde_json::from_str(rendered.trim_end()).unwrap();
+            assert_eq!(parsed["protocol"], super::PROTOCOL);
+            assert_eq!(parsed["code"], code);
+            assert_eq!(parsed["category"], category);
+            assert_eq!(parsed["exit_code"], 1);
+            assert_eq!(parsed["message"], "refused");
+        }
+    }
+
+    #[test]
+    fn checkpoint_lock_errors_classify_as_checkpoint_locked() {
+        for message in [
+            "checkpoint is already locked: /tmp/ckpt",
+            "checkpoint is locked by a running process; stop it before resolving or repairing",
+        ] {
+            let error = anyhow::anyhow!("{message}");
+            assert_eq!(
+                super::classify(&error),
+                (super::CODE_CHECKPOINT_LOCKED, "execution")
+            );
+        }
+    }
+
+    #[test]
+    fn for_each_input_type_error_maps_to_check_type_mismatch_with_span() {
+        let source = "accept items as text\nfor each item in items\n  run \"true\"\n";
+        let error = anyhow::Error::new(crate::runtime::ForEachInputTypeError { line: Some(2) });
+        let mapped = super::map_validator_error(source, error);
+        let rendered = super::render(&mapped, false, 1);
+        let parsed: serde_json::Value = serde_json::from_str(rendered.trim_end()).unwrap();
+        assert_eq!(parsed["code"], "check.type_mismatch");
+        assert_eq!(parsed["category"], "static");
+        assert_eq!(parsed["span"]["line"], 2);
+    }
+
+    #[test]
+    fn static_parse_failure_reports_parse_code_and_span() {
+        let source = "then then then\n";
+        let registry = crate::manifest::Registry::default();
+        let failure =
+            super::static_parse_failure(source, std::path::Path::new("bad.program"), &registry)
+                .expect("expected parse diagnostic");
+        let rendered = super::render(&anyhow::Error::new(failure), false, 1);
+        let parsed: serde_json::Value = serde_json::from_str(rendered.trim_end()).unwrap();
+        assert_eq!(parsed["category"], "static");
+        assert_eq!(parsed["code"], "parse.syntax");
+        assert_eq!(parsed["span"]["line"], 1);
     }
 }

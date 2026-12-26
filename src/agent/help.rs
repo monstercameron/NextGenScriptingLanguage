@@ -72,7 +72,21 @@ pub fn cli_with_access(
     }
     let file = file.ok_or_else(|| anyhow!("{USAGE}"))?;
     let registry = access.registry;
-    let program = crate::program_files::parse_file(Path::new(file), Some(access))?;
+    let program = match crate::program_files::parse_file(Path::new(file), Some(access)) {
+        Ok(program) => program,
+        Err(error) => {
+            if let Ok(source) = std::fs::read_to_string(file) {
+                if let Some(failure) = super::errors::static_parse_failure_without_manifests(
+                    &source,
+                    Path::new(file),
+                    registry,
+                ) {
+                    return Err(failure.into());
+                }
+            }
+            return Err(error);
+        }
+    };
     let source = std::fs::read_to_string(file)?;
     super::errors::static_gate_without_manifests(&source, Path::new(file), &program, registry)?;
     if omarchy_metadata {

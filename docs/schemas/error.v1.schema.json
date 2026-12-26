@@ -17,6 +17,11 @@
             "applet_invocation_failed",
             "applet_failed",
             "policy_denied",
+            "policy.denied",
+            "plan.changed",
+            "confirm.mismatch",
+            "checkpoint.locked",
+            "instance.locked",
             "remote_failed",
             "auth_failed",
             "execution_failed",
@@ -28,7 +33,7 @@
         {
           "type": "string",
           "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)+$",
-          "description": "A diagnostic registry code, reported with category static."
+          "description": "A diagnostic registry code (reported with category static) or a dotted gate/policy/confirm/lock code."
         }
       ]
     },

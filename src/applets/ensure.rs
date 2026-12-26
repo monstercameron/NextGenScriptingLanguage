@@ -38,10 +38,12 @@ const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-/// Current bytes and Unix mode of a regular file.
+/// Current bytes, Unix mode, and ownership of a regular file.
 struct Current {
     bytes: Vec<u8>,
     mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
 }
 
 pub(super) fn ensure_file(
@@ -54,6 +56,8 @@ pub(super) fn ensure_file(
     let path = resolve_path(text, cwd);
     let content = required_string(args, "content")?;
     let mode = parse_mode(args)?;
+    let owner = parse_owner(args)?;
+    let group = parse_group(args)?;
     let current = read_current(&path, context)?;
     let content_matches = current
         .as_ref()
@@ -62,16 +66,50 @@ pub(super) fn ensure_file(
         (Some(wanted), Some(actual)) => wanted == actual,
         _ => true,
     };
-    let changed = !(content_matches && mode_matches);
-    if changed {
+    let owner_matches = match (owner, current.as_ref().and_then(|current| current.uid)) {
+        (Some(wanted), Some(actual)) => wanted == actual,
+        _ => true,
+    };
+    let group_matches = match (group, current.as_ref().and_then(|current| current.gid)) {
+        (Some(wanted), Some(actual)) => wanted == actual,
+        _ => true,
+    };
+    let needs_write = !(content_matches && mode_matches);
+    let needs_owner = owner.is_some() && !owner_matches;
+    let needs_group = group.is_some() && !group_matches;
+    let changed = needs_write || needs_owner || needs_group;
+    if needs_write {
         let expected = expected_hash(current.as_ref());
         write_locked(&path, content.as_bytes(), &expected, mode, None, context)?;
     }
-    Ok(json!({
+    if (needs_write && (owner.is_some() || group.is_some())) || needs_owner || needs_group {
+        let chown_uid = if needs_write || needs_owner {
+            owner
+        } else {
+            None
+        };
+        let chown_gid = if needs_write || needs_group {
+            group
+        } else {
+            None
+        };
+        set_owner_group(&path, chown_uid, chown_gid)?;
+        if let Some(wanted) = mode {
+            set_mode(&path, wanted)?;
+        }
+    }
+    let mut result = json!({
         "changed": changed,
         "path": text,
         "mode_applied": mode.is_some() && cfg!(unix),
-    }))
+    });
+    if owner.is_some() {
+        result["owner_applied"] = json!(true);
+    }
+    if group.is_some() {
+        result["group_applied"] = json!(true);
+    }
+    Ok(result)
 }
 
 pub(super) fn ensure_line(
@@ -508,6 +546,8 @@ pub(super) fn ensure_dir(
     let text = nonempty_path(args)?;
     let path = resolve_path(text, cwd);
     let mode = parse_mode(args)?;
+    let owner = parse_owner(args)?;
+    let group = parse_group(args)?;
     let metadata = match fs::metadata(&path) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
@@ -517,15 +557,28 @@ pub(super) fn ensure_dir(
     // operating system; only the slices between calls are interruptible.
     context.checkpoint()?;
     let changed = match metadata {
-        Some(metadata) if metadata.is_dir() => match (mode, file_mode(&metadata)) {
-            (Some(wanted), Some(actual)) if wanted != actual => {
+        Some(metadata) if metadata.is_dir() => {
+            let mode_changed = matches!((mode, file_mode(&metadata)), (Some(wanted), Some(actual)) if wanted != actual);
+            let owner_changed = matches!((owner, file_uid(&metadata)), (Some(wanted), Some(actual)) if wanted != actual);
+            let group_changed = matches!((group, file_gid(&metadata)), (Some(wanted), Some(actual)) if wanted != actual);
+            if owner_changed || group_changed {
                 context.checkpoint()?;
-                set_mode(&path, wanted)?;
+                set_owner_group(
+                    &path,
+                    owner_changed.then_some(owner).flatten(),
+                    group_changed.then_some(group).flatten(),
+                )?;
                 context.checkpoint()?;
-                true
             }
-            _ => false,
-        },
+            if mode_changed || ((owner_changed || group_changed) && mode.is_some()) {
+                if let Some(wanted) = mode {
+                    context.checkpoint()?;
+                    set_mode(&path, wanted)?;
+                    context.checkpoint()?;
+                }
+            }
+            mode_changed || owner_changed || group_changed
+        }
         Some(_) => {
             return Err(invalid(format!(
                 "path exists and is not a directory: {}",
@@ -537,6 +590,10 @@ pub(super) fn ensure_dir(
             fs::create_dir_all(&path)
                 .map_err(|error| io_error(error, format!("creating {}", path.display())))?;
             context.checkpoint()?;
+            if owner.is_some() || group.is_some() {
+                set_owner_group(&path, owner, group)?;
+                context.checkpoint()?;
+            }
             if let Some(wanted) = mode {
                 set_mode(&path, wanted)?;
             }
@@ -544,11 +601,18 @@ pub(super) fn ensure_dir(
             true
         }
     };
-    Ok(json!({
+    let mut result = json!({
         "changed": changed,
         "path": text,
         "mode_applied": mode.is_some() && cfg!(unix),
-    }))
+    });
+    if owner.is_some() {
+        result["owner_applied"] = json!(true);
+    }
+    if group.is_some() {
+        result["group_applied"] = json!(true);
+    }
+    Ok(result)
 }
 
 fn nonempty_path(args: &Map<String, Value>) -> Result<&str, AppletError> {
@@ -609,6 +673,8 @@ fn read_current(
     Ok(Some(Current {
         bytes,
         mode: file_mode(&metadata),
+        uid: file_uid(&metadata),
+        gid: file_gid(&metadata),
     }))
 }
 
@@ -709,6 +775,173 @@ fn file_mode(metadata: &fs::Metadata) -> Option<u32> {
 #[cfg(not(unix))]
 fn file_mode(_metadata: &fs::Metadata) -> Option<u32> {
     None
+}
+
+#[cfg(unix)]
+fn file_uid(metadata: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.uid())
+}
+
+#[cfg(not(unix))]
+fn file_uid(_metadata: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn file_gid(metadata: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.gid())
+}
+
+#[cfg(not(unix))]
+fn file_gid(_metadata: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+static PASSWD_GROUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+fn parse_owner(args: &Map<String, Value>) -> Result<Option<u32>, AppletError> {
+    let Some(value) = args.get("owner") else {
+        return Ok(None);
+    };
+    parse_id_or_name(value, "owner", lookup_uid).map(Some)
+}
+
+#[cfg(unix)]
+fn parse_group(args: &Map<String, Value>) -> Result<Option<u32>, AppletError> {
+    let Some(value) = args.get("group") else {
+        return Ok(None);
+    };
+    parse_id_or_name(value, "group", lookup_gid).map(Some)
+}
+
+#[cfg(not(unix))]
+fn parse_owner(args: &Map<String, Value>) -> Result<Option<u32>, AppletError> {
+    if args.contains_key("owner") {
+        return Err(invalid("args.owner is only supported on Unix"));
+    }
+    Ok(None)
+}
+
+#[cfg(not(unix))]
+fn parse_group(args: &Map<String, Value>) -> Result<Option<u32>, AppletError> {
+    if args.contains_key("group") {
+        return Err(invalid("args.group is only supported on Unix"));
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn parse_id_or_name(
+    value: &Value,
+    field: &str,
+    lookup: fn(&str) -> Result<u32, AppletError>,
+) -> Result<u32, AppletError> {
+    match value {
+        Value::Number(number) => number
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "args.{field} must be a non-negative 32-bit integer or name"
+                ))
+            }),
+        Value::String(text) => {
+            if text.is_empty() || text.contains('\0') || text.trim() != text {
+                return Err(invalid(format!(
+                    "args.{field} must be a nonempty name or numeric id without surrounding whitespace or NUL"
+                )));
+            }
+            if text.bytes().all(|byte| byte.is_ascii_digit()) {
+                text.parse::<u32>().map_err(|_| {
+                    invalid(format!(
+                        "args.{field} {text:?} is out of range for a 32-bit id"
+                    ))
+                })
+            } else {
+                lookup(text)
+            }
+        }
+        _ => Err(invalid(format!(
+            "args.{field} must be a user/group name string or numeric id"
+        ))),
+    }
+}
+
+#[cfg(unix)]
+fn lookup_uid(name: &str) -> Result<u32, AppletError> {
+    let c_name =
+        std::ffi::CString::new(name).map_err(|_| invalid("args.owner must contain no NUL"))?;
+    let _guard = PASSWD_GROUP_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let pw = {
+        // SAFETY: `c_name` is NUL-terminated, and `PASSWD_GROUP_LOCK` serializes access to `getpwnam` static storage.
+        unsafe { libc::getpwnam(c_name.as_ptr()) }
+    };
+    if pw.is_null() {
+        return Err(invalid(format!("unknown owner user {name:?}")));
+    }
+    let uid = {
+        // SAFETY: `pw` is non-null and its static `passwd` storage stays valid while `PASSWD_GROUP_LOCK` is held.
+        unsafe { (*pw).pw_uid }
+    };
+    Ok(uid)
+}
+
+#[cfg(unix)]
+fn lookup_gid(name: &str) -> Result<u32, AppletError> {
+    let c_name =
+        std::ffi::CString::new(name).map_err(|_| invalid("args.group must contain no NUL"))?;
+    let _guard = PASSWD_GROUP_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let gr = {
+        // SAFETY: `c_name` is NUL-terminated, and `PASSWD_GROUP_LOCK` serializes access to `getgrnam` static storage.
+        unsafe { libc::getgrnam(c_name.as_ptr()) }
+    };
+    if gr.is_null() {
+        return Err(invalid(format!("unknown owner group {name:?}")));
+    }
+    let gid = {
+        // SAFETY: `gr` is non-null and its static `group` storage stays valid while `PASSWD_GROUP_LOCK` is held.
+        unsafe { (*gr).gr_gid }
+    };
+    Ok(gid)
+}
+
+#[cfg(unix)]
+fn set_owner_group(path: &Path, uid: Option<u32>, gid: Option<u32>) -> Result<(), AppletError> {
+    use std::os::unix::ffi::OsStrExt;
+    if uid.is_none() && gid.is_none() {
+        return Ok(());
+    }
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| invalid("args.path must contain no NUL"))?;
+    let uid_arg = uid.map_or(u32::MAX as libc::uid_t, |value| value as libc::uid_t);
+    let gid_arg = gid.map_or(u32::MAX as libc::gid_t, |value| value as libc::gid_t);
+    let status = {
+        // SAFETY: `c_path` is a valid NUL-terminated path for the duration of `chown`.
+        unsafe { libc::chown(c_path.as_ptr(), uid_arg, gid_arg) }
+    };
+    if status != 0 {
+        return Err(io_error(
+            std::io::Error::last_os_error(),
+            format!("setting owner/group on {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_owner_group(_path: &Path, uid: Option<u32>, gid: Option<u32>) -> Result<(), AppletError> {
+    if uid.is_some() || gid.is_some() {
+        return Err(invalid("owner/group changes are only supported on Unix"));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

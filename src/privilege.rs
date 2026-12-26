@@ -1967,6 +1967,385 @@ pub mod elevated {
         Ok(ElevatedCall { sudo, stdin })
     }
 
+    /// Flag passed to `execute-applet` when invoked in single-shot elevated mode.
+    pub const ELEVATED_FLAG: &str = "--elevated";
+
+    /// Polkit action id used for `pkexec` elevation of `execute-applet`.
+    pub const POLKIT_ACTION_ID: &str = "org.execute.applet";
+
+    /// Elevation transport selected by policy/configuration (never by program text).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum ElevationTransport {
+        /// Non-interactive sudo: `sudo -n -- <helper> --elevated`.
+        #[default]
+        Sudo,
+        /// Polkit elevation: `pkexec <helper> --elevated`.
+        Pkexec,
+    }
+
+    impl ElevationTransport {
+        /// Stable lowercase name for config/policy/explain output.
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Sudo => "sudo",
+                Self::Pkexec => "pkexec",
+            }
+        }
+
+        /// Parse a transport name from policy/configuration.
+        pub fn parse(value: &str) -> Option<Self> {
+            match value.trim() {
+                "sudo" => Some(Self::Sudo),
+                "pkexec" => Some(Self::Pkexec),
+                _ => None,
+            }
+        }
+    }
+
+    /// One elevation invocation as data (argv + sanitized env + stdin bytes).
+    /// The request always travels on standard input, never in argv.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct TransportCommand {
+        pub transport: ElevationTransport,
+        pub argv: Vec<OsString>,
+        pub env: &'static [(&'static str, &'static str)],
+        pub stdin: Vec<u8>,
+    }
+
+    /// Build a `sudo -n --` or `pkexec` invocation for `<helper> --elevated` with the
+    /// encoded request on standard input. Refuses relative or unnormalized helper paths.
+    pub fn transport_command(
+        transport: ElevationTransport,
+        helper: &str,
+        authorized: &Authorized,
+    ) -> Result<TransportCommand, TransportError> {
+        split_path(helper)
+            .map(|_| ())
+            .map_err(TransportError::HelperPath)?;
+        let stdin = encode_request(authorized.request()).map_err(TransportError::Request)?;
+        let (argv, env) = match transport {
+            ElevationTransport::Sudo => {
+                let sudo =
+                    non_interactive_call(&[OsString::from(helper), OsString::from(ELEVATED_FLAG)]);
+                (sudo.argv, sudo.env)
+            }
+            ElevationTransport::Pkexec => (
+                vec![
+                    OsString::from("pkexec"),
+                    OsString::from(helper),
+                    OsString::from(ELEVATED_FLAG),
+                ],
+                super::sudo_session::SUDO_ENV,
+            ),
+        };
+        Ok(TransportCommand {
+            transport,
+            argv,
+            env,
+            stdin,
+        })
+    }
+
+    /// Build a `pkexec <helper> --elevated` invocation with the request on standard input.
+    pub fn pkexec_call(
+        helper: &str,
+        authorized: &Authorized,
+    ) -> Result<TransportCommand, TransportError> {
+        transport_command(ElevationTransport::Pkexec, helper, authorized)
+    }
+
+    /// Escape XML text and attribute special characters.
+    fn xml_escape(input: &str) -> String {
+        let mut escaped = String::with_capacity(input.len());
+        for ch in input.chars() {
+            match ch {
+                '&' => escaped.push_str("&amp;"),
+                '<' => escaped.push_str("&lt;"),
+                '>' => escaped.push_str("&gt;"),
+                '"' => escaped.push_str("&quot;"),
+                '\'' => escaped.push_str("&apos;"),
+                other => escaped.push(other),
+            }
+        }
+        escaped
+    }
+
+    /// Generate the polkit `.policy` XML document for `org.execute.applet`.
+    ///
+    /// `helper_path` must be an absolute normalized path. The generated action pins
+    /// `org.freedesktop.policykit.exec.path` to `helper_path`, disables GUI exec, and
+    /// records the compiled-in allow-list in `org.execute.applet.allowlist`.
+    pub fn polkit_policy_xml(helper_path: &str) -> Result<String, PathRefusal> {
+        split_path(helper_path)?;
+        let escaped_helper = xml_escape(helper_path);
+        let allowlist = ALLOWED_APPLETS
+            .iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>()
+            .join(",");
+        Ok(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE policyconfig PUBLIC\n\
+             \x20\"-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN\"\n\
+             \x20\"http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd\">\n\
+             <policyconfig>\n\
+             \x20\x20<vendor>Execute</vendor>\n\
+             \x20\x20<vendor_url>https://github.com/monstercameron/NextGenScriptingLanguage</vendor_url>\n\
+             \x20\x20<action id=\"{POLKIT_ACTION_ID}\">\n\
+             \x20\x20\x20\x20<description>Run an allow-listed Execute applet with elevated privileges</description>\n\
+             \x20\x20\x20\x20<message>Authentication is required to run an elevated Execute applet</message>\n\
+             \x20\x20\x20\x20<defaults>\n\
+             \x20\x20\x20\x20\x20\x20<allow_any>auth_admin</allow_any>\n\
+             \x20\x20\x20\x20\x20\x20<allow_inactive>auth_admin</allow_inactive>\n\
+             \x20\x20\x20\x20\x20\x20<allow_active>auth_admin_keep</allow_active>\n\
+             \x20\x20\x20\x20</defaults>\n\
+             \x20\x20\x20\x20<annotate key=\"org.freedesktop.policykit.exec.path\">{escaped_helper}</annotate>\n\
+             \x20\x20\x20\x20<annotate key=\"org.freedesktop.policykit.exec.allow_gui\">false</annotate>\n\
+             \x20\x20\x20\x20<annotate key=\"org.execute.applet.allowlist\">{allowlist}</annotate>\n\
+             \x20\x20</action>\n\
+             </policyconfig>\n"
+        ))
+    }
+
+    /// Verify a policy-approved path against `root` AND, on Unix, traverse every
+    /// parent component via `openat` with `O_NOFOLLOW | O_DIRECTORY` and inspect the
+    /// final component with `O_NOFOLLOW`, refusing symlink traversal at the descriptor
+    /// level as well as via metadata checks.
+    pub fn verify_no_follow_at(
+        root: &Path,
+        path: &str,
+        policy: &ElevationPolicy,
+        expected: TargetKind,
+        owner: u32,
+    ) -> Result<VerifiedPath, PathRefusal> {
+        let verified = verify_with(root, path, policy, expected, owner, |location| {
+            fs::canonicalize(location)
+        })?;
+        #[cfg(unix)]
+        verify_chain_nofollow(root, path, expected, owner)?;
+        Ok(verified)
+    }
+
+    #[cfg(unix)]
+    fn open_parent_dir_nofollow(
+        root: &Path,
+        directories: &[&str],
+        owner: u32,
+    ) -> Result<fs::File, PathRefusal> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let map_dir_err = |error: io::Error| match error.raw_os_error() {
+            Some(libc::ELOOP) => PathRefusal::SymbolicLinkInParent,
+            Some(libc::ENOENT) => PathRefusal::ParentMissing,
+            Some(libc::ENOTDIR) => PathRefusal::ParentNotDirectory,
+            _ => PathRefusal::Unreadable,
+        };
+
+        let root_c = CString::new(root.as_os_str().as_bytes()).map_err(|_| PathRefusal::NulByte)?;
+        let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let root_fd = {
+            // SAFETY: `root_c` is a valid NUL-terminated path for the duration of `open`.
+            unsafe { libc::open(root_c.as_ptr(), dir_flags) }
+        };
+        if root_fd < 0 {
+            return Err(map_dir_err(io::Error::last_os_error()));
+        }
+        let mut dir = {
+            // SAFETY: `root_fd` is a newly opened descriptor returned by `open`; `OwnedFd` owns it exclusively.
+            let owned = unsafe { OwnedFd::from_raw_fd(root_fd) };
+            fs::File::from(owned)
+        };
+        let root_meta = dir.metadata().map_err(|error| io_refusal(&error))?;
+        if let Some(refusal) = ancestor_refusal(&root_meta, owner) {
+            return Err(refusal);
+        }
+
+        for component in directories {
+            let part_c = CString::new(*component).map_err(|_| PathRefusal::NulByte)?;
+            let next_fd = {
+                // SAFETY: `dir.as_raw_fd()` is an open directory fd and `part_c` is a valid NUL-terminated component.
+                unsafe { libc::openat(dir.as_raw_fd(), part_c.as_ptr(), dir_flags) }
+            };
+            if next_fd < 0 {
+                return Err(map_dir_err(io::Error::last_os_error()));
+            }
+            let next = {
+                // SAFETY: `next_fd` is a newly opened descriptor returned by `openat`; `OwnedFd` owns it exclusively.
+                let owned = unsafe { OwnedFd::from_raw_fd(next_fd) };
+                fs::File::from(owned)
+            };
+            let meta = next.metadata().map_err(|error| io_refusal(&error))?;
+            if let Some(refusal) = ancestor_refusal(&meta, owner) {
+                return Err(refusal);
+            }
+            dir = next;
+        }
+        Ok(dir)
+    }
+
+    #[cfg(unix)]
+    fn verify_chain_nofollow(
+        root: &Path,
+        path: &str,
+        expected: TargetKind,
+        owner: u32,
+    ) -> Result<(), PathRefusal> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let parts = split_path(path)?;
+        let Some((name, directories)) = parts.split_last() else {
+            return Err(PathRefusal::Empty);
+        };
+        let dir = open_parent_dir_nofollow(root, directories, owner)?;
+        let name_c = CString::new(*name).map_err(|_| PathRefusal::NulByte)?;
+        let flags = match expected {
+            TargetKind::RegularFile => {
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK
+            }
+            TargetKind::Directory => {
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            }
+        };
+        let target_fd = {
+            // SAFETY: `dir.as_raw_fd()` is an open directory fd and `name_c` is a valid NUL-terminated name.
+            unsafe { libc::openat(dir.as_raw_fd(), name_c.as_ptr(), flags) }
+        };
+        if target_fd < 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(libc::ENOENT) => Ok(()),
+                Some(libc::ELOOP) => Err(PathRefusal::SymbolicLinkTarget),
+                Some(libc::ENOTDIR) if expected == TargetKind::Directory => {
+                    Err(PathRefusal::NotDirectory)
+                }
+                _ => Err(PathRefusal::Unreadable),
+            };
+        }
+        let target = {
+            // SAFETY: `target_fd` is a newly opened descriptor returned by `openat`; `OwnedFd` owns it exclusively.
+            let owned = unsafe { OwnedFd::from_raw_fd(target_fd) };
+            fs::File::from(owned)
+        };
+        let meta = target.metadata().map_err(|error| io_refusal(&error))?;
+        match expected {
+            TargetKind::RegularFile if !meta.is_file() => Err(PathRefusal::NotRegularFile),
+            TargetKind::Directory if !meta.is_dir() => Err(PathRefusal::NotDirectory),
+            _ => Ok(()),
+        }
+    }
+
+    /// Open a regular target file for writing under `root` without following any symlink
+    /// in any parent directory or in the final component (`openat` with `O_NOFOLLOW`).
+    /// Does not pass `O_TRUNC`, so callers can inspect or replace safely after `fstat`.
+    #[cfg(unix)]
+    pub fn open_write_nofollow(
+        root: &Path,
+        path: &str,
+        policy: &ElevationPolicy,
+        owner: u32,
+        create_mode: u32,
+    ) -> Result<fs::File, PathRefusal> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        verify_with(
+            root,
+            path,
+            policy,
+            TargetKind::RegularFile,
+            owner,
+            |location| fs::canonicalize(location),
+        )?;
+        let parts = split_path(path)?;
+        let Some((name, directories)) = parts.split_last() else {
+            return Err(PathRefusal::Empty);
+        };
+        let dir = open_parent_dir_nofollow(root, directories, owner)?;
+        let name_c = CString::new(*name).map_err(|_| PathRefusal::NulByte)?;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        let mode = (create_mode & 0o644) as libc::c_uint;
+        let target_fd = {
+            // SAFETY: `dir.as_raw_fd()` is open, `name_c` is NUL-terminated, and `mode` is promoted to `c_uint` for variadic `openat`.
+            unsafe { libc::openat(dir.as_raw_fd(), name_c.as_ptr(), flags, mode) }
+        };
+        if target_fd < 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(libc::ELOOP) => Err(PathRefusal::SymbolicLinkTarget),
+                Some(libc::EISDIR) => Err(PathRefusal::NotRegularFile),
+                Some(libc::ENOENT) => Err(PathRefusal::ParentMissing),
+                _ => Err(PathRefusal::Unreadable),
+            };
+        }
+        let file = {
+            // SAFETY: `target_fd` is a newly opened descriptor returned by `openat`; `OwnedFd` owns it exclusively.
+            let owned = unsafe { OwnedFd::from_raw_fd(target_fd) };
+            fs::File::from(owned)
+        };
+        let meta = file.metadata().map_err(|error| io_refusal(&error))?;
+        if !meta.is_file() {
+            return Err(PathRefusal::NotRegularFile);
+        }
+        Ok(file)
+    }
+
+    /// Failure from validating, authorizing, or verifying an elevated request.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ElevationError {
+        Request(RequestError),
+        Refusal(Refusal),
+        Path {
+            applet: &'static str,
+            parameter: String,
+            path: String,
+            reason: PathRefusal,
+        },
+    }
+
+    impl fmt::Display for ElevationError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Request(error) => write!(formatter, "{error}"),
+                Self::Refusal(refusal) => write!(formatter, "{refusal}"),
+                Self::Path {
+                    applet,
+                    parameter,
+                    path,
+                    reason,
+                } => write!(
+                    formatter,
+                    "parameter {parameter:?} of {applet} refused on disk for {path:?}: {reason}"
+                ),
+            }
+        }
+    }
+
+    /// Validate an elevated request envelope, authorize it against `policy`, and verify
+    /// every on-disk path parameter under `root` without following symlinks (`O_NOFOLLOW`).
+    pub fn validate_and_verify_elevated(
+        request_bytes: &[u8],
+        policy: &ElevationPolicy,
+        root: &Path,
+        expected_owner: u32,
+    ) -> Result<Authorized, ElevationError> {
+        let request = decode_request(request_bytes).map_err(ElevationError::Request)?;
+        let authorized = authorize_elevated(&request, policy).map_err(ElevationError::Refusal)?;
+        for (parameter, path) in authorized.on_disk_paths() {
+            verify_no_follow_at(root, path, policy, authorized.target_kind(), expected_owner)
+                .map_err(|reason| ElevationError::Path {
+                    applet: authorized.applet(),
+                    parameter: parameter.to_string(),
+                    path: path.to_string(),
+                    reason,
+                })?;
+        }
+        Ok(authorized)
+    }
+
     /// What explain and what-if list for an elevated call. A content argument appears only as
     /// its SHA-256. Owner, group and mode appear when the spec declares them and the call sets
     /// them.

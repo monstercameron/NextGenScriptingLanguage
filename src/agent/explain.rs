@@ -121,6 +121,12 @@ struct Row {
     escapes_cwd: bool,
     resolved: Option<bool>,
     undeclared: bool,
+    /// True when the row invokes an elevated applet helper or requires root elevation.
+    /// Omitted from JSON when false so plans without elevated calls stay compatible with
+    /// strict `explain.v1`/`explain.v2` schemas.
+    elevated: bool,
+    /// Redacted audit details for an elevated call (paths, content sha256, mode, owner, group).
+    elevated_audit: Option<Json>,
     /// The declared `and retry` policy, shown on the command it applies to.
     retry: Option<Json>,
     /// The declared `and timeout` bound in milliseconds, shown on the
@@ -205,6 +211,12 @@ impl Row {
         }
         if !self.irreversible_effects.is_empty() {
             row["irreversible_effects"] = json!(self.irreversible_effects);
+        }
+        if self.elevated {
+            row["elevated"] = json!(true);
+        }
+        if let Some(audit) = &self.elevated_audit {
+            row["elevated_audit"] = audit.clone();
         }
         if let Some(condition) = &self.condition {
             row["condition"] = condition.clone();
@@ -1287,6 +1299,15 @@ impl Walker<'_> {
             // A quoted executable bypasses the catalog, so its effects are unknown.
             row.binary = Some(call.operation.clone());
             row.process = Some(true);
+            if is_elevated_direct_invocation(&call.operation, row.argv.as_deref()) {
+                row.elevated = true;
+                row.elevated_audit = Some(json!({
+                    "applet": null,
+                    "binary": call.operation,
+                    "transport": detect_elevation_transport(&call.operation),
+                    "arguments_redacted": true,
+                }));
+            }
             if let Some(cwd) = self.known_working_directory() {
                 let resolved = match path_override.as_ref() {
                     Some(PathOverride::Set {
@@ -1449,6 +1470,20 @@ impl Walker<'_> {
                         .iter()
                         .any(|effect| effect.starts_with("network.")),
                 );
+                let capability_elevated = contract
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == "privilege.elevate" || cap == "elevate.root");
+                let argv_elevated =
+                    is_elevated_direct_invocation(manifest.binary_for(call), row.argv.as_deref());
+                if capability_elevated || argv_elevated {
+                    row.elevated = true;
+                    row.elevated_audit = Some(redacted_elevated_audit(
+                        manifest.name_for(call),
+                        manifest.binary_for(call),
+                        &parameters,
+                    ));
+                }
             }
             None => row.undeclared = true,
         }
@@ -1953,19 +1988,143 @@ fn is_write_effect(effect: &str) -> bool {
     effect.starts_with("fs.write") || effect.starts_with("file.write") || effect.contains(".write")
 }
 
-/// Whether a row is a privileged step: an elevator, or a wrapper that can run
-/// another program. An invocation whose binary is unknown is privileged, so an
-/// unclassified step cannot pass as harmless. Both the written binary and the
-/// canonical resolved path are checked, so an absolute path, symlink, or alias
-/// to a listed launcher stays privileged, matching `check_privileged_launch`.
+/// Whether a row is a privileged step: an elevated applet call, an elevator,
+/// or a wrapper that can run another program. An invocation whose binary is
+/// unknown is privileged, so an unclassified step cannot pass as harmless. Both
+/// the written binary and the canonical resolved path are checked, so an
+/// absolute path, symlink, or alias to a listed launcher stays privileged,
+/// matching `check_privileged_launch`.
 fn row_privileged(row: &Row) -> bool {
-    row.invocation && is_privileged_step(row.binary.as_deref(), row.resolved_path.as_deref())
+    row.elevated
+        || (row.invocation
+            && is_privileged_step(row.binary.as_deref(), row.resolved_path.as_deref()))
+}
+
+fn is_elevated_flag(arg: &Json) -> bool {
+    matches!(
+        arg.as_str(),
+        Some(flag)
+            if flag == crate::privilege::elevated::ELEVATED_FLAG
+                || flag == crate::privilege::elevated::HELPER_SUBCOMMAND
+    )
+}
+
+fn is_elevated_direct_invocation(binary: &str, argv: Option<&[Json]>) -> bool {
+    let Some(argv) = argv else {
+        return false;
+    };
+    let has_flag = argv.iter().any(is_elevated_flag);
+    if !has_flag {
+        return false;
+    }
+    let normalized = crate::privilege::normalized_name(binary);
+    if normalized.as_deref() == Some("execute-applet") {
+        return true;
+    }
+    if crate::privilege::is_elevator(binary) {
+        return argv.iter().any(|arg| {
+            arg.as_str().is_some_and(|text| {
+                crate::privilege::normalized_name(text).as_deref() == Some("execute-applet")
+            })
+        });
+    }
+    false
+}
+
+fn detect_elevation_transport(binary: &str) -> &'static str {
+    match crate::privilege::normalized_name(binary).as_deref() {
+        Some("pkexec") => "pkexec",
+        Some("sudo") | Some("sudo-rs") => "sudo",
+        _ => "helper",
+    }
+}
+
+fn sha256_hex_string(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn redacted_elevated_audit(
+    applet: &str,
+    binary: &str,
+    parameters: &BTreeMap<String, Json>,
+) -> Json {
+    let mut paths = Vec::new();
+    let mut content = Vec::new();
+    let mut mode = None;
+    let mut owner = None;
+    let mut group = None;
+    for (name, value) in parameters {
+        match name.as_str() {
+            "path" | "lock" | "target" => {
+                if let Some(path) = value.as_str() {
+                    paths.push(json!({"parameter": name, "path": path}));
+                }
+            }
+            "content" | "line" | "value" => {
+                if let Some(text) = value.as_str() {
+                    content.push(
+                        json!({"parameter": name, "sha256": sha256_hex_string(text.as_bytes())}),
+                    );
+                }
+            }
+            "mode" => mode = Some(value.clone()),
+            "owner" => owner = Some(value.clone()),
+            "group" => group = Some(value.clone()),
+            _ => {}
+        }
+    }
+    let mut audit = json!({
+        "applet": applet,
+        "binary": binary,
+        "transport": detect_elevation_transport(binary),
+        "paths": paths,
+        "content": content,
+    });
+    if let Some(mode) = mode {
+        audit["mode"] = mode;
+    }
+    if let Some(owner) = owner {
+        audit["owner"] = owner;
+    }
+    if let Some(group) = group {
+        audit["group"] = group;
+    }
+    audit
+}
+
+/// Attach structured elevated applet audit records (from `privilege::elevated::audit_record`)
+/// to an explain plan JSON object. Plans with no elevated records keep their strict
+/// `explain.v1`/`explain.v2` shape unchanged.
+pub fn attach_elevated_calls(plan: &mut Json, records: &[crate::privilege::elevated::AuditRecord]) {
+    if records.is_empty() {
+        return;
+    }
+    let mut entries = plan
+        .get("elevated")
+        .and_then(Json::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for record in records {
+        entries.push(record.to_json());
+    }
+    let count = entries.len();
+    plan["elevated"] = Json::Array(entries);
+    if let Some(summary) = plan.get_mut("summary").and_then(Json::as_object_mut) {
+        summary.insert("elevated".to_owned(), json!(true));
+        summary.insert("elevated_invocations".to_owned(), json!(count));
+        summary.insert("privileged".to_owned(), json!(true));
+    }
 }
 
 fn summary_object(program_path: &str, rows: &[Row], legacy: bool) -> Json {
     let mut executables = BTreeSet::new();
     let mut write_effects = BTreeSet::new();
     let mut irreversible_effects = BTreeSet::new();
+    let mut elevated_entries = Vec::new();
     let mut write_paths = Vec::new();
     let mut runtime_write_paths = 0usize;
     let mut escaping_write_paths = 0usize;
@@ -1987,6 +2146,18 @@ fn summary_object(program_path: &str, rows: &[Row], legacy: bool) -> Json {
         }
         if row_privileged(row) {
             privileged_invocations += 1;
+        }
+        if row.elevated {
+            let mut entry = json!({
+                "step_id": row.id,
+                "line": row.line,
+                "applet": row.applet,
+                "binary": row.binary,
+            });
+            if let Some(audit) = &row.elevated_audit {
+                entry["audit"] = audit.clone();
+            }
+            elevated_entries.push(entry);
         }
         if row.undeclared {
             undeclared += 1;
@@ -2055,6 +2226,13 @@ fn summary_object(program_path: &str, rows: &[Row], legacy: bool) -> Json {
     // without one keep the existing summary shape.
     if !irreversible_effects.is_empty() {
         plan["summary"]["irreversible_effects"] = json!(irreversible_effects);
+    }
+    // Published only when at least one step is an elevated applet call, so plans
+    // without elevated steps remain valid under strict explain.v1/explain.v2 schemas.
+    if !elevated_entries.is_empty() {
+        plan["summary"]["elevated"] = json!(true);
+        plan["summary"]["elevated_invocations"] = json!(elevated_entries.len());
+        plan["elevated"] = Json::Array(elevated_entries);
     }
     plan
 }

@@ -23,6 +23,23 @@ fn main() {
         }
         return;
     }
+    if args.first().is_some_and(|arg| {
+        arg == "--elevated" || arg == flow::privilege::elevated::HELPER_SUBCOMMAND
+    }) {
+        match run_elevated(&args[1..]) {
+            Ok(output) => {
+                if let Err(error) = io::stdout().lock().write_all(&output) {
+                    eprintln!("execute-applet: stdout_error: {error}");
+                    std::process::exit(75);
+                }
+            }
+            Err(error) => {
+                eprintln!("execute-applet: {}: {}", error.code, error.message);
+                std::process::exit(error.exit_status());
+            }
+        }
+        return;
+    }
 
     let result = (|| {
         let (operation, args) = parse_invocation(&args)?;
@@ -424,6 +441,107 @@ fn request_error(code: &'static str, message: impl Into<String>) -> AppletError 
     }
 }
 
+fn run_elevated(args: &[String]) -> Result<Vec<u8>, AppletError> {
+    use flow::privilege::elevated::{
+        validate_and_verify_elevated, ElevationError, ElevationPolicy, MAX_REQUEST_BYTES, ROOT_UID,
+    };
+
+    let mut patterns: Vec<&str> = Vec::new();
+    let mut max_mode: Option<u32> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--allow-path" => {
+                let Some(pattern) = args.get(index + 1) else {
+                    return Err(request_error(
+                        "invalid_request",
+                        "--allow-path requires a path pattern argument",
+                    ));
+                };
+                patterns.push(pattern.as_str());
+                index += 2;
+            }
+            "--max-mode" => {
+                if max_mode.is_some() {
+                    return Err(request_error(
+                        "invalid_request",
+                        "--max-mode may only be specified once",
+                    ));
+                }
+                let Some(text) = args.get(index + 1) else {
+                    return Err(request_error(
+                        "invalid_request",
+                        "--max-mode requires an octal mode argument",
+                    ));
+                };
+                if text.is_empty()
+                    || text.len() > 4
+                    || !text.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
+                {
+                    return Err(request_error(
+                        "invalid_policy",
+                        format!("invalid --max-mode {text:?}: expected 1 to 4 octal digits"),
+                    ));
+                }
+                let parsed = u32::from_str_radix(text, 8).map_err(|_| {
+                    request_error(
+                        "invalid_policy",
+                        format!("invalid --max-mode {text:?}: not an octal mode"),
+                    )
+                })?;
+                max_mode = Some(parsed);
+                index += 2;
+            }
+            other => {
+                return Err(request_error(
+                    "invalid_request",
+                    format!("unexpected elevated flag or argument: {other:?}"),
+                ));
+            }
+        }
+    }
+
+    let mut policy = ElevationPolicy::new(patterns)
+        .map_err(|error| request_error("invalid_policy", error.to_string()))?;
+    if let Some(maximum) = max_mode {
+        policy = policy
+            .with_max_mode(maximum)
+            .map_err(|error| request_error("invalid_policy", error.to_string()))?;
+    }
+
+    let mut input = Vec::new();
+    io::stdin()
+        .take((MAX_REQUEST_BYTES + 1) as u64)
+        .read_to_end(&mut input)
+        .map_err(|error| request_error("stdin_error", error.to_string()))?;
+    if input.len() > MAX_REQUEST_BYTES {
+        return Err(request_error(
+            "input_too_large",
+            format!("elevated request exceeds {MAX_REQUEST_BYTES} bytes"),
+        ));
+    }
+
+    let root = std::path::Path::new("/");
+    let authorized =
+        validate_and_verify_elevated(&input, &policy, root, ROOT_UID).map_err(|error| {
+            let code = match error {
+                ElevationError::Request(_) => "invalid_request",
+                ElevationError::Refusal(_) => "elevated_refused",
+                ElevationError::Path { .. } => "elevated_path_refused",
+            };
+            request_error(code, error.to_string())
+        })?;
+
+    let mut dispatch_args = authorized.request().arguments().clone();
+    if authorized.applet() == "fs.write_atomic" {
+        dispatch_args
+            .entry("symlink_policy".to_string())
+            .or_insert_with(|| Value::String("reject".to_string()));
+    }
+    let result = flow::applets::execute_in_cwd(authorized.applet(), &dispatch_args, &[], root)?;
+    encode_output(result)
+}
+
 fn help() -> &'static str {
     "execute-applet OPERATION --args JSON_OBJECT\n\
      Reads optional raw bytes from stdin and writes one JSON value plus LF.\n\
@@ -456,7 +574,8 @@ fn help() -> &'static str {
      fs.write_atomic, fs.unlink_checked, fs.transaction, fs.transaction.recover,\n\
      jsonc.set,\n\
      jsonc.remove.\n\
-     Persistent workers use --worker and newline-delimited JSON frames."
+     Persistent workers use --worker and newline-delimited JSON frames.\n\
+     Elevated single-applet execution uses --elevated [--allow-path PATTERN]... [--max-mode OCTAL] (alias: elevated-applet)."
 }
 
 #[cfg(test)]

@@ -1301,6 +1301,47 @@ Inputs backed by `or environment "ENV_VAR"` stay sensitive by default (even when
 | 4 | Declared `with default VALUE` | Used when no higher source provides a value |
 | 5 (lowest) | Implicit `false` | Applies only to boolean flags without a default |
 
+### Long-running handler lifecycle
+
+Long-running services (`every`, `on schedule`, and `listen`) can run with an
+explicit lifecycle wrapper via `run_service_with_lifecycle` and
+`HandlerLifecycleHooks`:
+
+- **One-time setup (`setup`)**: an optional finite program (no trigger) that is
+  validated, capability-checked, and executed once before the trigger loop
+  starts. Any bindings it produces are committed into the service's bounded
+  state before the first tick or event.
+- **Bounded persistent state (`HandlerState`)**: a key-value map carried across
+  handler invocations and into `cleanup`. It enforces configurable `max_keys`
+  (default 256) and compact JSON `max_bytes` (default 64 KiB). Every insertion
+  and post-handler commit is transactional: exceeding either bound fails the
+  update without mutating the previously committed state. Per-event listener
+  bindings (`whenever a line arrives as <name>`), internal `@`-prefixed keys,
+  and untracked declared service inputs are excluded so they do not consume
+  state quota. Keys owned by `initial_state` or already tracked in state remain
+  persisted across runs even when declared via `accept`. Trace events report
+  only key and byte counts, never state values.
+- **Guaranteed bounded shutdown cleanup (`cleanup`)**: an optional finite
+  program validated before `setup` runs and executed once on shutdown—whether
+  the service ends at `max_runs`, reaches listener EOF, hits a handler or setup
+  error, or stops due to cancellation/deadline. Cleanup executes in the
+  runtime cleanup scope with its own `cleanup_timeout` budget (default 5
+  seconds) so shutdown cannot hang indefinitely and a repeat interrupt aborts
+  cleanup immediately. On normal exit, a cleanup error or timeout fails the
+  service; on an already failing or cancelled run, the primary error or
+  cancellation is preserved with the cleanup error attached as context.
+
+Existing stateless `run_service*` entry points remain unchanged, and durable
+pending-emission recovery and schedule state persistence continue to apply when
+enabled. Full details on triggers and restart policy remain in the
+[runtime reference](runtime-reference.md#listener-and-schedule-semantics).
+
+Note: post-execution binding capture from `setup` and handler invocations uses
+the runtime's `state_out` snapshot (`live::NodeState`), which is currently
+populated under `--features live`. Without that feature, `HandlerState` still
+validates bounds, exposes `initial_state` across `setup`, handlers, and
+`cleanup`, and enforces bounded shutdown cleanup.
+
 ## Operational reference links
 
 The following legacy section links point to their full descriptions in the

@@ -1641,7 +1641,18 @@ fn validate_finite(
     input_binding: Option<&str>,
 ) -> Result<()> {
     let names = input_binding.into_iter().map(str::to_owned).collect();
-    validate_with_inputs(program, registry, names, input_binding.is_some())
+    let extra_types = input_binding
+        .into_iter()
+        .map(|name| (name.to_owned(), crate::ast::InputType::Text))
+        .collect();
+    validate_inputs_with_types(
+        program,
+        registry,
+        names,
+        extra_types,
+        input_binding.is_some(),
+        false,
+    )
 }
 
 pub fn validate_with_inputs(
@@ -1733,21 +1744,35 @@ pub(crate) fn validate_live(
 fn validate_inputs(
     program: &Program,
     registry: &Registry,
+    names: BTreeSet<String>,
+    has_data: bool,
+    allow_rebinding: bool,
+) -> Result<()> {
+    validate_inputs_with_types(
+        program,
+        registry,
+        names,
+        BTreeMap::new(),
+        has_data,
+        allow_rebinding,
+    )
+}
+
+fn validate_inputs_with_types(
+    program: &Program,
+    registry: &Registry,
     mut names: BTreeSet<String>,
+    mut types: BTreeMap<String, crate::ast::InputType>,
     has_data: bool,
     allow_rebinding: bool,
 ) -> Result<()> {
     validate_discard_stderr_usage(program)?;
     calls::validate_definitions(program, registry)?;
     crate::inputs::validate(&program.inputs)?;
-    let types = program
-        .inputs
-        .iter()
-        .map(|d| {
-            names.insert(d.name.clone());
-            (d.name.clone(), d.kind)
-        })
-        .collect::<BTreeMap<_, _>>();
+    for d in &program.inputs {
+        names.insert(d.name.clone());
+        types.insert(d.name.clone(), d.kind);
+    }
     control::validate_shape(&program.steps, false)?;
     let initial_has_data = has_data;
     let mut flow = control::FlowState {

@@ -7,6 +7,7 @@ use crate::schedule::{
     refuse_if_symlink, CronSchedule, MissedRunPolicy, ScheduleState,
 };
 use chrono::{Datelike, Local, TimeZone, Timelike};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 #[cfg(unix)]
 use std::os::fd::RawFd;
@@ -513,24 +514,61 @@ fn fire(
         signals,
         || serde_json::json!({"event":"handler_start","run":result.runs + 1}),
     )?;
+    let lifecycle_active = active_lifecycle_installed();
     let finite = if let Some(journal) = journal.as_deref_mut() {
-        run_finite_inner_with_state_source(
-            FiniteRun {
-                program: body,
+        if lifecycle_active {
+            let state_snapshot = active_lifecycle_state_snapshot();
+            let (finite, updated_bindings) = run_finite_with_lifecycle_state(
+                body,
                 registry,
                 options,
                 signals,
-            },
-            FiniteStart {
                 input,
-                bindings: binding.into_iter().collect(),
-                journal: Some(journal),
+                binding,
+                &state_snapshot,
+                Some(journal),
                 state_source,
-                state_out: None,
-                job_supervisor: None,
-                job_last_uses: None,
-            },
-        )?
+            )?;
+            if let Some(updated) = updated_bindings {
+                commit_active_lifecycle_state(&updated)?;
+            }
+            finite
+        } else {
+            run_finite_inner_with_state_source(
+                FiniteRun {
+                    program: body,
+                    registry,
+                    options,
+                    signals,
+                },
+                FiniteStart {
+                    input,
+                    bindings: binding.into_iter().collect(),
+                    journal: Some(journal),
+                    state_source,
+                    state_out: None,
+                    job_supervisor: None,
+                    job_last_uses: None,
+                },
+            )?
+        }
+    } else if lifecycle_active {
+        let state_snapshot = active_lifecycle_state_snapshot();
+        let (finite, updated_bindings) = run_finite_with_lifecycle_state(
+            body,
+            registry,
+            options,
+            signals,
+            input,
+            binding,
+            &state_snapshot,
+            None,
+            FiniteStateSource::Fresh,
+        )?;
+        if let Some(updated) = updated_bindings {
+            commit_active_lifecycle_state(&updated)?;
+        }
+        finite
     } else {
         run_finite(body, registry, options, signals, input, binding)?
     };
@@ -1043,6 +1081,761 @@ fn supervise_listener_exit(
             })?;
             bail!("{escalated}");
         }
+    }
+}
+
+/// Default maximum number of persistent keys retained across handler invocations.
+// Re-export from src/runtime.rs when wiring #311 publicly.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const DEFAULT_HANDLER_STATE_MAX_KEYS: usize = 256;
+
+/// Default maximum compact JSON byte size for persistent handler state.
+// Re-export from src/runtime.rs when wiring #311 publicly.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const DEFAULT_HANDLER_STATE_MAX_BYTES: usize = 64 * 1024;
+
+/// Default wall-clock budget for lifecycle `cleanup` execution on shutdown.
+// Re-export from src/runtime.rs when wiring #311 publicly.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct CountingWriter {
+    count: usize,
+    limit: usize,
+}
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.count.saturating_add(buf.len());
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                format!("handler state exceeds max_bytes ({})", self.limit),
+            ));
+        }
+        self.count = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encoded_state_bytes(entries: &BTreeMap<String, Value>, max_bytes: usize) -> Result<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let mut writer = CountingWriter {
+        count: 0,
+        limit: max_bytes,
+    };
+    serde_json::to_writer(&mut writer, entries).map_err(|error| {
+        if error
+            .io_error_kind()
+            .is_some_and(|kind| kind == std::io::ErrorKind::WriteZero)
+        {
+            anyhow!("handler state exceeds max_bytes ({max_bytes})")
+        } else {
+            anyhow!("encoding handler state: {error}")
+        }
+    })?;
+    Ok(writer.count)
+}
+
+/// Bounded persistent key-value state carried across handler invocations in a
+/// long-running service.
+///
+/// Updates are transactional: any insertion or post-handler commit that would
+/// exceed `max_keys` or `max_bytes` fails without modifying the committed map.
+// Re-export from src/runtime.rs when wiring #311 publicly.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct HandlerState {
+    entries: BTreeMap<String, Value>,
+    max_keys: usize,
+    max_bytes: usize,
+    current_bytes: usize,
+}
+
+impl Default for HandlerState {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_HANDLER_STATE_MAX_KEYS,
+            DEFAULT_HANDLER_STATE_MAX_BYTES,
+        )
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl HandlerState {
+    /// Create an empty state map bounded by `max_keys` and `max_bytes`.
+    pub fn new(max_keys: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            max_keys,
+            max_bytes,
+            current_bytes: 0,
+        }
+    }
+
+    /// Build a bounded state map from initial entries, validating `max_keys`
+    /// and `max_bytes` up front.
+    pub fn from_entries(
+        entries: BTreeMap<String, Value>,
+        max_keys: usize,
+        max_bytes: usize,
+    ) -> Result<Self> {
+        if entries.len() > max_keys {
+            bail!(
+                "handler state has {} keys, exceeding max_keys ({max_keys})",
+                entries.len()
+            );
+        }
+        let current_bytes = encoded_state_bytes(&entries, max_bytes)?;
+        Ok(Self {
+            entries,
+            max_keys,
+            max_bytes,
+            current_bytes,
+        })
+    }
+
+    /// Look up a persisted binding by name.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.entries.get(key)
+    }
+
+    /// Insert or replace a single entry transactionally, enforcing `max_keys`
+    /// and `max_bytes` before committing the update.
+    pub fn set(&mut self, key: String, value: Value) -> Result<()> {
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_keys {
+            bail!("handler state exceeds max_keys ({})", self.max_keys);
+        }
+        let previous = self.entries.insert(key.clone(), value);
+        match encoded_state_bytes(&self.entries, self.max_bytes) {
+            Ok(bytes) => {
+                self.current_bytes = bytes;
+                Ok(())
+            }
+            Err(error) => {
+                match previous {
+                    Some(old) => {
+                        self.entries.insert(key, old);
+                    }
+                    None => {
+                        self.entries.remove(&key);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Remove a persisted binding if present and recompute the serialized byte count.
+    pub fn remove(&mut self, key: &str) -> Option<Value> {
+        let removed = self.entries.remove(key)?;
+        self.current_bytes = encoded_state_bytes(&self.entries, usize::MAX).unwrap_or(0);
+        Some(removed)
+    }
+
+    /// Borrow all committed persistent state entries.
+    pub fn entries(&self) -> &BTreeMap<String, Value> {
+        &self.entries
+    }
+
+    /// Consume the state and return its entries map.
+    pub fn into_entries(self) -> BTreeMap<String, Value> {
+        self.entries
+    }
+
+    /// Number of persisted keys.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no keys are currently persisted.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Serialized compact JSON size of the current entries map (0 when empty).
+    pub fn byte_len(&self) -> usize {
+        self.current_bytes
+    }
+
+    /// Configured maximum number of persisted keys.
+    pub fn max_keys(&self) -> usize {
+        self.max_keys
+    }
+
+    /// Configured maximum serialized JSON byte size.
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Transactionally commit post-execution bindings into this state map.
+    /// Keys listed in `excluded` and internal `@`-prefixed keys are skipped so
+    /// per-event listener payloads and unowned service inputs do not consume
+    /// persistent state quota. Keys already owned by this state remain tracked
+    /// even if a handler also declares them via `accept`.
+    pub fn apply_bindings(
+        &mut self,
+        next: &BTreeMap<String, Value>,
+        excluded: &BTreeSet<String>,
+    ) -> Result<()> {
+        self.apply_bindings_with_protected(next, excluded, &BTreeSet::new())
+    }
+
+    fn apply_bindings_with_protected(
+        &mut self,
+        next: &BTreeMap<String, Value>,
+        excluded_if_untracked: &BTreeSet<String>,
+        always_excluded: &BTreeSet<String>,
+    ) -> Result<()> {
+        let mut candidate = BTreeMap::new();
+        for (key, value) in next {
+            if key.starts_with('@') || always_excluded.contains(key) {
+                continue;
+            }
+            if excluded_if_untracked.contains(key) && !self.entries.contains_key(key) {
+                continue;
+            }
+            candidate.insert(key.clone(), value.clone());
+        }
+        if candidate.len() > self.max_keys {
+            bail!(
+                "handler state has {} keys, exceeding max_keys ({})",
+                candidate.len(),
+                self.max_keys
+            );
+        }
+        let next_bytes = encoded_state_bytes(&candidate, self.max_bytes)?;
+        self.entries = candidate;
+        self.current_bytes = next_bytes;
+        Ok(())
+    }
+}
+
+/// Lifecycle hooks and bounded cross-event state configuration for a
+/// long-running service handler.
+// Re-export from src/runtime.rs when wiring #311 publicly.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone)]
+pub struct HandlerLifecycleHooks {
+    /// Optional finite program executed once before the trigger loop starts.
+    pub setup: Option<Program>,
+    /// Optional finite program executed once during shutdown (normal exit,
+    /// EOF, handler error, or cancellation), bounded by `cleanup_timeout`.
+    pub cleanup: Option<Program>,
+    /// Initial persistent state bindings exposed to `setup`, every handler
+    /// invocation, and `cleanup`.
+    pub initial_state: BTreeMap<String, Value>,
+    /// Maximum number of persistent state keys retained across invocations.
+    pub max_state_keys: usize,
+    /// Maximum compact JSON byte size for persistent handler state.
+    pub max_state_bytes: usize,
+    /// Wall-clock timeout bounding `cleanup` execution so shutdown cannot hang.
+    pub cleanup_timeout: Duration,
+}
+
+impl Default for HandlerLifecycleHooks {
+    fn default() -> Self {
+        Self {
+            setup: None,
+            cleanup: None,
+            initial_state: BTreeMap::new(),
+            max_state_keys: DEFAULT_HANDLER_STATE_MAX_KEYS,
+            max_state_bytes: DEFAULT_HANDLER_STATE_MAX_BYTES,
+            cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
+        }
+    }
+}
+
+impl HandlerLifecycleHooks {
+    fn validate(&self) -> Result<HandlerState> {
+        deadline_after(Some(self.cleanup_timeout), "cleanup timeout")?;
+        HandlerState::from_entries(
+            self.initial_state.clone(),
+            self.max_state_keys,
+            self.max_state_bytes,
+        )
+    }
+}
+
+struct ActiveLifecycleState {
+    state: HandlerState,
+    excluded_if_untracked: BTreeSet<String>,
+    always_excluded: BTreeSet<String>,
+}
+
+thread_local! {
+    static ACTIVE_LIFECYCLE: RefCell<Option<ActiveLifecycleState>> = const { RefCell::new(None) };
+}
+
+static ACTIVE_LIFECYCLE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+struct LifecycleScopeGuard {
+    previous: Option<ActiveLifecycleState>,
+    finished: bool,
+}
+
+impl LifecycleScopeGuard {
+    fn enter(
+        state: HandlerState,
+        excluded_if_untracked: BTreeSet<String>,
+        always_excluded: BTreeSet<String>,
+    ) -> Self {
+        let previous = ACTIVE_LIFECYCLE.with(|slot| {
+            slot.borrow_mut().replace(ActiveLifecycleState {
+                state,
+                excluded_if_untracked,
+                always_excluded,
+            })
+        });
+        ACTIVE_LIFECYCLE_COUNT.fetch_add(1, Ordering::Relaxed);
+        Self {
+            previous,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self) -> HandlerState {
+        self.finished = true;
+        ACTIVE_LIFECYCLE_COUNT.fetch_sub(1, Ordering::Relaxed);
+        let prev = self.previous.take();
+        ACTIVE_LIFECYCLE
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), prev))
+            .map(|active| active.state)
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for LifecycleScopeGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        ACTIVE_LIFECYCLE_COUNT.fetch_sub(1, Ordering::Relaxed);
+        let prev = self.previous.take();
+        ACTIVE_LIFECYCLE.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+#[inline]
+fn active_lifecycle_installed() -> bool {
+    ACTIVE_LIFECYCLE_COUNT.load(Ordering::Relaxed) != 0
+}
+
+fn active_lifecycle_state_snapshot() -> BTreeMap<String, Value> {
+    ACTIVE_LIFECYCLE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|active| active.state.entries().clone())
+            .unwrap_or_default()
+    })
+}
+
+fn commit_active_lifecycle_state(next: &BTreeMap<String, Value>) -> Result<()> {
+    ACTIVE_LIFECYCLE.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        if let Some(active) = borrow.as_mut() {
+            active.state.apply_bindings_with_protected(
+                next,
+                &active.excluded_if_untracked,
+                &active.always_excluded,
+            )?;
+        }
+        Ok(())
+    })
+}
+
+fn lifecycle_excluded_keys(
+    program: &Program,
+    initial_state: &BTreeMap<String, Value>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut excluded_if_untracked = BTreeSet::new();
+    for input in &program.inputs {
+        if !initial_state.contains_key(&input.name) {
+            excluded_if_untracked.insert(input.name.clone());
+        }
+    }
+    let mut always_excluded = BTreeSet::new();
+    if let Some(Trigger::Listen { binding, .. }) = program.trigger.as_ref() {
+        always_excluded.insert(binding.clone());
+    }
+    (excluded_if_untracked, always_excluded)
+}
+
+fn hook_excluded_keys(
+    hook: &Program,
+    always_excluded: &BTreeSet<String>,
+    initial_state: &BTreeMap<String, Value>,
+) -> BTreeSet<String> {
+    let mut excluded = always_excluded.clone();
+    for input in &hook.inputs {
+        if !initial_state.contains_key(&input.name) {
+            excluded.insert(input.name.clone());
+        }
+    }
+    excluded
+}
+
+fn preflight_lifecycle_hook(
+    hook: &Program,
+    role: &str,
+    registry: &Registry,
+    options: &RunOptions,
+    cwd: &Path,
+    signals: &Signals,
+) -> Result<()> {
+    if hook.trigger.is_some() {
+        bail!("service lifecycle {role} hook must be a finite program without a trigger");
+    }
+    validate(hook, registry)
+        .with_context(|| format!("validating service lifecycle {role} hook"))?;
+    stopped(signals)?;
+    crate::capabilities::preflight_with_cache_directory(
+        hook,
+        registry,
+        cwd,
+        options.cache_directory.as_deref(),
+    )
+    .with_context(|| format!("checking capabilities for service lifecycle {role} hook"))?;
+    stopped(signals)?;
+    super::preflight_executables(hook, registry, cwd)
+        .with_context(|| format!("checking executables for service lifecycle {role} hook"))?;
+    Ok(())
+}
+
+/// Execute a finite program (`setup`, a handler body, or `cleanup`) with
+/// `state_bindings` merged beneath `event_binding`. Under `feature = "live"`,
+/// returns post-execution bindings captured via `live::NodeState` (`state_out`).
+#[allow(clippy::too_many_arguments)]
+fn run_finite_with_lifecycle_state(
+    program: &Program,
+    registry: &Registry,
+    options: &RunOptions,
+    signals: &Signals,
+    input: Input,
+    event_binding: Option<(String, Value)>,
+    state_bindings: &BTreeMap<String, Value>,
+    journal: Option<&mut Journal>,
+    state_source: FiniteStateSource,
+) -> Result<(RunResult, Option<BTreeMap<String, Value>>)> {
+    handoff::validate(program, journal.is_some())?;
+    let mut effective_inputs = options.inputs.clone();
+    for decl in &program.inputs {
+        if !effective_inputs.contains_key(&decl.name) {
+            if let Some(value) = state_bindings.get(&decl.name) {
+                effective_inputs.insert(decl.name.clone(), value.clone());
+            }
+        }
+    }
+    let effective_options = RunOptions {
+        inputs: effective_inputs,
+        ..options.clone()
+    };
+    let mut initial_bindings = state_bindings.clone();
+    for (name, value) in &options.inputs {
+        initial_bindings
+            .entry(name.clone())
+            .or_insert_with(|| value.clone());
+    }
+    if let Some((name, value)) = event_binding {
+        initial_bindings.insert(name, value);
+    }
+    let _job_run = signals.begin_job_run(options.max_output_bytes)?;
+    #[cfg(feature = "live")]
+    {
+        let mut next_state = live::NodeState {
+            cwd: PathBuf::new(),
+            bindings: BTreeMap::new(),
+            data: Vec::new(),
+        };
+        let mut handler_jobs = jobs::Supervisor::new(signals, options.max_output_bytes)?;
+        let finite = run_finite_inner_with_state_source(
+            FiniteRun {
+                program,
+                registry,
+                options: &effective_options,
+                signals,
+            },
+            FiniteStart {
+                input,
+                bindings: initial_bindings,
+                journal,
+                state_source,
+                state_out: Some(&mut next_state),
+                job_supervisor: Some(&mut handler_jobs),
+                job_last_uses: None,
+            },
+        )?;
+        if finite.exit.is_none() {
+            handler_jobs
+                .finish_scope(0)
+                .context("closing finite-program background job scope")?;
+        }
+        Ok((finite, Some(next_state.bindings)))
+    }
+    #[cfg(not(feature = "live"))]
+    {
+        let finite = run_finite_inner_with_state_source(
+            FiniteRun {
+                program,
+                registry,
+                options: &effective_options,
+                signals,
+            },
+            FiniteStart {
+                input,
+                bindings: initial_bindings,
+                journal,
+                state_source,
+                state_out: None,
+                job_supervisor: None,
+                job_last_uses: None,
+            },
+        )?;
+        Ok((finite, None))
+    }
+}
+
+fn run_lifecycle_cleanup(
+    cleanup: Option<&Program>,
+    registry: &Registry,
+    options: &RunOptions,
+    signals: &Signals,
+    state: &HandlerState,
+    cleanup_timeout: Duration,
+) -> Result<(usize, usize)> {
+    let Some(cleanup) = cleanup else {
+        return Ok((0, 0));
+    };
+    let cleanup_deadline = Instant::now()
+        .checked_add(cleanup_timeout)
+        .context("cleanup timeout is too large")?;
+    let cleanup_signals = signals.cleanup_scope(Some(cleanup_deadline));
+    let started = Instant::now();
+    trace_event(options.trace, &cleanup_signals, || {
+        serde_json::json!({
+            "event": "lifecycle_cleanup_start",
+            "state_keys": state.len(),
+            "state_bytes": state.byte_len(),
+        })
+    })?;
+    let outcome = run_finite_with_lifecycle_state(
+        cleanup,
+        registry,
+        options,
+        &cleanup_signals,
+        Input::Empty,
+        None,
+        state.entries(),
+        None,
+        FiniteStateSource::Fresh,
+    );
+    let _ = trace_event(options.trace, &cleanup_signals, || {
+        serde_json::json!({
+            "event": "lifecycle_cleanup_end",
+            "elapsed_us": started.elapsed().as_micros(),
+            "ok": outcome.is_ok(),
+        })
+    });
+    let (finite, _) = outcome.context("service lifecycle cleanup failed")?;
+    Ok((finite.launched_processes, finite.cache_hits))
+}
+
+/// Run a foreground service with one-time `setup`, bounded cross-event
+/// [`HandlerState`], and guaranteed bounded `cleanup` on normal completion
+/// (`max_runs`), listener EOF, handler failure, or cancellation/timeout.
+///
+/// Existing stateless `run_service*` entry points remain unchanged.
+// Re-export from src/runtime.rs when wiring #311 publicly.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn run_service_with_lifecycle(
+    program: &Program,
+    registry: &Registry,
+    options: &RunOptions,
+    limits: &ServiceLimits,
+    schedule: &ScheduleOptions,
+    hooks: &HandlerLifecycleHooks,
+    emit: impl FnMut(&[u8], &AtomicBool, Option<Instant>) -> Result<()>,
+) -> Result<(ServiceResult, HandlerState)> {
+    #[cfg(target_os = "linux")]
+    let _sandbox_probe_run = crate::platform::sandbox::begin_probe_run();
+    let signals = register_service_signals(options)?;
+    run_service_with_lifecycle_signals(
+        program, registry, options, limits, schedule, hooks, signals, emit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_service_with_lifecycle_signals(
+    program: &Program,
+    registry: &Registry,
+    options: &RunOptions,
+    limits: &ServiceLimits,
+    schedule: &ScheduleOptions,
+    hooks: &HandlerLifecycleHooks,
+    signals: Signals,
+    emit: impl FnMut(&[u8], &AtomicBool, Option<Instant>) -> Result<()>,
+) -> Result<(ServiceResult, HandlerState)> {
+    schedule.validate()?;
+    let mut state = hooks.validate()?;
+    let (excluded_if_untracked, always_excluded) =
+        lifecycle_excluded_keys(program, &hooks.initial_state);
+    let configured_cwd = fs::canonicalize(&options.working_directory)?;
+    let hook_options = RunOptions {
+        inputs: options.inputs.clone(),
+        cache_directory: options
+            .cache_directory
+            .as_ref()
+            .map(|path| configured_cwd.join(path)),
+        trace: options.trace,
+        max_output_bytes: options.max_output_bytes,
+        max_loop_iterations: options.max_loop_iterations,
+        loop_budget_scope: options.loop_budget_scope,
+        command_timeout: options.command_timeout,
+        fs_timeout: options.fs_timeout,
+        total_timeout: options.total_timeout,
+        kill_grace: options.kill_grace,
+        ..RunOptions::new(configured_cwd.clone())
+    };
+    stopped(&signals)?;
+    validate(program, registry)?;
+    stopped(&signals)?;
+    if let Some(setup) = hooks.setup.as_ref() {
+        preflight_lifecycle_hook(
+            setup,
+            "setup",
+            registry,
+            &hook_options,
+            &configured_cwd,
+            &signals,
+        )?;
+    }
+    if let Some(cleanup) = hooks.cleanup.as_ref() {
+        preflight_lifecycle_hook(
+            cleanup,
+            "cleanup",
+            registry,
+            &hook_options,
+            &configured_cwd,
+            &signals,
+        )?;
+    }
+
+    let mut setup_launched = 0usize;
+    let mut setup_cache_hits = 0usize;
+    if let Some(setup) = hooks.setup.as_ref() {
+        let setup_excluded = hook_excluded_keys(setup, &always_excluded, &hooks.initial_state);
+        let setup_outcome = run_finite_with_lifecycle_state(
+            setup,
+            registry,
+            &hook_options,
+            &signals,
+            Input::Empty,
+            None,
+            state.entries(),
+            None,
+            FiniteStateSource::Fresh,
+        )
+        .and_then(|(finite, updated)| {
+            if let Some(updated) = updated {
+                state.apply_bindings_with_protected(&updated, &setup_excluded, &always_excluded)?;
+            }
+            Ok(finite)
+        });
+        match setup_outcome {
+            Ok(finite) => {
+                setup_launched = finite.launched_processes;
+                setup_cache_hits = finite.cache_hits;
+                trace_event(hook_options.trace, &signals, || {
+                    serde_json::json!({
+                        "event": "lifecycle_setup",
+                        "state_keys": state.len(),
+                        "state_bytes": state.byte_len(),
+                    })
+                })?;
+            }
+            Err(setup_err) => {
+                if let Err(cleanup_err) = run_lifecycle_cleanup(
+                    hooks.cleanup.as_ref(),
+                    registry,
+                    &hook_options,
+                    &signals,
+                    &state,
+                    hooks.cleanup_timeout,
+                ) {
+                    return Err(setup_err.context(format!(
+                        "service lifecycle cleanup also failed: {cleanup_err:#}"
+                    )));
+                }
+                return Err(setup_err);
+            }
+        }
+    }
+
+    // Clone the cleanup signal handles before `signals` moves into `ServiceRequest`
+    // so bounded cleanup can still observe second interrupts and outer cancels.
+    let cleanup_signals_base = signals.cleanup_scope(None);
+    let supervision = SupervisionOptions::default();
+    let mut health = SupervisionHealth::default();
+    let mut service_inputs = options.inputs.clone();
+    for decl in &program.inputs {
+        if !service_inputs.contains_key(&decl.name) {
+            if let Some(value) = state.entries().get(&decl.name) {
+                service_inputs.insert(decl.name.clone(), value.clone());
+            }
+        }
+    }
+    let service_options = RunOptions {
+        inputs: service_inputs,
+        ..options.clone()
+    };
+    let guard = LifecycleScopeGuard::enter(state, excluded_if_untracked, always_excluded);
+    let service_result = run_service_with_signals(
+        ServiceRequest {
+            program,
+            registry,
+            options: &service_options,
+            limits,
+            checkpoint: None,
+            schedule_options: *schedule,
+            schedule_state: None,
+            signals,
+            additional_sensitivity: None,
+            supervision: &supervision,
+            health: &mut health,
+        },
+        emit,
+    );
+    let final_state = guard.finish();
+
+    let cleanup_result = run_lifecycle_cleanup(
+        hooks.cleanup.as_ref(),
+        registry,
+        &hook_options,
+        &cleanup_signals_base,
+        &final_state,
+        hooks.cleanup_timeout,
+    );
+
+    match (service_result, cleanup_result) {
+        (Ok(mut result), Ok((cleanup_launched, cleanup_cache_hits))) => {
+            result.launched_processes += setup_launched + cleanup_launched;
+            result.cache_hits += setup_cache_hits + cleanup_cache_hits;
+            Ok((result, final_state))
+        }
+        (Ok(_), Err(cleanup_err)) => Err(cleanup_err),
+        (Err(primary), Ok(_)) => Err(primary),
+        (Err(primary), Err(cleanup_err)) => Err(primary.context(format!(
+            "service lifecycle cleanup also failed: {cleanup_err:#}"
+        ))),
     }
 }
 
@@ -2715,5 +3508,108 @@ mod tests {
             format!("{err:#}").contains("cannot be combined with durable service checkpoints"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn lifecycle_cleanup_runs_on_external_cancellation() {
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("lifecycle.log");
+        let log_lit = serde_json::to_string(&log_path.to_string_lossy()).unwrap();
+        let setup = crate::parser::parse(&format!(
+            "use value \"setup\\n\"\nthen append to {log_lit}\n"
+        ))
+        .unwrap();
+        let cleanup = crate::parser::parse(&format!(
+            "use value \"cleanup\\n\"\nthen append to {log_lit}\n"
+        ))
+        .unwrap();
+        let program =
+            crate::parser::parse("every 60 seconds\n  then encode \"tick\" as json\n").unwrap();
+        let options = RunOptions {
+            max_output_bytes: 1024,
+            total_timeout: Some(Duration::from_secs(10)),
+            ..RunOptions::new(directory.path().to_owned())
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancelled);
+        let signals = Signals::with_cancellation_and_deadline(cancelled, false, None).unwrap();
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_worker.store(true, Ordering::Release);
+        });
+        let hooks = HandlerLifecycleHooks {
+            setup: Some(setup),
+            cleanup: Some(cleanup),
+            cleanup_timeout: Duration::from_secs(2),
+            ..HandlerLifecycleHooks::default()
+        };
+        let err = run_service_with_lifecycle_signals(
+            &program,
+            &Registry::default(),
+            &options,
+            &ServiceLimits {
+                max_runs: None,
+                max_record_bytes: 1024,
+            },
+            &ScheduleOptions::default(),
+            &hooks,
+            signals,
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        cancel_thread.join().unwrap();
+        assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap(),
+            "setup\ncleanup\n"
+        );
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn lifecycle_persists_state_across_ticks_and_into_cleanup() {
+        let directory = tempfile::tempdir().unwrap();
+        let cleanup_path = directory.path().join("final.txt");
+        let cleanup_lit = serde_json::to_string(&cleanup_path.to_string_lossy()).unwrap();
+        let setup = crate::parser::parse("use value \"booted\" as phase\n").unwrap();
+        let cleanup = crate::parser::parse(&format!(
+            "accept phase as text\naccept note as text\nuse value note\nthen save to {cleanup_lit}\n"
+        ))
+        .unwrap();
+        let program = crate::parser::parse(
+            "every 5 milliseconds\n  use value \"seen\" as note\n  then encode \"ok\" as json\n",
+        )
+        .unwrap();
+        let options = RunOptions {
+            max_output_bytes: 1024,
+            total_timeout: Some(Duration::from_secs(5)),
+            ..RunOptions::new(directory.path().to_owned())
+        };
+        let hooks = HandlerLifecycleHooks {
+            setup: Some(setup),
+            cleanup: Some(cleanup),
+            cleanup_timeout: Duration::from_secs(2),
+            ..HandlerLifecycleHooks::default()
+        };
+        let (result, state) = run_service_with_lifecycle(
+            &program,
+            &Registry::default(),
+            &options,
+            &ServiceLimits {
+                max_runs: Some(2),
+                max_record_bytes: 1024,
+            },
+            &ScheduleOptions::default(),
+            &hooks,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(result.runs, 2);
+        assert_eq!(
+            state.get("phase"),
+            Some(&Value::String("booted".to_owned()))
+        );
+        assert_eq!(state.get("note"), Some(&Value::String("seen".to_owned())));
+        assert_eq!(std::fs::read_to_string(&cleanup_path).unwrap(), "seen");
     }
 }

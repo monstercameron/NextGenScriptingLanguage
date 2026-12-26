@@ -109,9 +109,10 @@ pub(crate) use service::next_interval;
 pub(crate) use service::{run_program_module_service, ProgramServiceContext};
 pub use service::{
     run_service, run_service_checkpointed, run_service_checkpointed_with_schedule_options,
-    run_service_with_cancellation, run_service_with_schedule_options,
-    run_service_with_schedule_state, CalendarDedupPolicy, MissedTickPolicy, ScheduleOptions,
-    ServiceLimits, ServiceResult,
+    run_service_with_cancellation, run_service_with_lifecycle, run_service_with_schedule_options,
+    run_service_with_schedule_state, CalendarDedupPolicy, HandlerLifecycleHooks, HandlerState,
+    MissedTickPolicy, ScheduleOptions, ServiceLimits, ServiceResult, DEFAULT_CLEANUP_TIMEOUT,
+    DEFAULT_HANDLER_STATE_MAX_BYTES, DEFAULT_HANDLER_STATE_MAX_KEYS,
 };
 pub use stdio::{write_cancellable, write_diagnostic, write_exit_diagnostic, write_with_deadline};
 

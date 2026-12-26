@@ -1,3 +1,15 @@
+//! Bounded list operations and the shared item-limit contract.
+//!
+//! # Item-limit vs byte-bound contract
+//!
+//! [`ITEM_LIMIT`] (10,000,000 items) is shared by the list, CSV, glob, and JSON
+//! applets. It replaces the earlier 100,000-item ceiling so large array and
+//! tabular pipelines are governed by the byte budget (`super::shared::MAX_BYTES`,
+//! 16 MiB) and cooperative cancellation rather than an arbitrary row count.
+//! [`ITEM_LIMIT`] remains as a DoS backstop against inputs that pack extreme
+//! counts of tiny elements (such as empty arrays or single-digit integers) to
+//! exhaust memory before hitting the byte cap.
+
 use super::{checkpoint_work, invalid, AppletError, ExecutionContext};
 use serde_json::{Map, Value};
 
@@ -100,10 +112,14 @@ pub(super) fn run(
             Ok(Value::Array(values))
         }
         "list.enumerate" => {
-            let mut output = Vec::new();
-            for (index, item) in list(args, "items", context)?.iter().enumerate() {
+            let items = list(args, "items", context)?;
+            let mut output = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
                 checkpoint_work(context, index)?;
-                output.push(serde_json::json!({"index":index,"item":item}));
+                let mut entry = Map::new();
+                entry.insert("index".to_owned(), Value::from(index));
+                entry.insert("item".to_owned(), item.clone());
+                output.push(Value::Object(entry));
             }
             Ok(Value::Array(output))
         }

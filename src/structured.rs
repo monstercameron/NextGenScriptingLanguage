@@ -5,7 +5,7 @@ use serde::{
     de::{DeserializeSeed, MapAccess, SeqAccess, Visitor},
     Deserialize, Serialize,
 };
-use std::{collections::BTreeMap, io::Write};
+use std::{borrow::Cow, collections::BTreeMap, io::Write};
 
 pub(crate) fn from_json(value: serde_json::Value) -> Value {
     match value {
@@ -427,8 +427,6 @@ pub(crate) fn encode(value: &Value, limit: usize) -> Result<Vec<u8>> {
 }
 
 /// What one JSON pointer identified in a document parsed by [`walk_pointer`].
-// Not wired: the runtime has no single-use liveness for JSON bindings (see NEEDS).
-#[allow(dead_code)]
 pub(crate) enum PointerSelection {
     Absent,
     Found(serde_json::Value),
@@ -438,51 +436,182 @@ pub(crate) enum PointerSelection {
 
 /// The result of [`walk_pointer`]: the whole document's measured size and depth, plus the
 /// pointer's selection. The size is the compact length that `applets` checks against its limit.
-// Not wired: the runtime has no single-use liveness for JSON bindings (see NEEDS).
-#[allow(dead_code)]
 pub(crate) struct PointerWalk {
     pub(crate) encoded_bytes: usize,
     pub(crate) max_depth: usize,
     pub(crate) selected: PointerSelection,
 }
 
+/// The summary returned by [`walk_map_array`] and [`walk_filter_array`].
+pub(crate) struct ArrayWalk {
+    pub(crate) encoded_bytes: usize,
+    pub(crate) max_depth: usize,
+    pub(crate) found_array: bool,
+    pub(crate) array_error: Option<String>,
+}
+
 /// What a node does during the parse. `Skip` validates and measures a node that cannot
-/// affect the selection, `Path(n)` is the node that segment `n` must match, and `Build`
-/// materializes the selected value.
+/// affect the selection, `Path(n)` follows the target pointer segment `n`, `Build`
+/// materializes the value, `MapTarget`/`FilterTarget` stream over the selected array,
+/// and `MapSelect(n)` extracts one item's projection pointer without building sibling fields.
 #[derive(Clone, Copy)]
 enum WalkMode {
     Skip,
     Path(usize),
     Build,
+    MapTarget,
+    MapSelect(usize),
+    FilterTarget,
 }
 
-struct Walk<'p> {
+enum WalkGoal<'s, 'f> {
+    Pointer,
+    Skip,
+    Map {
+        select_segments: &'s [String],
+        on_item: &'f mut dyn FnMut(usize, PointerSelection) -> bool,
+    },
+    Filter {
+        on_item: &'f mut dyn FnMut(serde_json::Value) -> bool,
+    },
+}
+
+const LINEAR_KEY_LIMIT: usize = 32;
+
+struct Walk<'p, 'de, 's, 'f> {
     segments: &'p [String],
+    goal: WalkGoal<'s, 'f>,
     encoded_bytes: usize,
     max_depth: usize,
     selected: Option<PointerSelection>,
+    elem_selected: Option<PointerSelection>,
+    found_array: bool,
+    keep_streaming: bool,
+    /// Reusable buffer for duplicate-key checks on small objects in non-`Build` modes,
+    /// avoiding a per-object `HashSet` allocation across large arrays.
+    key_stack: Vec<Cow<'de, str>>,
 }
 
-impl Walk<'_> {
+impl Walk<'_, '_, '_, '_> {
     /// A pointer identifies at most one node, so the first outcome written is the only one.
     fn select(&mut self, outcome: PointerSelection) {
         if self.selected.is_none() {
             self.selected = Some(outcome);
         }
     }
+
+    fn record_selection(&mut self, mode: WalkMode, outcome: PointerSelection) {
+        match mode {
+            WalkMode::MapSelect(_) => {
+                if self.elem_selected.is_none() {
+                    self.elem_selected = Some(outcome);
+                }
+            }
+            _ => self.select(outcome),
+        }
+    }
+
+    fn active_segment(&self, mode: WalkMode) -> Option<&str> {
+        match (mode, &self.goal) {
+            (WalkMode::Path(position), _) => self.segments.get(position).map(String::as_str),
+            (
+                WalkMode::MapSelect(position),
+                WalkGoal::Map {
+                    select_segments, ..
+                },
+            ) => select_segments.get(position).map(String::as_str),
+            _ => None,
+        }
+    }
+
+    fn descend_from(&self, mode: WalkMode) -> WalkMode {
+        match (mode, &self.goal) {
+            (WalkMode::Path(position), WalkGoal::Pointer) => {
+                if position + 1 == self.segments.len() {
+                    WalkMode::Build
+                } else {
+                    WalkMode::Path(position + 1)
+                }
+            }
+            (WalkMode::Path(position), WalkGoal::Map { .. }) => {
+                if position + 1 == self.segments.len() {
+                    WalkMode::MapTarget
+                } else {
+                    WalkMode::Path(position + 1)
+                }
+            }
+            (WalkMode::Path(position), WalkGoal::Filter { .. }) => {
+                if position + 1 == self.segments.len() {
+                    WalkMode::FilterTarget
+                } else {
+                    WalkMode::Path(position + 1)
+                }
+            }
+            (
+                WalkMode::MapSelect(position),
+                WalkGoal::Map {
+                    select_segments, ..
+                },
+            ) => {
+                if position + 1 == select_segments.len() {
+                    WalkMode::Build
+                } else {
+                    WalkMode::MapSelect(position + 1)
+                }
+            }
+            _ => WalkMode::Skip,
+        }
+    }
 }
 
-struct Node<'w, 'p> {
-    walk: &'w mut Walk<'p>,
+struct Node<'w, 'p, 'de, 's, 'f> {
+    walk: &'w mut Walk<'p, 'de, 's, 'f>,
     mode: WalkMode,
     depth: usize,
 }
 
-fn descend(segment_count: usize, position: usize) -> WalkMode {
-    if position + 1 == segment_count {
-        WalkMode::Build
-    } else {
-        WalkMode::Path(position + 1)
+/// Deserializes an object key without allocating when the JSON slice contains no escapes.
+struct BorrowedKey;
+
+impl<'de> DeserializeSeed<'de> for BorrowedKey {
+    type Value = Cow<'de, str>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct KeyVisitor;
+
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = Cow<'de, str>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+
+            fn visit_borrowed_str<E>(self, value: &'de str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Cow::Borrowed(value))
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Cow::Owned(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Cow::Owned(value))
+            }
+        }
+
+        deserializer.deserialize_str(KeyVisitor)
     }
 }
 
@@ -510,22 +639,18 @@ fn index_status(segment: &str) -> IndexStatus {
     }
 }
 
-/// Counts bytes written, without allocating the text.
+/// Counts the exact compact JSON-encoded byte length of `text` without allocating or
+/// constructing a serializer.
 fn encoded_str_len(text: &str) -> usize {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+    let mut extra = 0usize;
+    for &byte in text.as_bytes() {
+        extra = extra.saturating_add(match byte {
+            b'"' | b'\\' | b'\x08' | b'\t' | b'\n' | b'\x0c' | b'\r' => 1,
+            0x00..=0x1f => 5,
+            _ => 0,
+        });
     }
-    let mut count = Count(0);
-    // Writing to a counter cannot fail.
-    let _ = serde_json::to_writer(&mut count, text);
-    count.0
+    text.len().saturating_add(extra).saturating_add(2)
 }
 
 /// The length of a number's display form, as `applets` measures numbers.
@@ -544,7 +669,7 @@ fn display_len(value: impl std::fmt::Display) -> usize {
     count.0
 }
 
-impl Node<'_, '_> {
+impl<'de> Node<'_, '_, 'de, '_, '_> {
     fn enter(&mut self, bytes: usize) {
         self.walk.max_depth = self.walk.max_depth.max(self.depth);
         self.walk.encoded_bytes = self.walk.encoded_bytes.saturating_add(bytes);
@@ -557,49 +682,88 @@ impl Node<'_, '_> {
     ) -> Result<serde_json::Value, E> {
         self.enter(length);
         match self.mode {
-            WalkMode::Skip => Ok(serde_json::Value::Null),
+            WalkMode::Skip | WalkMode::MapTarget | WalkMode::FilterTarget => {
+                Ok(serde_json::Value::Null)
+            }
             WalkMode::Build => Ok(build()),
             // A scalar has no children, so a pointer with segments left cannot reach a value.
-            WalkMode::Path(_) => {
-                self.walk.select(PointerSelection::Absent);
+            WalkMode::Path(_) | WalkMode::MapSelect(_) => {
+                self.walk
+                    .record_selection(self.mode, PointerSelection::Absent);
                 Ok(serde_json::Value::Null)
             }
         }
     }
 
-    fn sequence<'de, A: SeqAccess<'de>>(
-        mut self,
-        mut seq: A,
-    ) -> Result<serde_json::Value, A::Error> {
+    fn sequence<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<serde_json::Value, A::Error> {
         self.enter(2);
         let mode = self.mode;
+        let is_empty_select = match mode {
+            WalkMode::MapTarget => {
+                self.walk.found_array = true;
+                matches!(
+                    &self.walk.goal,
+                    WalkGoal::Map {
+                        select_segments,
+                        ..
+                    } if select_segments.is_empty()
+                )
+            }
+            WalkMode::FilterTarget => {
+                self.walk.found_array = true;
+                false
+            }
+            _ => false,
+        };
         let target = match mode {
-            WalkMode::Path(position) => {
-                match index_status(self.walk.segments.get(position).map_or("", String::as_str)) {
+            WalkMode::Path(_) | WalkMode::MapSelect(_) => {
+                match index_status(self.walk.active_segment(mode).unwrap_or("")) {
                     IndexStatus::At(index) => Some(index),
                     IndexStatus::Absent => {
-                        self.walk.select(PointerSelection::Absent);
+                        self.walk.record_selection(mode, PointerSelection::Absent);
                         None
                     }
                     IndexStatus::Failed(error) => {
-                        self.walk.select(PointerSelection::Failed(error));
+                        self.walk
+                            .record_selection(mode, PointerSelection::Failed(error));
                         None
                     }
                 }
             }
-            WalkMode::Skip | WalkMode::Build => None,
+            WalkMode::Skip | WalkMode::Build | WalkMode::MapTarget | WalkMode::FilterTarget => None,
         };
         let child_depth = self.depth + 1;
-        let mut items = Vec::new();
+        let mut items = if matches!(mode, WalkMode::Build) {
+            Vec::with_capacity(seq.size_hint().unwrap_or(0))
+        } else {
+            Vec::new()
+        };
         let mut index = 0usize;
         loop {
             let child_mode = match mode {
                 WalkMode::Skip => WalkMode::Skip,
                 WalkMode::Build => WalkMode::Build,
-                WalkMode::Path(position) if target == Some(index) => {
-                    descend(self.walk.segments.len(), position)
+                WalkMode::MapTarget => {
+                    if !self.walk.keep_streaming {
+                        WalkMode::Skip
+                    } else if is_empty_select {
+                        WalkMode::Build
+                    } else {
+                        self.walk.elem_selected = None;
+                        WalkMode::MapSelect(0)
+                    }
                 }
-                WalkMode::Path(_) => WalkMode::Skip,
+                WalkMode::FilterTarget => {
+                    if self.walk.keep_streaming {
+                        WalkMode::Build
+                    } else {
+                        WalkMode::Skip
+                    }
+                }
+                WalkMode::Path(_) | WalkMode::MapSelect(_) if target == Some(index) => {
+                    self.walk.descend_from(mode)
+                }
+                WalkMode::Path(_) | WalkMode::MapSelect(_) => WalkMode::Skip,
             };
             let Some(value) = seq.next_element_seed(Node {
                 walk: &mut *self.walk,
@@ -614,84 +778,146 @@ impl Node<'_, '_> {
             }
             match mode {
                 WalkMode::Build => items.push(value),
-                WalkMode::Path(_) if matches!(child_mode, WalkMode::Build) => {
-                    self.walk.select(PointerSelection::Found(value));
+                WalkMode::MapTarget if self.walk.keep_streaming => {
+                    let outcome = if is_empty_select {
+                        PointerSelection::Found(value)
+                    } else {
+                        self.walk
+                            .elem_selected
+                            .take()
+                            .unwrap_or(PointerSelection::Absent)
+                    };
+                    if let WalkGoal::Map { on_item, .. } = &mut self.walk.goal {
+                        if !on_item(index, outcome) {
+                            self.walk.keep_streaming = false;
+                        }
+                    }
                 }
-                WalkMode::Path(_) | WalkMode::Skip => {}
+                WalkMode::FilterTarget if self.walk.keep_streaming => {
+                    if let WalkGoal::Filter { on_item } = &mut self.walk.goal {
+                        if !on_item(value) {
+                            self.walk.keep_streaming = false;
+                        }
+                    }
+                }
+                WalkMode::Path(_) | WalkMode::MapSelect(_)
+                    if matches!(child_mode, WalkMode::Build) =>
+                {
+                    self.walk
+                        .record_selection(mode, PointerSelection::Found(value));
+                }
+                _ => {}
             }
             index += 1;
         }
         if let Some(target) = target {
             if target >= index {
-                self.walk.select(PointerSelection::Absent);
+                self.walk.record_selection(mode, PointerSelection::Absent);
             }
         }
         Ok(match mode {
             WalkMode::Build => serde_json::Value::Array(items),
-            WalkMode::Skip | WalkMode::Path(_) => serde_json::Value::Null,
+            _ => serde_json::Value::Null,
         })
     }
 
-    fn object<'de, A: MapAccess<'de>>(mut self, mut map: A) -> Result<serde_json::Value, A::Error> {
+    fn object<A: MapAccess<'de>>(mut self, mut map: A) -> Result<serde_json::Value, A::Error> {
         self.enter(2);
         let mode = self.mode;
         let child_depth = self.depth + 1;
         let mut fields = serde_json::Map::new();
-        // Duplicate keys are checked after each value, as the typed parser does.
-        let mut seen = std::collections::HashSet::new();
+        let key_base = self.walk.key_stack.len();
+        let mut large_seen: Option<std::collections::HashSet<Cow<'de, str>>> = None;
         let mut count = 0usize;
-        while let Some(key) = map.next_key::<String>()? {
+        while let Some(key) = map.next_key_seed(BorrowedKey)? {
             if count > 0 {
                 self.enter(1);
             }
             count += 1;
             self.enter(encoded_str_len(&key) + 1);
             let child_mode = match mode {
-                WalkMode::Skip => WalkMode::Skip,
                 WalkMode::Build => WalkMode::Build,
-                WalkMode::Path(position)
+                WalkMode::Path(_) | WalkMode::MapSelect(_)
                     if self
                         .walk
-                        .segments
-                        .get(position)
-                        .is_some_and(|segment| *segment == key) =>
+                        .active_segment(mode)
+                        .is_some_and(|segment| segment == key.as_ref()) =>
                 {
-                    descend(self.walk.segments.len(), position)
+                    self.walk.descend_from(mode)
                 }
-                WalkMode::Path(_) => WalkMode::Skip,
+                WalkMode::Skip
+                | WalkMode::Path(_)
+                | WalkMode::MapSelect(_)
+                | WalkMode::MapTarget
+                | WalkMode::FilterTarget => WalkMode::Skip,
             };
             let value = map.next_value_seed(Node {
                 walk: &mut *self.walk,
                 mode: child_mode,
                 depth: child_depth,
             })?;
-            if !seen.insert(key.clone()) {
-                return Err(<A::Error as serde::de::Error>::custom(format!(
-                    "duplicate key {key:?}"
-                )));
-            }
-            match mode {
-                WalkMode::Build => {
-                    fields.insert(key, value);
+            // Duplicate keys are checked after each value, as the typed parser does.
+            if matches!(mode, WalkMode::Build) {
+                match fields.entry(key.into_owned()) {
+                    serde_json::map::Entry::Vacant(entry) => {
+                        entry.insert(value);
+                    }
+                    serde_json::map::Entry::Occupied(entry) => {
+                        self.walk.key_stack.truncate(key_base);
+                        return Err(<A::Error as serde::de::Error>::custom(format!(
+                            "duplicate key {:?}",
+                            entry.key()
+                        )));
+                    }
                 }
-                WalkMode::Path(_) if matches!(child_mode, WalkMode::Build) => {
-                    self.walk.select(PointerSelection::Found(value));
+            } else {
+                if let Some(seen) = &mut large_seen {
+                    if let Some(existing) = seen.replace(key) {
+                        self.walk.key_stack.truncate(key_base);
+                        return Err(<A::Error as serde::de::Error>::custom(format!(
+                            "duplicate key {existing:?}"
+                        )));
+                    }
+                } else if self.walk.key_stack[key_base..]
+                    .iter()
+                    .any(|existing| existing.as_ref() == key.as_ref())
+                {
+                    self.walk.key_stack.truncate(key_base);
+                    return Err(<A::Error as serde::de::Error>::custom(format!(
+                        "duplicate key {key:?}"
+                    )));
+                } else {
+                    self.walk.key_stack.push(key);
+                    if self.walk.key_stack.len() - key_base >= LINEAR_KEY_LIMIT {
+                        let mut seen =
+                            std::collections::HashSet::with_capacity(LINEAR_KEY_LIMIT * 2);
+                        for existing in self.walk.key_stack.drain(key_base..) {
+                            seen.insert(existing);
+                        }
+                        large_seen = Some(seen);
+                    }
                 }
-                WalkMode::Path(_) | WalkMode::Skip => {}
+                if matches!(mode, WalkMode::Path(_) | WalkMode::MapSelect(_))
+                    && matches!(child_mode, WalkMode::Build)
+                {
+                    self.walk
+                        .record_selection(mode, PointerSelection::Found(value));
+                }
             }
         }
-        if let WalkMode::Path(_) = mode {
+        self.walk.key_stack.truncate(key_base);
+        if matches!(mode, WalkMode::Path(_) | WalkMode::MapSelect(_)) {
             // Reached only when no matching child selected anything.
-            self.walk.select(PointerSelection::Absent);
+            self.walk.record_selection(mode, PointerSelection::Absent);
         }
         Ok(match mode {
             WalkMode::Build => serde_json::Value::Object(fields),
-            WalkMode::Skip | WalkMode::Path(_) => serde_json::Value::Null,
+            _ => serde_json::Value::Null,
         })
     }
 }
 
-impl<'de> DeserializeSeed<'de> for Node<'_, '_> {
+impl<'de> DeserializeSeed<'de> for Node<'_, '_, 'de, '_, '_> {
     type Value = serde_json::Value;
 
     fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
@@ -702,7 +928,7 @@ impl<'de> DeserializeSeed<'de> for Node<'_, '_> {
     }
 }
 
-impl<'de> Visitor<'de> for Node<'_, '_> {
+impl<'de> Visitor<'de> for Node<'_, '_, 'de, '_, '_> {
     type Value = serde_json::Value;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -792,14 +1018,17 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
 /// Every other node is still validated and measured, so the result reports the same
 /// encoded size and depth as the typed tree would. The applet layer applies the limits
 /// and the default, in the same order as `get_typed`.
-// Not wired: the runtime has no single-use liveness for JSON bindings (see NEEDS).
-#[allow(dead_code)]
 pub(crate) fn walk_pointer(bytes: &[u8], segments: &[String]) -> Result<PointerWalk> {
     let mut walk = Walk {
         segments,
+        goal: WalkGoal::Pointer,
         encoded_bytes: 0,
         max_depth: 0,
         selected: None,
+        elem_selected: None,
+        found_array: false,
+        keep_streaming: false,
+        key_stack: Vec::new(),
     };
     let mode = if segments.is_empty() {
         WalkMode::Build
@@ -822,6 +1051,133 @@ pub(crate) fn walk_pointer(bytes: &[u8], segments: &[String]) -> Result<PointerW
         encoded_bytes: walk.encoded_bytes,
         max_depth: walk.max_depth,
         selected: walk.selected.unwrap_or(PointerSelection::Absent),
+    })
+}
+
+/// Validates and measures `bytes` without materializing any `serde_json::Value`.
+/// Used when a pointer argument is invalid so document errors are still reported first
+/// without allocating the full tree.
+pub(crate) fn walk_pointer_skip(bytes: &[u8]) -> Result<PointerWalk> {
+    let mut walk = Walk {
+        segments: &[],
+        goal: WalkGoal::Skip,
+        encoded_bytes: 0,
+        max_depth: 0,
+        selected: None,
+        elem_selected: None,
+        found_array: false,
+        keep_streaming: false,
+        key_stack: Vec::new(),
+    };
+    let mut deserializer = serde_json::Deserializer::from_slice(strip_utf8_bom(bytes));
+    Node {
+        walk: &mut walk,
+        mode: WalkMode::Skip,
+        depth: 0,
+    }
+    .deserialize(&mut deserializer)
+    .context("parsing JSON")?;
+    deserializer.end().context("parsing JSON")?;
+    Ok(PointerWalk {
+        encoded_bytes: walk.encoded_bytes,
+        max_depth: walk.max_depth,
+        selected: PointerSelection::Absent,
+    })
+}
+
+/// Streams through the array at `array_segments` and invokes `on_item` with only the value
+/// selected by `select_segments` for each element, never materializing discarded sibling
+/// fields or the surrounding document.
+pub(crate) fn walk_map_array(
+    bytes: &[u8],
+    array_segments: &[String],
+    select_segments: &[String],
+    mut on_item: impl FnMut(usize, PointerSelection) -> bool,
+) -> Result<ArrayWalk> {
+    let mut walk = Walk {
+        segments: array_segments,
+        goal: WalkGoal::Map {
+            select_segments,
+            on_item: &mut on_item,
+        },
+        encoded_bytes: 0,
+        max_depth: 0,
+        selected: None,
+        elem_selected: None,
+        found_array: false,
+        keep_streaming: true,
+        key_stack: Vec::new(),
+    };
+    let mode = if array_segments.is_empty() {
+        WalkMode::MapTarget
+    } else {
+        WalkMode::Path(0)
+    };
+    let mut deserializer = serde_json::Deserializer::from_slice(strip_utf8_bom(bytes));
+    Node {
+        walk: &mut walk,
+        mode,
+        depth: 0,
+    }
+    .deserialize(&mut deserializer)
+    .context("parsing JSON")?;
+    deserializer.end().context("parsing JSON")?;
+    let array_error = match walk.selected {
+        Some(PointerSelection::Failed(message)) => Some(message),
+        _ => None,
+    };
+    Ok(ArrayWalk {
+        encoded_bytes: walk.encoded_bytes,
+        max_depth: walk.max_depth,
+        found_array: walk.found_array,
+        array_error,
+    })
+}
+
+/// Streams through the array at `array_segments`, materializing one element at a time and
+/// passing it to `on_item` so non-matching elements are dropped immediately instead of
+/// holding the whole document tree in memory.
+pub(crate) fn walk_filter_array(
+    bytes: &[u8],
+    array_segments: &[String],
+    mut on_item: impl FnMut(serde_json::Value) -> bool,
+) -> Result<ArrayWalk> {
+    let mut walk = Walk {
+        segments: array_segments,
+        goal: WalkGoal::Filter {
+            on_item: &mut on_item,
+        },
+        encoded_bytes: 0,
+        max_depth: 0,
+        selected: None,
+        elem_selected: None,
+        found_array: false,
+        keep_streaming: true,
+        key_stack: Vec::new(),
+    };
+    let mode = if array_segments.is_empty() {
+        WalkMode::FilterTarget
+    } else {
+        WalkMode::Path(0)
+    };
+    let mut deserializer = serde_json::Deserializer::from_slice(strip_utf8_bom(bytes));
+    Node {
+        walk: &mut walk,
+        mode,
+        depth: 0,
+    }
+    .deserialize(&mut deserializer)
+    .context("parsing JSON")?;
+    deserializer.end().context("parsing JSON")?;
+    let array_error = match walk.selected {
+        Some(PointerSelection::Failed(message)) => Some(message),
+        _ => None,
+    };
+    Ok(ArrayWalk {
+        encoded_bytes: walk.encoded_bytes,
+        max_depth: walk.max_depth,
+        found_array: walk.found_array,
+        array_error,
     })
 }
 

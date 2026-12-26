@@ -2,6 +2,25 @@
 //!
 //! The predicates and paths accepted here are data, never executable source.
 //! JSON Pointer uses RFC 6901 escaping and indexes arrays by decimal position.
+//!
+//! # Item-limit and byte-bound contract
+//!
+//! Array and object operations share [`super::list::ITEM_LIMIT`] (10,000,000
+//! items) as a DoS backstop against huge counts of tiny elements, replacing the
+//! earlier 100,000-item ceiling. Practical output size is governed by the byte
+//! budget (`MAX_JSON_BYTES`, 16 MiB) and nesting limit (`MAX_DEPTH`, 128), plus
+//! cooperative cancellation checkpoints.
+//!
+//! When reading raw JSON bytes from stdin or `args.text` (without a bound
+//! `args.document`):
+//! - `json.get` (single `pointer`) uses [`get_while_parsing`] /
+//!   `crate::structured::walk_pointer` to extract the target pointer in a single
+//!   streaming pass without constructing the full `serde_json::Value` tree.
+//! - `json.map` uses `crate::structured::walk_map_array` to project only the
+//!   selected field of each array element without materializing discarded sibling
+//!   fields or the surrounding document.
+//! - `json.filter` uses `crate::structured::walk_filter_array` to evaluate
+//!   predicates one element at a time and drop non-matching items immediately.
 
 #[cfg(test)]
 use super::shared::escaped_length;
@@ -62,6 +81,34 @@ pub(super) fn get(
     input: &[u8],
     context: &ExecutionContext<'_>,
 ) -> Result<Value, AppletError> {
+    if !args.contains_key("document") && !args.contains_key("pointers") {
+        let (bytes, source_name, limit_label) = raw_json_source(args, input)?;
+        context.checkpoint()?;
+        if bytes.len() > MAX_JSON_BYTES {
+            return Err(invalid(format!(
+                "{limit_label} exceeds the {MAX_JSON_BYTES}-byte limit"
+            )));
+        }
+        let pointer = optional_pointer(args, "pointer");
+        let (walk, segments) = match pointer {
+            Ok(pointer) => {
+                let segments = parse_pointer(pointer);
+                let walk = match &segments {
+                    Ok(segments) => crate::structured::walk_pointer(bytes, segments),
+                    Err(_) => crate::structured::walk_pointer_skip(bytes),
+                }
+                .map_err(|error| invalid(format!("{source_name} is not valid JSON: {error:#}")))?;
+                (walk, segments)
+            }
+            Err(error) => {
+                let walk = crate::structured::walk_pointer_skip(bytes).map_err(|parse_error| {
+                    invalid(format!("{source_name} is not valid JSON: {parse_error:#}"))
+                })?;
+                (walk, Err(error))
+            }
+        };
+        return finish_while_parsing(walk, segments, args.get("default"), context);
+    }
     let document = document_ref(args, input, context)?;
     let selected = get_from_pointers(document.as_ref(), args)?;
     match selected {
@@ -69,6 +116,18 @@ pub(super) fn get(
         Some(value) => Ok(value),
         None => checked_default(args, context)?
             .ok_or_else(|| absence("not_found", "no JSON Pointer identifies a value")),
+    }
+}
+
+/// Resolves raw JSON bytes from `args.text` (when supplied) or stdin `input`.
+fn raw_json_source<'a>(
+    args: &'a Map<String, Value>,
+    input: &'a [u8],
+) -> Result<(&'a [u8], &'static str, &'static str), AppletError> {
+    match args.get("text") {
+        Some(Value::String(text)) => Ok((text.as_bytes(), "text", "JSON text")),
+        Some(_) => Err(invalid("args.text must be a string")),
+        None => Ok((input, "stdin", "JSON input")),
     }
 }
 
@@ -97,8 +156,7 @@ fn checked_default_value(
 /// error text and the order in which errors are reported: parse errors first, then the
 /// document's size and depth, then the pointer, then the lookup and the default.
 /// Only the single pointer form is handled; `pointers` still goes through `get_typed`.
-// Not wired: the runtime has no single-use liveness for JSON bindings (see NEEDS).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn get_while_parsing(
     bytes: &[u8],
     pointer: &str,
@@ -106,9 +164,12 @@ pub(crate) fn get_while_parsing(
     context: &ExecutionContext<'_>,
 ) -> anyhow::Result<Result<Value, AppletError>> {
     // A malformed pointer is reported only after the document has been checked, so the
-    // walk runs with no segments in that case and its selection is ignored.
+    // walk validates and measures the document in skip mode without building a tree.
     let segments = parse_pointer(pointer);
-    let walk = crate::structured::walk_pointer(bytes, segments.as_deref().unwrap_or(&[]))?;
+    let walk = match &segments {
+        Ok(segments) => crate::structured::walk_pointer(bytes, segments)?,
+        Err(_) => crate::structured::walk_pointer_skip(bytes)?,
+    };
     Ok(finish_while_parsing(walk, segments, default, context))
 }
 
@@ -349,6 +410,9 @@ pub(super) fn map(
     input: &[u8],
     context: &ExecutionContext<'_>,
 ) -> Result<Value, AppletError> {
+    if !args.contains_key("document") {
+        return map_streaming(args, input, context);
+    }
     // Borrow the document and clone only the selected values, so a bound document
     // is not copied as a whole before the selection runs.
     let document = document_ref(args, input, context)?;
@@ -373,6 +437,104 @@ pub(super) fn map(
     let result = Value::Array(mapped);
     check_size_and_depth(&result, context)?;
     Ok(result)
+}
+
+/// Streams `json.map` over raw stdin or `args.text` JSON bytes without building the full
+/// document tree or materializing discarded sibling fields inside each array item.
+fn map_streaming(
+    args: &Map<String, Value>,
+    input: &[u8],
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    let (bytes, source_name, limit_label) = raw_json_source(args, input)?;
+    context.checkpoint()?;
+    if bytes.len() > MAX_JSON_BYTES {
+        return Err(invalid(format!(
+            "{limit_label} exceeds the {MAX_JSON_BYTES}-byte limit"
+        )));
+    }
+    let array_pointer = optional_pointer(args, "pointer").and_then(parse_pointer);
+    let selection_pointer = required_string(args, "select").and_then(parse_pointer);
+    let (array_segments, select_segments) = match (array_pointer, selection_pointer) {
+        (Ok(array_segments), Ok(select_segments)) => (array_segments, select_segments),
+        (array_result, select_result) => {
+            let walk = crate::structured::walk_pointer_skip(bytes)
+                .map_err(|error| invalid(format!("{source_name} is not valid JSON: {error:#}")))?;
+            context.checkpoint()?;
+            check_walk_limits(walk.max_depth, walk.encoded_bytes)?;
+            array_result?;
+            select_result?;
+            unreachable!("at least one pointer argument failed validation");
+        }
+    };
+    let mut mapped = Vec::new();
+    let mut output_bytes = 2usize;
+    let mut first_item_error: Option<AppletError> = None;
+    let mut used_default = false;
+    let walk = crate::structured::walk_map_array(
+        bytes,
+        &array_segments,
+        &select_segments,
+        |index, selection| {
+            if first_item_error.is_some() {
+                return false;
+            }
+            if let Err(error) = checkpoint_work(context, index) {
+                first_item_error = Some(error);
+                return false;
+            }
+            let value = match selection {
+                crate::structured::PointerSelection::Failed(message) => {
+                    first_item_error = Some(invalid(message));
+                    return false;
+                }
+                crate::structured::PointerSelection::Found(Value::Null) => {
+                    used_default = true;
+                    mapped_default(args)
+                }
+                crate::structured::PointerSelection::Found(value) => value,
+                crate::structured::PointerSelection::Absent => match mapped_absent(args, index) {
+                    Ok(value) => {
+                        used_default = true;
+                        value
+                    }
+                    Err(error) => {
+                        first_item_error = Some(error);
+                        return false;
+                    }
+                },
+            };
+            match add_output_item_size(output_bytes, &value) {
+                Ok(total) => {
+                    output_bytes = total;
+                    mapped.push(value);
+                    true
+                }
+                Err(error) => {
+                    first_item_error = Some(error);
+                    false
+                }
+            }
+        },
+    )
+    .map_err(|error| invalid(format!("{source_name} is not valid JSON: {error:#}")))?;
+    context.checkpoint()?;
+    check_walk_limits(walk.max_depth, walk.encoded_bytes)?;
+    if let Some(message) = walk.array_error {
+        return Err(invalid(message));
+    }
+    if !walk.found_array {
+        return Err(invalid("the selected JSON value must be an array"));
+    }
+    if let Some(error) = first_item_error {
+        return Err(error);
+    }
+    if used_default {
+        if let Some(default) = args.get("default") {
+            check_depth_offset(default, 1, context)?;
+        }
+    }
+    Ok(Value::Array(mapped))
 }
 
 /// `json.map` over a bound document, read in place from the typed tree. Only each
@@ -428,6 +590,9 @@ pub(super) fn filter(
     input: &[u8],
     context: &ExecutionContext<'_>,
 ) -> Result<Value, AppletError> {
+    if !args.contains_key("document") {
+        return filter_streaming(args, input, context);
+    }
     // Borrow the document; only matching items are cloned into the result.
     let document = document_ref(args, input, context)?;
     let array_pointer = parse_pointer(optional_pointer(args, "pointer")?)?;
@@ -458,6 +623,148 @@ pub(super) fn filter(
     let result = Value::Array(selected);
     check_size_and_depth(&result, context)?;
     Ok(result)
+}
+
+/// Streams `json.filter` over raw stdin or `args.text` JSON bytes, materializing one array
+/// element at a time and dropping non-matching elements immediately.
+fn filter_streaming(
+    args: &Map<String, Value>,
+    input: &[u8],
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    let (bytes, source_name, limit_label) = raw_json_source(args, input)?;
+    context.checkpoint()?;
+    if bytes.len() > MAX_JSON_BYTES {
+        return Err(invalid(format!(
+            "{limit_label} exceeds the {MAX_JSON_BYTES}-byte limit"
+        )));
+    }
+    let array_pointer = optional_pointer(args, "pointer").and_then(parse_pointer);
+    let array_segments = match array_pointer {
+        Ok(segments) => segments,
+        Err(error) => {
+            let walk = crate::structured::walk_pointer_skip(bytes).map_err(|parse_error| {
+                invalid(format!("{source_name} is not valid JSON: {parse_error:#}"))
+            })?;
+            context.checkpoint()?;
+            check_walk_limits(walk.max_depth, walk.encoded_bytes)?;
+            return Err(error);
+        }
+    };
+    // Parse predicates up front so we can evaluate elements during the walk, but defer any
+    // predicate error until after document and target-array checks preserve error ordering.
+    let predicates = parse_where(args, context);
+    let mut selected = Vec::new();
+    let mut output_bytes = 2usize;
+    let mut work = 0usize;
+    let mut first_item_error: Option<AppletError> = None;
+    let walk = crate::structured::walk_filter_array(bytes, &array_segments, |item| {
+        let Ok(preds) = &predicates else {
+            return false;
+        };
+        if first_item_error.is_some() {
+            return false;
+        }
+        if let Err(error) = checkpoint_work(context, work) {
+            first_item_error = Some(error);
+            return false;
+        }
+        work += 1;
+        let mut matches = true;
+        for predicate in preds {
+            if let Err(error) = checkpoint_work(context, work) {
+                first_item_error = Some(error);
+                return false;
+            }
+            work += 1;
+            match predicate.matches(&item, context, &mut work) {
+                Ok(true) => {}
+                Ok(false) => {
+                    matches = false;
+                    break;
+                }
+                Err(error) => {
+                    first_item_error = Some(error);
+                    return false;
+                }
+            }
+        }
+        if matches {
+            match add_output_item_size(output_bytes, &item) {
+                Ok(total) => {
+                    output_bytes = total;
+                    selected.push(item);
+                }
+                Err(error) => {
+                    first_item_error = Some(error);
+                    return false;
+                }
+            }
+        }
+        true
+    })
+    .map_err(|error| invalid(format!("{source_name} is not valid JSON: {error:#}")))?;
+    context.checkpoint()?;
+    check_walk_limits(walk.max_depth, walk.encoded_bytes)?;
+    if let Some(message) = walk.array_error {
+        return Err(invalid(message));
+    }
+    if !walk.found_array {
+        return Err(invalid("the selected JSON value must be an array"));
+    }
+    predicates?;
+    if let Some(error) = first_item_error {
+        return Err(error);
+    }
+    Ok(Value::Array(selected))
+}
+
+fn check_walk_limits(max_depth: usize, encoded_bytes: usize) -> Result<(), AppletError> {
+    if max_depth > MAX_DEPTH {
+        return Err(invalid(format!(
+            "JSON value exceeds the {MAX_DEPTH}-level depth limit"
+        )));
+    }
+    if encoded_bytes > MAX_JSON_BYTES {
+        return Err(invalid(format!(
+            "JSON value exceeds the {MAX_JSON_BYTES}-byte limit"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that `value` fits within `MAX_DEPTH` when nested at `base_depth` inside an output
+/// container (for example, `args.default` placed inside the result array of `json.map`).
+fn check_depth_offset(
+    value: &Value,
+    base_depth: usize,
+    context: &ExecutionContext<'_>,
+) -> Result<(), AppletError> {
+    let mut pending = vec![(value, base_depth)];
+    let mut work = 0usize;
+    while let Some((node, depth)) = pending.pop() {
+        checkpoint_work(context, work)?;
+        work += 1;
+        if depth > MAX_DEPTH {
+            return Err(invalid(format!(
+                "JSON value exceeds the {MAX_DEPTH}-level depth limit"
+            )));
+        }
+        match node {
+            Value::Array(items) => {
+                for item in items {
+                    pending.push((item, depth + 1));
+                }
+            }
+            Value::Object(fields) => {
+                for item in fields.values() {
+                    pending.push((item, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// `json.filter` over a bound document, read in place from the typed tree. Only matching

@@ -16,6 +16,14 @@ use std::fmt;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod narrate;
 
+#[allow(unused_imports)]
+pub(crate) use narrate::{
+    narrate_or_fallback, narration_schema_json, redact_facts, render_deterministic,
+    render_deterministic_narration, verify, verify_narration, ArtifactKind, Fact, FallbackReason,
+    Limits, Narration, NarrationArtifact, NarrationOutput, NarrationViolation, Scalar, Sentence,
+    Verified, VerifiedNarration, Violation,
+};
+
 /// Decision and ranking core for faults no recovery policy row matches (#390).
 /// Pure except for deterministic redaction via `crate::redact`.
 #[cfg_attr(not(test), allow(dead_code))]

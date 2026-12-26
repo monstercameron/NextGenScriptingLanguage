@@ -1,0 +1,128 @@
+{
+  "name": "lua.call_file",
+  "description": "Renders a single validated Lua call function({ ... }) with safe literal escaping (long-bracket strings when needed) and writes it atomically under a sibling advisory lock. Symlinks are refused, and an unchanged file is left untouched. Executes nothing.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "path",
+      "required": true,
+      "description": "Target Lua config file path; relative paths resolve from the program working directory."
+    },
+    "function": {
+      "type": "string",
+      "required": true,
+      "description": "Dotted Lua function path made of plain non-keyword identifiers, such as o.workspace_mode."
+    },
+    "args": {
+      "type": "record",
+      "required": true,
+      "fields": {},
+      "additional_properties": {
+        "type": "json"
+      },
+      "description": "Record of named literal arguments to pass as the single table argument."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "lua.call_file"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "changed": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "text"
+        }
+      },
+      "required": [
+        "changed",
+        "path"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "filesystem.write",
+      "filesystem.lock"
+    ],
+    "effects": [
+      "filesystem.write",
+      "filesystem.lock"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "function": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "args": {
+          "schema": {
+            "type": "record",
+            "fields": {},
+            "additionalProperties": {
+              "type": "json"
+            }
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "changed": {
+                "type": "boolean"
+              },
+              "path": {
+                "type": "text"
+              }
+            },
+            "required": [
+              "changed",
+              "path"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "lua call file"
+  ],
+  "examples": [
+    {
+      "program": "run lua.call_file with path \"catalog-example.lua\" and function \"o.workspace_mode\" and args {\"workspace\":\"1\",\"mode\":\"tile\"} as result",
+      "expected_output": {
+        "changed": true,
+        "path": "catalog-example.lua"
+      }
+    }
+  ]
+}

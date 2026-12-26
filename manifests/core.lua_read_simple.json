@@ -1,0 +1,80 @@
+{
+  "name": "lua.read_simple",
+  "description": "Reads a restricted Lua config file (or inline text) without evaluating Lua. Accepts top-level local k = literal / k = literal assignments (returning a record of bindings) or a single function.path({ ... }) table call (returning { function, args }). Long-bracket strings are supported; expressions, code, and duplicate keys are refused.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "path",
+      "description": "Path to a Lua config file to read; mutually exclusive with text."
+    },
+    "text": {
+      "type": "string",
+      "description": "Inline Lua config source to parse; mutually exclusive with path."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "lua.read_simple"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "json",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "text": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "lua read simple"
+  ],
+  "examples": [
+    {
+      "program": "run lua.read_simple with text \"local mode = 'tile'\\ngaps = 8\\n\" as config",
+      "expected_output": {
+        "mode": "tile",
+        "gaps": 8
+      }
+    }
+  ]
+}

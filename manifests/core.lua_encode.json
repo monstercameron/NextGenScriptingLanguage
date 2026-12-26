@@ -56,5 +56,11 @@
   },
   "phrases": [
     "lua literal"
+  ],
+  "examples": [
+    {
+      "program": "run lua.encode with value {\"mode\":\"tile\",\"port\":8080} as literal",
+      "expected_output": "{ [\"mode\"] = \"tile\", [\"port\"] = 8080 }"
+    }
   ]
 }

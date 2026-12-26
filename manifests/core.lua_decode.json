@@ -56,5 +56,13 @@
   },
   "phrases": [
     "lua literal value"
+  ],
+  "examples": [
+    {
+      "program": "run lua.decode with text \"{ port = 8080 }\" as value",
+      "expected_output": {
+        "port": 8080
+      }
+    }
   ]
 }

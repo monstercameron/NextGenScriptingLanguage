@@ -24,14 +24,20 @@
 //! - `{}` decodes to an empty `Object`. An empty `Array` therefore encodes to `{}` and
 //!   comes back as an empty `Object`; every other value round-trips exactly.
 //!
-//! The encoder always writes strings in double quotes. Every byte outside printable
-//! ASCII, and `"` and `\`, is written as a three-digit decimal escape, so no long
-//! bracket, newline or quote can change how the text parses. The decoder accepts the
-//! standard short escapes and decimal escapes, and refuses long brackets.
+//! The encoder [`encode`] always writes strings in double quotes. Every byte outside
+//! printable ASCII, and `"` and `\`, is written as a three-digit decimal escape, so no
+//! long bracket, newline or quote can change how the text parses. [`encode_literal`]
+//! additionally emits Lua long-bracket strings (`[[...]]`, `[=[...]=]`) when a string
+//! contains quotes, backslashes, or newlines and only safe ASCII bytes.
 //!
-//! The one-call file form written by [`encode_call`] and read by [`decode_call`] is
-//! `o.workspace_mode({ ["workspace"] = "1", ["mode"] = "tile" })`, the shape of
-//! Omarchy's Hyprland Lua helpers. Its function path is data for the caller to
+//! [`decode`] keeps the strict quoted-string subset (refusing long brackets) for
+//! backwards compatibility; [`decode_literal`], [`decode_call`], and
+//! [`read_simple_assignments`] also accept Lua 5.4 long-bracket strings (stripping an
+//! immediately following newline and normalizing internal line endings to `\n`).
+//!
+//! The one-call file form written by [`encode_call`] / [`render_call_file`] and read by
+//! [`decode_call`] is `o.workspace_mode({ ["workspace"] = "1", ["mode"] = "tile" })`, the
+//! shape of Omarchy's Hyprland Lua helpers. Its function path is data for the caller to
 //! dispatch on; nothing here calls it.
 
 use serde_json::{Map, Value};
@@ -88,10 +94,21 @@ pub struct LuaCall {
     pub args: Value,
 }
 
-/// Encodes one value as a Lua literal in the subset.
+/// Encodes one value as a Lua literal in the subset, always using double-quoted
+/// decimal-escaped strings.
 pub fn encode(value: &Value) -> Result<String, EncodeError> {
     let mut out = String::new();
-    write_value(value, 0, "$", &mut out)?;
+    write_value(value, 0, "$", false, &mut out)?;
+    Ok(out)
+}
+
+/// Encodes one value as a Lua literal, using Lua long-bracket strings (`[[...]]`,
+/// `[=[...]=]`) when a string contains quotes, backslashes, or newlines and only
+/// safe ASCII bytes (`0x20..=0x7e`, `\t`, `\n`). Other strings use double-quoted
+/// decimal escapes so every value round-trips losslessly.
+pub fn encode_literal(value: &Value) -> Result<String, EncodeError> {
+    let mut out = String::new();
+    write_value(value, 0, "$", true, &mut out)?;
     Ok(out)
 }
 
@@ -99,6 +116,21 @@ pub fn encode(value: &Value) -> Result<String, EncodeError> {
 /// The function path must be dot-separated plain names that are not Lua keywords,
 /// and the argument must be an object.
 pub fn encode_call(function: &str, args: &Value) -> Result<String, EncodeError> {
+    encode_call_inner(function, args, false)
+}
+
+/// Renders a one-call file, `function.path({ ... })` followed by a newline, with
+/// strict dotted-identifier validation and [`encode_literal`] string formatting
+/// (long-bracket strings when appropriate).
+pub fn render_call_file(function: &str, args: &Value) -> Result<String, EncodeError> {
+    encode_call_inner(function, args, true)
+}
+
+fn encode_call_inner(
+    function: &str,
+    args: &Value,
+    allow_long_brackets: bool,
+) -> Result<String, EncodeError> {
     if let Err(message) = check_function_path(function) {
         return Err(EncodeError {
             path: "function".to_string(),
@@ -114,15 +146,26 @@ pub fn encode_call(function: &str, args: &Value) -> Result<String, EncodeError> 
     let mut out = String::new();
     out.push_str(function);
     out.push('(');
-    write_value(args, 0, "args", &mut out)?;
+    write_value(args, 0, "args", allow_long_brackets, &mut out)?;
     out.push_str(")\n");
     Ok(out)
 }
 
-/// Decodes one value written in the subset. Surrounding whitespace and comments are
-/// allowed; anything after the value is refused.
+/// Decodes one value written in the strict subset (refusing long-bracket strings).
+/// Surrounding whitespace and comments are allowed; anything after the value is refused.
 pub fn decode(src: &str) -> Result<Value, LuaError> {
-    let mut p = Parser::new(src);
+    decode_inner(src, false)
+}
+
+/// Decodes one value written in the subset, including Lua 5.4 long-bracket strings
+/// (`[[...]]`, `[=[...]=]`) and long block comments (`--[=[...]=]`). Surrounding
+/// whitespace and comments are allowed; anything after the value is refused.
+pub fn decode_literal(src: &str) -> Result<Value, LuaError> {
+    decode_inner(src, true)
+}
+
+fn decode_inner(src: &str, allow_long_brackets: bool) -> Result<Value, LuaError> {
+    let mut p = Parser::new(src, allow_long_brackets);
     p.skip_space()?;
     let value = p.value(0)?;
     p.skip_space()?;
@@ -136,10 +179,10 @@ pub fn decode(src: &str) -> Result<Value, LuaError> {
 }
 
 /// Decodes a one-call file: `name.path({ ... })`, optionally followed by `;`.
-/// The argument must be a record. Nothing is executed; the caller decides what the
-/// function path means.
+/// The argument must be a record. Long-bracket strings are accepted per Lua 5.4.
+/// Nothing is executed; the caller decides what the function path means.
 pub fn decode_call(src: &str) -> Result<LuaCall, LuaError> {
-    let mut p = Parser::new(src);
+    let mut p = Parser::new(src, true);
     p.skip_space()?;
     let function = p.function_path()?;
     p.skip_space()?;
@@ -173,6 +216,78 @@ pub fn decode_call(src: &str) -> Result<LuaCall, LuaError> {
         )));
     }
     Ok(LuaCall { function, args })
+}
+
+/// Extracts top-level `local k = <literal>` and `k = <literal>` bindings into a JSON
+/// object. Comments, blank lines, optional trailing semicolons, and Lua 5.4 long-bracket
+/// strings are supported. Duplicate keys, expressions, function definitions, variable
+/// references, and control flow are refused with line and column.
+pub fn read_simple_assignments(src: &str) -> Result<Value, LuaError> {
+    let mut p = Parser::new(src, true);
+    let mut bindings: Map<String, Value> = Map::new();
+    loop {
+        p.skip_space()?;
+        while p.peek() == Some(b';') {
+            p.pos += 1;
+            p.skip_space()?;
+        }
+        if p.peek().is_none() {
+            break;
+        }
+        if !p.peek().is_some_and(is_ident_start) {
+            return Err(p.error(format!(
+                "expected a top-level assignment (local name = literal or name = literal), found {}",
+                p.found()
+            )));
+        }
+        let key_start = p.pos;
+        let first = p.identifier();
+        let (key_at, key) = if first == "local" {
+            p.skip_space()?;
+            if !p.peek().is_some_and(is_ident_start) {
+                return Err(p.error(format!(
+                    "expected a variable name after 'local', found {}",
+                    p.found()
+                )));
+            }
+            let at = p.pos;
+            let name = p.identifier();
+            if name == "function" {
+                return Err(p.error_at(at, "function definitions are code, not data"));
+            }
+            if is_reserved(&name) {
+                return Err(p.error_at(
+                    at,
+                    format!("'{name}' is a Lua keyword and cannot be an assignment target"),
+                ));
+            }
+            (at, name)
+        } else {
+            if is_reserved(&first) {
+                return Err(p.error_at(
+                    key_start,
+                    format!("'{first}' is a Lua keyword and cannot be an assignment target"),
+                ));
+            }
+            (key_start, first)
+        };
+        if bindings.contains_key(&key) {
+            return Err(p.error_at(key_at, format!("duplicate assignment to {key:?}")));
+        }
+        p.skip_space()?;
+        if p.peek() != Some(b'=') || p.peek_at(1) == Some(b'=') {
+            return Err(p.error(format!("expected '=' after '{key}', found {}", p.found())));
+        }
+        p.pos += 1;
+        p.skip_space()?;
+        let value = p.value(0)?;
+        bindings.insert(key, value);
+        p.skip_space()?;
+        if p.peek() == Some(b';') {
+            p.pos += 1;
+        }
+    }
+    Ok(Value::Object(bindings))
 }
 
 fn is_ident_start(c: u8) -> bool {
@@ -218,13 +333,20 @@ fn write_value(
     value: &Value,
     depth: usize,
     path: &str,
+    allow_long_brackets: bool,
     out: &mut String,
 ) -> Result<(), EncodeError> {
     match value {
         Value::Null => out.push_str("nil"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => write_number(n, path, out)?,
-        Value::String(s) => write_string(s, out),
+        Value::String(s) => {
+            if allow_long_brackets {
+                write_string_literal(s, out);
+            } else {
+                write_string(s, out);
+            }
+        }
         Value::Array(items) => {
             check_depth(depth, path)?;
             if items.is_empty() {
@@ -236,7 +358,13 @@ fn write_value(
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write_value(item, depth + 1, &format!("{path}[{}]", i + 1), out)?;
+                write_value(
+                    item,
+                    depth + 1,
+                    &format!("{path}[{}]", i + 1),
+                    allow_long_brackets,
+                    out,
+                )?;
             }
             out.push_str(" }");
         }
@@ -258,7 +386,13 @@ fn write_value(
                 out.push('[');
                 write_string(key, out);
                 out.push_str("] = ");
-                write_value(item, depth + 1, &format!("{path}.{key}"), out)?;
+                write_value(
+                    item,
+                    depth + 1,
+                    &format!("{path}.{key}"),
+                    allow_long_brackets,
+                    out,
+                )?;
             }
             out.push_str(" }");
         }
@@ -306,6 +440,40 @@ fn write_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
+fn should_use_long_bracket(s: &str) -> bool {
+    let needs_escape = s.bytes().any(|b| matches!(b, b'"' | b'\\' | b'\n'));
+    if !needs_escape {
+        return false;
+    }
+    // Keep \r, control bytes, and non-ASCII bytes in double-quoted decimal escapes so
+    // Lua 5.4 long-string newline normalization never alters the value.
+    s.bytes().all(|b| matches!(b, 0x20..=0x7e | b'\t' | b'\n'))
+}
+
+fn write_string_literal(s: &str, out: &mut String) {
+    if should_use_long_bracket(s) {
+        // Per Lua 5.4 §3.1, an immediate leading newline is stripped on decode, so
+        // prepend one when the value itself begins with '\n'.
+        let prefix = if s.starts_with('\n') { "\n" } else { "" };
+        for level in 0usize.. {
+            let eq = "=".repeat(level);
+            let close = format!("]{eq}]");
+            let mut body = String::with_capacity(prefix.len() + s.len() + close.len());
+            body.push_str(prefix);
+            body.push_str(s);
+            body.push_str(&close);
+            if body.find(&close) == Some(prefix.len() + s.len()) {
+                out.push('[');
+                out.push_str(&eq);
+                out.push('[');
+                out.push_str(&body);
+                return;
+            }
+        }
+    }
+    write_string(s, out);
+}
+
 enum Entry {
     Positional(Value),
     Keyed(String, Value),
@@ -315,14 +483,16 @@ struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    allow_long_brackets: bool,
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str) -> Self {
+    fn new(src: &'a str, allow_long_brackets: bool) -> Self {
         Parser {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            allow_long_brackets,
         }
     }
 
@@ -404,27 +574,21 @@ impl<'a> Parser<'a> {
     fn skip_comment(&mut self) -> Result<(), LuaError> {
         let start = self.pos;
         self.pos += 2;
-        if self.peek() == Some(b'[') {
-            let mut bracket = self.pos + 1;
-            while self.bytes.get(bracket) == Some(&b'=') {
-                bracket += 1;
+        if let Some(level) = self.long_bracket_level_at(self.pos) {
+            if level != 0 && !self.allow_long_brackets {
+                return Err(
+                    self.error_at(start, "block comments with '=' levels are not supported")
+                );
             }
-            if self.bytes.get(bracket) == Some(&b'[') {
-                if bracket != self.pos + 1 {
-                    return Err(
-                        self.error_at(start, "block comments with '=' levels are not supported")
-                    );
-                }
-                self.pos = bracket + 1;
-                loop {
-                    match self.peek() {
-                        None => return Err(self.error_at(start, "unterminated block comment")),
-                        Some(b']') if self.peek_at(1) == Some(b']') => {
-                            self.pos += 2;
-                            return Ok(());
-                        }
-                        Some(_) => self.pos += 1,
+            self.pos += level + 2;
+            loop {
+                match self.peek() {
+                    None => return Err(self.error_at(start, "unterminated block comment")),
+                    Some(b']') if self.closes_long_bracket_at(self.pos, level) => {
+                        self.pos += level + 2;
+                        return Ok(());
                     }
+                    Some(_) => self.pos += 1,
                 }
             }
         }
@@ -435,6 +599,34 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         Ok(())
+    }
+
+    fn long_bracket_level_at(&self, at: usize) -> Option<usize> {
+        if self.bytes.get(at) != Some(&b'[') {
+            return None;
+        }
+        let mut i = at + 1;
+        while self.bytes.get(i) == Some(&b'=') {
+            i += 1;
+        }
+        if self.bytes.get(i) == Some(&b'[') {
+            Some(i - (at + 1))
+        } else {
+            None
+        }
+    }
+
+    fn closes_long_bracket_at(&self, at: usize, level: usize) -> bool {
+        if self.bytes.get(at) != Some(&b']') {
+            return false;
+        }
+        let Some(end) = at.checked_add(1).and_then(|s| s.checked_add(level)) else {
+            return false;
+        };
+        let Some(eqs) = self.bytes.get(at + 1..end) else {
+            return false;
+        };
+        eqs.iter().all(|&b| b == b'=') && self.bytes.get(end) == Some(&b']')
     }
 
     fn identifier(&mut self) -> String {
@@ -484,8 +676,15 @@ impl<'a> Parser<'a> {
             Some(b'{') => self.table(depth),
             Some(b'"' | b'\'') => self.string().map(Value::String),
             Some(b'-' | b'0'..=b'9') => self.number(),
-            Some(b'[') if matches!(self.peek_at(1), Some(b'[' | b'=')) => Err(self
-                .error("long-bracket strings are not supported; use a quoted string with escapes")),
+            Some(b'[') if self.long_bracket_level_at(self.pos).is_some() => {
+                if self.allow_long_brackets {
+                    self.long_string().map(Value::String)
+                } else {
+                    Err(self.error(
+                        "long-bracket strings are not supported; use a quoted string with escapes",
+                    ))
+                }
+            }
             Some(c) if is_ident_start(c) => self.word(),
             Some(_) => Err(self.error(format!(
                 "expected a value, found {}; only literals and tables are data",
@@ -600,6 +799,50 @@ impl<'a> Parser<'a> {
         }
         String::from_utf8(out)
             .map_err(|_| self.error_at(start, "the escapes in this string do not form valid UTF-8"))
+    }
+
+    /// Parses a Lua 5.4 long-bracket string (`[[...]]`, `[=[...]=]`, ...).
+    /// Strips one immediately following newline and normalizes internal line endings
+    /// to `\n` per the Lua 5.4 specification.
+    fn long_string(&mut self) -> Result<String, LuaError> {
+        let start = self.pos;
+        let Some(level) = self.long_bracket_level_at(start) else {
+            return Err(self.error_at(start, "expected a long-bracket string"));
+        };
+        self.pos = start + level + 2;
+        match (self.peek(), self.peek_at(1)) {
+            (Some(b'\r'), Some(b'\n')) | (Some(b'\n'), Some(b'\r')) => self.pos += 2,
+            (Some(b'\n' | b'\r'), _) => self.pos += 1,
+            _ => {}
+        }
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            match self.peek() {
+                None => return Err(self.error_at(start, "unterminated long-bracket string")),
+                Some(b']') if self.closes_long_bracket_at(self.pos, level) => {
+                    self.pos += level + 2;
+                    break;
+                }
+                Some(b'\r') if self.peek_at(1) == Some(b'\n') => {
+                    out.push(b'\n');
+                    self.pos += 2;
+                }
+                Some(b'\n') if self.peek_at(1) == Some(b'\r') => {
+                    out.push(b'\n');
+                    self.pos += 2;
+                }
+                Some(b'\r') => {
+                    out.push(b'\n');
+                    self.pos += 1;
+                }
+                Some(b) => {
+                    out.push(b);
+                    self.pos += 1;
+                }
+            }
+        }
+        String::from_utf8(out)
+            .map_err(|_| self.error_at(start, "long-bracket string is not valid UTF-8"))
     }
 
     /// Standard short escapes and `\ddd` decimal escapes (one to three digits, at most 255).
@@ -717,20 +960,31 @@ impl<'a> Parser<'a> {
     fn entry(&mut self, depth: usize) -> Result<Entry, LuaError> {
         match self.peek() {
             Some(b'[') => {
-                if matches!(self.peek_at(1), Some(b'[' | b'=')) {
-                    return Err(self.error(
-                        "long-bracket strings are not supported; use a quoted string with escapes",
-                    ));
+                if self.long_bracket_level_at(self.pos).is_some() {
+                    if !self.allow_long_brackets {
+                        return Err(self.error(
+                            "long-bracket strings are not supported; use a quoted string with escapes",
+                        ));
+                    }
+                    return Ok(Entry::Positional(Value::String(self.long_string()?)));
                 }
                 self.pos += 1;
                 self.skip_space()?;
-                if !matches!(self.peek(), Some(b'"' | b'\'')) {
-                    return Err(self.error(format!(
-                        "table keys must be strings written as [\"name\"], found {}",
-                        self.found()
-                    )));
-                }
-                let key = self.string()?;
+                let key = match self.peek() {
+                    Some(b'"' | b'\'') => self.string()?,
+                    Some(b'[')
+                        if self.allow_long_brackets
+                            && self.long_bracket_level_at(self.pos).is_some() =>
+                    {
+                        self.long_string()?
+                    }
+                    _ => {
+                        return Err(self.error(format!(
+                            "table keys must be strings written as [\"name\"], found {}",
+                            self.found()
+                        )));
+                    }
+                };
                 self.skip_space()?;
                 self.expect(b']')?;
                 self.skip_space()?;

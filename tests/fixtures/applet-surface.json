@@ -1,4 +1,30 @@
 {
+  "apt.autoremove": {
+    "dry_run": "boolean",
+    "lock_path": "string",
+    "lock_paths": "list<string>",
+    "lock_timeout_ms": "integer",
+    "purge": "boolean",
+    "raw": "string",
+    "root": "string"
+  },
+  "apt.ensure": {
+    "allow_removals": "boolean",
+    "conffile_policy": "string",
+    "dry_run": "boolean",
+    "installed": "list<string>",
+    "lock_path": "string",
+    "lock_paths": "list<string>",
+    "lock_timeout_ms": "integer",
+    "packages": "list<string>",
+    "root": "string",
+    "simulate_raw": "string",
+    "status_raw": "string"
+  },
+  "apt.policy": {
+    "packages": "list<string>",
+    "raw": "string"
+  },
   "awk": {
     "delimiter": "string",
     "program": "string"
@@ -74,11 +100,41 @@
     "delimiter": "string",
     "fields": "string"
   },
+  "dbus.call": {
+    "args": "list<json>",
+    "bus": "string",
+    "destination": "string",
+    "dry_run": "boolean",
+    "interface": "string",
+    "method": "string",
+    "path": "string",
+    "raw": "string",
+    "signature": "string",
+    "timeout_ms": "integer"
+  },
   "dbus.monitor_system": {
     "match": "string"
   },
   "dbus.monitor_user": {
     "match": "string"
+  },
+  "dbus.wait_name": {
+    "bus": "string",
+    "dry_run": "boolean",
+    "fixture_owners": "list<json>",
+    "name": "string",
+    "poll_interval_ms": "integer",
+    "timeout_ms": "integer"
+  },
+  "dconf.dump": {
+    "dry_run": "boolean",
+    "path": "string",
+    "raw": "string"
+  },
+  "dconf.load": {
+    "data": "string",
+    "dry_run": "boolean",
+    "path": "string"
   },
   "decode.base64": {
     "output_encoding": "string",
@@ -169,6 +225,12 @@
     "mime_type": "string",
     "path": "path"
   },
+  "dpkg.list": {
+    "installed_only": "boolean",
+    "packages": "list<string>",
+    "raw": "string",
+    "root": "string"
+  },
   "encode.base64": {
     "padding": "boolean",
     "text": "string",
@@ -187,6 +249,9 @@
   "env.load": {
     "secret": "json",
     "text": "string"
+  },
+  "env.stringify": {
+    "value": "record"
   },
   "exec.require": {
     "fail_if_missing": "boolean",
@@ -338,9 +403,37 @@
     "files": "list<string>",
     "message": "string"
   },
+  "gnome.extensions": {
+    "action": "string",
+    "dry_run": "boolean",
+    "raw": "string",
+    "uuid": "string"
+  },
   "grep": {
     "flags": "list<string>",
     "pattern": "string"
+  },
+  "gsettings.get": {
+    "dry_run": "boolean",
+    "key": "string",
+    "raw": "string",
+    "schema": "string"
+  },
+  "gsettings.list": {
+    "dry_run": "boolean",
+    "raw": "string",
+    "schema": "string"
+  },
+  "gsettings.reset": {
+    "dry_run": "boolean",
+    "key": "string",
+    "schema": "string"
+  },
+  "gsettings.set": {
+    "dry_run": "boolean",
+    "key": "string",
+    "schema": "string",
+    "value": "string"
   },
   "hash.hmac_sha256": {
     "key": "string",
@@ -404,6 +497,14 @@
     "socket_path": "path"
   },
   "hypr.workspaces": {},
+  "i18n.number": {
+    "currency": "string",
+    "decimals": "integer",
+    "grouping": "boolean",
+    "language": "string",
+    "style": "string",
+    "value": "string"
+  },
   "i18n.t": {
     "catalog_dir": "path",
     "context": "string",
@@ -592,6 +693,12 @@
     "symlink_policy": "string",
     "value": "json"
   },
+  "jsonl.parse": {
+    "text": "string"
+  },
+  "jsonl.stringify": {
+    "value": "list<json>"
+  },
   "list.append": {
     "item": "json",
     "items": "json",
@@ -746,15 +853,50 @@
     "mode": "string",
     "name": "string"
   },
+  "log.emit": {
+    "dry_run": "boolean",
+    "fallback_path": "string",
+    "fields": "record",
+    "identifier": "string",
+    "message": "string",
+    "priority": "string",
+    "program_fingerprint": "string",
+    "redact_literals": "list<string>",
+    "run_id": "string",
+    "socket_path": "string",
+    "step_id": "string"
+  },
+  "log.query": {
+    "fields": "record",
+    "identifier": "string",
+    "limit": "integer",
+    "priority": "string",
+    "raw": "string",
+    "since": "string",
+    "unit": "string",
+    "until": "string"
+  },
   "ls": {
     "flags": "list<string>",
     "path": "string"
+  },
+  "lua.call_file": {
+    "args": "record",
+    "function": "string",
+    "path": "path"
   },
   "lua.decode": {
     "text": "string"
   },
   "lua.encode": {
     "value": "json"
+  },
+  "lua.literal": {
+    "value": "json"
+  },
+  "lua.read_simple": {
+    "path": "path",
+    "text": "string"
   },
   "menu.fuzzel": {
     "flags": "list<string>",
@@ -791,14 +933,20 @@
     "action_1": "string",
     "action_2": "string",
     "action_3": "string",
+    "actions": "list<string>",
     "app_name": "string",
     "body": "string",
+    "click_command": "list<string>",
     "expire_ms": "integer",
     "flags": "list<string>",
+    "hints": "json",
     "icon": "string",
     "replace_id": "integer",
+    "replaces_id": "integer",
     "summary": "string",
-    "urgency": "string"
+    "timeout_ms": "integer",
+    "urgency": "string",
+    "wait_for_action": "boolean"
   },
   "number.abs": {
     "value": "json"
@@ -895,6 +1043,47 @@
   },
   "omarchy.editor-list": {
     "command": "string"
+  },
+  "omarchy.shell.call": {
+    "args": "list<string>",
+    "check_owner": "boolean",
+    "dry_run": "boolean",
+    "function": "string",
+    "max_reply_bytes": "integer",
+    "omarchy_path": "string",
+    "runtime_dir": "string",
+    "socket_path": "string",
+    "target": "string",
+    "timeout_ms": "integer",
+    "wayland_display": "string"
+  },
+  "omarchy.shell.pick_image": {
+    "check_owner": "boolean",
+    "dirs": "list<string>",
+    "dry_run": "boolean",
+    "filterable": "boolean",
+    "max_reply_bytes": "integer",
+    "omarchy_path": "string",
+    "print_name": "boolean",
+    "rows": "list<string>",
+    "runtime_dir": "string",
+    "selected": "string",
+    "show_labels": "boolean",
+    "socket_path": "string",
+    "timeout_ms": "integer",
+    "wayland_display": "string"
+  },
+  "omarchy.shell.summon": {
+    "check_owner": "boolean",
+    "dry_run": "boolean",
+    "max_reply_bytes": "integer",
+    "omarchy_path": "string",
+    "payload": "json",
+    "plugin": "string",
+    "runtime_dir": "string",
+    "socket_path": "string",
+    "timeout_ms": "integer",
+    "wayland_display": "string"
   },
   "osd.brightness": {
     "action": "string"
@@ -1048,6 +1237,22 @@
     "flags": "list<string>",
     "program": "string"
   },
+  "snap.ensure": {
+    "absent": "list<string>",
+    "channel": "string",
+    "classic": "boolean",
+    "dry_run": "boolean",
+    "installed": "list<string>",
+    "present": "list<string>",
+    "purge": "boolean",
+    "raw": "string"
+  },
+  "snap.list": {
+    "raw": "string"
+  },
+  "snap.refresh_plan": {
+    "raw": "string"
+  },
   "sort": {
     "flags": "list<string>"
   },
@@ -1133,6 +1338,19 @@
     "root": "string",
     "vendor": "string"
   },
+  "system.install_dropin": {
+    "content": "string",
+    "dry_run": "boolean",
+    "group": "string",
+    "mode": "string",
+    "owner": "string",
+    "path": "path",
+    "reload": "list<string>",
+    "reload_action": "string",
+    "rollback_on_reload_failure": "boolean",
+    "source": "path",
+    "validate": "list<string>"
+  },
   "system.restart_required": {
     "check_needrestart": "boolean",
     "include_state_flags": "boolean",
@@ -1140,6 +1358,50 @@
     "root": "path",
     "running_kernel": "string",
     "state_dir": "string"
+  },
+  "systemd.daemon_reload": {
+    "dry_run": "boolean",
+    "scope": "string"
+  },
+  "systemd.ensure": {
+    "active": "string",
+    "dry_run": "boolean",
+    "enabled": "string",
+    "raw": "string",
+    "scope": "string",
+    "unit": "string"
+  },
+  "systemd.list_failed": {
+    "dry_run": "boolean",
+    "raw": "string",
+    "scope": "string"
+  },
+  "systemd.list_timers": {
+    "all": "boolean",
+    "dry_run": "boolean",
+    "raw": "string",
+    "scope": "string"
+  },
+  "systemd.reload": {
+    "dry_run": "boolean",
+    "scope": "string",
+    "unit": "string"
+  },
+  "systemd.reset_failed": {
+    "dry_run": "boolean",
+    "scope": "string",
+    "unit": "string"
+  },
+  "systemd.try_restart": {
+    "dry_run": "boolean",
+    "scope": "string",
+    "unit": "string"
+  },
+  "systemd.unit_state": {
+    "dry_run": "boolean",
+    "raw": "string",
+    "scope": "string",
+    "unit": "string"
   },
   "systemd.user.disable": {
     "unit": "string"
@@ -1192,6 +1454,11 @@
     "template": "string",
     "values": "record"
   },
+  "text.glob_match": {
+    "case_sensitive": "boolean",
+    "pattern": "string",
+    "text": "string"
+  },
   "text.join": {
     "parts": "list<string>",
     "separator": "string"
@@ -1216,6 +1483,30 @@
     "side": "string",
     "text": "string",
     "width": "unsigned_integer"
+  },
+  "text.regex_find_all": {
+    "flags": "string",
+    "limit": "integer",
+    "pattern": "string",
+    "text": "string"
+  },
+  "text.regex_match": {
+    "flags": "string",
+    "pattern": "string",
+    "text": "string"
+  },
+  "text.regex_replace": {
+    "all": "boolean",
+    "flags": "string",
+    "pattern": "string",
+    "replacement": "string",
+    "text": "string"
+  },
+  "text.regex_split": {
+    "flags": "string",
+    "limit": "integer",
+    "pattern": "string",
+    "text": "string"
   },
   "text.render": {
     "template": "string",
@@ -1311,6 +1602,13 @@
     "flags": "list<string>",
     "from": "string",
     "to": "string"
+  },
+  "tsv.parse": {
+    "has_headers": "boolean",
+    "text": "string"
+  },
+  "tsv.stringify": {
+    "table": "json"
   },
   "uniq": {
     "flags": "list<string>"

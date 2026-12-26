@@ -22,15 +22,16 @@ test. Blocks marked `text` are grammar fragments and are not parsed.
 ```text
 program     = [ version ] { declaration } { statement }
 version     = "execute" INTEGER
-declaration = "accept" NAME "as" TYPE [ "one" "of" choices ] [ "from" source ] { option }
+declaration = "accept" NAME "as" TYPE [ "matching" TEXT ] [ "one" "of" choices ] [ "from" source ] { option }
 option      = "with" "default" value | "described" "as" TEXT
 choices     = "[" TEXT { "," TEXT } "]"
-source      = "environment" TEXT | "arguments" | "argument" INTEGER
+source      = [ "public" ] "environment" TEXT | "arguments" | "argument" INTEGER
             | "program" ( "directory" | "path" )
-            | "flag" TEXT [ "alias" TEXT ]          (boolean inputs only)
-            | "option" TEXT [ "alias" TEXT ]        (text or integer inputs only)
+            | "flag" TEXT [ "alias" TEXT ] [ "or" [ "public" ] "environment" TEXT ]
+            | "option" TEXT [ "alias" TEXT ] [ "or" [ "public" ] "environment" TEXT ]
             | [ "secret" ] "prompt" TEXT
-TYPE        = "text" | "path" | "file" | "directory" | "integer" | "boolean" | "list" "of" "text" | "json"
+TYPE        = "text" | "path" | "file" | "directory" | "integer" | "boolean"
+            | "list" "of" ( "text" | "integer" | "json" ) | "json"
 output      = "produce" OUTTYPE [ "described" "as" TEXT ]
 OUTTYPE     = "text" | "integer" | "boolean" | "list" "of" "text" | "json" | "none"
 ```
@@ -71,7 +72,14 @@ accept output as text from option "--output" alias "-o" with default "out.txt"
 ```
 
 `one of` applies only to `text` inputs. Its choices are nonempty, unique, NUL-free
-quoted text, at most 256 of them. A default must be one of the choices.
+quoted text, at most 256 of them. A default must be one of the choices. `matching`
+applies only to `json` inputs and names a nonempty, NUL-free schema path. `flag`
+applies only to `boolean` inputs; `option` applies to `text`, `path`, `file`,
+`directory`, `integer`, or `list of text` inputs (repeating a list option collects
+values in order). Adding `or environment "NAME"` or `or public environment "NAME"`
+after `flag` or `option` falls back to that environment variable when omitted on the
+command line. Environment inputs and `or environment` fallbacks are sensitive by
+default; `public` opts out of redaction.
 
 A leading comment block may hold one policy header, `# execute-policy: allow
 CATEGORY...`. It is an ordinary comment, so it is not part of the grammar. See the
@@ -181,12 +189,13 @@ list        = "[" [ value { "," value } ] "]"
 object      = "{" [ TEXT ":" value { "," TEXT ":" value } ] "}"
 suffixes    = [ "as" NAME ]
               [ "and" "discard" "stderr" ]        (direct quoted commands only)
-              [ "and" "timeout" INTEGER UNIT ]
+              [ "and" "timeout" INTEGER UNIT [ "and" [ "then" ] "kill" "after" INTEGER UNIT ] [ "with" "signal" SIGNAL ] ]
               [ "and" "keep" "status" "as" NAME ]
               [ "and" "keep" "result" "as" NAME ]
               [ "and" "keep" "secret" ]           (requires `as NAME`)
               [ "and" "cache" ]                   (declared deterministic applets only)
               [ "and" "retry" "up" "to" INTEGER "times" ... ]
+SIGNAL      = "TERM" | "INT" | "HUP" | "KILL"     (optional "SIG" prefix, case-insensitive)
 ```
 
 ```program
@@ -301,23 +310,27 @@ then encode VALUE as json
 
 ```text
 conditional = "if" condition body { "otherwise if" condition body } [ "otherwise" body ]
-condition   = operand ( "is" | "is not" | "contains" | "does not contain" ) operand
+condition   = value ( "is" | "is not" | "contains" | "does not contain" ) value
             | "run" invocation ( "succeeds" | "fails" )
-loop        = "for" "each" NAME "in" operand body
-            | "repeat" INTEGER "times" body
-            | "while" operand ( "is" | "is not" ) operand body
-operand     = NAME | TEXT | INTEGER | BOOL | list
+loop        = "for" "each" NAME "in" value body
+            | "repeat" value "times" body
+            | "while" condition body
+operand     = NAME | TEXT | INTEGER | BOOL | "null" | list | object
 body        = indented statements
-flow        = "break" | "continue" | "return" [ value ]
-            | "exit" "with" "status" INTEGER | "fail" "with" "message" TEXT
-exception   = "try" body { "catch" [ NAME ] body } [ "finally" body ]
+flow        = "break" | "continue" | "return"
+            | "exit" "with" "status" value
+            | "fail" "with" "message" value [ "and" "status" value ]
+exception   = "try" body [ "catch" NAME body ] [ "finally" body ]
             | "on" ( "exit" | "interrupt" ) body
 task_group  = ( "parallel" | "race" ) "at" "most" INTEGER "as" NAME body
-            | "parallel" "for" "each" NAME "in" operand "at" "most"
+            | "parallel" "for" "each" NAME "in" value "at" "most"
               INTEGER "as" NAME body
 task_entry  = "run" NAME [ "with" argument { "and" argument } ] "as" NAME
-job         = "spawn" "as" NAME body | "await" NAME | "inspect" NAME "as" NAME
+job         = "spawn" "as" NAME job_body
+            | "await" NAME [ "and" "keep" "status" "as" NAME ] [ "and" "keep" "result" "as" NAME ]
+            | "inspect" NAME "as" NAME
             | "cancel" NAME
+job_body    = indented "run" invocation { indented "pipe" "to" invocation }
 ```
 
 ```program
@@ -342,9 +355,49 @@ repeat 2 times
 
 Other accepted control forms include `otherwise if`, command success conditions,
 try/catch/finally, `on exit`, `on interrupt`, `break`, `continue`, `return`,
-`exit with status`, and `fail with message`. Background task forms include
-`spawn`, `parallel for each`, `race`, `await`, `inspect`, and `cancel`; see the
-language reference for complete syntax and restrictions.
+`exit with status`, and `fail with message`. In `try`, at least one of `catch`
+or `finally` is required, `catch` requires a binding name, and at most one
+`catch` and one `finally` may appear (in that order). `return` takes no value.
+`exit with status` accepts 0–255; `fail with message` accepts a text value and
+optional `and status` in 1–255.
+
+```program
+try
+  run number.parse_integer with text "bad"
+catch failure
+  then encode failure as json
+finally
+  use value "cleanup"
+```
+
+Background task forms include `spawn`, `parallel`, `parallel for each`, `race`,
+`await`, `inspect`, and `cancel`. `parallel` and `race` take 1 to 256 named
+applet entries (`run NAME ... as NAME`) with a concurrency limit of 1 to 64;
+`parallel for each` takes exactly one `run` command (direct or applet, with no
+`as`, `and cache`, `and discard stderr`, `and keep status`, `and keep result`,
+or `and retry`). A `spawn` body contains one `run` stage followed by zero or
+more `pipe to` stages at the same indentation (no bindings, caching, stderr
+discard, status/result capture, retry, or step labels). See the
+[language reference](language.md) for complete syntax and restrictions.
+
+```program
+parallel at most 2 as results
+  run number.parse_integer with text "1" as first
+  run number.parse_integer with text "2" as second
+race at most 2 as winner
+  run number.parse_integer with text "1" as left
+  run number.parse_integer with text "2" as right
+parallel for each item in ["a", "b"] at most 2 as batch
+  run text.upper with text item
+```
+
+```program
+spawn as worker
+  run "printf" with arguments ["ready\n"]
+  pipe to "cat"
+inspect worker as state
+await worker and keep status as code and keep result as details
+```
 
 ## Reusable programs
 
@@ -407,6 +460,11 @@ every 5 seconds
 ```
 
 ```program
+on schedule "0 9 * * 1-5"
+  run "printf" with arguments ["weekday report\n"]
+```
+
+```program
 listen to stdin
 whenever a line arrives as message
   then "cat"
@@ -422,6 +480,42 @@ redirections, `then append to`, `interactively`, `hand over to`, and
 `with temporary directory as NAME`; lifecycle blocks include `on exit` and
 `on interrupt`. Their complete shapes and context restrictions are in the
 [language reference](language.md).
+
+```text
+temp_scope  = "with" "temporary" ( "file" | "directory" ) "as" NAME body
+```
+
+```program
+with temporary file as scratch
+  use value "hello"
+  then save to scratch
+  read scratch as content
+  then encode content as json
+```
+
+## Declarative contracts and reconciliation
+
+Execute's declarative model pairs typed program declarations (`accept`,
+`produce`) with versioned applet contracts and desired-state reconciliation
+applets documented in [applet contracts](applet-contracts.md).
+
+- Contracted applets declare explicit input/output schemas, capabilities,
+  effects, and outcome kinds (`success`, `absence`, `failure`, `retryable`),
+  enabling static checking before any step executes.
+- Desired-state reconciliation applets (`fs.ensure_dir`, `fs.ensure_file`,
+  `fs.ensure_line`, `fs.ensure_symlink`, `apt.ensure`, `systemd.ensure`) accept
+  desired state and optional `preview` flags to compute diffs without mutating
+  the host.
+- Programmatic reconciliation is sequenced by
+  `flow::contracts::reconcile::reconcile` (observe → diff → apply only the
+  difference → verify), returning `Outcome::Unchanged`, `Outcome::Changed`,
+  `Outcome::VerificationFailed`, or `Outcome::Failed`.
+
+```program
+accept config_path as text with default "app.conf"
+run fs.ensure_line with path config_path and line "enabled=true" and state "present" and preview true as plan
+then encode plan as json
+```
 
 ## Modifier contexts
 

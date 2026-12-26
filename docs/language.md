@@ -120,9 +120,14 @@ native command stages.
 A program may begin with `execute 1`, which declares the language version it was
 written for. The marker must be the first statement, with no indentation. The interpreter accepts only version 1. Another number fails with
 `upgrade execute or remove the marker`. A program without the marker is version 1. `execute inspect` and
-`execute explain --json` report the version as `language_version`. Which
-language, output and protocol versions are compatibility promises is described in
-[stability.md](stability.md).
+`execute explain --json` report the version as `language_version`.
+
+Any change to the meaning of an already accepted program requires a new
+language version; strictly additive forms do not. The `execute 2` contract,
+unmarked-file transition, cross-form parser status, and mechanical
+`execute migrate` specification are documented in [versioning.md](versioning.md).
+Which language, output and protocol versions are compatibility promises is
+described in [stability.md](stability.md).
 
 ### Native exit status
 
@@ -746,8 +751,13 @@ reads a binding without changing those bytes. Neither step launches a helper.
 `use bytes name` later supplies that exact byte value as pipeline input. A leading
 UTF-8 BOM is stripped by text parsers.
 
-`take <text|integer|boolean|list of text|json> at "<pointer>" from <value> as name`
-selects a value using a literal JSON pointer. An unquoted identifier after `at`
+`take <text|integer|unsigned integer|usize|boolean|list of text|list of integer|list of unsigned integer|list of usize|list of json|json> at "<pointer>" from <value> as name`
+selects a value using a literal JSON pointer. Floating-point `number`/`float`
+and validated text formats (`date`, `datetime`, `basename`, `email`, `uuid`,
+`ipv4`, `url`) are not yet supported by `take` (issue #394); `path`, `file`,
+`directory`, and `bytes` are rejected by `take` (use `take text` for paths or
+strings, and `take json` with `number.compare` for non-integer JSON numbers).
+An unquoted identifier after `at`
 uses a text binding as the pointer, for example `take text at pointer from
 repository as name`; that binding must contain a valid pointer when the step
 executes. `/items/0/name` selects an array

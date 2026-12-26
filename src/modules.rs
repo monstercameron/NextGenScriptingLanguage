@@ -6,7 +6,8 @@
 //! against the complete local dependency graph.
 
 use crate::ast::{
-    InputDeclaration, InputType, Invocation, Program, ReusableProgram, Step, StepKind, Trigger,
+    InputDeclaration, InputType, Invocation, OutputDeclaration, OutputType as AstOutputType,
+    Program, ReusableProgram, Step, StepKind, Trigger,
 };
 pub use crate::contracts::ProgramModule;
 use crate::contracts::{
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -29,6 +31,10 @@ pub const PROGRAM_MODULE_SERVICE_INTERFACE_VERSION: u32 = 2;
 pub const PROGRAM_MODULE_SERVICE_ROOT_ENTRY: &str = "main";
 pub const PROGRAM_MODULE_PACKAGE_FORMAT: u32 = 1;
 pub const PROGRAM_MODULE_LOCK_FORMAT: u32 = 1;
+pub const MODULE_PACKAGE_DIR: &str = "package";
+pub const MODULE_PACKAGE_MANIFEST_FILE: &str = "program.modules.json";
+pub const MODULE_PACKAGE_LOCK_FILE: &str = "program.modules.lock.json";
+pub const MODULE_INTERFACE_DRIFT_CODE: &str = "module.interface.drift";
 pub const MAX_PROGRAM_MODULE_DEPTH: usize = 16;
 pub const MAX_PROGRAM_MODULE_PACKAGES: usize = 128;
 pub const MAX_PROGRAM_MODULES_PER_RUN: usize = 128;
@@ -1467,31 +1473,8 @@ pub fn generate_program_module_manifest(
             source_path.display()
         )
     })?;
-    let inputs = definition
-        .inputs
-        .iter()
-        .map(|input| {
-            let kind = match input.kind {
-                InputType::Text => ProgramModuleInputType::Text,
-                InputType::Integer => ProgramModuleInputType::Integer,
-                InputType::Boolean => ProgramModuleInputType::Boolean,
-                InputType::TextList => ProgramModuleInputType::TextList,
-                InputType::Json => ProgramModuleInputType::Json,
-                other => bail!(
-                    "program module input {:?} has type {other:?}, which interface version {PROGRAM_MODULE_INTERFACE_VERSION} cannot express",
-                    input.name
-                ),
-            };
-            Ok(ProgramModuleInput {
-                name: input.name.clone(),
-                kind,
-                required: input.default.is_none(),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let output = serde_json::from_value::<OutputSchema>(
-        serde_json::json!({ "type": "json", "encoding": "json" }),
-    )?;
+    let inputs = derive_export_inputs(&definition.inputs)?;
+    let output = derive_output_schema(None)?;
     let source_name = relative_source_path(manifest_dir, source_path)?;
     let manifest = ProgramModulePackageManifest {
         format_version: PROGRAM_MODULE_PACKAGE_FORMAT,
@@ -1521,6 +1504,1818 @@ pub fn generate_program_module_manifest(
     let mut text = serde_json::to_string_pretty(&manifest)?;
     text.push('\n');
     Ok(text)
+}
+
+/// Options controlling [`init_module_package`].
+#[derive(Debug, Clone)]
+pub struct ModuleInitOptions {
+    pub version: String,
+    pub entry: Option<String>,
+    pub export_name: Option<String>,
+    pub applet_name: Option<String>,
+}
+
+impl Default for ModuleInitOptions {
+    fn default() -> Self {
+        Self {
+            version: "0.1.0".into(),
+            entry: None,
+            export_name: None,
+            applet_name: None,
+        }
+    }
+}
+
+/// Options controlling [`export_program_module`].
+#[derive(Debug, Clone)]
+pub struct ModuleExportOptions {
+    pub root_dir: Option<PathBuf>,
+    pub package_name: Option<String>,
+    pub version: String,
+    pub entry: Option<String>,
+    pub export_name: Option<String>,
+    pub applet_name: Option<String>,
+    pub output_override: Option<OutputSchema>,
+    pub manifest_path: Option<PathBuf>,
+    pub lock_path: Option<PathBuf>,
+    pub applet_manifest_path: Option<PathBuf>,
+}
+
+impl Default for ModuleExportOptions {
+    fn default() -> Self {
+        Self {
+            root_dir: None,
+            package_name: None,
+            version: "0.1.0".into(),
+            entry: None,
+            export_name: None,
+            applet_name: None,
+            output_override: None,
+            manifest_path: None,
+            lock_path: None,
+            applet_manifest_path: None,
+        }
+    }
+}
+
+/// Deterministic paths and digests written by [`init_module_package`] or
+/// [`export_program_module`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModulePackageArtifacts {
+    pub package_name: String,
+    pub version: String,
+    pub export_name: String,
+    pub entry: String,
+    pub applet_name: String,
+    pub source_path: PathBuf,
+    pub manifest_path: PathBuf,
+    pub lock_path: PathBuf,
+    pub applet_manifest_path: PathBuf,
+    pub source_sha256: String,
+    pub manifest_sha256: String,
+    pub lock_sha256: String,
+    pub capabilities: Vec<String>,
+    pub effects: Vec<String>,
+}
+
+/// A single digest or metadata update recorded by [`relock_module_package`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleRelockChange {
+    pub package: String,
+    pub field: String,
+    pub previous: Option<String>,
+    pub current: String,
+}
+
+/// Summary of a [`relock_module_package`] operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleRelockReport {
+    pub root: String,
+    pub manifest_path: PathBuf,
+    pub lock_path: PathBuf,
+    pub packages: usize,
+    pub manifest_updated: bool,
+    pub lock_updated: bool,
+    pub changes: Vec<ModuleRelockChange>,
+}
+
+/// A structured `module.interface.drift` finding reported by
+/// [`check_module_interface_drift`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleInterfaceDrift {
+    pub code: String,
+    pub message: String,
+    pub path: PathBuf,
+    pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<String>,
+    pub field: String,
+}
+
+/// Scaffold a local program-module package in `dir`, generating
+/// `package/program.modules.json`, `package/program.modules.lock.json`, and an
+/// applet manifest JSON.
+///
+/// If `dir` already contains a valid finite module `.program` file, that file
+/// is reused instead of being overwritten (so deleting the three JSON files and
+/// re-running `init` regenerates them from source). Otherwise a minimal 3-line
+/// `.program` defining the package's entry is created first.
+pub fn init_module_package(
+    dir: &Path,
+    name: &str,
+    options: &ModuleInitOptions,
+) -> Result<ModulePackageArtifacts> {
+    if !valid_package_name(name) {
+        bail!("invalid program module package name {name:?}");
+    }
+    parse_semver(&options.version)?;
+    fs::create_dir_all(dir)
+        .with_context(|| format!("creating module package directory {}", dir.display()))?;
+    let root_dir = canonical_directory(dir, "module package directory")?;
+
+    let mut candidates = Vec::new();
+    let mut entries = fs::read_dir(&root_dir)
+        .with_context(|| format!("reading module package directory {}", root_dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("listing module package directory {}", root_dir.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("program") {
+            continue;
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(bytes) = read_limited(&path, MAX_PROGRAM_MODULE_GRAPH_BYTES, "program source")
+        else {
+            continue;
+        };
+        let Ok(source) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if let Ok(program) = parse_module_source(source, &path) {
+            if !program.definitions.is_empty() {
+                candidates.push((path, program));
+            }
+        }
+    }
+
+    let (source_path, selected_entry) = match (&options.entry, candidates.len()) {
+        (Some(requested), _) if !candidates.is_empty() => {
+            if let Some((path, _)) = candidates
+                .iter()
+                .find(|(_, program)| program.definitions.contains_key(requested))
+            {
+                (path.clone(), requested.clone())
+            } else {
+                bail!(
+                    "no finite `.program` module in {} defines entry {requested:?}",
+                    root_dir.display()
+                );
+            }
+        }
+        (None, 1) => {
+            let (path, program) = candidates.remove(0);
+            let entry = if program.definitions.len() == 1 {
+                program
+                    .definitions
+                    .keys()
+                    .next()
+                    .cloned()
+                    .ok_or_else(|| anyhow!("module source has no definitions"))?
+            } else {
+                let names = program
+                    .definitions
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "program module source {} defines multiple entries ({names}); specify --entry NAME",
+                    path.display()
+                );
+            };
+            (path, entry)
+        }
+        (None, count) if count > 1 => {
+            let files = candidates
+                .iter()
+                .filter_map(|(path, _)| path.file_name().and_then(|n| n.to_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "multiple finite `.program` files found in {} ({files}); specify --entry NAME",
+                root_dir.display()
+            );
+        }
+        _ => {
+            let slug = sanitize_module_identifier(name);
+            let entry = options.entry.clone().unwrap_or_else(|| slug.clone());
+            if !valid_identifier(&entry) {
+                bail!("module entry name {entry:?} must be an identifier");
+            }
+            let scaffold_path = root_dir.join(format!("{slug}.program"));
+            if !scaffold_path.exists() {
+                let scaffold = format!(
+                    "define a program named {entry}\n  accept payload as json\n  then encode payload as json\n"
+                );
+                write_module_file_atomically(&scaffold_path, scaffold.as_bytes())?;
+            }
+            (scaffold_path, entry)
+        }
+    };
+
+    let export_options = ModuleExportOptions {
+        root_dir: Some(root_dir),
+        package_name: Some(name.to_owned()),
+        version: options.version.clone(),
+        entry: Some(selected_entry),
+        export_name: options.export_name.clone(),
+        applet_name: options.applet_name.clone(),
+        output_override: None,
+        manifest_path: None,
+        lock_path: None,
+        applet_manifest_path: None,
+    };
+    let empty_registry = crate::manifest::Registry::from_sources(&[] as &[&str])?;
+    export_program_module(&source_path, &export_options, &empty_registry)
+}
+
+/// Export a finite reusable definition from `program_path`, deriving its
+/// inputs from `accept` declarations, its output schema from `produce` (or
+/// `json` when absent), its capabilities and effects from applets called in
+/// `registry`, and all SHA-256 digests. Writes `program.modules.json`,
+/// `program.modules.lock.json`, and the pinned applet manifest JSON
+/// deterministically and atomically.
+pub fn export_program_module(
+    program_path: &Path,
+    options: &ModuleExportOptions,
+    registry: &crate::manifest::Registry,
+) -> Result<ModulePackageArtifacts> {
+    parse_semver(&options.version)?;
+    let source_path = fs::canonicalize(program_path)
+        .with_context(|| format!("resolving program module source {}", program_path.display()))?;
+    if fs::symlink_metadata(program_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        bail!(
+            "program module source {} is a symbolic link; pass the real path",
+            program_path.display()
+        );
+    }
+
+    let root_dir = match &options.root_dir {
+        Some(dir) => {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("creating module root directory {}", dir.display()))?;
+            canonical_directory(dir, "module root")?
+        }
+        None => {
+            let parent = source_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            canonical_directory(parent, "module root")?
+        }
+    };
+    reject_overly_broad_module_root(&root_dir)?;
+    if !source_path.starts_with(&root_dir) {
+        bail!(
+            "program module source {} is outside module root {}",
+            source_path.display(),
+            root_dir.display()
+        );
+    }
+
+    let source_bytes = read_limited(
+        &source_path,
+        MAX_PROGRAM_MODULE_GRAPH_BYTES,
+        "program module source",
+    )?;
+    let source_sha256 = sha256_hex(&source_bytes);
+    let source = std::str::from_utf8(&source_bytes).with_context(|| {
+        format!(
+            "program module source {} is not UTF-8",
+            source_path.display()
+        )
+    })?;
+    let program = parse_module_source(source, &source_path)?;
+
+    let entry = match &options.entry {
+        Some(name) => {
+            if !program.definitions.contains_key(name) {
+                bail!(
+                    "program module source {} does not define entry {name:?}",
+                    source_path.display()
+                );
+            }
+            name.clone()
+        }
+        None if program.definitions.len() == 1 => program
+            .definitions
+            .keys()
+            .next()
+            .cloned()
+            .ok_or_else(|| anyhow!("program module source has no definitions"))?,
+        None if program.definitions.is_empty() => {
+            bail!(
+                "program module source {} has no reusable program definitions to export",
+                source_path.display()
+            );
+        }
+        None => {
+            let names = program
+                .definitions
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "program module source {} defines multiple entries ({names}); specify --entry NAME",
+                source_path.display()
+            );
+        }
+    };
+    let definition = program
+        .definitions
+        .get(&entry)
+        .ok_or_else(|| anyhow!("program module source does not define entry {entry:?}"))?;
+
+    let manifest_path = options.manifest_path.clone().unwrap_or_else(|| {
+        root_dir
+            .join(MODULE_PACKAGE_DIR)
+            .join(MODULE_PACKAGE_MANIFEST_FILE)
+    });
+    let lock_path = options.lock_path.clone().unwrap_or_else(|| {
+        manifest_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(&root_dir)
+            .join(MODULE_PACKAGE_LOCK_FILE)
+    });
+    let manifest_parent = manifest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "module manifest path {} has no parent",
+                manifest_path.display()
+            )
+        })?;
+    fs::create_dir_all(manifest_parent).with_context(|| {
+        format!(
+            "creating module manifest directory {}",
+            manifest_parent.display()
+        )
+    })?;
+    let lock_parent = lock_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| anyhow!("module lock path {} has no parent", lock_path.display()))?;
+    fs::create_dir_all(lock_parent)
+        .with_context(|| format!("creating module lock directory {}", lock_parent.display()))?;
+
+    let manifest_dir = canonical_directory(manifest_parent, "module manifest directory")?;
+    let source_rel = relative_source_path(&manifest_dir, &source_path)?;
+
+    let existing_manifest: Option<ProgramModulePackageManifest> = if manifest_path.is_file() {
+        read_json_file::<ProgramModulePackageManifest>(
+            &manifest_path,
+            MAX_MODULE_MANIFEST_BYTES,
+            "program module manifest",
+        )
+        .ok()
+        .map(|(parsed, _)| parsed)
+    } else {
+        None
+    };
+
+    let package_name = match &options.package_name {
+        Some(name) => name.clone(),
+        None => existing_manifest
+            .as_ref()
+            .map(|manifest| manifest.name.clone())
+            .unwrap_or_else(|| {
+                let stem = source_path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("module");
+                sanitize_module_identifier(stem)
+            }),
+    };
+    if !valid_package_name(&package_name) {
+        bail!("invalid program module package name {package_name:?}");
+    }
+
+    let export_name = match (&options.export_name, &options.applet_name) {
+        (Some(explicit), _) => explicit.clone(),
+        (None, Some(applet)) => applet
+            .strip_prefix(&format!("{package_name}."))
+            .filter(|suffix| valid_identifier(suffix))
+            .map(str::to_owned)
+            .or_else(|| valid_identifier(applet).then(|| applet.clone()))
+            .unwrap_or_else(|| entry.clone()),
+        (None, None) => entry.clone(),
+    };
+    if !valid_identifier(&export_name) {
+        bail!("program module export name {export_name:?} must be an identifier");
+    }
+
+    let applet_name = options
+        .applet_name
+        .clone()
+        .unwrap_or_else(|| format!("{package_name}.{export_name}"));
+    if !valid_package_name(&applet_name) {
+        bail!("invalid program module applet name {applet_name:?}");
+    }
+
+    let applet_manifest_path = options
+        .applet_manifest_path
+        .clone()
+        .unwrap_or_else(|| root_dir.join(format!("{applet_name}.json")));
+    let applet_manifest_parent = applet_manifest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "applet manifest path {} has no parent",
+                applet_manifest_path.display()
+            )
+        })?;
+    fs::create_dir_all(applet_manifest_parent).with_context(|| {
+        format!(
+            "creating applet manifest directory {}",
+            applet_manifest_parent.display()
+        )
+    })?;
+
+    let inputs = derive_export_inputs(&definition.inputs)?;
+    let output = match &options.output_override {
+        Some(schema) => {
+            validate_output_schema(schema)?;
+            schema.clone()
+        }
+        None => derive_output_schema(program.output.as_ref())?,
+    };
+    let (capabilities, effects) = derive_capabilities_and_effects(definition, registry)?;
+
+    let export = ProgramModuleExport {
+        entry: entry.clone(),
+        interface_version: PROGRAM_MODULE_INTERFACE_VERSION,
+        inputs,
+        output,
+        outcomes: Vec::new(),
+        result_envelope: false,
+        lifecycle: ModuleLifecycle::OneShot,
+        capabilities: capabilities.clone(),
+        effects: effects.clone(),
+        ports: None,
+    };
+
+    let (mut exports, dependencies) = match existing_manifest {
+        Some(existing)
+            if existing.name == package_name
+                && existing.source == Path::new(&source_rel)
+                && existing.interface_version == PROGRAM_MODULE_INTERFACE_VERSION =>
+        {
+            (existing.exports, existing.dependencies)
+        }
+        _ => (BTreeMap::new(), BTreeMap::new()),
+    };
+    exports.insert(export_name.clone(), export.clone());
+
+    let package_manifest = ProgramModulePackageManifest {
+        format_version: PROGRAM_MODULE_PACKAGE_FORMAT,
+        name: package_name.clone(),
+        version: options.version.clone(),
+        interface_version: PROGRAM_MODULE_INTERFACE_VERSION,
+        source: PathBuf::from(&source_rel),
+        source_sha256: source_sha256.clone(),
+        exports,
+        dependencies,
+    };
+    validate_package_manifest(&package_manifest)?;
+    validate_export_declaration(&export_name, &export, &package_manifest)?;
+
+    let mut manifest_json = serde_json::to_string_pretty(&package_manifest)?;
+    manifest_json.push('\n');
+    let manifest_sha256 = sha256_hex(manifest_json.as_bytes());
+    write_module_file_atomically(&manifest_path, manifest_json.as_bytes())
+        .with_context(|| format!("writing module manifest {}", manifest_path.display()))?;
+
+    let loaded_package = load_program_module_package(&manifest_path, &root_dir, None)?;
+    let lock_snapshot = loaded_package.lock_snapshot(&root_dir)?;
+    let mut lock_json = serde_json::to_string_pretty(&lock_snapshot)?;
+    lock_json.push('\n');
+    let lock_sha256 = sha256_hex(lock_json.as_bytes());
+    write_module_file_atomically(&lock_path, lock_json.as_bytes())
+        .with_context(|| format!("writing module lock {}", lock_path.display()))?;
+
+    let applet_manifest_dir =
+        canonical_directory(applet_manifest_parent, "applet manifest directory")?;
+    let applet_source_rel = relative_source_path(&applet_manifest_dir, &source_path)?;
+    let applet_manifest_rel = relative_source_path(&applet_manifest_dir, &manifest_path)?;
+    let applet_lock_rel = relative_source_path(&applet_manifest_dir, &lock_path)?;
+
+    let reference = ProgramModule {
+        source: PathBuf::from(applet_source_rel),
+        entry: export_name.clone(),
+        interface_version: PROGRAM_MODULE_INTERFACE_VERSION,
+        source_sha256: Some(source_sha256.clone()),
+        allow_unpinned: false,
+        package_manifest: Some(PathBuf::from(applet_manifest_rel)),
+        package_lock: Some(PathBuf::from(applet_lock_rel)),
+        package_manifest_sha256: Some(manifest_sha256.clone()),
+        package_lock_sha256: Some(lock_sha256.clone()),
+    };
+    reference.validate()?;
+
+    let compact_applet = generated_export_manifest(&applet_name, &reference, &export)?;
+    let applet_value: serde_json::Value = serde_json::from_str(&compact_applet)?;
+    let mut applet_json = serde_json::to_string_pretty(&applet_value)?;
+    applet_json.push('\n');
+    write_module_file_atomically(&applet_manifest_path, applet_json.as_bytes())
+        .with_context(|| format!("writing applet manifest {}", applet_manifest_path.display()))?;
+
+    Ok(ModulePackageArtifacts {
+        package_name,
+        version: options.version.clone(),
+        export_name,
+        entry,
+        applet_name,
+        source_path,
+        manifest_path: fs::canonicalize(&manifest_path).unwrap_or(manifest_path),
+        lock_path: fs::canonicalize(&lock_path).unwrap_or(lock_path),
+        applet_manifest_path: fs::canonicalize(&applet_manifest_path)
+            .unwrap_or(applet_manifest_path),
+        source_sha256,
+        manifest_sha256,
+        lock_sha256,
+        capabilities,
+        effects,
+    })
+}
+
+/// Recompute and atomically update all source and dependency SHA-256 digests
+/// in `program.modules.json` and `program.modules.lock.json` for `package_dir`.
+///
+/// Accepts either the module root directory (containing
+/// `package/program.modules.json`) or the `package` directory directly
+/// (containing `program.modules.json`). Applet manifests carrying pinned
+/// `package_manifest_sha256` / `package_lock_sha256` values are deliberately
+/// left untouched so their trust anchor is never silently rewritten; re-run
+/// [`export_program_module`] to refresh them.
+pub fn relock_module_package(package_dir: &Path) -> Result<ModuleRelockReport> {
+    let (root_dir, manifest_path, lock_path) = locate_package_manifest_and_root(package_dir)?;
+    reject_overly_broad_module_root(&root_dir)?;
+    let root_dir = canonical_directory(&root_dir, "module root")?;
+    let manifest_path = resolve_inside_root(&manifest_path, &root_dir, "module manifest")?;
+
+    let previous_lock: Option<ProgramModuleLock> = if lock_path.is_file() {
+        read_json_file::<ProgramModuleLock>(
+            &lock_path,
+            MAX_MODULE_MANIFEST_BYTES,
+            "program module lock",
+        )
+        .ok()
+        .map(|(parsed, _)| parsed)
+    } else {
+        None
+    };
+
+    let mut active = Vec::new();
+    let mut visited = BTreeMap::new();
+    let mut changes = Vec::new();
+    let mut any_manifest_updated = false;
+    relock_manifest_recursive(
+        &manifest_path,
+        &root_dir,
+        0,
+        &mut active,
+        &mut visited,
+        &mut changes,
+        &mut any_manifest_updated,
+    )?;
+
+    let loaded = load_program_module_package(&manifest_path, &root_dir, None)?;
+    for name in loaded.manifest.exports.keys() {
+        loaded.export(name)?;
+    }
+    let snapshot = loaded.lock_snapshot(&root_dir)?;
+
+    if let Some(previous) = &previous_lock {
+        if previous.root != snapshot.root {
+            changes.push(ModuleRelockChange {
+                package: snapshot.root.clone(),
+                field: "lock.root".into(),
+                previous: Some(previous.root.clone()),
+                current: snapshot.root.clone(),
+            });
+        }
+        for (pkg_name, current_entry) in &snapshot.packages {
+            match previous.packages.get(pkg_name) {
+                None => changes.push(ModuleRelockChange {
+                    package: pkg_name.clone(),
+                    field: "lock.package".into(),
+                    previous: None,
+                    current: current_entry.manifest_sha256.clone(),
+                }),
+                Some(prev_entry) => {
+                    if prev_entry.version != current_entry.version {
+                        changes.push(ModuleRelockChange {
+                            package: pkg_name.clone(),
+                            field: "lock.version".into(),
+                            previous: Some(prev_entry.version.clone()),
+                            current: current_entry.version.clone(),
+                        });
+                    }
+                    if prev_entry.interface_version != current_entry.interface_version {
+                        changes.push(ModuleRelockChange {
+                            package: pkg_name.clone(),
+                            field: "lock.interface_version".into(),
+                            previous: Some(prev_entry.interface_version.to_string()),
+                            current: current_entry.interface_version.to_string(),
+                        });
+                    }
+                    if !prev_entry
+                        .manifest_sha256
+                        .eq_ignore_ascii_case(&current_entry.manifest_sha256)
+                    {
+                        changes.push(ModuleRelockChange {
+                            package: pkg_name.clone(),
+                            field: "lock.manifest_sha256".into(),
+                            previous: Some(prev_entry.manifest_sha256.clone()),
+                            current: current_entry.manifest_sha256.clone(),
+                        });
+                    }
+                    if !prev_entry
+                        .source_sha256
+                        .eq_ignore_ascii_case(&current_entry.source_sha256)
+                    {
+                        changes.push(ModuleRelockChange {
+                            package: pkg_name.clone(),
+                            field: "lock.source_sha256".into(),
+                            previous: Some(prev_entry.source_sha256.clone()),
+                            current: current_entry.source_sha256.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        for removed in previous.packages.keys() {
+            if !snapshot.packages.contains_key(removed) {
+                changes.push(ModuleRelockChange {
+                    package: removed.clone(),
+                    field: "lock.package".into(),
+                    previous: Some("present".into()),
+                    current: "removed".into(),
+                });
+            }
+        }
+    } else {
+        for (pkg_name, current_entry) in &snapshot.packages {
+            changes.push(ModuleRelockChange {
+                package: pkg_name.clone(),
+                field: "lock.package".into(),
+                previous: None,
+                current: current_entry.manifest_sha256.clone(),
+            });
+        }
+    }
+
+    let mut lock_json = serde_json::to_string_pretty(&snapshot)?;
+    lock_json.push('\n');
+    let previous_lock_bytes = fs::read(&lock_path).ok();
+    let lock_updated = previous_lock_bytes.as_deref() != Some(lock_json.as_bytes());
+    if lock_updated {
+        write_module_file_atomically(&lock_path, lock_json.as_bytes())
+            .with_context(|| format!("writing module lock {}", lock_path.display()))?;
+    }
+
+    Ok(ModuleRelockReport {
+        root: snapshot.root,
+        manifest_path,
+        lock_path,
+        packages: snapshot.packages.len(),
+        manifest_updated: any_manifest_updated,
+        lock_updated,
+        changes,
+    })
+}
+
+fn relock_manifest_recursive(
+    manifest_path: &Path,
+    root_dir: &Path,
+    depth: usize,
+    active: &mut Vec<PathBuf>,
+    visited: &mut BTreeMap<PathBuf, (String, String)>,
+    changes: &mut Vec<ModuleRelockChange>,
+    any_manifest_updated: &mut bool,
+) -> Result<(String, String)> {
+    if depth >= MAX_PROGRAM_MODULE_DEPTH {
+        bail!("program module dependency depth exceeds {MAX_PROGRAM_MODULE_DEPTH}");
+    }
+    let manifest_path = resolve_inside_root(manifest_path, root_dir, "module manifest")?;
+    if active.contains(&manifest_path) {
+        let cycle = active
+            .iter()
+            .chain(std::iter::once(&manifest_path))
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        bail!("program module dependency cycle: {cycle}");
+    }
+    if let Some(cached) = visited.get(&manifest_path) {
+        return Ok(cached.clone());
+    }
+    if visited.len() >= MAX_PROGRAM_MODULE_PACKAGES {
+        bail!("program module dependency graph exceeds {MAX_PROGRAM_MODULE_PACKAGES} packages");
+    }
+
+    active.push(manifest_path.clone());
+    let result = (|| -> Result<(String, String)> {
+        let (mut manifest, original_bytes) = read_json_file::<ProgramModulePackageManifest>(
+            &manifest_path,
+            MAX_MODULE_MANIFEST_BYTES,
+            "program module manifest",
+        )?;
+        validate_package_manifest(&manifest)?;
+        let source_path =
+            resolve_relative_file(&manifest_path, &manifest.source, root_dir, "program source")?;
+        let source_bytes = read_limited(
+            &source_path,
+            MAX_PROGRAM_MODULE_GRAPH_BYTES,
+            "program source",
+        )?;
+        let actual_source_sha256 = sha256_hex(&source_bytes);
+        let mut modified = false;
+        if !manifest
+            .source_sha256
+            .eq_ignore_ascii_case(&actual_source_sha256)
+        {
+            changes.push(ModuleRelockChange {
+                package: manifest.name.clone(),
+                field: "source_sha256".into(),
+                previous: Some(manifest.source_sha256.clone()),
+                current: actual_source_sha256.clone(),
+            });
+            manifest.source_sha256 = actual_source_sha256.clone();
+            modified = true;
+        }
+
+        for (alias, dependency) in &mut manifest.dependencies {
+            validate_dependency(alias, dependency)?;
+            let dep_manifest_path = resolve_relative_file(
+                &manifest_path,
+                &dependency.manifest,
+                root_dir,
+                "dependency manifest",
+            )?;
+            let (dep_manifest_sha256, dep_source_sha256) = relock_manifest_recursive(
+                &dep_manifest_path,
+                root_dir,
+                depth + 1,
+                active,
+                visited,
+                changes,
+                any_manifest_updated,
+            )?;
+            if !dependency
+                .manifest_sha256
+                .eq_ignore_ascii_case(&dep_manifest_sha256)
+            {
+                changes.push(ModuleRelockChange {
+                    package: manifest.name.clone(),
+                    field: format!("dependencies.{alias}.manifest_sha256"),
+                    previous: Some(dependency.manifest_sha256.clone()),
+                    current: dep_manifest_sha256.clone(),
+                });
+                dependency.manifest_sha256 = dep_manifest_sha256;
+                modified = true;
+            }
+            if !dependency
+                .source_sha256
+                .eq_ignore_ascii_case(&dep_source_sha256)
+            {
+                changes.push(ModuleRelockChange {
+                    package: manifest.name.clone(),
+                    field: format!("dependencies.{alias}.source_sha256"),
+                    previous: Some(dependency.source_sha256.clone()),
+                    current: dep_source_sha256.clone(),
+                });
+                dependency.source_sha256 = dep_source_sha256;
+                modified = true;
+            }
+        }
+
+        let manifest_sha256 = if modified {
+            let mut updated_json = serde_json::to_string_pretty(&manifest)?;
+            updated_json.push('\n');
+            write_module_file_atomically(&manifest_path, updated_json.as_bytes())
+                .with_context(|| format!("writing module manifest {}", manifest_path.display()))?;
+            *any_manifest_updated = true;
+            sha256_hex(updated_json.as_bytes())
+        } else {
+            sha256_hex(&original_bytes)
+        };
+        Ok((manifest_sha256, actual_source_sha256))
+    })();
+    active.pop();
+    if let Ok(digests) = &result {
+        visited.insert(manifest_path, digests.clone());
+    }
+    result
+}
+
+/// Detect `module.interface.drift` between `.program` sources and their
+/// exported `program.modules.json` / `program.modules.lock.json` contracts.
+///
+/// Checks source SHA-256 digests, exported `accept` input names/types/required
+/// flags, declared `produce` output types (when present), and lockfile hashes.
+pub fn check_module_interface_drift(package_dir: &Path) -> Result<Vec<ModuleInterfaceDrift>> {
+    let (root_dir, manifest_path, lock_path) = locate_package_manifest_and_root(package_dir)?;
+    reject_overly_broad_module_root(&root_dir)?;
+    let root_dir = canonical_directory(&root_dir, "module root")?;
+    let manifest_path = resolve_inside_root(&manifest_path, &root_dir, "module manifest")?;
+    let (manifest, manifest_bytes) = read_json_file::<ProgramModulePackageManifest>(
+        &manifest_path,
+        MAX_MODULE_MANIFEST_BYTES,
+        "program module manifest",
+    )?;
+    validate_package_manifest(&manifest)?;
+    let actual_manifest_sha256 = sha256_hex(&manifest_bytes);
+
+    let source_path = resolve_relative_file(
+        &manifest_path,
+        &manifest.source,
+        &root_dir,
+        "program source",
+    )?;
+    let source_bytes = read_limited(
+        &source_path,
+        MAX_PROGRAM_MODULE_GRAPH_BYTES,
+        "program source",
+    )?;
+    let actual_source_sha256 = sha256_hex(&source_bytes);
+    let mut drifts = Vec::new();
+
+    if !actual_source_sha256.eq_ignore_ascii_case(&manifest.source_sha256) {
+        drifts.push(ModuleInterfaceDrift {
+            code: MODULE_INTERFACE_DRIFT_CODE.into(),
+            message: format!(
+                "source SHA-256 mismatch for {}: manifest records {}, source is {actual_source_sha256}",
+                source_path.display(),
+                manifest.source_sha256
+            ),
+            path: source_path.clone(),
+            line: 1,
+            export: None,
+            field: "source_sha256".into(),
+        });
+    }
+
+    let source = std::str::from_utf8(&source_bytes)
+        .with_context(|| format!("program source {} is not UTF-8", source_path.display()))?;
+    let program = crate::parser::parse(source)
+        .with_context(|| format!("parsing program module source {}", source_path.display()))?;
+
+    for (export_name, export) in &manifest.exports {
+        let (source_inputs, fallback_line) = match export.interface_version {
+            PROGRAM_MODULE_INTERFACE_VERSION => match program.definitions.get(&export.entry) {
+                Some(definition) => (&definition.inputs[..], definition.line),
+                None => {
+                    drifts.push(ModuleInterfaceDrift {
+                        code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                        message: format!(
+                            "export {export_name:?} references missing entry {:?}",
+                            export.entry
+                        ),
+                        path: source_path.clone(),
+                        line: 1,
+                        export: Some(export_name.clone()),
+                        field: "entry".into(),
+                    });
+                    continue;
+                }
+            },
+            PROGRAM_MODULE_SERVICE_INTERFACE_VERSION => (&program.inputs[..], 1),
+            other => {
+                drifts.push(ModuleInterfaceDrift {
+                    code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                    message: format!(
+                        "export {export_name:?} uses unsupported interface version {other}"
+                    ),
+                    path: manifest_path.clone(),
+                    line: 1,
+                    export: Some(export_name.clone()),
+                    field: "interface_version".into(),
+                });
+                continue;
+            }
+        };
+
+        let source_input_map = source_inputs
+            .iter()
+            .map(|input| (input.name.as_str(), input))
+            .collect::<BTreeMap<_, _>>();
+        let mut exported_names = BTreeSet::new();
+        for declared in &export.inputs {
+            exported_names.insert(declared.name.as_str());
+            let Some(actual) = source_input_map.get(declared.name.as_str()) else {
+                drifts.push(ModuleInterfaceDrift {
+                    code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                    message: format!(
+                        "export {export_name:?} declares input {:?} missing from source",
+                        declared.name
+                    ),
+                    path: source_path.clone(),
+                    line: fallback_line,
+                    export: Some(export_name.clone()),
+                    field: format!("inputs.{}", declared.name),
+                });
+                continue;
+            };
+            let declared_kind = InputType::from(declared.kind);
+            if declared_kind != actual.kind {
+                drifts.push(ModuleInterfaceDrift {
+                    code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                    message: format!(
+                        "export {export_name:?} input {:?} declares type {declared_kind}, source declares {}",
+                        declared.name, actual.kind
+                    ),
+                    path: source_path.clone(),
+                    line: actual.line,
+                    export: Some(export_name.clone()),
+                    field: format!("inputs.{}.type", declared.name),
+                });
+            }
+            let actual_required = actual.default.is_none();
+            if declared.required != actual_required {
+                drifts.push(ModuleInterfaceDrift {
+                    code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                    message: format!(
+                        "export {export_name:?} input {:?} declares required={}, source has required={actual_required}",
+                        declared.name, declared.required
+                    ),
+                    path: source_path.clone(),
+                    line: actual.line,
+                    export: Some(export_name.clone()),
+                    field: format!("inputs.{}.required", declared.name),
+                });
+            }
+        }
+        for actual in source_inputs {
+            if !exported_names.contains(actual.name.as_str()) {
+                drifts.push(ModuleInterfaceDrift {
+                    code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                    message: format!(
+                        "source declares input {:?} missing from export {export_name:?}",
+                        actual.name
+                    ),
+                    path: source_path.clone(),
+                    line: actual.line,
+                    export: Some(export_name.clone()),
+                    field: format!("inputs.{}", actual.name),
+                });
+            }
+        }
+
+        if let Some(output_decl) = &program.output {
+            if let Some(expected_kind) = ast_output_type_to_contract_type(output_decl.kind) {
+                if export.output.kind != expected_kind {
+                    drifts.push(ModuleInterfaceDrift {
+                        code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                        message: format!(
+                            "export {export_name:?} declares output type {:?}, source declares produce {}",
+                            export.output.kind,
+                            output_decl.kind.label()
+                        ),
+                        path: source_path.clone(),
+                        line: output_decl.line,
+                        export: Some(export_name.clone()),
+                        field: "output.type".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    if lock_path.is_file() {
+        let lock_path = resolve_inside_root(&lock_path, &root_dir, "program module lock")?;
+        let (lock, _) = read_json_file::<ProgramModuleLock>(
+            &lock_path,
+            MAX_MODULE_MANIFEST_BYTES,
+            "program module lock",
+        )?;
+        if lock.root != manifest.name {
+            drifts.push(ModuleInterfaceDrift {
+                code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                message: format!(
+                    "lockfile root {:?} does not match package manifest {:?}",
+                    lock.root, manifest.name
+                ),
+                path: lock_path.clone(),
+                line: 1,
+                export: None,
+                field: "lock.root".into(),
+            });
+        }
+        match lock.packages.get(&manifest.name) {
+            None => drifts.push(ModuleInterfaceDrift {
+                code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                message: format!("lockfile is missing entry for package {:?}", manifest.name),
+                path: lock_path.clone(),
+                line: 1,
+                export: None,
+                field: "lock.packages".into(),
+            }),
+            Some(entry) => {
+                if !entry
+                    .source_sha256
+                    .eq_ignore_ascii_case(&actual_source_sha256)
+                {
+                    drifts.push(ModuleInterfaceDrift {
+                        code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                        message: format!(
+                            "lockfile source_sha256 {} does not match source {actual_source_sha256}",
+                            entry.source_sha256
+                        ),
+                        path: lock_path.clone(),
+                        line: 1,
+                        export: None,
+                        field: "lock.source_sha256".into(),
+                    });
+                }
+                if !entry
+                    .manifest_sha256
+                    .eq_ignore_ascii_case(&actual_manifest_sha256)
+                {
+                    drifts.push(ModuleInterfaceDrift {
+                        code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                        message: format!(
+                            "lockfile manifest_sha256 {} does not match manifest {actual_manifest_sha256}",
+                            entry.manifest_sha256
+                        ),
+                        path: lock_path.clone(),
+                        line: 1,
+                        export: None,
+                        field: "lock.manifest_sha256".into(),
+                    });
+                }
+                if entry.version != manifest.version {
+                    drifts.push(ModuleInterfaceDrift {
+                        code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                        message: format!(
+                            "lockfile version {} does not match manifest version {}",
+                            entry.version, manifest.version
+                        ),
+                        path: lock_path.clone(),
+                        line: 1,
+                        export: None,
+                        field: "lock.version".into(),
+                    });
+                }
+                if entry.interface_version != manifest.interface_version {
+                    drifts.push(ModuleInterfaceDrift {
+                        code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                        message: format!(
+                            "lockfile interface_version {} does not match manifest interface_version {}",
+                            entry.interface_version, manifest.interface_version
+                        ),
+                        path: lock_path.clone(),
+                        line: 1,
+                        export: None,
+                        field: "lock.interface_version".into(),
+                    });
+                }
+            }
+        }
+        for (alias, dep) in &manifest.dependencies {
+            let dep_manifest_path = resolve_relative_file(
+                &manifest_path,
+                &dep.manifest,
+                &root_dir,
+                "dependency manifest",
+            )?;
+            let (dep_manifest, dep_manifest_bytes) = read_json_file::<ProgramModulePackageManifest>(
+                &dep_manifest_path,
+                MAX_MODULE_MANIFEST_BYTES,
+                "dependency manifest",
+            )?;
+            let dep_manifest_sha256 = sha256_hex(&dep_manifest_bytes);
+            if !dep
+                .manifest_sha256
+                .eq_ignore_ascii_case(&dep_manifest_sha256)
+            {
+                drifts.push(ModuleInterfaceDrift {
+                    code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                    message: format!(
+                        "dependency {alias:?} manifest_sha256 {} does not match {dep_manifest_sha256}",
+                        dep.manifest_sha256
+                    ),
+                    path: dep_manifest_path.clone(),
+                    line: 1,
+                    export: None,
+                    field: format!("dependencies.{alias}.manifest_sha256"),
+                });
+            }
+            let dep_source_path = resolve_relative_file(
+                &dep_manifest_path,
+                &dep_manifest.source,
+                &root_dir,
+                "dependency source",
+            )?;
+            let dep_source_bytes = read_limited(
+                &dep_source_path,
+                MAX_PROGRAM_MODULE_GRAPH_BYTES,
+                "dependency source",
+            )?;
+            let dep_source_sha256 = sha256_hex(&dep_source_bytes);
+            if !dep.source_sha256.eq_ignore_ascii_case(&dep_source_sha256) {
+                drifts.push(ModuleInterfaceDrift {
+                    code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                    message: format!(
+                        "dependency {alias:?} source_sha256 {} does not match {dep_source_sha256}",
+                        dep.source_sha256
+                    ),
+                    path: dep_source_path,
+                    line: 1,
+                    export: None,
+                    field: format!("dependencies.{alias}.source_sha256"),
+                });
+            }
+            if let Some(locked_dep) = lock.packages.get(&dep_manifest.name) {
+                if !locked_dep
+                    .manifest_sha256
+                    .eq_ignore_ascii_case(&dep_manifest_sha256)
+                {
+                    drifts.push(ModuleInterfaceDrift {
+                        code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                        message: format!(
+                            "lockfile manifest_sha256 for dependency {:?} does not match {dep_manifest_sha256}",
+                            dep_manifest.name
+                        ),
+                        path: lock_path.clone(),
+                        line: 1,
+                        export: None,
+                        field: format!("lock.dependencies.{alias}.manifest_sha256"),
+                    });
+                }
+                if !locked_dep
+                    .source_sha256
+                    .eq_ignore_ascii_case(&dep_source_sha256)
+                {
+                    drifts.push(ModuleInterfaceDrift {
+                        code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                        message: format!(
+                            "lockfile source_sha256 for dependency {:?} does not match {dep_source_sha256}",
+                            dep_manifest.name
+                        ),
+                        path: lock_path.clone(),
+                        line: 1,
+                        export: None,
+                        field: format!("lock.dependencies.{alias}.source_sha256"),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(drifts)
+}
+
+/// CLI dispatcher ready for `execute modules {inspect,verify,lock,init,export,relock,check}`.
+pub fn modules_cli(arguments: &[String]) -> Result<()> {
+    let mut stdout = std::io::stdout();
+    modules_cli_with_output(arguments, &mut stdout)
+}
+
+/// Testable variant of [`modules_cli`] that writes its output to `out`.
+pub fn modules_cli_with_output(arguments: &[String], out: &mut impl Write) -> Result<()> {
+    const HELP: &str = "Usage: execute modules init DIR --name NAME [--version X.Y.Z] [--entry NAME] [--as APPLET]\n       execute modules export FILE [--entry NAME] [--as APPLET] [--name PKG] [--version X.Y.Z] [--root DIR] [--manifest-dir DIR]\n       execute modules relock [DIR]\n       execute modules check [DIR]\n       execute modules inspect MANIFEST [--root DIR] [--lock FILE]\n       execute modules verify MANIFEST --lock FILE [--root DIR]\n       execute modules lock MANIFEST --output FILE [--root DIR]\n\nAuthor and validate local program-module packages. No packages are fetched or installed.";
+    if arguments == ["--help"] || arguments == ["-h"] {
+        writeln!(out, "{HELP}")?;
+        return Ok(());
+    }
+    let command = arguments.first().context(HELP)?.as_str();
+    match command {
+        "init" => {
+            let mut dir = None;
+            let mut name = None;
+            let mut options = ModuleInitOptions::default();
+            let mut index = 1;
+            while index < arguments.len() {
+                let argument = &arguments[index];
+                match argument.as_str() {
+                    "--name" => {
+                        name = Some(
+                            take_cli_option_value(
+                                arguments,
+                                &mut index,
+                                "--name",
+                                "a package name",
+                            )?
+                            .to_owned(),
+                        );
+                    }
+                    "--version" => {
+                        options.version = take_cli_option_value(
+                            arguments,
+                            &mut index,
+                            "--version",
+                            "a SemVer version",
+                        )?
+                        .to_owned();
+                    }
+                    "--entry" => {
+                        options.entry = Some(
+                            take_cli_option_value(
+                                arguments,
+                                &mut index,
+                                "--entry",
+                                "a program entry name",
+                            )?
+                            .to_owned(),
+                        );
+                    }
+                    "--as" => {
+                        options.applet_name = Some(
+                            take_cli_option_value(arguments, &mut index, "--as", "an applet name")?
+                                .to_owned(),
+                        );
+                    }
+                    value if value.starts_with('-') => {
+                        bail!("unsupported modules init option {value}")
+                    }
+                    _ => {
+                        if dir.replace(PathBuf::from(argument)).is_some() {
+                            bail!("modules init accepts one target directory");
+                        }
+                    }
+                }
+                index += 1;
+            }
+            let dir = dir.context("modules init requires a target directory")?;
+            let name = name.context("modules init requires --name NAME")?;
+            let artifacts = init_module_package(&dir, &name, &options)?;
+            write_cli_json(
+                out,
+                &serde_json::json!({
+                    "protocol": "execute.modules/1",
+                    "ok": true,
+                    "command": "init",
+                    "artifacts": artifacts
+                }),
+            )
+        }
+        "export" => {
+            let mut file = None;
+            let mut options = ModuleExportOptions::default();
+            let mut manifest_dir = None;
+            let mut index = 1;
+            while index < arguments.len() {
+                let argument = &arguments[index];
+                match argument.as_str() {
+                    "--entry" => {
+                        options.entry = Some(
+                            take_cli_option_value(
+                                arguments,
+                                &mut index,
+                                "--entry",
+                                "a program entry name",
+                            )?
+                            .to_owned(),
+                        );
+                    }
+                    "--as" => {
+                        options.applet_name = Some(
+                            take_cli_option_value(arguments, &mut index, "--as", "an applet name")?
+                                .to_owned(),
+                        );
+                    }
+                    "--name" => {
+                        options.package_name = Some(
+                            take_cli_option_value(
+                                arguments,
+                                &mut index,
+                                "--name",
+                                "a package name",
+                            )?
+                            .to_owned(),
+                        );
+                    }
+                    "--version" => {
+                        options.version = take_cli_option_value(
+                            arguments,
+                            &mut index,
+                            "--version",
+                            "a SemVer version",
+                        )?
+                        .to_owned();
+                    }
+                    "--root" => {
+                        options.root_dir = Some(PathBuf::from(take_cli_option_value(
+                            arguments,
+                            &mut index,
+                            "--root",
+                            "a module root directory",
+                        )?));
+                    }
+                    "--manifest-dir" => {
+                        manifest_dir = Some(PathBuf::from(take_cli_option_value(
+                            arguments,
+                            &mut index,
+                            "--manifest-dir",
+                            "an applet manifest directory",
+                        )?));
+                    }
+                    value if value.starts_with('-') => {
+                        bail!("unsupported modules export option {value}")
+                    }
+                    _ => {
+                        if file.replace(PathBuf::from(argument)).is_some() {
+                            bail!("modules export accepts one .program file");
+                        }
+                    }
+                }
+                index += 1;
+            }
+            let file = file.context("modules export requires a .program file")?;
+            let registry = match manifest_dir {
+                Some(dir) => crate::manifest::Registry::load(&dir)?,
+                None => crate::manifest::Registry::from_sources(&[] as &[&str])?,
+            };
+            let artifacts = export_program_module(&file, &options, &registry)?;
+            write_cli_json(
+                out,
+                &serde_json::json!({
+                    "protocol": "execute.modules/1",
+                    "ok": true,
+                    "command": "export",
+                    "artifacts": artifacts
+                }),
+            )
+        }
+        "relock" => {
+            let mut dir = None;
+            let mut index = 1;
+            while index < arguments.len() {
+                let argument = &arguments[index];
+                if argument.starts_with('-') {
+                    bail!("unsupported modules relock option {argument}");
+                }
+                if dir.replace(PathBuf::from(argument)).is_some() {
+                    bail!("modules relock accepts at most one package directory");
+                }
+                index += 1;
+            }
+            let dir = dir.unwrap_or_else(|| PathBuf::from("."));
+            let report = relock_module_package(&dir)?;
+            write_cli_json(
+                out,
+                &serde_json::json!({
+                    "protocol": "execute.modules/1",
+                    "ok": true,
+                    "command": "relock",
+                    "root": report.root,
+                    "manifest": report.manifest_path,
+                    "lock": report.lock_path,
+                    "packages": report.packages,
+                    "manifest_updated": report.manifest_updated,
+                    "lock_updated": report.lock_updated,
+                    "changes": report.changes
+                }),
+            )
+        }
+        "check" => {
+            let mut dir = None;
+            let mut index = 1;
+            while index < arguments.len() {
+                let argument = &arguments[index];
+                if argument.starts_with('-') {
+                    bail!("unsupported modules check option {argument}");
+                }
+                if dir.replace(PathBuf::from(argument)).is_some() {
+                    bail!("modules check accepts at most one package directory");
+                }
+                index += 1;
+            }
+            let dir = dir.unwrap_or_else(|| PathBuf::from("."));
+            let diagnostics = check_module_interface_drift(&dir)?;
+            write_cli_json(
+                out,
+                &serde_json::json!({
+                    "protocol": "execute.modules/1",
+                    "ok": diagnostics.is_empty(),
+                    "command": "check",
+                    "diagnostics": diagnostics
+                }),
+            )?;
+            if let Some(first) = diagnostics.first() {
+                bail!(
+                    "{} ({} issue(s)): {}",
+                    MODULE_INTERFACE_DRIFT_CODE,
+                    diagnostics.len(),
+                    first.message
+                );
+            }
+            Ok(())
+        }
+        "inspect" | "verify" | "lock" => {
+            let mut manifest = None;
+            let mut root = None;
+            let mut lock = None;
+            let mut output = None;
+            let mut index = 1;
+            while index < arguments.len() {
+                let argument = &arguments[index];
+                match argument.as_str() {
+                    "--root" => {
+                        if root.is_some() {
+                            bail!("--root may be specified once");
+                        }
+                        root = Some(PathBuf::from(take_cli_option_value(
+                            arguments,
+                            &mut index,
+                            "--root",
+                            "a module root directory",
+                        )?));
+                    }
+                    "--lock" => {
+                        if lock.is_some() {
+                            bail!("--lock may be specified once");
+                        }
+                        lock = Some(PathBuf::from(take_cli_option_value(
+                            arguments,
+                            &mut index,
+                            "--lock",
+                            "a lock file",
+                        )?));
+                    }
+                    "--output" if command == "lock" => {
+                        if output.is_some() {
+                            bail!("--output may be specified once");
+                        }
+                        output = Some(PathBuf::from(take_cli_option_value(
+                            arguments,
+                            &mut index,
+                            "--output",
+                            "a lock output file",
+                        )?));
+                    }
+                    value if value.starts_with('-') => bail!("unsupported modules option {value}"),
+                    _ => {
+                        if manifest.replace(PathBuf::from(argument)).is_some() {
+                            bail!("modules command accepts one package manifest");
+                        }
+                    }
+                }
+                index += 1;
+            }
+            let manifest = manifest.context("modules command requires a package manifest")?;
+            let root = root
+                .or_else(|| {
+                    manifest
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                        .or_else(|| Some(PathBuf::from(".")))
+                })
+                .context("could not derive module root from manifest path")?;
+            match command {
+                "inspect" => {
+                    if output.is_some() {
+                        bail!("--output applies only to modules lock");
+                    }
+                    let package = load_program_module_package(&manifest, &root, lock.as_deref())?;
+                    let mut exports = Vec::with_capacity(package.manifest.exports.len());
+                    for (name, specification) in &package.manifest.exports {
+                        let loaded = package.export(name)?;
+                        exports.push(serde_json::json!({
+                            "name": name,
+                            "entry": specification.entry,
+                            "interface_version": specification.interface_version,
+                            "inputs": specification.inputs,
+                            "output": specification.output,
+                            "outcomes": specification.outcomes,
+                            "result_envelope": specification.result_envelope,
+                            "lifecycle": specification.lifecycle,
+                            "capabilities": specification.capabilities,
+                            "effects": specification.effects,
+                            "source_sha256": loaded.source_sha256
+                        }));
+                    }
+                    write_cli_json(
+                        out,
+                        &serde_json::json!({
+                            "protocol": "execute.modules/1",
+                            "validation": if lock.is_some() { "package_and_lock" } else { "package" },
+                            "name": package.manifest.name,
+                            "version": package.manifest.version,
+                            "interface_version": package.manifest.interface_version,
+                            "manifest": package.manifest_path,
+                            "source": package.source_path,
+                            "manifest_sha256": package.manifest_sha256,
+                            "source_sha256": package.source_sha256,
+                            "dependencies": package.dependencies.keys().collect::<Vec<_>>(),
+                            "exports": exports
+                        }),
+                    )
+                }
+                "verify" => {
+                    if output.is_some() {
+                        bail!("--output applies only to modules lock");
+                    }
+                    let lock = lock.context("modules verify requires --lock FILE")?;
+                    let package = load_program_module_package(&manifest, &root, Some(&lock))?;
+                    for name in package.manifest.exports.keys() {
+                        package.export(name)?;
+                    }
+                    let snapshot = package.lock_snapshot(&root)?;
+                    write_cli_json(
+                        out,
+                        &serde_json::json!({
+                            "protocol": "execute.modules/1",
+                            "ok": true,
+                            "validation": "package_and_lock",
+                            "name": package.manifest.name,
+                            "version": package.manifest.version,
+                            "packages": snapshot.packages.len(),
+                            "lock": lock
+                        }),
+                    )
+                }
+                "lock" => {
+                    if lock.is_some() {
+                        bail!("--lock applies only to modules inspect or verify");
+                    }
+                    let output = output.context("modules lock requires --output FILE")?;
+                    let package = load_program_module_package(&manifest, &root, None)?;
+                    for name in package.manifest.exports.keys() {
+                        package.export(name)?;
+                    }
+                    let snapshot = package.lock_snapshot(&root)?;
+                    let bytes = serde_json::to_vec_pretty(&snapshot)?;
+                    write_module_file_atomically(&output, &bytes)
+                        .with_context(|| format!("writing module lock {}", output.display()))?;
+                    write_cli_json(
+                        out,
+                        &serde_json::json!({
+                            "protocol": "execute.modules/1",
+                            "ok": true,
+                            "created": output,
+                            "packages": snapshot.packages.len()
+                        }),
+                    )
+                }
+                _ => unreachable!(),
+            }
+        }
+        other => bail!("unknown modules command {other:?}\n{HELP}"),
+    }
+}
+
+fn derive_export_inputs(source_inputs: &[InputDeclaration]) -> Result<Vec<ProgramModuleInput>> {
+    source_inputs
+        .iter()
+        .map(|input| {
+            let kind = match input.kind {
+                InputType::Text => ProgramModuleInputType::Text,
+                InputType::Integer => ProgramModuleInputType::Integer,
+                InputType::Boolean => ProgramModuleInputType::Boolean,
+                InputType::TextList => ProgramModuleInputType::TextList,
+                InputType::Json => ProgramModuleInputType::Json,
+                other => bail!(
+                    "program module input {:?} has type {other:?}, which interface version {PROGRAM_MODULE_INTERFACE_VERSION} cannot express",
+                    input.name
+                ),
+            };
+            Ok(ProgramModuleInput {
+                name: input.name.clone(),
+                kind,
+                required: input.default.is_none(),
+            })
+        })
+        .collect()
+}
+
+fn ast_output_type_to_contract_type(kind: AstOutputType) -> Option<OutputType> {
+    match kind {
+        AstOutputType::Text => Some(OutputType::Text),
+        AstOutputType::Integer => Some(OutputType::Integer),
+        AstOutputType::Boolean => Some(OutputType::Boolean),
+        AstOutputType::TextList => Some(OutputType::List),
+        AstOutputType::Json => Some(OutputType::Json),
+        AstOutputType::None => None,
+    }
+}
+
+fn derive_output_schema(output: Option<&OutputDeclaration>) -> Result<OutputSchema> {
+    let value = match output.map(|decl| decl.kind) {
+        Some(AstOutputType::Text) => serde_json::json!({ "type": "text", "encoding": "json" }),
+        Some(AstOutputType::Integer) => {
+            serde_json::json!({ "type": "integer", "encoding": "json" })
+        }
+        Some(AstOutputType::Boolean) => {
+            serde_json::json!({ "type": "boolean", "encoding": "json" })
+        }
+        Some(AstOutputType::TextList) => serde_json::json!({
+            "type": "list",
+            "encoding": "json",
+            "items": { "type": "text" }
+        }),
+        Some(AstOutputType::Json) | Some(AstOutputType::None) | None => {
+            serde_json::json!({ "type": "json", "encoding": "json" })
+        }
+    };
+    let schema = serde_json::from_value::<OutputSchema>(value)?;
+    validate_output_schema(&schema)?;
+    Ok(schema)
+}
+
+fn derive_capabilities_and_effects(
+    definition: &ReusableProgram,
+    registry: &crate::manifest::Registry,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut calls = Vec::new();
+    collect_step_invocations(&definition.steps, &mut calls);
+    let mut capabilities = BTreeSet::new();
+    let mut effects = BTreeSet::new();
+    for call in calls {
+        if call.direct {
+            continue;
+        }
+        let manifest = registry.resolve_call(call).with_context(|| {
+            format!(
+                "resolving applet {:?} while deriving module capabilities and effects",
+                call.operation
+            )
+        })?;
+        if let Some(contract) = manifest.execution_contract() {
+            for capability in contract.capabilities() {
+                if !valid_capability_id(capability) {
+                    bail!(
+                        "applet {:?} declares invalid capability id {capability:?}",
+                        manifest.name
+                    );
+                }
+                capabilities.insert(capability.clone());
+            }
+            for effect in contract.effects() {
+                if !valid_capability_id(effect) {
+                    bail!(
+                        "applet {:?} declares invalid effect id {effect:?}",
+                        manifest.name
+                    );
+                }
+                capabilities.insert(effect.clone());
+                effects.insert(effect.clone());
+            }
+        }
+    }
+    Ok((
+        capabilities.into_iter().collect(),
+        effects.into_iter().collect(),
+    ))
+}
+
+fn locate_package_manifest_and_root(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let direct_manifest = dir.join(MODULE_PACKAGE_MANIFEST_FILE);
+    if direct_manifest.is_file() {
+        let lock_path = dir.join(MODULE_PACKAGE_LOCK_FILE);
+        let parsed: ProgramModulePackageManifest = read_json_file(
+            &direct_manifest,
+            MAX_MODULE_MANIFEST_BYTES,
+            "program module manifest",
+        )?
+        .0;
+        let root_dir = if parsed
+            .source
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            dir.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| dir.to_path_buf())
+        } else {
+            dir.to_path_buf()
+        };
+        return Ok((root_dir, direct_manifest, lock_path));
+    }
+    let nested_dir = dir.join(MODULE_PACKAGE_DIR);
+    let nested_manifest = nested_dir.join(MODULE_PACKAGE_MANIFEST_FILE);
+    if nested_manifest.is_file() {
+        let lock_path = nested_dir.join(MODULE_PACKAGE_LOCK_FILE);
+        return Ok((dir.to_path_buf(), nested_manifest, lock_path));
+    }
+    bail!(
+        "no {MODULE_PACKAGE_MANIFEST_FILE} found in {} or {}",
+        dir.display(),
+        nested_dir.display()
+    );
+}
+
+fn sanitize_module_identifier(name: &str) -> String {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    let mut slug = String::with_capacity(last.len());
+    for byte in last.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            slug.push(byte.to_ascii_lowercase() as char);
+        } else {
+            slug.push('_');
+        }
+    }
+    let trimmed = slug.trim_matches('_');
+    if trimmed.is_empty() || matches!(trimmed, "true" | "false") {
+        return "module".into();
+    }
+    if trimmed.as_bytes()[0].is_ascii_digit() {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn take_cli_option_value<'a>(
+    arguments: &'a [String],
+    index: &mut usize,
+    flag: &str,
+    what: &str,
+) -> Result<&'a str> {
+    *index += 1;
+    let value = arguments
+        .get(*index)
+        .ok_or_else(|| anyhow!("{flag} requires {what}"))?;
+    if value.is_empty() {
+        bail!("{flag} requires a non-empty value for {what}");
+    }
+    Ok(value.as_str())
+}
+
+fn write_cli_json(out: &mut impl Write, value: &serde_json::Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    out.write_all(&bytes)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn write_module_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::ErrorKind;
+
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        bail!("refusing to write through symbolic link {}", path.display());
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    path.file_name().context("output path must name a file")?;
+    let mut temporary_path = None;
+    let mut temporary_file = None;
+    for attempt in 0..100u32 {
+        let candidate = parent.join(format!(
+            ".execute-module-{}.{}.tmp",
+            std::process::id(),
+            attempt
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                temporary_path = Some(candidate);
+                temporary_file = Some(file);
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("creating temporary module file beside {}", path.display())
+                });
+            }
+        }
+    }
+    let temporary_path =
+        temporary_path.context("could not allocate a unique temporary module file")?;
+    let write_result = (|| -> Result<()> {
+        let mut file = temporary_file.context("temporary module file was not created")?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary_path, path)
+            .with_context(|| format!("atomically replacing {}", path.display()))?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary_path);
+    }
+    write_result
 }
 
 /// Portable (`/`-separated) path from `manifest_dir` to `source_path`, using
@@ -4406,7 +6201,7 @@ mod tests {
             ProgramModuleDependency {
                 manifest: "../first/program.modules.json".into(),
                 source_sha256: sha256_hex(first_source.as_bytes()),
-                manifest_sha256: "0".repeat(64),
+                manifest_sha256: sha256_hex(&fs::read(&first_path).unwrap()),
                 version: "^1.2.0".into(),
                 interface_min: 1,
                 interface_max_exclusive: 2,

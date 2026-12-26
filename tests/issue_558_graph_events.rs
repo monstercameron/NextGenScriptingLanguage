@@ -20,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn text_schema() -> ValueSchema {
     ValueSchema {
@@ -192,4 +192,266 @@ fn unflagged_finite_graph_keeps_the_closing_document() {
         2,
         "the value and status terminals: {document}"
     );
+}
+
+#[test]
+fn persistent_timer_jsonl_delivers_ticks_promptly() {
+    const TICKS: u64 = 6;
+    const INTERVAL: Duration = Duration::from_millis(10);
+    // Keep well below 100 ms delivery jitter on CI, proving each line is
+    // flushed immediately as the timer fires rather than waiting for exit.
+    const MAX_DELIVERY_JITTER: Duration = Duration::from_millis(100);
+
+    let program = Program::new(TIMER_GRAPH);
+    let mut child = program
+        .run()
+        .arg("--events")
+        .arg("jsonl")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("streaming run spawns");
+
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let (sender, receiver) = mpsc::channel();
+    let reader_handle = thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        for _ in 0..TICKS {
+            let mut line = String::new();
+            let result = reader.read_line(&mut line).map(|count| (count, line));
+            let received_at = Instant::now();
+            if sender.send((received_at, result)).is_err() {
+                break;
+            }
+        }
+        // Dropping `reader` here closes the read end of the pipe immediately
+        // after the final tick, matching `| head -n 6`.
+    });
+
+    let mut previous_arrival: Option<Instant> = None;
+    for expected in 1..=TICKS {
+        let timeout = if expected == 1 {
+            Duration::from_secs(20)
+        } else {
+            Duration::from_secs(2)
+        };
+        let (arrival, line) = match receiver.recv_timeout(timeout) {
+            Ok((arrival, Ok((count, line)))) if count > 0 => (arrival, line),
+            outcome => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                panic!(
+                    "expected tick {expected} within {timeout:?}: {outcome:?}\nstderr: {stderr}"
+                );
+            }
+        };
+        let event: JsonValue = serde_json::from_str(&line).expect("one JSON line per tick");
+        assert_eq!(event["protocol"], "execute.graph-event/1");
+        assert_eq!(event["graph"], "ticks");
+        assert_eq!(event["port"]["node"], "ticker");
+        assert_eq!(event["port"]["port"], "tick");
+        assert_eq!(event["sequence"], expected);
+        assert_eq!(event["payload"]["kind"], "value");
+        assert_eq!(event["payload"]["value"], expected);
+
+        if let Some(prev) = previous_arrival {
+            let gap = arrival.duration_since(prev);
+            let jitter = gap.saturating_sub(INTERVAL);
+            assert!(
+                jitter < MAX_DELIVERY_JITTER,
+                "tick {expected} arrived {gap:?} after tick {} (jitter {jitter:?} >= {MAX_DELIVERY_JITTER:?})",
+                expected - 1
+            );
+        }
+        previous_arrival = Some(arrival);
+    }
+
+    let still_running = child
+        .try_wait()
+        .expect("child status is readable")
+        .is_none();
+    assert!(
+        still_running,
+        "all {TICKS} ticks must flush while the persistent graph is still running"
+    );
+
+    reader_handle.join().expect("reader thread exits cleanly");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait().expect("child status is readable") {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("timer graph kept running for 5 s after stdout closed");
+            }
+            None => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    assert_eq!(
+        status.code(),
+        Some(141),
+        "closing stdout must stop the timer cleanly with SIGPIPE exit status 141: {status:?}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.is_empty(),
+        "closing stdout must stay quiet on stderr: {stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_vm_rss_bytes(pid: u32) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kibibytes: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kibibytes * 1024);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+#[test]
+fn streaming_jsonl_high_volume_keeps_rss_bounded() {
+    use std::fmt::Write as _;
+
+    // Exceeds both 10,000 events and the old 100,000-event finite collection cap
+    // so the test proves `--events jsonl` streams end-to-end without buffering.
+    const EVENT_COUNT: usize = 100_005;
+    #[cfg(target_os = "linux")]
+    const MID_SAMPLE_AT: usize = 25_000;
+    #[cfg(target_os = "linux")]
+    const LATE_SAMPLE_AT: usize = 85_000;
+    #[cfg(target_os = "linux")]
+    const MAX_RSS_GROWTH_BYTES: u64 = 16 * 1024 * 1024;
+
+    let graph_source = "\
+graph high_volume
+  stream from cat with path \"events.txt\" as rows
+  show each line
+end graph
+";
+    let program = Program::new(graph_source);
+    let mut input = String::with_capacity(EVENT_COUNT * 8);
+    for index in 0..EVENT_COUNT {
+        writeln!(&mut input, "{index}").expect("in-memory write succeeds");
+    }
+    fs::write(program.directory.path().join("events.txt"), input).expect("input file writes");
+
+    let mut child = program
+        .run()
+        .arg("--events")
+        .arg("jsonl")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("high-volume streaming run spawns");
+
+    #[cfg(target_os = "linux")]
+    let pid = child.id();
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut expected_payload = String::with_capacity(16);
+    let mut seen_stdout = 0usize;
+    let mut saw_status = false;
+    #[cfg(target_os = "linux")]
+    let mut mid_rss: Option<u64> = None;
+    #[cfg(target_os = "linux")]
+    let mut late_rss: Option<u64> = None;
+
+    loop {
+        line.clear();
+        let count = reader.read_line(&mut line).expect("stream line reads");
+        if count == 0 {
+            break;
+        }
+        let event: JsonValue = serde_json::from_str(&line).expect("one JSON line per event");
+        assert_eq!(event["protocol"], "execute.graph-event/1");
+        assert_eq!(event["graph"], "high_volume");
+        assert_eq!(event["port"]["node"], "rows");
+        match event["port"]["port"].as_str() {
+            Some("stdout") => {
+                let expected_seq = (seen_stdout + 1) as u64;
+                assert_eq!(
+                    event["sequence"], expected_seq,
+                    "stdout events must arrive in strict emission order"
+                );
+                assert_eq!(event["payload"]["kind"], "value");
+                expected_payload.clear();
+                writeln!(&mut expected_payload, "{seen_stdout}").expect("in-memory write succeeds");
+                assert_eq!(
+                    event["payload"]["value"].as_str(),
+                    Some(expected_payload.as_str()),
+                    "stdout line {seen_stdout} must match input order"
+                );
+                seen_stdout += 1;
+                #[cfg(target_os = "linux")]
+                if seen_stdout == MID_SAMPLE_AT {
+                    mid_rss = read_proc_vm_rss_bytes(pid);
+                } else if seen_stdout == LATE_SAMPLE_AT {
+                    late_rss = read_proc_vm_rss_bytes(pid);
+                }
+            }
+            Some("status") => {
+                assert!(
+                    !saw_status,
+                    "native stream must emit exactly one status event"
+                );
+                assert_eq!(
+                    seen_stdout, EVENT_COUNT,
+                    "status must follow all stdout lines"
+                );
+                assert_eq!(event["sequence"], (EVENT_COUNT + 1) as u64);
+                assert_eq!(event["payload"]["kind"], "value");
+                assert_eq!(event["payload"]["value"], 0);
+                saw_status = true;
+            }
+            other => panic!("unexpected terminal port {other:?}: {event}"),
+        }
+    }
+
+    let output = child
+        .wait_with_output()
+        .expect("high-volume stream exits cleanly");
+    assert!(
+        output.status.success(),
+        "high-volume `--events jsonl` run must succeed past 100,000 events: {:?}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "clean high-volume stream must stay quiet on stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        seen_stdout, EVENT_COUNT,
+        "every streamed line must arrive past the old 100,000-event finite cap"
+    );
+    assert!(
+        saw_status,
+        "native stream must emit its closing status event"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let mid = mid_rss.expect("mid-stream VmRSS must be readable from /proc/<pid>/status");
+        let late = late_rss.expect("late-stream VmRSS must be readable from /proc/<pid>/status");
+        let growth = late.saturating_sub(mid);
+        assert!(
+            growth < MAX_RSS_GROWTH_BYTES,
+            "VmRSS grew by {growth} bytes between event {MID_SAMPLE_AT} ({mid} B) and event {LATE_SAMPLE_AT} ({late} B); expected flat bounded streaming memory"
+        );
+    }
 }

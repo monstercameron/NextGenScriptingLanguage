@@ -12,7 +12,9 @@ checkpoint. Without `--events`, a graph with persistent nodes streams as jsonl
 and a finite graph prints the closing document; the persistent nodes are the
 plan's timer, listener, native stream, program service and renderer nodes
 (`GraphPlan::has_persistent_nodes`). Streamed runs hold no collected outputs, so a persistent graph can
-run indefinitely, and closing the reader (`| head -n 3`) cancels the session
+run indefinitely without hitting the finite document's 100,000-event or 64 MiB
+collected-output caps; each event line is written and flushed to stdout as it
+arrives, and closing the reader (`| head -n 3`) cancels the session
 and exits quietly through the SIGPIPE convention (141). Each streamed line is
 bounded by a per-event limit derived from the message byte limit, queued
 events are delivered before a worker failure surfaces instead of a clean EOF,
@@ -21,6 +23,8 @@ instead of ignoring them, and the daemon declines event streams — explicit
 `--events jsonl` and unflagged persistent graphs alike — so the client
 streams them directly.
 The event schema is `docs/schemas/graph-event.v1.schema.json`.
+See [Streaming events](#streaming-events) for the latency, memory, and
+reader-close contract.
 Graphs can declare the same typed top-level inputs
 as finite programs, then use those names in applet parameters. `--input` and
 declared positional arguments follow the ordinary workflow rules. Finite applet
@@ -282,6 +286,34 @@ in queue order. Streaming does not wait for an earlier event from a slower termi
 so an event that is not yet queued when a later one is delivered comes after it.
 Collected results from `run_to_completion` are sorted by sequence number.
 
+## Streaming events
+
+`execute run GRAPH --events jsonl` (and unflagged `execute run GRAPH` when
+`GraphPlan::has_persistent_nodes()` is true) streams one compact
+`execute.graph-event/1` JSON line per terminal event on stdout:
+
+- **Latency and flush contract.** `GraphSession::recv_output()` wakes on an
+  epoch-based signal when a terminal event is queued, a queue closes, a worker
+  exits, or cancellation is requested—it does not poll on an idle timer or wait
+  for the graph to finish. The CLI serializes each event, appends `\n`, and
+  calls `flush()` immediately after every line so timer ticks and listener
+  events reach the downstream reader as they fire.
+- **Bounded-memory streaming semantics.** Streamed runs never accumulate
+  terminal events in memory and do **not** hit the finite document path's
+  `100,000`-event or `64 MiB` collected-output limits
+  (`GraphRunOptions::max_collected_events` and `max_collected_bytes`). Memory
+  stays bounded across arbitrarily long streams: each terminal queue holds at
+  most 64 events (backpressuring producers when the reader falls behind), and
+  each serialized line is bounded by a per-event limit derived from the
+  per-message byte limit (`4 * max_message_bytes + 4096`) to prevent an
+  unbounded single-event allocation.
+- **Reader-close shutdown.** When the reader closes stdout (for example,
+  `| head -n 3`), the next write returns broken pipe (`EPIPE` on Unix;
+  `ERROR_BROKEN_PIPE` or `ERROR_NO_DATA` on Windows). The CLI cancels and joins
+  the session so all workers stop cleanly. If a worker failure predated the
+  close, that failure is returned; otherwise `execute` exits quietly with
+  status `141` (the SIGPIPE convention, `128 + 13`) and empty stderr.
+
 ## Runtime limits
 
 `GraphRunOptions.max_listener_readers` defaults to 64 and cannot exceed the
@@ -299,10 +331,13 @@ parallelism and the finite applet task scheduler.
 
 Default graph limits are 64 nodes and parallel tasks, 4,096 edges, 65,536 total
 edge and terminal queue slots, and 8 MiB per message. Terminal queues hold 64
-events each. Collected output is limited to 100,000 events and 64 MiB. Graph
-execution returns an error if a collected-output limit is reached; lossy edge
-queues report dropped-message counts in the run result. These caps bound the
-graph transport surface, not arbitrary memory or I/O used inside an applet.
+events each. Collected output on the closing-document path (`--events document`
+or unflagged finite graphs) is limited to 100,000 events and 64 MiB; graph
+execution returns an error if a collected-output limit is reached. Streaming
+runs (`--events jsonl` or unflagged persistent graphs) hold no collected
+outputs and are not bounded by those two caps. Lossy edge queues report
+dropped-message counts in the run result. These caps bound the graph transport
+surface, not arbitrary memory or I/O used inside an applet.
 
 The `--command-timeout-ms` and `--total-timeout-ms` flags apply through the
 ordinary run options. Pressing Ctrl-C cancels the graph. Native child cleanup

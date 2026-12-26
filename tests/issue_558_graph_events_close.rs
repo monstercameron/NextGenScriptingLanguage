@@ -13,18 +13,20 @@ use std::time::{Duration, Instant};
 
 const TIMER_GRAPH: &str = "graph ticks\nevery 10 milliseconds as ticker\nend graph\n";
 
-#[test]
-fn closing_the_reader_after_three_ticks_stops_the_graph() {
+fn assert_closing_reader_stops_quietly_at_141(explicit_jsonl: bool) {
     let directory = tempfile::tempdir().unwrap();
     let program: PathBuf = directory.path().join("graph.program");
     fs::write(&program, TIMER_GRAPH).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_execute"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_execute"));
+    command
         .current_dir(directory.path())
         .arg("run")
-        .arg(&program)
-        .arg("--events")
-        .arg("jsonl")
+        .arg(&program);
+    if explicit_jsonl {
+        command.arg("--events").arg("jsonl");
+    }
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -51,7 +53,14 @@ fn closing_the_reader_after_three_ticks_stops_the_graph() {
         }
         let event: Value = serde_json::from_str(&line).expect("one JSON line per tick");
         assert_eq!(event["protocol"], "execute.graph-event/1");
+        assert_eq!(event["graph"], "ticks");
+        assert_eq!(event["port"]["node"], "ticker");
+        assert_eq!(event["port"]["port"], "tick");
         assert_eq!(event["sequence"], expected);
+        assert!(
+            event.get("payload").is_some(),
+            "payload travels with the event"
+        );
     }
 
     // Closing the read end is what `| head -n 3` does once it has its lines.
@@ -74,8 +83,23 @@ fn closing_the_reader_after_three_ticks_stops_the_graph() {
     if let Some(mut pipe) = child.stderr.take() {
         let _ = pipe.read_to_string(&mut stderr);
     }
-    assert!(
-        !stderr.contains("panicked") && !stderr.contains("panic"),
-        "closing the reader must not panic the graph: {status:?}\n{stderr}"
+    assert_eq!(
+        status.code(),
+        Some(141),
+        "closing the reader must exit cleanly through the SIGPIPE convention (141): {status:?}\nstderr: {stderr}"
     );
+    assert!(
+        stderr.is_empty(),
+        "closing the reader must stay quiet on stderr: {stderr}"
+    );
+}
+
+#[test]
+fn closing_the_reader_after_three_ticks_stops_the_graph() {
+    assert_closing_reader_stops_quietly_at_141(true);
+}
+
+#[test]
+fn unflagged_persistent_graph_reader_close_exits_141_quietly() {
+    assert_closing_reader_stops_quietly_at_141(false);
 }

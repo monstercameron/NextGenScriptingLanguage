@@ -58,7 +58,12 @@ pub(super) fn ensure_file(
     let mode = parse_mode(args)?;
     let owner = parse_owner(args)?;
     let group = parse_group(args)?;
-    let journal_path = optional_journal_path(args, cwd)?;
+    let preview = optional_bool(args, "preview", false)?;
+    let journal_path = if preview {
+        None
+    } else {
+        optional_journal_path(args, cwd)?
+    };
     let current = read_current(&path, context)?;
     let content_matches = current
         .as_ref()
@@ -79,6 +84,53 @@ pub(super) fn ensure_file(
     let needs_owner = owner.is_some() && !owner_matches;
     let needs_group = group.is_some() && !group_matches;
     let changed = needs_write || needs_owner || needs_group;
+    if preview {
+        let mut diff = if !content_matches {
+            match &current {
+                Some(existing) => match std::str::from_utf8(&existing.bytes) {
+                    Ok(existing_text) => unified_diff(text, existing_text, content),
+                    Err(_) => format!(
+                        "--- {text} (binary, {} bytes)\n+++ {text} (text, {} bytes)\n",
+                        existing.bytes.len(),
+                        content.len()
+                    ),
+                },
+                None if content.is_empty() => format!("--- /dev/null\n+++ {text}\n"),
+                None => unified_diff(text, "", content),
+            }
+        } else {
+            String::new()
+        };
+        let meta_diff = format_metadata_diff(
+            text,
+            (!mode_matches)
+                .then(|| mode.map(|wanted| (current.as_ref().and_then(|c| c.mode), wanted)))
+                .flatten(),
+            needs_owner
+                .then(|| owner.map(|wanted| (current.as_ref().and_then(|c| c.uid), wanted)))
+                .flatten(),
+            needs_group
+                .then(|| group.map(|wanted| (current.as_ref().and_then(|c| c.gid), wanted)))
+                .flatten(),
+        );
+        if !meta_diff.is_empty() {
+            diff.push_str(&meta_diff);
+        }
+        let mut result = json!({
+            "changed": changed,
+            "path": text,
+            "mode_applied": false,
+            "preview": true,
+            "diff": diff,
+        });
+        if owner.is_some() {
+            result["owner_applied"] = json!(false);
+        }
+        if group.is_some() {
+            result["group_applied"] = json!(false);
+        }
+        return Ok(result);
+    }
     if needs_write {
         let expected = expected_hash(current.as_ref());
         write_locked(
@@ -274,6 +326,87 @@ fn push_diff_line(out: &mut String, sign: char, piece: &str) {
     }
 }
 
+fn format_metadata_diff(
+    path: &str,
+    mode: Option<(Option<u32>, u32)>,
+    owner: Option<(Option<u32>, u32)>,
+    group: Option<(Option<u32>, u32)>,
+) -> String {
+    let mut old_lines = Vec::new();
+    let mut new_lines = Vec::new();
+    if let Some((actual, wanted)) = mode {
+        if let Some(actual) = actual {
+            old_lines.push(format!("-mode {actual:04o}\n"));
+        }
+        new_lines.push(format!("+mode {wanted:04o}\n"));
+    }
+    if let Some((actual, wanted)) = owner {
+        if let Some(actual) = actual {
+            old_lines.push(format!("-owner {actual}\n"));
+        }
+        new_lines.push(format!("+owner {wanted}\n"));
+    }
+    if let Some((actual, wanted)) = group {
+        if let Some(actual) = actual {
+            old_lines.push(format!("-group {actual}\n"));
+        }
+        new_lines.push(format!("+group {wanted}\n"));
+    }
+    if old_lines.is_empty() && new_lines.is_empty() {
+        return String::new();
+    }
+    let old_start = usize::from(!old_lines.is_empty());
+    let new_start = usize::from(!new_lines.is_empty());
+    let mut out = format!(
+        "--- {path}\n+++ {path}\n@@ -{old_start},{} +{new_start},{} @@\n",
+        old_lines.len(),
+        new_lines.len()
+    );
+    for line in old_lines {
+        out.push_str(&line);
+    }
+    for line in new_lines {
+        out.push_str(&line);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_text_update(
+    text: &str,
+    path: &Path,
+    existing: &str,
+    updated: Option<String>,
+    current: Option<&Current>,
+    preview: bool,
+    journal_path: Option<&Path>,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    if preview {
+        let diff = updated
+            .as_deref()
+            .map_or_else(String::new, |after| unified_diff(text, existing, after));
+        return Ok(json!({
+            "changed": updated.is_some(),
+            "path": text,
+            "preview": true,
+            "diff": diff,
+        }));
+    }
+    if let Some(new_text) = &updated {
+        let expected = expected_hash(current);
+        write_locked(
+            path,
+            new_text.as_bytes(),
+            &expected,
+            None,
+            journal_path,
+            context,
+        )?;
+    }
+    Ok(json!({"changed": updated.is_some(), "path": text}))
+}
+
 /// `conf.set`: set one `key` to `value` in a key/value config file, changing the
 /// file only when that line must change. Reads and writes exactly as
 /// `fs.ensure_line` does, so an absent file is created and a concurrent edit
@@ -290,7 +423,12 @@ pub(super) fn conf_set(
     let value = required_string(args, "value")?;
     let style = conf_style(args)?;
     let section = optional_section(args)?;
-    let journal_path = optional_journal_path(args, cwd)?;
+    let preview = optional_bool(args, "preview", false)?;
+    let journal_path = if preview {
+        None
+    } else {
+        optional_journal_path(args, cwd)?
+    };
     let current = read_current(&path, context)?;
     let existing = match &current {
         Some(current) => std::str::from_utf8(&current.bytes)
@@ -299,18 +437,16 @@ pub(super) fn conf_set(
     };
     let updated = set_key_in_section_text(existing, key, value, style, section.as_deref())
         .map_err(invalid)?;
-    if let Some(content) = &updated {
-        let expected = expected_hash(current.as_ref());
-        write_locked(
-            &path,
-            content.as_bytes(),
-            &expected,
-            None,
-            journal_path.as_deref(),
-            context,
-        )?;
-    }
-    Ok(json!({"changed": updated.is_some(), "path": text}))
+    finish_text_update(
+        text,
+        &path,
+        existing,
+        updated,
+        current.as_ref(),
+        preview,
+        journal_path.as_deref(),
+        context,
+    )
 }
 
 /// `conf.ensure_block`: make the managed block `id` hold exactly `content`,
@@ -328,7 +464,12 @@ pub(super) fn conf_ensure_block(
     let id = required_string(args, "id")?;
     let content = required_string(args, "content")?;
     let comment = conf_comment(args)?;
-    let journal_path = optional_journal_path(args, cwd)?;
+    let preview = optional_bool(args, "preview", false)?;
+    let journal_path = if preview {
+        None
+    } else {
+        optional_journal_path(args, cwd)?
+    };
     let current = read_current(&path, context)?;
     let existing = match &current {
         Some(current) => std::str::from_utf8(&current.bytes)
@@ -336,18 +477,16 @@ pub(super) fn conf_ensure_block(
         None => "",
     };
     let updated = ensure_block_text(existing, id, content, comment).map_err(invalid)?;
-    if let Some(new_text) = &updated {
-        let expected = expected_hash(current.as_ref());
-        write_locked(
-            &path,
-            new_text.as_bytes(),
-            &expected,
-            None,
-            journal_path.as_deref(),
-            context,
-        )?;
-    }
-    Ok(json!({"changed": updated.is_some(), "path": text}))
+    finish_text_update(
+        text,
+        &path,
+        existing,
+        updated,
+        current.as_ref(),
+        preview,
+        journal_path.as_deref(),
+        context,
+    )
 }
 
 /// `conf.remove_block`: remove the managed block `id` and at most one blank line
@@ -363,7 +502,12 @@ pub(super) fn conf_remove_block(
     let path = resolve_path(text, cwd);
     let id = required_string(args, "id")?;
     let comment = conf_comment(args)?;
-    let journal_path = optional_journal_path(args, cwd)?;
+    let preview = optional_bool(args, "preview", false)?;
+    let journal_path = if preview {
+        None
+    } else {
+        optional_journal_path(args, cwd)?
+    };
     let current = read_current(&path, context)?;
     let existing = match &current {
         Some(current) => std::str::from_utf8(&current.bytes)
@@ -371,18 +515,16 @@ pub(super) fn conf_remove_block(
         None => "",
     };
     let updated = remove_block_text(existing, id, comment).map_err(invalid)?;
-    if let Some(new_text) = &updated {
-        let expected = expected_hash(current.as_ref());
-        write_locked(
-            &path,
-            new_text.as_bytes(),
-            &expected,
-            None,
-            journal_path.as_deref(),
-            context,
-        )?;
-    }
-    Ok(json!({"changed": updated.is_some(), "path": text}))
+    finish_text_update(
+        text,
+        &path,
+        existing,
+        updated,
+        current.as_ref(),
+        preview,
+        journal_path.as_deref(),
+        context,
+    )
 }
 
 /// `conf.ensure_line_near`: make sure the whole line `line` is present exactly
@@ -404,7 +546,12 @@ pub(super) fn conf_ensure_line_near(
         "after" => Placement::After,
         _ => return Err(invalid("args.position must be \"before\" or \"after\"")),
     };
-    let journal_path = optional_journal_path(args, cwd)?;
+    let preview = optional_bool(args, "preview", false)?;
+    let journal_path = if preview {
+        None
+    } else {
+        optional_journal_path(args, cwd)?
+    };
     let current = read_current(&path, context)?;
     let existing = match &current {
         Some(current) => std::str::from_utf8(&current.bytes)
@@ -412,18 +559,16 @@ pub(super) fn conf_ensure_line_near(
         None => "",
     };
     let updated = ensure_line_near_text(existing, line, anchor, placement).map_err(invalid)?;
-    if let Some(new_text) = &updated {
-        let expected = expected_hash(current.as_ref());
-        write_locked(
-            &path,
-            new_text.as_bytes(),
-            &expected,
-            None,
-            journal_path.as_deref(),
-            context,
-        )?;
-    }
-    Ok(json!({"changed": updated.is_some(), "path": text}))
+    finish_text_update(
+        text,
+        &path,
+        existing,
+        updated,
+        current.as_ref(),
+        preview,
+        journal_path.as_deref(),
+        context,
+    )
 }
 
 /// `conf.remove_matching`: remove every line that equals `line` as a whole line
@@ -444,7 +589,12 @@ pub(super) fn conf_remove_matching(
         "prefix" => MatchMode::Prefix,
         _ => return Err(invalid("args.match must be \"line\" or \"prefix\"")),
     };
-    let journal_path = optional_journal_path(args, cwd)?;
+    let preview = optional_bool(args, "preview", false)?;
+    let journal_path = if preview {
+        None
+    } else {
+        optional_journal_path(args, cwd)?
+    };
     let current = read_current(&path, context)?;
     let existing = match &current {
         Some(current) => std::str::from_utf8(&current.bytes)
@@ -452,18 +602,16 @@ pub(super) fn conf_remove_matching(
         None => "",
     };
     let updated = remove_matching_text(existing, line, mode).map_err(invalid)?;
-    if let Some(new_text) = &updated {
-        let expected = expected_hash(current.as_ref());
-        write_locked(
-            &path,
-            new_text.as_bytes(),
-            &expected,
-            None,
-            journal_path.as_deref(),
-            context,
-        )?;
-    }
-    Ok(json!({"changed": updated.is_some(), "path": text}))
+    finish_text_update(
+        text,
+        &path,
+        existing,
+        updated,
+        current.as_ref(),
+        preview,
+        journal_path.as_deref(),
+        context,
+    )
 }
 
 /// Read the optional `comment` marker shared by `conf.set` and the block applets.
@@ -566,7 +714,12 @@ pub(super) fn ensure_symlink(
     if target.is_empty() || target.contains('\0') {
         return Err(invalid("args.target must be nonempty and contain no NUL"));
     }
-    let journal_path = optional_journal_path(args, cwd)?;
+    let preview = optional_bool(args, "preview", false)?;
+    let journal_path = if preview {
+        None
+    } else {
+        optional_journal_path(args, cwd)?
+    };
     let existing = match fs::symlink_metadata(&link) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
@@ -597,7 +750,29 @@ pub(super) fn ensure_symlink(
                 }
             };
             if current == Path::new(target) {
+                if preview {
+                    return Ok(json!({
+                        "changed": false,
+                        "path": text,
+                        "target": target,
+                        "previous": previous,
+                        "preview": true,
+                        "diff": "",
+                    }));
+                }
                 (false, previous)
+            } else if preview {
+                let diff = format!(
+                    "--- {text}\n+++ {text}\n@@ -1,1 +1,1 @@\n-symlink -> {previous}\n+symlink -> {target}\n"
+                );
+                return Ok(json!({
+                    "changed": true,
+                    "path": text,
+                    "target": target,
+                    "previous": previous,
+                    "preview": true,
+                    "diff": diff,
+                }));
             } else {
                 check_previous_restores_link_kind(&metadata, &link, &current)?;
                 context.checkpoint()?;
@@ -656,6 +831,18 @@ pub(super) fn ensure_symlink(
             )))
         }
         None => {
+            if preview {
+                let diff =
+                    format!("--- {text}\n+++ {text}\n@@ -0,0 +1,1 @@\n+symlink -> {target}\n");
+                return Ok(json!({
+                    "changed": true,
+                    "path": text,
+                    "target": target,
+                    "previous": "",
+                    "preview": true,
+                    "diff": diff,
+                }));
+            }
             context.checkpoint()?;
             let mut journal_entry = match journal_path.as_deref() {
                 Some(dir) => {
@@ -692,7 +879,12 @@ pub(super) fn ensure_dir(
     let mode = parse_mode(args)?;
     let owner = parse_owner(args)?;
     let group = parse_group(args)?;
-    let journal_path = optional_journal_path(args, cwd)?;
+    let preview = optional_bool(args, "preview", false)?;
+    let journal_path = if preview {
+        None
+    } else {
+        optional_journal_path(args, cwd)?
+    };
     let metadata = match fs::metadata(&path) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
@@ -706,6 +898,35 @@ pub(super) fn ensure_dir(
             let mode_changed = matches!((mode, file_mode(&metadata)), (Some(wanted), Some(actual)) if wanted != actual);
             let owner_changed = matches!((owner, file_uid(&metadata)), (Some(wanted), Some(actual)) if wanted != actual);
             let group_changed = matches!((group, file_gid(&metadata)), (Some(wanted), Some(actual)) if wanted != actual);
+            let changed = mode_changed || owner_changed || group_changed;
+            if preview {
+                let diff = format_metadata_diff(
+                    text,
+                    mode_changed
+                        .then(|| mode.map(|wanted| (file_mode(&metadata), wanted)))
+                        .flatten(),
+                    owner_changed
+                        .then(|| owner.map(|wanted| (file_uid(&metadata), wanted)))
+                        .flatten(),
+                    group_changed
+                        .then(|| group.map(|wanted| (file_gid(&metadata), wanted)))
+                        .flatten(),
+                );
+                let mut result = json!({
+                    "changed": changed,
+                    "path": text,
+                    "mode_applied": false,
+                    "preview": true,
+                    "diff": diff,
+                });
+                if owner.is_some() {
+                    result["owner_applied"] = json!(false);
+                }
+                if group.is_some() {
+                    result["group_applied"] = json!(false);
+                }
+                return Ok(result);
+            }
             if owner_changed || group_changed {
                 context.checkpoint()?;
                 set_owner_group(
@@ -749,6 +970,39 @@ pub(super) fn ensure_dir(
             )))
         }
         None => {
+            if preview {
+                let mut new_lines = vec![format!("+directory {text}\n")];
+                if let Some(wanted) = mode {
+                    new_lines.push(format!("+mode {wanted:04o}\n"));
+                }
+                if let Some(wanted) = owner {
+                    new_lines.push(format!("+owner {wanted}\n"));
+                }
+                if let Some(wanted) = group {
+                    new_lines.push(format!("+group {wanted}\n"));
+                }
+                let mut diff = format!(
+                    "--- {text}\n+++ {text}\n@@ -0,0 +1,{} @@\n",
+                    new_lines.len()
+                );
+                for line in new_lines {
+                    diff.push_str(&line);
+                }
+                let mut result = json!({
+                    "changed": true,
+                    "path": text,
+                    "mode_applied": false,
+                    "preview": true,
+                    "diff": diff,
+                });
+                if owner.is_some() {
+                    result["owner_applied"] = json!(false);
+                }
+                if group.is_some() {
+                    result["group_applied"] = json!(false);
+                }
+                return Ok(result);
+            }
             context.checkpoint()?;
             let mut journal_entry = match journal_path.as_deref() {
                 Some(dir) => {

@@ -2902,21 +2902,39 @@ pub struct ReconcilerContract {
 }
 
 impl ReconcilerContract {
-    /// Validate the declaration independent of the applet that carries it.
-    /// `effects` is the contract's declared effect list.
-    fn validate(&self, effects: &[Effect]) -> Result<()> {
-        let operations = [
+    /// Return the four stage roles paired with their declared applet name, if any.
+    pub fn operations(&self) -> [(&'static str, Option<&str>); 4] {
+        [
             ("observe", Some(self.observe.as_str())),
             ("diff", self.diff.as_deref()),
             ("apply", Some(self.apply.as_str())),
             ("verify", self.verify.as_deref()),
-        ];
-        for (role, name) in operations {
+        ]
+    }
+
+    /// Return all declared stage applet names in execution order.
+    pub fn referenced_applets(&self) -> Vec<&str> {
+        self.operations()
+            .into_iter()
+            .filter_map(|(_, name)| name)
+            .collect()
+    }
+
+    /// Validate the declaration independent of the applet that carries it.
+    /// `effects` is the contract's declared effect list.
+    fn validate(&self, effects: &[Effect]) -> Result<()> {
+        for (role, name) in self.operations() {
             if let Some(name) = name {
                 if !valid_capability_id(name) {
                     bail!("reconciler {role} must be a namespaced applet name");
                 }
             }
+        }
+        if self.observe == self.apply {
+            bail!("reconciler observe and apply must not name the same applet");
+        }
+        if self.diff.as_deref() == Some(self.apply.as_str()) {
+            bail!("reconciler diff and apply must not name the same applet");
         }
         if effects.is_empty() {
             bail!("reconciler must declare at least one effect because apply changes state");
@@ -2924,15 +2942,130 @@ impl ReconcilerContract {
         self.state.validate()
     }
 
-    /// Refuse a reconciler whose `observe` names the applet itself. The
-    /// contract does not know its own name, so the loader calls this with the
-    /// applet name it loaded the contract under.
+    /// Refuse a reconciler whose read-only stages (`observe`, `diff`, `verify`)
+    /// name the applet itself. The contract does not know its own name, so the
+    /// loader calls this with the applet name it loaded the contract under.
     pub fn validate_not_self_referential(&self, applet: &str) -> Result<()> {
-        if self.observe == applet {
-            bail!("reconciler observe must not name the applet itself ({applet:?})");
+        for (role, name) in [
+            ("observe", Some(self.observe.as_str())),
+            ("diff", self.diff.as_deref()),
+            ("verify", self.verify.as_deref()),
+        ] {
+            if name == Some(applet) {
+                bail!("reconciler {role} must not name the applet itself ({applet:?})");
+            }
         }
         Ok(())
     }
+
+    /// Validate stage metadata for a reconciler loaded under `applet`,
+    /// rejecting invalid names, self-reference in any stage (including
+    /// `apply`), mutating alias overlap (`observe`/`diff` matching `apply`),
+    /// and invalid state schema.
+    pub fn validate_stages(&self, applet: &str) -> Result<()> {
+        for (role, name) in self.operations() {
+            if let Some(name) = name {
+                if !valid_capability_id(name) {
+                    bail!("reconciler {role} must be a namespaced applet name");
+                }
+                if name == applet {
+                    bail!("reconciler {role} must not name the applet itself ({applet:?})");
+                }
+            }
+        }
+        if self.observe == self.apply {
+            bail!("reconciler observe and apply must not name the same applet");
+        }
+        if self.diff.as_deref() == Some(self.apply.as_str()) {
+            bail!("reconciler diff and apply must not name the same applet");
+        }
+        self.state.validate()
+    }
+}
+
+/// Validate a loaded set of applet contracts for reconciler safety:
+/// - each reconciler's stage names, state schema, and declared effects are valid;
+/// - no reconciler stage (`observe`, `diff`, `apply`, `verify`) references itself;
+/// - no chain of reconciler declarations forms a dependency cycle;
+/// - when a referenced `observe`, `diff`, or `verify` stage contract is present
+///   in `contracts`, its declared effects must be read-only.
+pub fn validate_reconciler_contracts(contracts: &BTreeMap<String, AppletContract>) -> Result<()> {
+    for (applet_name, contract) in contracts {
+        let Some(reconciler) = &contract.reconciler else {
+            continue;
+        };
+        reconciler
+            .validate(&contract.effects)
+            .with_context(|| format!("invalid reconciler contract {applet_name:?}"))?;
+        reconciler
+            .validate_stages(applet_name)
+            .with_context(|| format!("invalid reconciler stages for {applet_name:?}"))?;
+        for (role, name) in reconciler.operations() {
+            let Some(target) = name else {
+                continue;
+            };
+            if matches!(role, "observe" | "diff" | "verify") {
+                if let Some(target_contract) = contracts.get(target) {
+                    if !effects_are_read_only(&target_contract.effects) {
+                        bail!(
+                            "reconciler {applet_name:?} {role} stage {target:?} must be read-only"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn visit<'a>(
+        name: &'a str,
+        contracts: &'a BTreeMap<String, AppletContract>,
+        visiting: &mut BTreeSet<&'a str>,
+        visited: &mut BTreeSet<&'a str>,
+        stack: &mut Vec<&'a str>,
+    ) -> Result<()> {
+        if visited.contains(name) {
+            return Ok(());
+        }
+        visiting.insert(name);
+        stack.push(name);
+        if let Some(reconciler) = contracts.get(name).and_then(|c| c.reconciler.as_ref()) {
+            for target in reconciler.referenced_applets() {
+                if !contracts
+                    .get(target)
+                    .is_some_and(|c| c.reconciler.is_some())
+                {
+                    continue;
+                }
+                if visiting.contains(target) {
+                    let start = stack.iter().position(|entry| *entry == target).unwrap_or(0);
+                    let mut cycle: Vec<&str> = stack[start..].to_vec();
+                    cycle.push(target);
+                    bail!("reconciler cycle detected: {}", cycle.join(" -> "));
+                }
+                visit(target, contracts, visiting, visited, stack)?;
+            }
+        }
+        stack.pop();
+        visiting.remove(name);
+        visited.insert(name);
+        Ok(())
+    }
+
+    let mut visiting = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut stack = Vec::new();
+    for (applet_name, contract) in contracts {
+        if contract.reconciler.is_some() {
+            visit(
+                applet_name.as_str(),
+                contracts,
+                &mut visiting,
+                &mut visited,
+                &mut stack,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Version 1 applet execution contract. A missing output schema means bytes;
@@ -3020,7 +3153,7 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl AppletContract {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         self.validate_interface()?;
         self.lifecycle.validate()?;
         if let Some(environment) = &self.environment {
@@ -3971,7 +4104,7 @@ pub struct RemoteError {
 
 impl RemoteError {
     #[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
-    pub(crate) fn new(kind: RemoteErrorKind, effect_certainty: EffectCertainty) -> Self {
+    pub fn new(kind: RemoteErrorKind, effect_certainty: EffectCertainty) -> Self {
         Self {
             kind,
             effect_certainty,

@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/attach.v1.schema.json",
+  "title": "Execute live attach view and control result, protocol execute.attach/1",
+  "description": "The JSON output of `execute attach SOCKET [--control ACTION]`. Without `--control`, it reports the current revision and `/runtime` state. With `--control ACTION`, it records the action, the revision read beforehand, whether the guarded control call succeeded, and the live server response.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "socket", "revision", "runtime"],
+      "properties": {
+        "protocol": { "const": "execute.attach/1" },
+        "socket": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 0 },
+        "runtime": {}
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "socket", "action", "revision_before", "applied", "response"],
+      "properties": {
+        "protocol": { "const": "execute.attach/1" },
+        "socket": { "type": "string" },
+        "action": {
+          "type": "string",
+          "enum": [
+            "pause",
+            "resume",
+            "step",
+            "continue",
+            "cancel",
+            "retry",
+            "reset",
+            "restart",
+            "restart-source",
+            "stop"
+          ]
+        },
+        "revision_before": { "type": "integer", "minimum": 0 },
+        "applied": { "type": "boolean" },
+        "response": { "type": "object" }
+      }
+    }
+  ]
+}

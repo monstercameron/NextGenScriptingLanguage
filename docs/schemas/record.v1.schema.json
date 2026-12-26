@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/record.v1.schema.json",
+  "title": "Execute run record document, protocol execute.record/1",
+  "description": "The `run.json` file written by `execute run --record DIR` (and updated during execution). Stores bounded, redacted provenance, result summary, limits, policy context, decision audit chain/seal, and whole-record seal.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol",
+    "finished",
+    "record_id",
+    "program",
+    "plan",
+    "inputs",
+    "started_unix_ms",
+    "wall_ms",
+    "steps",
+    "result",
+    "terminal",
+    "truncated",
+    "policy",
+    "invocation",
+    "decisions",
+    "decision_count",
+    "decisions_truncated",
+    "audit_head",
+    "audit_mac",
+    "audit_seal_version",
+    "limits",
+    "redaction",
+    "provenance",
+    "record_mac",
+    "record_seal_version"
+  ],
+  "properties": {
+    "protocol": { "const": "execute.record/1" },
+    "finished": { "type": "boolean" },
+    "record_id": { "type": "string" },
+    "program": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "sha256"],
+      "properties": {
+        "file": { "type": "string" },
+        "sha256": { "type": "string" }
+      }
+    },
+    "plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha256", "text"],
+      "properties": {
+        "sha256": { "type": "string" },
+        "text": { "type": "string" }
+      }
+    },
+    "inputs": { "type": "object" },
+    "started_unix_ms": { "type": "integer", "minimum": 0 },
+    "wall_ms": { "type": "integer", "minimum": 0 },
+    "steps": { "type": "integer", "minimum": 0 },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "exit_status", "error", "output"],
+      "properties": {
+        "ok": { "type": ["boolean", "null"] },
+        "exit_status": { "type": ["integer", "null"] },
+        "error": { "type": ["string", "null"] },
+        "output": { "type": ["object", "null"] }
+      }
+    },
+    "terminal": { "type": ["object", "null"] },
+    "truncated": { "type": "boolean" },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["execution_mode", "capability_policy", "data_flow_policy"],
+      "properties": {
+        "execution_mode": { "type": "string" },
+        "capability_policy": { "type": "object" },
+        "data_flow_policy": { "type": "object" }
+      }
+    },
+    "invocation": { "type": "object" },
+    "decisions": { "type": "array", "items": { "type": "object" } },
+    "decision_count": { "type": "integer", "minimum": 0 },
+    "decisions_truncated": { "type": "boolean" },
+    "audit_head": { "type": "string" },
+    "audit_mac": { "type": ["string", "null"] },
+    "audit_seal_version": { "type": "integer", "minimum": 1 },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "loop_iterations_max",
+        "loop_iterations_scope",
+        "blob_bytes_max",
+        "blob_bytes_used",
+        "stderr_tail_bytes"
+      ],
+      "properties": {
+        "loop_iterations_max": { "type": ["integer", "null"], "minimum": 0 },
+        "loop_iterations_scope": {
+          "type": ["string", "null"],
+          "enum": ["per_loop", "legacy_shared_run", null]
+        },
+        "blob_bytes_max": { "type": "integer", "minimum": 0 },
+        "blob_bytes_used": { "type": "integer", "minimum": 0 },
+        "stderr_tail_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "redaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["declared_secret_names", "structural_redaction"],
+      "properties": {
+        "declared_secret_names": { "type": "array", "items": { "type": "string" } },
+        "structural_redaction": { "type": "boolean" }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manifests_sha256", "cwd", "executables"],
+      "properties": {
+        "manifests_sha256": { "type": ["string", "null"] },
+        "cwd": { "type": ["string", "null"] },
+        "executables": { "type": "object" }
+      }
+    },
+    "checkpoint": { "type": "string" },
+    "record_mac": { "type": ["string", "null"] },
+    "record_seal_version": { "type": "integer", "minimum": 1 }
+  }
+}

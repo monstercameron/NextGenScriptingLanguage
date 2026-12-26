@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/model.v1.schema.json",
+  "title": "Execute model call normalized result, protocol execute.model/1",
+  "description": "The normalized JSON result written by `execute-model` for Jev (`classify`, `judge`, `score`, `ask`) and OpenAI-compatible (`generate`, `extract`) calls.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "provider", "model", "kind", "transport", "usage"],
+  "properties": {
+    "protocol": { "const": "execute.model/1" },
+    "provider": { "type": "string", "enum": ["jev", "openai"] },
+    "model": { "type": "string", "minLength": 1 },
+    "kind": {
+      "type": "string",
+      "enum": ["classify", "judge", "score", "ask", "generate", "extract"]
+    },
+    "transport": {
+      "type": "string",
+      "enum": ["fixture", "https", "http_loopback"]
+    },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input_tokens", "output_tokens", "total_tokens"],
+      "properties": {
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "output_tokens": { "type": "integer", "minimum": 0 },
+        "total_tokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "label": { "type": "string" },
+    "decision": { "type": "boolean" },
+    "score": { "type": "number", "minimum": 0 },
+    "confidence_percent": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "accepted": { "type": "boolean" },
+    "act": { "type": "boolean" },
+    "reason": {
+      "type": "string",
+      "enum": ["accepted", "low_confidence", "other_label"]
+    },
+    "answers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["confidence_percent", "accepted"],
+        "properties": {
+          "label": { "type": "string" },
+          "decision": { "type": "boolean" },
+          "score": { "type": "number", "minimum": 0 },
+          "confidence_percent": { "type": "integer", "minimum": 0, "maximum": 100 },
+          "accepted": { "type": "boolean" }
+        }
+      }
+    },
+    "text": { "type": "string" },
+    "value": {}
+  }
+}

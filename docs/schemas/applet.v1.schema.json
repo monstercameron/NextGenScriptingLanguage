@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/applet.v1.schema.json",
+  "title": "Execute applet contract inspection, protocol execute.applet/1",
+  "description": "The JSON output of `execute applets NAME`, describing one validated applet manifest contract without executing or locating its binary. The same protocol version also names the remote HTTPS applet wire protocol in `src/remote.rs`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "validation", "applet"],
+  "properties": {
+    "protocol": { "const": "execute.applet/1" },
+    "validation": { "const": "manifest_static" },
+    "applet": {
+      "type": "object",
+      "required": ["name", "backend", "parameters_schema", "io", "execution"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": ["string", "null"] },
+        "phrases": { "type": "array", "items": { "type": "string" } },
+        "backend": { "type": "string", "enum": ["builtin", "native_process"] },
+        "binary": { "type": ["string", "null"] },
+        "builtin": { "type": ["string", "null"] },
+        "parameters_schema": { "type": "object" },
+        "argv_template": { "type": "array" },
+        "io": {
+          "type": "object",
+          "required": ["stdin", "stdout", "output_schema"],
+          "properties": {
+            "stdin": { "type": "string" },
+            "stdout": { "type": "string" },
+            "output_schema": {}
+          }
+        },
+        "execution": {
+          "type": "object",
+          "required": ["shell_expansion", "availability", "sandbox", "cacheable", "uncertain_on_failure", "effect"],
+          "properties": {
+            "shell_expansion": { "type": "boolean" },
+            "availability": { "type": "string" },
+            "sandbox": { "type": "string" },
+            "cacheable": { "type": "boolean" },
+            "uncertain_on_failure": { "type": "boolean" },
+            "effect": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

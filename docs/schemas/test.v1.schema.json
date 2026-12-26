@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/test.v1.schema.json",
+  "title": "Execute test runner report, protocol execute.test/1",
+  "description": "The JSON output of `execute test --json` (and `flow::test_runner::json_report`), containing aggregate counts, per-test outcomes, and tests excluded by `--filter`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "summary", "tests", "not_run"],
+  "properties": {
+    "protocol": { "const": "execute.test/1" },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "passed", "failed"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "passed": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "file", "status", "exit", "stdout", "failures"],
+        "properties": {
+          "name": { "type": "string" },
+          "file": { "type": "string" },
+          "status": { "type": "string", "enum": ["pass", "fail"] },
+          "exit": { "type": ["integer", "null"] },
+          "stdout": { "type": "string" },
+          "failures": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "not_run": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

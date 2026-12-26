@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/run-parts.v1.schema.json",
+  "title": "Execute run-parts report, protocol execute.run-parts/1",
+  "description": "The JSON output of `execute run-parts DIR --json` (execution summary and per-program results) or `execute run-parts DIR --once STATE_DIR --pending --json` (pending program names).",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "directory", "summary", "results"],
+      "properties": {
+        "protocol": { "const": "execute.run-parts/1" },
+        "directory": { "type": "string" },
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ran", "skipped", "changed", "failed", "not_run"],
+          "properties": {
+            "ran": { "type": "integer", "minimum": 0 },
+            "skipped": { "type": "integer", "minimum": 0 },
+            "changed": { "type": "integer", "minimum": 0 },
+            "failed": { "type": "integer", "minimum": 0 },
+            "not_run": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "status", "hash", "exit"],
+            "properties": {
+              "name": { "type": "string" },
+              "status": {
+                "type": "string",
+                "enum": ["ran", "skipped", "changed", "failed", "not_run"]
+              },
+              "hash": { "type": "string" },
+              "exit": { "type": ["integer", "null"] }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "directory", "pending"],
+      "properties": {
+        "protocol": { "const": "execute.run-parts/1" },
+        "directory": { "type": "string" },
+        "pending": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  ]
+}

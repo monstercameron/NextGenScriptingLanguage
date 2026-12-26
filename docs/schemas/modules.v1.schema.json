@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/modules.v1.schema.json",
+  "title": "Execute module package CLI output, protocol execute.modules/1",
+  "description": "The JSON output of `execute modules inspect`, `execute modules verify`, and `execute modules lock`.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "validation",
+        "name",
+        "version",
+        "interface_version",
+        "manifest",
+        "source",
+        "manifest_sha256",
+        "source_sha256",
+        "dependencies",
+        "exports"
+      ],
+      "properties": {
+        "protocol": { "const": "execute.modules/1" },
+        "validation": { "type": "string", "enum": ["package", "package_and_lock"] },
+        "name": { "type": "string" },
+        "version": { "type": "string" },
+        "interface_version": { "type": "integer", "minimum": 0 },
+        "manifest": { "type": "string" },
+        "source": { "type": "string" },
+        "manifest_sha256": { "type": "string" },
+        "source_sha256": { "type": "string" },
+        "dependencies": { "type": "array", "items": { "type": "string" } },
+        "exports": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "entry",
+              "interface_version",
+              "inputs",
+              "output",
+              "outcomes",
+              "result_envelope",
+              "lifecycle",
+              "capabilities",
+              "effects",
+              "source_sha256"
+            ],
+            "properties": {
+              "name": { "type": "string" },
+              "entry": { "type": "string" },
+              "interface_version": { "type": "integer", "minimum": 0 },
+              "inputs": {},
+              "output": {},
+              "outcomes": {},
+              "result_envelope": {},
+              "lifecycle": {},
+              "capabilities": {},
+              "effects": {},
+              "source_sha256": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "ok",
+        "validation",
+        "name",
+        "version",
+        "packages",
+        "lock"
+      ],
+      "properties": {
+        "protocol": { "const": "execute.modules/1" },
+        "ok": { "const": true },
+        "validation": { "const": "package_and_lock" },
+        "name": { "type": "string" },
+        "version": { "type": "string" },
+        "packages": { "type": "integer", "minimum": 0 },
+        "lock": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "ok", "created", "packages"],
+      "properties": {
+        "protocol": { "const": "execute.modules/1" },
+        "ok": { "const": true },
+        "created": { "type": "string" },
+        "packages": { "type": "integer", "minimum": 0 }
+      }
+    }
+  ]
+}

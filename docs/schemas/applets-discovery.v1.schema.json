@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/applets-discovery.v1.schema.json",
+  "title": "Execute PATH command inventory, protocol execute.applets-discovery/1",
+  "description": "The JSON output of `execute applets discover`, listing executable files found on PATH using filesystem metadata only without starting any command.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "validation", "commands"],
+  "properties": {
+    "protocol": { "const": "execute.applets-discovery/1" },
+    "validation": { "const": "path_metadata_only" },
+    "commands": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "path", "path_index", "contract_status"],
+        "properties": {
+          "name": { "type": "string" },
+          "path": { "type": "string" },
+          "path_index": { "type": "integer", "minimum": 0 },
+          "contract_status": { "const": "unknown_without_manifest" }
+        }
+      }
+    }
+  }
+}

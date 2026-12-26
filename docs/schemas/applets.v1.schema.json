@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/applets.v1.schema.json",
+  "title": "Execute applet catalog listing, protocol execute.applets/1",
+  "description": "The JSON output of `execute applets`, returning the sorted array of validated applet manifest contracts without executing or locating any binary.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "validation", "applets"],
+  "properties": {
+    "protocol": { "const": "execute.applets/1" },
+    "validation": { "const": "manifest_static" },
+    "applets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "backend", "parameters_schema", "io", "execution"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "description": { "type": ["string", "null"] },
+          "phrases": { "type": "array", "items": { "type": "string" } },
+          "backend": { "type": "string", "enum": ["builtin", "native_process"] },
+          "binary": { "type": ["string", "null"] },
+          "builtin": { "type": ["string", "null"] },
+          "parameters_schema": { "type": "object" },
+          "argv_template": { "type": "array" },
+          "io": {
+            "type": "object",
+            "required": ["stdin", "stdout", "output_schema"],
+            "properties": {
+              "stdin": { "type": "string" },
+              "stdout": { "type": "string" },
+              "output_schema": {}
+            }
+          },
+          "execution": {
+            "type": "object",
+            "required": ["shell_expansion", "availability", "sandbox", "cacheable", "uncertain_on_failure", "effect"],
+            "properties": {
+              "shell_expansion": { "type": "boolean" },
+              "availability": { "type": "string" },
+              "sandbox": { "type": "string" },
+              "cacheable": { "type": "boolean" },
+              "uncertain_on_failure": { "type": "boolean" },
+              "effect": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

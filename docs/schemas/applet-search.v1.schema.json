@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/applet-search.v1.schema.json",
+  "title": "Execute applet search results, protocol execute.applet-search/1",
+  "description": "The JSON output of `execute applets search QUERY --json`, returning ranked applet matches with scores, compact signatures, and descriptions.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "query", "results"],
+  "properties": {
+    "protocol": { "const": "execute.applet-search/1" },
+    "query": { "type": "string" },
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "score", "signature", "description"],
+        "properties": {
+          "name": { "type": "string" },
+          "score": { "type": "number", "minimum": 0 },
+          "signature": { "type": "string" },
+          "description": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}

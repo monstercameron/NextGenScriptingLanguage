@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/repair.v1.schema.json",
+  "title": "Execute repair audit record, protocol execute.repair/1",
+  "description": "One JSON line appended to `repairs.jsonl` beside a checkpoint journal when `execute repair CHECKPOINT --op ...` commits a repair to the unexecuted suffix of a program.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol",
+    "sequence",
+    "at_unix_ms",
+    "operation",
+    "kind",
+    "line",
+    "boundary_line",
+    "program_path",
+    "before_sha256",
+    "after_sha256",
+    "before_copy",
+    "diff"
+  ],
+  "properties": {
+    "protocol": { "const": "execute.repair/1" },
+    "sequence": { "type": "integer", "minimum": 1 },
+    "at_unix_ms": { "type": "integer", "minimum": 0 },
+    "operation": { "type": "string" },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "set-parameter",
+        "replace-command",
+        "insert-before",
+        "remove",
+        "add-retry",
+        "batch"
+      ]
+    },
+    "line": { "type": "integer", "minimum": 1 },
+    "boundary_line": { "type": "integer", "minimum": 1 },
+    "program_path": { "type": "string" },
+    "before_sha256": { "type": "string" },
+    "after_sha256": { "type": "string" },
+    "before_copy": { "type": "string" },
+    "diff": { "type": "string" }
+  }
+}

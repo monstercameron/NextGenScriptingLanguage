@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/help.v1.schema.json",
+  "title": "Execute program help metadata, protocol execute.help/1",
+  "description": "The JSON output of `execute help FILE --json` (and the object returned by `flow::agent::help::describe`), derived from a program's `accept` declarations, optional `produce` output declaration, and optional `# execute-description:` / `# execute-example:` leading comment headers.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "program", "usage", "inputs"],
+  "properties": {
+    "protocol": { "const": "execute.help/1" },
+    "program": { "type": "string" },
+    "usage": { "type": "string" },
+    "description": { "type": ["string", "null"] },
+    "examples": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "type", "required", "default", "source", "spelling", "description", "line"],
+        "properties": {
+          "name": { "type": "string" },
+          "type": {
+            "type": "string",
+            "enum": [
+              "text",
+              "path",
+              "file",
+              "directory",
+              "integer",
+              "unsigned integer",
+              "usize",
+              "boolean",
+              "list of text",
+              "list of integer",
+              "list of unsigned integer",
+              "list of usize",
+              "list of json",
+              "json",
+              "uninhabited empty-loop item",
+              "bytes"
+            ]
+          },
+          "required": { "type": "boolean" },
+          "default": {},
+          "source": { "type": ["string", "null"] },
+          "spelling": { "type": ["string", "null"] },
+          "description": { "type": ["string", "null"] },
+          "line": { "type": "integer", "minimum": 1 },
+          "env": { "type": "string" }
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "description", "line"],
+      "properties": {
+        "type": { "type": "string" },
+        "description": { "type": ["string", "null"] },
+        "line": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

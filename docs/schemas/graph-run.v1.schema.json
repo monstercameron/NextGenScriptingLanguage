@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/graph-run.v1.schema.json",
+  "title": "Execute graph run result, protocol execute.graph-run/1",
+  "description": "The closing JSON document emitted by `execute run GRAPH` (or `execute resume GRAPH`) in document event mode, summarizing execution counters and all collected terminal output events.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol",
+    "generation",
+    "revision",
+    "dropped_messages",
+    "launched_processes",
+    "outputs"
+  ],
+  "properties": {
+    "protocol": { "const": "execute.graph-run/1" },
+    "generation": { "type": "integer", "minimum": 1 },
+    "revision": { "type": "integer", "minimum": 1 },
+    "dropped_messages": { "type": "integer", "minimum": 0 },
+    "launched_processes": { "type": "integer", "minimum": 0 },
+    "outputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["port", "generation", "revision", "sequence", "sensitivity", "payload"],
+        "properties": {
+          "port": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["node", "port"],
+            "properties": {
+              "node": { "type": "string" },
+              "port": { "type": "string" }
+            }
+          },
+          "generation": { "type": "integer", "minimum": 1 },
+          "revision": { "type": "integer", "minimum": 1 },
+          "sequence": { "type": "integer", "minimum": 1 },
+          "sensitivity": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["public", "internal", "confidential", "secret", "unknown"]
+            }
+          },
+          "payload": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "value"],
+                "properties": {
+                  "kind": { "const": "bytes" },
+                  "value": {
+                    "type": "array",
+                    "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "value"],
+                "properties": {
+                  "kind": { "const": "value" },
+                  "value": {}
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

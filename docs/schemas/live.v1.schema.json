@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/live.v1.schema.json",
+  "title": "Execute live control protocol metadata and ready event, protocol execute.live/1",
+  "description": "JSON documents emitted by `execute live` carrying `protocol: \"execute.live/1\"`: the `schema` capability description response and the `ready` event written when `execute live serve` binds its socket.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "protocol",
+        "execute_version",
+        "commands",
+        "value_sources",
+        "inspection",
+        "declared_inputs",
+        "state",
+        "read_only",
+        "runtime_fields",
+        "authorization",
+        "capability_policy_scope",
+        "semantics",
+        "limits",
+        "supported"
+      ],
+      "properties": {
+        "ok": { "const": true },
+        "protocol": { "const": "execute.live/1" },
+        "execute_version": { "type": "string" },
+        "commands": { "type": "object" },
+        "value_sources": { "type": "array", "items": { "type": "string" } },
+        "inspection": { "type": "string" },
+        "declared_inputs": { "type": "string" },
+        "state": { "type": "object" },
+        "read_only": { "type": "array", "items": { "type": "string" } },
+        "runtime_fields": { "type": "array", "items": { "type": "string" } },
+        "authorization": { "type": "object" },
+        "capability_policy_scope": { "type": "string" },
+        "semantics": { "type": "object" },
+        "limits": { "type": "object" },
+        "supported": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "event", "protocol", "socket", "pid"],
+      "properties": {
+        "ok": { "const": true },
+        "event": { "const": "ready" },
+        "protocol": { "const": "execute.live/1" },
+        "socket": { "type": "string" },
+        "pid": { "type": "integer", "minimum": 1 }
+      }
+    }
+  ]
+}

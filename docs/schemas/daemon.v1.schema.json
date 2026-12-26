@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/daemon.v1.schema.json",
+  "title": "Execute daemon IPC messages, protocol execute.daemon/1",
+  "description": "Line-delimited JSON requests and replies carrying `protocol: \"execute.daemon/1\"` over the per-user Unix socket used by `execute daemon serve|status|stop` and `execute run --daemon`. Note that run-stream lifecycle events (`started`, `fallback`, `exit`) and protocol errors omit the `protocol` field.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "op"],
+      "properties": {
+        "protocol": { "const": "execute.daemon/1" },
+        "op": { "type": "string", "enum": ["ping", "status", "stop"] }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "op", "accept_daemon_context", "argv", "cwd", "env", "umask", "limits"],
+      "properties": {
+        "protocol": { "const": "execute.daemon/1" },
+        "op": { "const": "run" },
+        "accept_daemon_context": { "type": "boolean" },
+        "execute_version": { "type": ["string", "null"] },
+        "binary_sha256": { "type": ["string", "null"] },
+        "binary_metadata": { "type": ["object", "null"] },
+        "argv": { "type": "array", "items": { "type": "string" } },
+        "cwd": { "type": "string" },
+        "env": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "umask": { "type": "integer", "minimum": 0 },
+        "limits": { "type": "array" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "protocol", "pid", "execute_version", "binary_sha256", "binary_replaced", "started_unix_ms"],
+      "properties": {
+        "ok": { "const": true },
+        "protocol": { "const": "execute.daemon/1" },
+        "pid": { "type": "integer", "minimum": 1 },
+        "execute_version": { "type": "string" },
+        "binary_sha256": { "type": ["string", "null"] },
+        "binary_metadata": { "type": "object" },
+        "binary_replaced": { "type": "boolean" },
+        "started_unix_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "protocol",
+        "running",
+        "pid",
+        "uptime_ms",
+        "requests_served",
+        "runs",
+        "max_runs",
+        "execute_version",
+        "binary_sha256",
+        "binary_replaced",
+        "started_unix_ms"
+      ],
+      "properties": {
+        "ok": { "const": true },
+        "protocol": { "const": "execute.daemon/1" },
+        "running": { "const": true },
+        "pid": { "type": "integer", "minimum": 1 },
+        "uptime_ms": { "type": "integer", "minimum": 0 },
+        "requests_served": { "type": "integer", "minimum": 0 },
+        "runs": { "type": "integer", "minimum": 0 },
+        "max_runs": { "type": "integer", "minimum": 1 },
+        "execute_version": { "type": "string" },
+        "binary_sha256": { "type": ["string", "null"] },
+        "binary_metadata": { "type": "object" },
+        "binary_replaced": { "type": "boolean" },
+        "started_unix_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "protocol", "running", "socket", "reason"],
+      "properties": {
+        "ok": { "const": true },
+        "protocol": { "const": "execute.daemon/1" },
+        "running": { "const": false },
+        "socket": { "type": "string" },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "protocol", "stopping"],
+      "properties": {
+        "ok": { "const": true },
+        "protocol": { "const": "execute.daemon/1" },
+        "stopping": { "const": true }
+      }
+    }
+  ]
+}

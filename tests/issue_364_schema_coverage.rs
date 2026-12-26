@@ -14,46 +14,36 @@ fn project() -> &'static Path {
 }
 
 /// Protocol ids (`name/version`, spelled as the source spells them) that have no schema
-/// file yet. Remove an entry when its schema is added under `docs/schemas/`.
+/// file because they are not emitted machine protocol documents (hash domain labels or
+/// negative test literals asserting unknown versions are rejected).
 const WITHOUT_SCHEMA: &[(&str, &str)] = &[
-    ("applet/1", "schema not written yet (#364 open)"),
-    ("applet-matches/1", "schema not written yet (#364 open)"),
-    ("applet-search/1", "schema not written yet (#364 open)"),
-    ("applets/1", "schema not written yet (#364 open)"),
-    ("applets-discovery/1", "schema not written yet (#364 open)"),
-    ("attach/1", "schema not written yet (#364 open)"),
-    ("daemon/1", "schema not written yet (#364 open)"),
     (
         "elevated_applet/2",
-        "only elevated-applet.v1 is published (#364 open)",
+        "negative test literal in src/privilege.rs asserting v2 is rejected; no v2 protocol exists",
     ),
-    ("graph/1", "schema not written yet (#364 open)"),
-    ("graph-run/1", "schema not written yet (#364 open)"),
-    ("help/1", "schema not written yet (#364 open)"),
-    ("live/1", "schema not written yet (#364 open)"),
-    ("model/1", "schema not written yet (#364 open)"),
-    ("model/2", "schema not written yet (#364 open)"),
-    ("model-request/1", "schema not written yet (#364 open)"),
-    ("modules/1", "schema not written yet (#364 open)"),
-    ("panic/1", "schema not written yet (#364 open)"),
-    ("policy-audit/1", "schema not written yet (#364 open)"),
+    (
+        "model/2",
+        "negative test literal in src/record.rs asserting v2 is rejected; no v2 protocol exists",
+    ),
+    (
+        "model-request/1",
+        "hash domain label in canonical SHA-256 input (src/record.rs); not an emitted protocol document",
+    ),
+    (
+        "policy-audit/1",
+        "SHA-256 hash chain genesis domain label (src/record.rs); not an emitted JSON document",
+    ),
     (
         "policy-audit-seal/1",
-        "seal domain label used when hashing (src/record.rs); no schema yet",
+        "retired HMAC-SHA256 seal domain label (src/record.rs); not an emitted JSON document",
     ),
     (
         "policy-audit-seal/2",
-        "seal domain label used when hashing (src/record.rs); no schema yet",
+        "HMAC-SHA256 seal domain label (src/record.rs); not an emitted JSON document",
     ),
-    ("record/1", "schema not written yet (#364 open)"),
-    ("record-seal/1", "schema not written yet (#364 open)"),
-    ("repair/1", "schema not written yet (#364 open)"),
-    ("run-parts/1", "schema not written yet (#364 open)"),
-    ("show-run/1", "schema not written yet (#364 open)"),
-    ("test/1", "schema not written yet (#364 open)"),
     (
-        "what_if/1",
-        "legacy plan output still emitted (src/agent/what_if.rs); only what-if.v2 is published",
+        "record-seal/1",
+        "HMAC-SHA256 seal domain label (src/record.rs); not an emitted JSON document",
     ),
 ];
 
@@ -180,4 +170,55 @@ fn the_scanner_reads_names_versions_and_ignores_other_text() {
         .map(|s| s.to_string())
         .collect();
     assert_eq!(found, expected);
+}
+
+#[test]
+fn every_published_schema_is_valid_draft_2020_12_json() {
+    let mut checked = 0usize;
+    let mut paths = vec![project().join("docs").join("check-result.schema.json")];
+    for entry in fs::read_dir(project().join("docs").join("schemas"))
+        .expect("readable docs/schemas directory")
+    {
+        let path = entry.expect("schema directory entry").path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    for path in paths {
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
+        let schema: serde_json::Value = serde_json::from_str(&text)
+            .unwrap_or_else(|error| panic!("parsing {}: {error}", path.display()));
+        let object = schema
+            .as_object()
+            .unwrap_or_else(|| panic!("{} must be a JSON object", path.display()));
+        assert_eq!(
+            object.get("$schema").and_then(serde_json::Value::as_str),
+            Some("https://json-schema.org/draft/2020-12/schema"),
+            "{} must declare Draft 2020-12 $schema",
+            path.display()
+        );
+        if path.parent() == Some(&project().join("docs").join("schemas")) {
+            let id = object
+                .get("$id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_else(|| panic!("{} must declare $id", path.display()));
+            assert!(
+                id.starts_with("https://"),
+                "{} $id must be an https URL, got {id:?}",
+                path.display()
+            );
+        }
+        assert!(
+            object.contains_key("title"),
+            "{} must declare title",
+            path.display()
+        );
+        checked += 1;
+    }
+    assert!(
+        checked >= 34,
+        "expected at least 34 published schemas, found {checked}"
+    );
 }

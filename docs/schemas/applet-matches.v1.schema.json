@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/applet-matches.v1.schema.json",
+  "title": "Execute applet port match results, protocol execute.applet-matches/1",
+  "description": "The JSON output of `execute applets match --json ...` (or `--json-file`), ranking declared output-to-input port connections across loaded applet manifests.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "validation", "matches"],
+  "properties": {
+    "protocol": { "const": "execute.applet-matches/1" },
+    "validation": { "const": "declared_contracts" },
+    "matches": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source",
+          "target",
+          "compatible",
+          "score",
+          "source_matches_request",
+          "target_matches_request",
+          "issues",
+          "suggested_converters"
+        ],
+        "properties": {
+          "source": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["applet", "port", "schema", "delivery"],
+            "properties": {
+              "applet": { "type": "string" },
+              "port": { "type": "string" },
+              "schema": { "type": "object" },
+              "delivery": { "type": "string" }
+            }
+          },
+          "target": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["applet", "port", "schema", "delivery"],
+            "properties": {
+              "applet": { "type": "string" },
+              "port": { "type": "string" },
+              "schema": { "type": "object" },
+              "delivery": { "type": "string" }
+            }
+          },
+          "compatible": { "type": "boolean" },
+          "score": { "type": "integer", "minimum": 0 },
+          "source_matches_request": { "type": "boolean" },
+          "target_matches_request": { "type": "boolean" },
+          "issues": { "type": "array", "items": { "type": "string" } },
+          "suggested_converters": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["applet", "input_port", "output_port", "outcome", "score"],
+              "properties": {
+                "applet": { "type": "string" },
+                "input_port": { "type": "string" },
+                "output_port": { "type": "string" },
+                "outcome": { "const": "contracts_match" },
+                "score": { "type": "integer", "minimum": 0 }
+              }
+            }
+          },
+          "suggested_conversion_plans": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["steps"],
+              "properties": {
+                "steps": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["applet", "input_port", "output_port", "outcome", "score"],
+                    "properties": {
+                      "applet": { "type": "string" },
+                      "input_port": { "type": "string" },
+                      "output_port": { "type": "string" },
+                      "outcome": { "const": "contracts_match" },
+                      "score": { "type": "integer", "minimum": 0 }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

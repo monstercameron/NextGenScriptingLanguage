@@ -1,0 +1,70 @@
+{
+  "name": "jsonl.stringify",
+  "description": "Serializes a list of JSON values as compact LF-terminated JSONL lines.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "value": {
+      "type": "list",
+      "items": "json",
+      "required": true,
+      "description": "List of JSON values to serialize, one compact JSON document per line."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "jsonl.stringify"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "text",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "json.convert"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "value": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "json"
+            }
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "jsonl stringify"
+  ],
+  "examples": [
+    {
+      "program": "run jsonl.stringify with value [{\"name\":\"Ada\"},{\"name\":\"Lin\"}] as text",
+      "expected_output": "{\"name\":\"Ada\"}\n{\"name\":\"Lin\"}\n"
+    }
+  ]
+}

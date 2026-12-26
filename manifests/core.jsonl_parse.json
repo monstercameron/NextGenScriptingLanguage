@@ -1,0 +1,85 @@
+{
+  "name": "jsonl.parse",
+  "description": "Parses newline-delimited JSON (JSONL) text into a list of JSON values, skipping blank lines and rejecting duplicate keys.",
+  "binary": "@execute-applet",
+  "accepts_stdin": true,
+  "parameters": {
+    "text": {
+      "type": "string",
+      "description": "JSONL text to parse; when omitted, the applet reads JSONL from its input stream."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "jsonl.parse"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "list",
+      "encoding": "json",
+      "items": {
+        "type": "json"
+      }
+    },
+    "capabilities": [
+      "json.convert"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "text": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "stdin": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single",
+          "encoding": "raw"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "json"
+            }
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "jsonl parse"
+  ],
+  "examples": [
+    {
+      "program": "run jsonl.parse with text \"{\\\"name\\\":\\\"Ada\\\"}\\n{\\\"name\\\":\\\"Lin\\\"}\\n\" as records",
+      "expected_output": [
+        {
+          "name": "Ada"
+        },
+        {
+          "name": "Lin"
+        }
+      ]
+    }
+  ]
+}

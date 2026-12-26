@@ -1,0 +1,135 @@
+{
+  "name": "tsv.parse",
+  "description": "Parses TSV records without inferring cell types and returns a header list plus rows of string cells; duplicate header names fail.",
+  "binary": "@execute-applet",
+  "accepts_stdin": true,
+  "parameters": {
+    "text": {
+      "type": "string",
+      "description": "TSV text to parse; when omitted, the applet reads TSV from its input stream."
+    },
+    "has_headers": {
+      "type": "boolean",
+      "description": "Whether the first record supplies column names; omitted means true, while false treats every record as data."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "tsv.parse"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "headers": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "rows": {
+          "type": "list",
+          "items": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          }
+        }
+      },
+      "required": [
+        "headers",
+        "rows"
+      ]
+    },
+    "capabilities": [
+      "text.transform"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "text": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "has_headers": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "stdin": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single",
+          "encoding": "raw"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "headers": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "rows": {
+                "type": "list",
+                "items": {
+                  "type": "list",
+                  "items": {
+                    "type": "text"
+                  }
+                }
+              }
+            },
+            "required": [
+              "headers",
+              "rows"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "tsv parse"
+  ],
+  "examples": [
+    {
+      "program": "run tsv.parse with text \"name\\tcity\\nAda\\tLondon\\n\" as table",
+      "expected_output": {
+        "headers": [
+          "name",
+          "city"
+        ],
+        "rows": [
+          [
+            "Ada",
+            "London"
+          ]
+        ]
+      }
+    }
+  ]
+}

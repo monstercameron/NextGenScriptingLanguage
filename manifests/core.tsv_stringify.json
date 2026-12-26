@@ -1,0 +1,87 @@
+{
+  "name": "tsv.stringify",
+  "description": "Serializes a rectangular table of string cells as LF-terminated TSV records, rejecting tabs, line breaks, and control characters inside cells.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "table": {
+      "type": "json",
+      "required": true,
+      "description": "Record containing a string headers array and a rows array of string arrays; each data row must have the same number of cells as the headers."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "tsv.stringify"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "text",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "text.transform"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "table": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "headers": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "rows": {
+                "type": "list",
+                "items": {
+                  "type": "list",
+                  "items": {
+                    "type": "text"
+                  }
+                }
+              }
+            },
+            "required": [
+              "headers",
+              "rows"
+            ]
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "tsv stringify"
+  ],
+  "examples": [
+    {
+      "program": "run tsv.stringify with table {\"headers\":[\"name\",\"city\"],\"rows\":[[\"Ada\",\"London\"]]} as tsv",
+      "expected_output": "name\tcity\nAda\tLondon\n"
+    }
+  ]
+}

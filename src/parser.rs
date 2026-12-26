@@ -2592,21 +2592,72 @@ pub(crate) fn parse_line(tokens: &[Token<'_>]) -> Result<StepKind> {
         return parse_take_json(tokens);
     }
     if word_is(tokens.first(), "then") && word_is(tokens.get(1), "parse") {
-        if tokens.len() != 5 || !word_is(tokens.get(2), "json") || !word_is(tokens.get(3), "as") {
-            bail!("expected `then parse json as <name>`");
+        if tokens.len() != 5 || !word_is(tokens.get(3), "as") {
+            bail!("expected `then parse <json|yaml|toml|csv|ini|jsonl|tsv|env> as <name>`");
         }
-        return Ok(StepKind::ParseJson {
-            binding: parse_binding_identifier(tokens.get(4), "JSON binding")?,
+        let Some(Token::Word(format)) = tokens.get(2) else {
+            bail!("expected `then parse <json|yaml|toml|csv|ini|jsonl|tsv|env> as <name>`");
+        };
+        let format = *format;
+        if format == "json" {
+            return Ok(StepKind::ParseJson {
+                binding: parse_binding_identifier(tokens.get(4), "JSON binding")?,
+            });
+        }
+        let operation = parse_format_operation(format).ok_or_else(|| {
+            anyhow!("expected `then parse <json|yaml|toml|csv|ini|jsonl|tsv|env> as <name>`")
+        })?;
+        let binding = parse_binding_identifier(tokens.get(4), "binding")?;
+        return Ok(StepKind::Invoke {
+            call: Invocation {
+                operation: operation.to_owned(),
+                direct: false,
+                discard_stderr: false,
+                parameters: BTreeMap::new(),
+                binding: Some(binding),
+                cache: false,
+                sensitive_binding: false,
+                status_binding: None,
+                result_binding: None,
+                retry: None,
+                timeout_ms: None,
+            },
+            connection: Connection::Then,
         });
     }
     if word_is(tokens.first(), "then") && word_is(tokens.get(1), "encode") {
         let mut cursor = 2;
         let source = parse_value(tokens, &mut cursor)?;
-        if !word_is(tokens.get(cursor), "as") || !word_is(tokens.get(cursor + 1), "json") {
-            bail!("expected `then encode <value> as json`");
+        if !word_is(tokens.get(cursor), "as") {
+            bail!("expected `then encode <value> as <json|yaml|toml|csv|ini|jsonl|tsv|env>`");
         }
+        let Some(Token::Word(format)) = tokens.get(cursor + 1) else {
+            bail!("expected `then encode <value> as <json|yaml|toml|csv|ini|jsonl|tsv|env>`");
+        };
+        let format = *format;
         ensure_end(tokens, cursor + 2)?;
-        return Ok(StepKind::EncodeJson { source });
+        if format == "json" {
+            return Ok(StepKind::EncodeJson { source });
+        }
+        let (operation, param) = encode_format_operation(format).ok_or_else(|| {
+            anyhow!("expected `then encode <value> as <json|yaml|toml|csv|ini|jsonl|tsv|env>`")
+        })?;
+        return Ok(StepKind::Invoke {
+            call: Invocation {
+                operation: operation.to_owned(),
+                direct: false,
+                discard_stderr: false,
+                parameters: BTreeMap::from([(param.to_owned(), source)]),
+                binding: None,
+                cache: false,
+                sensitive_binding: false,
+                status_binding: None,
+                result_binding: None,
+                retry: None,
+                timeout_ms: None,
+            },
+            connection: Connection::Then,
+        });
     }
     if word_is(tokens.first(), "accept") {
         bail!("input declarations must be unindented and precede executable statements");
@@ -2635,6 +2686,32 @@ pub(crate) fn parse_line(tokens: &[Token<'_>]) -> Result<StepKind> {
         bail!("unsupported control block");
     }
     parse_invocation(tokens)
+}
+
+fn parse_format_operation(format: &str) -> Option<&'static str> {
+    match format {
+        "yaml" => Some("yaml.parse"),
+        "toml" => Some("toml.parse"),
+        "csv" => Some("csv.parse"),
+        "ini" => Some("ini.parse"),
+        "jsonl" => Some("jsonl.parse"),
+        "tsv" => Some("tsv.parse"),
+        "env" => Some("env.load"),
+        _ => None,
+    }
+}
+
+fn encode_format_operation(format: &str) -> Option<(&'static str, &'static str)> {
+    match format {
+        "yaml" => Some(("yaml.stringify", "value")),
+        "toml" => Some(("toml.stringify", "value")),
+        "csv" => Some(("csv.stringify", "table")),
+        "ini" => Some(("ini.stringify", "value")),
+        "jsonl" => Some(("jsonl.stringify", "value")),
+        "tsv" => Some(("tsv.stringify", "table")),
+        "env" => Some(("env.stringify", "value")),
+        _ => None,
+    }
 }
 
 /// Validate one complete, suffix-aware statement without lowering its block.

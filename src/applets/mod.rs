@@ -15,6 +15,7 @@ mod env_file;
 mod executable_lookup;
 mod file_test;
 mod filesystem;
+mod formats;
 mod glob;
 mod hash;
 mod hypr;
@@ -347,6 +348,11 @@ pub fn execute_with_context(
         "toml.parse" => toml::parse(args, input, context),
         "toml.stringify" => toml::stringify(args),
         "env.load" => env_file::load(input, args),
+        "env.stringify" => formats::env_stringify(args, context),
+        "jsonl.parse" => formats::jsonl_parse(args, input, context),
+        "jsonl.stringify" => formats::jsonl_stringify(args, context),
+        "tsv.parse" => formats::tsv_parse(args, input, context),
+        "tsv.stringify" => formats::tsv_stringify(args, context),
         "ini.parse" => ini::parse(args, input, context),
         "ini.stringify" => ini::stringify(args),
         "path.join" => path::join(args),

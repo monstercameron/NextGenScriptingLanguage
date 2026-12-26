@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "corpus": "examples/omarchy-ports",
+  "strip_rule": {
+    "comment_delimiter": "#",
+    "languages": [
+      "bash",
+      "execute"
+    ],
+    "raw": "Unaltered UTF-8 bytes including shebang, headers, comments, and blank lines.",
+    "stripped": "Drop blank lines and full-line '#' comments (including shebang); preserve indentation; join with LF and append a trailing LF when non-empty.",
+    "code": "Same as stripped, plus drop quote-aware inline '#' comments preceded by whitespace (honoring single quotes, double quotes, and backslash escapes outside single quotes) and trim trailing whitespace on kept lines."
+  },
+  "tolerance": 0.005,
+  "scripts": 20,
+  "median_byte_ratio": 3.664378337147216,
+  "median_token_ratio": 2.956140350877193,
+  "aggregate_byte_ratio": 3.94300518134715,
+  "aggregate_token_ratio": 2.9129901960784315,
+  "median_raw_byte_ratio": 1.2088535294083536,
+  "aggregate_raw_byte_ratio": 1.1482005998000666,
+  "median_code_byte_ratio": 3.664378337147216,
+  "aggregate_code_byte_ratio": 3.4703923019985194,
+  "median_code_token_ratio": 2.956140350877193,
+  "aggregate_code_token_ratio": 2.6580882352941178
+}

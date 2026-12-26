@@ -571,3 +571,260 @@ fn structure_plans_validate_against_the_explain_v2_schema() {
     null_binding["steps"][2]["binds"] = Value::Null;
     assert_rejects_v2(&null_binding);
 }
+
+fn tree_plan_for(source: &str, inputs: &BTreeMap<String, flow::ast::Value>) -> Value {
+    let program = parser::parse(source).expect("program parses");
+    let registry = Registry::default();
+    let mut plan =
+        explain::explain_tree(&program, &registry, "tree.program", inputs).expect("tree plan");
+    flow::capabilities::annotate_enforcement(&mut plan, &registry);
+    plan
+}
+
+#[test]
+fn explain_tree_nests_if_otherwise_and_loop_with_source_spelling() {
+    let plan = tree_plan_for(LOOP_SOURCE, &BTreeMap::new());
+    assert_conforms_v2(&plan);
+
+    let tree = plan["tree"].as_array().expect("tree array");
+    assert_eq!(tree.len(), 3, "bind_value, loop_for_each, echo");
+    assert_eq!(tree[0]["kind"], "bind_value");
+    assert_eq!(tree[0]["binds"], "names");
+
+    let loop_node = &tree[1];
+    assert_eq!(loop_node["kind"], "loop_for_each");
+    assert_eq!(
+        loop_node["iterates"],
+        json!({"variable": "item", "source": {"ref": "names"}})
+    );
+    assert_eq!(loop_node["source"], "for each item in names");
+    let loop_body = loop_node["body"].as_array().expect("loop body");
+    assert_eq!(loop_body.len(), 2, "printf and if");
+    assert_eq!(loop_body[0]["binary"], "printf");
+    assert_eq!(loop_body[0]["binds"], "picked");
+
+    let if_node = &loop_body[1];
+    assert_eq!(if_node["kind"], "if");
+    assert_eq!(
+        if_node["condition"],
+        json!({
+            "left": {"ref": "mode"},
+            "op": "equals",
+            "negated": false,
+            "right": {"literal": "x"}
+        })
+    );
+    assert_eq!(if_node["condition_text"], "mode is \"x\"");
+    assert_eq!(if_node["body"].as_array().unwrap().len(), 1);
+    assert_eq!(if_node["body"][0]["binary"], "rm");
+    assert_eq!(if_node["otherwise_line"], json!(7));
+    assert_eq!(if_node["otherwise"].as_array().unwrap().len(), 1);
+    assert_eq!(if_node["otherwise"][0]["binary"], "touch");
+
+    assert_eq!(tree[2]["binary"], "echo");
+
+    // Default flat explain helpers must remain 100% free of the `tree` key.
+    let program = parser::parse(LOOP_SOURCE).expect("program parses");
+    let published = explain::explain_json_with_inputs(
+        &program,
+        &Registry::default(),
+        "tree.program",
+        &BTreeMap::new(),
+    )
+    .expect("published plan");
+    assert!(published.get("tree").is_none());
+    let structured = explain::explain_json_with_structure(
+        &program,
+        &Registry::default(),
+        "tree.program",
+        &BTreeMap::new(),
+    )
+    .expect("structured plan");
+    assert!(structured.get("tree").is_none());
+}
+
+#[test]
+fn explain_tree_preserves_otherwise_if_while_repeat_parallel_and_try_catch_finally() {
+    let source = "accept mode as text with default \"x\"
+accept items as list of text with default [\"a\"]
+if mode is \"a\"
+  run \"echo\" with arguments [\"one\"]
+otherwise if mode is not \"b\"
+  run \"echo\" with arguments [\"two\"]
+otherwise if items contains \"a\"
+  run \"echo\" with arguments [\"three\"]
+otherwise if items does not contain \"z\"
+  run \"echo\" with arguments [\"four\"]
+otherwise
+  run \"echo\" with arguments [\"five\"]
+while mode is not \"done\"
+  repeat 3 times
+    try
+      parallel for each item in items at most 2 as results
+        run \"echo\" with arguments [item]
+    catch err
+      run \"echo\" with arguments [\"caught\"]
+    finally
+      run \"echo\" with arguments [\"cleanup\"]
+";
+    let plan = tree_plan_for(source, &BTreeMap::new());
+    assert_conforms_v2(&plan);
+
+    let tree = plan["tree"].as_array().expect("tree array");
+    assert_eq!(tree.len(), 2, "if chain and while loop");
+
+    let if_a = &tree[0];
+    assert_eq!(if_a["condition_text"], "mode is \"a\"");
+    let if_not_b = &if_a["otherwise"][0];
+    assert_eq!(if_not_b["kind"], "if");
+    assert_eq!(if_not_b["condition_text"], "mode is not \"b\"");
+    let if_contains = &if_not_b["otherwise"][0];
+    assert_eq!(if_contains["kind"], "if");
+    assert_eq!(if_contains["condition_text"], "items contains \"a\"");
+    let if_not_contain = &if_contains["otherwise"][0];
+    assert_eq!(if_not_contain["kind"], "if");
+    assert_eq!(
+        if_not_contain["condition_text"],
+        "items does not contain \"z\""
+    );
+    assert_eq!(if_not_contain["otherwise"][0]["argv"], json!(["five"]));
+
+    let while_node = &tree[1];
+    assert_eq!(while_node["kind"], "loop_while");
+    assert_eq!(while_node["condition_text"], "mode is not \"done\"");
+    assert_eq!(while_node["source"], "while mode is not \"done\"");
+
+    let repeat_node = &while_node["body"][0];
+    assert_eq!(repeat_node["kind"], "loop_repeat");
+    assert_eq!(repeat_node["count"], json!({"literal": 3}));
+    assert_eq!(repeat_node["source"], "repeat 3 times");
+
+    let try_node = &repeat_node["body"][0];
+    assert_eq!(try_node["kind"], "try");
+    let par_node = &try_node["body"][0];
+    assert_eq!(par_node["kind"], "task_group");
+    assert_eq!(
+        par_node["iterates"],
+        json!({"variable": "item", "source": {"ref": "items"}})
+    );
+    assert_eq!(
+        par_node["source"],
+        "parallel for each item in items at most 2"
+    );
+    assert_eq!(par_node["binds"], "results");
+    assert_eq!(try_node["catch_binding"], "err");
+    assert_eq!(try_node["catch"][0]["argv"], json!(["caught"]));
+    assert_eq!(try_node["finally"][0]["argv"], json!(["cleanup"]));
+}
+
+#[test]
+fn explain_tree_handles_command_conditions_and_never_leaks_supplied_inputs() {
+    let source = "accept mode as text with default \"x\"
+if run \"true\" succeeds
+  if mode is \"x\"
+    run \"echo\" with arguments [\"ok\"]
+while run \"false\" fails
+  run \"echo\" with arguments [\"wait\"]
+";
+    let mut inputs = BTreeMap::new();
+    inputs.insert(
+        "mode".to_string(),
+        flow::ast::Value::String("super-secret-mode-value".to_string()),
+    );
+    let plan = tree_plan_for(source, &inputs);
+    assert_conforms_v2(&plan);
+
+    let serialized = plan["tree"].to_string();
+    assert!(
+        !serialized.contains("super-secret-mode-value"),
+        "supplied input leaked into tree: {serialized}"
+    );
+    let tree = plan["tree"].as_array().expect("tree array");
+    assert_eq!(tree[0]["kind"], "if_command");
+    assert_eq!(tree[0]["expect_success"], json!(true));
+    assert_eq!(tree[0]["condition_text"], "run \"true\" succeeds");
+    assert_eq!(tree[0]["body"][0]["condition_text"], "mode is \"x\"");
+    assert_eq!(tree[1]["kind"], "while_command");
+    assert_eq!(tree[1]["expect_success"], json!(false));
+    assert_eq!(tree[1]["condition_text"], "run \"false\" fails");
+
+    let program = parser::parse(source).expect("program parses");
+    let text = explain::explain_text(&program, &Registry::default(), "cmd.program", &inputs)
+        .expect("explain text");
+    assert!(
+        !text.contains("super-secret-mode-value"),
+        "supplied input leaked into text explain: {text}"
+    );
+    assert!(text.contains("if run \"true\" succeeds"), "{text}");
+    assert!(text.contains("while run \"false\" fails"), "{text}");
+}
+
+#[test]
+fn explain_text_renders_nested_conditions_and_loops_in_source_spelling() {
+    let source = "accept mode as text with default \"x\"
+accept items as list of text with default [\"a\"]
+for each item in items
+  if mode is \"x\"
+    run \"rm\" with arguments [\"-f\", item]
+  otherwise if mode is not \"y\"
+    repeat 2 times
+      run \"echo\" with arguments [item]
+  otherwise
+    try
+      while items contains \"a\"
+        run \"touch\" with arguments [item]
+    catch err
+      run \"echo\" with arguments [\"err\"]
+    finally
+      run \"echo\" with arguments [\"fin\"]
+";
+    let program = parser::parse(source).expect("program parses");
+    let text = explain::explain_text(
+        &program,
+        &Registry::default(),
+        "text.program",
+        &BTreeMap::new(),
+    )
+    .expect("explain text");
+
+    for expected in [
+        "for each item in items",
+        "  line 4: if mode is \"x\"",
+        "  line 6: otherwise if mode is not \"y\"",
+        "    line 7: repeat 2 times",
+        "  line 9: otherwise",
+        "    line 10: try",
+        "      line 11: while items contains \"a\"",
+        "    line 13: catch err",
+        "    line 15: finally",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    for debug_artifact in ["Reference(", "String(", "ForEach {", "not is "] {
+        assert!(
+            !text.contains(debug_artifact),
+            "unexpected debug/inverted spelling {debug_artifact:?} in:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn explain_v2_schema_validates_tree_and_rejects_damaged_tree_nodes() {
+    let plan = tree_plan_for(LOOP_SOURCE, &BTreeMap::new());
+    assert_conforms_v2(&plan);
+
+    let mut missing_kind = plan.clone();
+    missing_kind["tree"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("kind");
+    assert_rejects_v2(&missing_kind);
+
+    let mut extra_key = plan.clone();
+    extra_key["tree"][1]["surprise"] = json!(true);
+    assert_rejects_v2(&extra_key);
+
+    let mut bad_otherwise_line = plan;
+    bad_otherwise_line["tree"][1]["body"][1]["otherwise_line"] = json!("seven");
+    assert_rejects_v2(&bad_otherwise_line);
+}

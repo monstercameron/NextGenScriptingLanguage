@@ -152,6 +152,16 @@ struct Row {
     binds: Option<String>,
     /// Bindings the step's operands reference, in first-use order. Structure mode only.
     reads_bindings: Vec<String>,
+    /// Source-spelling label for tree mode and text explain rendering.
+    label: Option<String>,
+    /// Source-spelling condition string for `if`, `if_command`, `while`, `while_command`.
+    condition_text: Option<String>,
+    /// Source-spelling loop header/source for loop and `parallel for each` rows.
+    loop_source: Option<String>,
+    /// Loop count operand for `repeat` rows (reference name or literal, never a supplied value).
+    repeat_count: Option<Json>,
+    /// Expected outcome for `if_command` and `while_command` (`true` for succeeds, `false` for fails).
+    expect_success: Option<bool>,
 }
 
 impl Row {
@@ -293,7 +303,16 @@ pub fn explain_json_with_inputs(
     program_path: &str,
     inputs: &BTreeMap<String, Value>,
 ) -> Result<Json> {
-    explain_json_version(program, registry, program_path, inputs, false, None, false)
+    explain_json_version(
+        program,
+        registry,
+        program_path,
+        inputs,
+        false,
+        None,
+        false,
+        false,
+    )
 }
 
 /// Like `explain_json_with_inputs`, plus the structure of control flow: each
@@ -314,7 +333,437 @@ pub fn explain_json_with_structure(
     program_path: &str,
     inputs: &BTreeMap<String, Value>,
 ) -> Result<Json> {
-    explain_json_version(program, registry, program_path, inputs, false, None, true)
+    explain_json_version(
+        program,
+        registry,
+        program_path,
+        inputs,
+        false,
+        None,
+        true,
+        false,
+    )
+}
+
+/// Like `explain_json_with_structure`, plus a nested `"tree"` array preserving
+/// the exact `if`/`otherwise` (including `otherwise if` chains), `if_command`,
+/// `for each`, `parallel for each`, `while`, `while_command`, `repeat`,
+/// `try`/`catch`/`finally`, `on interrupt`, temporary scope, and called-program
+/// hierarchy with source-spelling conditions and loop sources. Default flat
+/// `explain --json` does not emit `"tree"`.
+pub fn explain_tree(
+    program: &Program,
+    registry: &Registry,
+    program_path: &str,
+    inputs: &BTreeMap<String, Value>,
+) -> Result<Json> {
+    explain_json_version(
+        program,
+        registry,
+        program_path,
+        inputs,
+        false,
+        None,
+        true,
+        true,
+    )
+}
+
+/// Render a program's nested control flow, conditions, loops, and branches in
+/// Execute's exact source spelling without substituting supplied input values.
+pub fn explain_text(
+    program: &Program,
+    registry: &Registry,
+    program_path: &str,
+    inputs: &BTreeMap<String, Value>,
+) -> Result<String> {
+    let plan = explain_tree(program, registry, program_path, inputs)?;
+    let mut lines = Vec::new();
+    for input in &program.inputs {
+        let default = match (&input.default, crate::ast::is_sensitive(input)) {
+            (Some(_), true) => "default [redacted]".to_owned(),
+            (Some(value), false) => format!("default {}", format_value(value)),
+            (None, _) => "required input".to_owned(),
+        };
+        lines.push(format!(
+            "line {}: accept {} as {}; {default}",
+            input.line, input.name, input.kind
+        ));
+    }
+    if let Some(tree) = plan.get("tree").and_then(Json::as_array) {
+        render_tree_lines(tree, 0, &mut lines);
+    }
+    Ok(lines
+        .iter()
+        .map(|line| crate::terminal_text::escape_terminal_field(line))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+fn render_tree_lines(nodes: &[Json], indent: usize, out: &mut Vec<String>) {
+    let pad = "  ".repeat(indent);
+    for node in nodes {
+        let line = node["line"].as_u64().unwrap_or(0);
+        let label = node["label"]
+            .as_str()
+            .or_else(|| node["kind"].as_str())
+            .unwrap_or("step");
+        out.push(format!("{pad}line {line}: {label}"));
+        if let Some(body) = node.get("body").and_then(Json::as_array) {
+            render_tree_lines(body, indent + 1, out);
+        }
+        if let Some(otherwise) = node.get("otherwise").and_then(Json::as_array) {
+            render_otherwise_chain(node, otherwise, indent, out);
+        }
+        if let Some(catch) = node.get("catch").and_then(Json::as_array) {
+            let catch_line = node["catch_line"].as_u64().unwrap_or(line);
+            match node["catch_binding"].as_str() {
+                Some(binding) => out.push(format!("{pad}line {catch_line}: catch {binding}")),
+                None => out.push(format!("{pad}line {catch_line}: catch")),
+            }
+            render_tree_lines(catch, indent + 1, out);
+        }
+        if let Some(finally) = node.get("finally").and_then(Json::as_array) {
+            let finally_line = node["finally_line"].as_u64().unwrap_or(line);
+            out.push(format!("{pad}line {finally_line}: finally"));
+            render_tree_lines(finally, indent + 1, out);
+        }
+    }
+}
+
+fn render_otherwise_chain(node: &Json, otherwise: &[Json], indent: usize, out: &mut Vec<String>) {
+    let pad = "  ".repeat(indent);
+    let otherwise_line = node["otherwise_line"]
+        .as_u64()
+        .or_else(|| node["line"].as_u64())
+        .unwrap_or(0);
+    if otherwise.len() == 1
+        && matches!(otherwise[0]["kind"].as_str(), Some("if" | "if_command"))
+        && otherwise[0]["line"].as_u64() == Some(otherwise_line)
+    {
+        let nested = &otherwise[0];
+        let nested_label = nested["label"]
+            .as_str()
+            .or_else(|| nested["kind"].as_str())
+            .unwrap_or("if");
+        out.push(format!(
+            "{pad}line {otherwise_line}: otherwise {nested_label}"
+        ));
+        if let Some(body) = nested.get("body").and_then(Json::as_array) {
+            render_tree_lines(body, indent + 1, out);
+        }
+        if let Some(nested_otherwise) = nested.get("otherwise").and_then(Json::as_array) {
+            render_otherwise_chain(nested, nested_otherwise, indent, out);
+        }
+    } else {
+        out.push(format!("{pad}line {otherwise_line}: otherwise"));
+        render_tree_lines(otherwise, indent + 1, out);
+    }
+}
+
+/// Render a value in Execute's source spelling. References stay bare so
+/// supplied input values are never substituted or leaked.
+pub fn format_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => serde_json::to_string(text).unwrap_or_else(|_| format!("{text:?}")),
+        Value::Integer(number) => number.to_string(),
+        Value::Bool(value) => value.to_string(),
+        Value::List(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(format_value)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Record(fields) => format!(
+            "{{{}}}",
+            fields
+                .iter()
+                .map(|(name, value)| format!(
+                    "{}: {}",
+                    format_value(&Value::String(name.clone())),
+                    format_value(value)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Null => "null".into(),
+        Value::Number(number) => number.to_string(),
+        Value::Reference(name) => name.clone(),
+    }
+}
+
+/// Render a condition in Execute's exact source spelling:
+/// `is`, `is not`, `contains`, `does not contain`.
+pub fn format_condition(condition: &Condition) -> String {
+    let op = match (condition.operator, condition.negated) {
+        (ConditionOperator::Equals, false) => "is",
+        (ConditionOperator::Equals, true) => "is not",
+        (ConditionOperator::Contains, false) => "contains",
+        (ConditionOperator::Contains, true) => "does not contain",
+    };
+    format!(
+        "{} {op} {}",
+        format_value(&condition.left),
+        format_value(&condition.right)
+    )
+}
+
+/// Render a loop header in Execute's source spelling.
+pub fn format_loop_kind(kind: &LoopKind) -> String {
+    match kind {
+        LoopKind::Repeat { count } => format!("repeat {} times", format_value(count)),
+        LoopKind::ForEach { binding, values } => {
+            format!("for each {binding} in {}", format_value(values))
+        }
+        LoopKind::While { condition } => format!("while {}", format_condition(condition)),
+        LoopKind::WhileCommand {
+            call,
+            expect_success,
+        } => format!(
+            "while {} {}",
+            format_command_head(call),
+            if *expect_success { "succeeds" } else { "fails" }
+        ),
+    }
+}
+
+fn format_command_head(call: &Invocation) -> String {
+    if call.direct {
+        format!(
+            "run {}",
+            format_value(&Value::String(call.operation.clone()))
+        )
+    } else {
+        format!("run {}", call.operation)
+    }
+}
+
+fn format_invocation_label(call: &Invocation) -> String {
+    let mut out = format_command_head(call);
+    if call.marks_sensitive_output() {
+        out.push_str(" [withheld]");
+    } else if call.direct {
+        if let Some(args) = call.parameters.get("arguments") {
+            out.push_str(" with arguments ");
+            out.push_str(&format_value(args));
+        }
+    } else if !call.parameters.is_empty() {
+        out.push_str(" with ");
+        let parts: Vec<String> = call
+            .parameters
+            .iter()
+            .map(|(name, value)| format!("{name} {}", format_value(value)))
+            .collect();
+        out.push_str(&parts.join(" and "));
+    }
+    if let Some(binding) = &call.binding {
+        out.push_str(" as ");
+        out.push_str(binding);
+    }
+    if let Some(status) = &call.status_binding {
+        out.push_str(" and keep status as ");
+        out.push_str(status);
+    }
+    if let Some(result) = &call.result_binding {
+        out.push_str(" and keep result as ");
+        out.push_str(result);
+    }
+    out
+}
+
+fn format_step_label(kind: &StepKind, applet_display: Option<&str>) -> String {
+    match kind {
+        StepKind::TempScope { kind, binding, .. } => {
+            let what = match kind {
+                crate::ast::TempKind::File => "file",
+                crate::ast::TempKind::Directory => "directory",
+            };
+            format!("with temporary {what} as {binding}")
+        }
+        StepKind::TaskGroup {
+            mode,
+            limit,
+            binding,
+            tasks,
+            each,
+        } => match each {
+            Some(each) => format!(
+                "parallel for each {} in {} at most {limit} as {binding}",
+                each.binding,
+                format_value(&each.values)
+            ),
+            None => {
+                let kind = match mode {
+                    crate::ast::TaskGroupMode::Join => "join",
+                    crate::ast::TaskGroupMode::Race => "race",
+                };
+                format!(
+                    "parallel {kind} ({} tasks) at most {limit} as {binding}",
+                    tasks.len()
+                )
+            }
+        },
+        StepKind::SpawnJob { name, stages } => {
+            format!(
+                "spawn job {} ({} stages)",
+                format_value(&Value::String(name.clone())),
+                stages.len()
+            )
+        }
+        StepKind::InspectJob { name, binding } => {
+            format!(
+                "inspect job {} as {binding}",
+                format_value(&Value::String(name.clone()))
+            )
+        }
+        StepKind::AwaitJob {
+            name,
+            status_binding,
+            result_binding,
+        } => {
+            let mut out = format!("await job {}", format_value(&Value::String(name.clone())));
+            if let Some(status) = status_binding {
+                out.push_str(" and keep status as ");
+                out.push_str(status);
+            }
+            if let Some(result) = result_binding {
+                out.push_str(" and keep result as ");
+                out.push_str(result);
+            }
+            out
+        }
+        StepKind::CancelJob { name } => {
+            format!("cancel job {}", format_value(&Value::String(name.clone())))
+        }
+        StepKind::Loop { kind, .. } => format_loop_kind(kind),
+        StepKind::If { condition, .. } => format!("if {}", format_condition(condition)),
+        StepKind::IfCommand {
+            call,
+            expect_success,
+            ..
+        } => format!(
+            "if {} {}",
+            format_command_head(call),
+            if *expect_success { "succeeds" } else { "fails" }
+        ),
+        StepKind::CallProgram { call, .. } => {
+            let target = applet_display.unwrap_or(&call.operation);
+            let mut out = format!("run program {target}");
+            if let Some(status) = &call.status_binding {
+                out.push_str(" and keep status as ");
+                out.push_str(status);
+            }
+            out
+        }
+        StepKind::BreakLoop => "break".to_owned(),
+        StepKind::ContinueLoop => "continue".to_owned(),
+        StepKind::Return => "return".to_owned(),
+        StepKind::Exit { status } => format!("exit with status {}", format_value(status)),
+        StepKind::Fail { message, status } => {
+            let mut out = format!("fail with message {}", format_value(message));
+            if let Some(status) = status {
+                out.push_str(" and status ");
+                out.push_str(&format_value(status));
+            }
+            out
+        }
+        StepKind::Try { .. } => "try".to_owned(),
+        StepKind::Catch { binding, .. } => format!("catch {binding}"),
+        StepKind::Finally => "finally".to_owned(),
+        StepKind::Otherwise { .. } => "otherwise".to_owned(),
+        StepKind::EndIf => "end if".to_owned(),
+        StepKind::EndLoop { .. } => "end loop".to_owned(),
+        StepKind::EndTry => "end try".to_owned(),
+        StepKind::EndCall => "end call".to_owned(),
+        StepKind::EndTempScope { .. } => "end temporary".to_owned(),
+        StepKind::OnInterrupt { .. } => "on interrupt".to_owned(),
+        StepKind::ReadCallInput { binding } => match binding {
+            Some(name) => format!("read call input as {name}"),
+            None => "read call input".to_owned(),
+        },
+        StepKind::UseFolder { path } => format!("use folder {}", format_value(path)),
+        StepKind::UseValue { source } => format!("use value {}", format_value(source)),
+        StepKind::BindValue { source, binding } => {
+            format!("use value {} as {binding}", format_value(source))
+        }
+        StepKind::CaptureBytes { binding } => format!("capture bytes as {binding}"),
+        StepKind::UseBytes { binding } => format!("use bytes {binding}"),
+        StepKind::Read { path, binding } => match binding {
+            Some(name) => format!("read {} as {name}", format_value(path)),
+            None => format!("read {}", format_value(path)),
+        },
+        StepKind::ReadStdin { binding } => match binding {
+            Some(name) => format!("read from stdin as {name}"),
+            None => "read from stdin".to_owned(),
+        },
+        StepKind::ParseJson { binding } => format!("parse json as {binding}"),
+        StepKind::TakeJson {
+            pointer,
+            source,
+            kind,
+            binding,
+        } => format!(
+            "take {kind} {} from {} as {binding}",
+            format_value(&Value::String(pointer.clone())),
+            format_value(source)
+        ),
+        StepKind::TakeJsonDynamic {
+            pointer,
+            source,
+            kind,
+            binding,
+        } => format!(
+            "take {kind} {} from {} as {binding}",
+            format_value(pointer),
+            format_value(source)
+        ),
+        StepKind::EncodeJson { source } => format!("encode {} as json", format_value(source)),
+        StepKind::Invoke { call, .. } => format_invocation_label(call),
+        StepKind::Save { path, .. } => format!("save to {}", format_value(path)),
+        StepKind::Append { path } => format!("append to {}", format_value(path)),
+        StepKind::Environment {
+            set,
+            unset,
+            workflow_scope,
+        } => {
+            let mut parts = Vec::new();
+            if !set.is_empty() {
+                let names = set.keys().cloned().collect::<Vec<_>>().join(", ");
+                parts.push(format!("set {names}"));
+            }
+            if !unset.is_empty() {
+                parts.push(format!("unset {}", unset.join(", ")));
+            }
+            let prefix = if *workflow_scope {
+                "use environment"
+            } else {
+                "with environment"
+            };
+            if parts.is_empty() {
+                prefix.to_owned()
+            } else {
+                format!("{prefix}: {}", parts.join("; "))
+            }
+        }
+        StepKind::Interactive => "interactively".to_owned(),
+        StepKind::HandOver => "hand over to".to_owned(),
+        StepKind::LaunchDetached { output } => match output {
+            Some(path) => format!("launch detached to {}", format_value(path)),
+            None => "launch detached".to_owned(),
+        },
+        StepKind::Redirect { target, path } => match (target, path) {
+            (RedirectTarget::StderrFile, Some(path)) => {
+                format!("stderr to {}", format_value(path))
+            }
+            (RedirectTarget::StderrAppend, Some(path)) => {
+                format!("stderr appended to {}", format_value(path))
+            }
+            (RedirectTarget::StderrMerged, _) => "stderr merged".to_owned(),
+            _ => "stdout to stderr".to_owned(),
+        },
+    }
 }
 
 /// Build an explain plan for a what-if review. Unlike ordinary explain output,
@@ -336,6 +785,7 @@ pub fn explain_json_for_what_if(
         legacy,
         Some(*path_hmac_key),
         false,
+        false,
     )
 }
 
@@ -349,6 +799,7 @@ pub fn explain_json_v1(program: &Program, registry: &Registry, program_path: &st
         true,
         None,
         false,
+        false,
     )
 }
 
@@ -360,6 +811,7 @@ fn explain_json_version(
     legacy: bool,
     path_hmac_key: Option<[u8; crate::agent::what_if_key::KEY_BYTES]>,
     structure: bool,
+    with_tree: bool,
 ) -> Result<Json> {
     let mut known = BTreeMap::new();
     let mut known_literals = BTreeMap::new();
@@ -436,6 +888,8 @@ fn explain_json_version(
         path_hmac_key,
         structure,
         blocks: Vec::new(),
+        build_tree: with_tree,
+        tree_events: Vec::new(),
     };
     if let Some(crate::ast::Trigger::Listen {
         source: crate::ast::ListenSource::Applet(call),
@@ -443,7 +897,13 @@ fn explain_json_version(
         ..
     }) = &program.trigger
     {
-        walker.invocation(*line, "listen_source", call, None, true);
+        let before = walker.rows.len();
+        walker.invocation(*line, "listen_source", call, None, true, TreeSlot::Leaf);
+        if with_tree {
+            if let Some(row) = walker.rows.get_mut(before) {
+                row.label = Some(format!("listen to {}", format_invocation_label(call)));
+            }
+        }
     }
     walker.steps(&program.steps, None);
     if structure {
@@ -455,6 +915,9 @@ fn explain_json_version(
     let mut plan = summary_object(program_path, &walker.rows, legacy);
     plan["inputs"] = program.inputs.iter().map(input_summary).collect();
     plan["flags"] = program.inputs.iter().filter_map(flag_entry).collect();
+    if with_tree {
+        plan["tree"] = Json::Array(build_tree(&walker.rows, &walker.tree_events, legacy));
+    }
     Ok(plan)
 }
 
@@ -531,6 +994,29 @@ struct Walker<'a> {
     /// Ids of the open block rows, innermost last. Block rows are `if`, `while`,
     /// `for each`, `repeat`, `try`, temporary scopes and called program bodies.
     blocks: Vec<String>,
+    /// Collect `tree_events` for the nested `"tree"` output of `explain_tree`.
+    build_tree: bool,
+    tree_events: Vec<TreeEvent>,
+}
+
+#[derive(Clone, Copy)]
+enum TreeSlot {
+    Leaf,
+    If,
+    Body,
+}
+
+enum TreeEvent {
+    Leaf(usize),
+    OpenBody(usize),
+    CloseBody,
+    OpenIf(usize),
+    Otherwise { line: usize },
+    CloseIf,
+    OpenTry(usize),
+    Catch { line: usize, binding: String },
+    Finally { line: usize },
+    CloseTry,
 }
 
 impl Walker<'_> {
@@ -700,8 +1186,18 @@ impl Walker<'_> {
     /// back to walking the inlined steps, so no step is skipped uncounted.
     fn steps(&mut self, steps: &[Step], scope: Option<&str>) {
         let ids = crate::ast::step_ids(steps);
+        let mut pending_interrupt_closes: Vec<usize> = Vec::new();
         let mut index = 0;
         while index < steps.len() {
+            while let Some(pos) = pending_interrupt_closes
+                .iter()
+                .position(|&target| target <= index)
+            {
+                pending_interrupt_closes.swap_remove(pos);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::CloseBody);
+                }
+            }
             let step = &steps[index];
             let stdout_redirected = index > 0
                 && matches!(
@@ -770,6 +1266,7 @@ impl Walker<'_> {
             if opens_block {
                 self.blocks.push(id.clone());
             }
+            let step_index = index;
             match (&step.kind, target) {
                 (StepKind::CallProgram { call, .. }, Some(target)) => {
                     self.call_program(step.line, call, scope);
@@ -779,6 +1276,18 @@ impl Walker<'_> {
                 _ => {
                     self.step(step.line, &step.kind, scope);
                     index += 1;
+                }
+            }
+            if self.build_tree {
+                if let StepKind::OnInterrupt { end } = &step.kind {
+                    let close_at = step_index.saturating_add(*end).min(steps.len());
+                    if close_at > step_index + 1 {
+                        self.tree_events.push(TreeEvent::OpenBody(before));
+                        pending_interrupt_closes.push(close_at);
+                    } else {
+                        self.tree_events.push(TreeEvent::OpenBody(before));
+                        self.tree_events.push(TreeEvent::CloseBody);
+                    }
                 }
             }
             if let (true, Some(block)) = (clause, popped) {
@@ -844,9 +1353,13 @@ impl Walker<'_> {
             } else {
                 None
             };
+            let build_tree = self.build_tree;
             for row in &mut self.rows[before..] {
                 if row.program_stdout.is_none() {
                     row.program_stdout = Some(stdout);
+                }
+                if build_tree && row.id.is_none() && row.label.is_none() {
+                    row.label = Some(format_step_label(&step.kind, row.applet.as_deref()));
                 }
                 if structure && row.id.is_none() {
                     row.depth = Some(depth);
@@ -855,6 +1368,11 @@ impl Walker<'_> {
                     row.binds = binds.take();
                 }
                 row.id.get_or_insert_with(|| id.clone());
+            }
+        }
+        while pending_interrupt_closes.pop().is_some() {
+            if self.build_tree {
+                self.tree_events.push(TreeEvent::CloseBody);
             }
         }
     }
@@ -883,119 +1401,264 @@ impl Walker<'_> {
                     crate::ast::TempKind::File => "temporary_file",
                     crate::ast::TempKind::Directory => "temporary_directory",
                 };
+                let row_idx = self.rows.len();
                 self.file_write(line, kind, None, scope);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::OpenBody(row_idx));
+                }
             }
-            StepKind::EndTempScope { .. } => self.push_plain(line, "end_temporary", scope),
-            StepKind::TaskGroup { tasks, each, .. } => {
+            StepKind::EndTempScope { .. } => {
+                self.push_plain(line, "end_temporary", scope);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::CloseBody);
+                }
+            }
+            StepKind::TaskGroup {
+                limit, tasks, each, ..
+            } => {
                 let before = self.rows.len();
                 for call in tasks {
-                    self.invocation(line, "task_group", call, scope, true);
+                    self.invocation(line, "task_group", call, scope, true, TreeSlot::Leaf);
                 }
                 // A `parallel for each` task row is the loop body, so it names the loop source.
                 if self.structure {
                     if let Some(each) = each {
                         let source = iterates_json(&each.binding, &each.values);
+                        let source_text = format!(
+                            "parallel for each {} in {} at most {limit}",
+                            each.binding,
+                            format_value(&each.values)
+                        );
                         for row in &mut self.rows[before..] {
                             row.iterates = Some(source.clone());
+                            if self.build_tree {
+                                row.loop_source = Some(source_text.clone());
+                            }
                         }
                     }
                 }
             }
             StepKind::SpawnJob { stages, .. } => {
                 for stage in stages {
-                    self.invocation(line, "spawn_job", &stage.call, scope, true);
+                    self.invocation(line, "spawn_job", &stage.call, scope, true, TreeSlot::Leaf);
                 }
             }
-            StepKind::InspectJob { .. } => self.push_plain(line, "inspect_job", scope),
-            StepKind::AwaitJob { .. } => self.push_plain(line, "await_job", scope),
-            StepKind::CancelJob { .. } => self.push_plain(line, "cancel_job", scope),
+            StepKind::InspectJob { .. } => self.push_leaf(line, "inspect_job", scope),
+            StepKind::AwaitJob { .. } => self.push_leaf(line, "await_job", scope),
+            StepKind::CancelJob { .. } => self.push_leaf(line, "cancel_job", scope),
             StepKind::Loop { kind, .. } => match kind {
-                LoopKind::WhileCommand { call, .. } => {
-                    self.invocation(line, "while_command", call, scope, true);
+                LoopKind::WhileCommand {
+                    call,
+                    expect_success,
+                } => {
+                    let row_idx = self.rows.len();
+                    self.invocation(line, "while_command", call, scope, true, TreeSlot::Body);
+                    if self.build_tree {
+                        if let Some(row) = self.rows.get_mut(row_idx) {
+                            let cond_text = format!(
+                                "{} {}",
+                                format_command_head(call),
+                                if *expect_success { "succeeds" } else { "fails" }
+                            );
+                            row.condition_text = Some(cond_text.clone());
+                            row.loop_source = Some(format!("while {cond_text}"));
+                            row.expect_success = Some(*expect_success);
+                        }
+                    }
                 }
-                LoopKind::Repeat { .. } => self.push_plain(line, "loop_repeat", scope),
+                LoopKind::Repeat { count } => {
+                    let mut row = Row::plain(line, "loop_repeat", scope);
+                    if self.build_tree {
+                        row.loop_source = Some(format_loop_kind(kind));
+                        row.repeat_count = Some(operand_json(count));
+                    }
+                    let row_idx = self.rows.len();
+                    self.rows.push(row);
+                    if self.build_tree {
+                        self.tree_events.push(TreeEvent::OpenBody(row_idx));
+                    }
+                }
                 LoopKind::ForEach { binding, values } => {
                     let mut row = Row::plain(line, "loop_for_each", scope);
                     if self.structure {
                         row.iterates = Some(iterates_json(binding, values));
                     }
+                    if self.build_tree {
+                        row.loop_source = Some(format_loop_kind(kind));
+                    }
+                    let row_idx = self.rows.len();
                     self.rows.push(row);
+                    if self.build_tree {
+                        self.tree_events.push(TreeEvent::OpenBody(row_idx));
+                    }
                 }
                 LoopKind::While { condition } => {
                     let mut row = Row::plain(line, "loop_while", scope);
                     if self.structure {
                         row.condition = Some(condition_json(condition));
                     }
+                    if self.build_tree {
+                        row.condition_text = Some(format_condition(condition));
+                        row.loop_source = Some(format_loop_kind(kind));
+                    }
+                    let row_idx = self.rows.len();
                     self.rows.push(row);
+                    if self.build_tree {
+                        self.tree_events.push(TreeEvent::OpenBody(row_idx));
+                    }
                 }
             },
-            StepKind::EndLoop { .. } => self.push_plain(line, "end_loop", scope),
+            StepKind::EndLoop { .. } => {
+                self.push_plain(line, "end_loop", scope);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::CloseBody);
+                }
+            }
             StepKind::If { condition, .. } => {
                 let mut row = Row::plain(line, "if", scope);
                 if self.structure {
                     row.condition = Some(condition_json(condition));
                 }
+                if self.build_tree {
+                    row.condition_text = Some(format_condition(condition));
+                }
+                let row_idx = self.rows.len();
                 self.rows.push(row);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::OpenIf(row_idx));
+                }
             }
-            StepKind::IfCommand { call, .. } => {
-                self.invocation(line, "if_command", call, scope, true);
+            StepKind::IfCommand {
+                call,
+                expect_success,
+                ..
+            } => {
+                let row_idx = self.rows.len();
+                self.invocation(line, "if_command", call, scope, true, TreeSlot::If);
+                if self.build_tree {
+                    if let Some(row) = self.rows.get_mut(row_idx) {
+                        row.condition_text = Some(format!(
+                            "{} {}",
+                            format_command_head(call),
+                            if *expect_success { "succeeds" } else { "fails" }
+                        ));
+                        row.expect_success = Some(*expect_success);
+                    }
+                }
             }
-            StepKind::Otherwise { .. } => self.push_plain(line, "otherwise", scope),
-            StepKind::EndIf => self.push_plain(line, "end_if", scope),
+            StepKind::Otherwise { .. } => {
+                self.push_plain(line, "otherwise", scope);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::Otherwise { line });
+                }
+            }
+            StepKind::EndIf => {
+                self.push_plain(line, "end_if", scope);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::CloseIf);
+                }
+            }
             // Reached only when the offset is invalid. The inlined body is then
             // walked as ordinary steps, so this marker must not walk it again.
-            StepKind::CallProgram { .. } => self.push_plain(line, "call_program", scope),
-            StepKind::EndCall => self.push_plain(line, "end_call", scope),
-            StepKind::BreakLoop => self.push_plain(line, "break_loop", scope),
-            StepKind::ContinueLoop => self.push_plain(line, "continue_loop", scope),
-            StepKind::Return => self.push_plain(line, "return", scope),
-            StepKind::Exit { .. } => self.push_plain(line, "exit", scope),
-            StepKind::Fail { .. } => self.push_plain(line, "fail", scope),
-            StepKind::Try { .. } => self.push_plain(line, "try", scope),
-            StepKind::Catch { .. } => self.push_plain(line, "catch", scope),
-            StepKind::Finally => self.push_plain(line, "finally", scope),
-            StepKind::EndTry => self.push_plain(line, "end_try", scope),
-            StepKind::ReadCallInput { .. } => self.push_plain(line, "call_input", scope),
+            StepKind::CallProgram { .. } => {
+                let row_idx = self.rows.len();
+                self.push_plain(line, "call_program", scope);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::OpenBody(row_idx));
+                }
+            }
+            StepKind::EndCall => {
+                self.push_plain(line, "end_call", scope);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::CloseBody);
+                }
+            }
+            StepKind::BreakLoop => self.push_leaf(line, "break_loop", scope),
+            StepKind::ContinueLoop => self.push_leaf(line, "continue_loop", scope),
+            StepKind::Return => self.push_leaf(line, "return", scope),
+            StepKind::Exit { .. } => self.push_leaf(line, "exit", scope),
+            StepKind::Fail { .. } => self.push_leaf(line, "fail", scope),
+            StepKind::Try { .. } => {
+                let row_idx = self.rows.len();
+                self.push_plain(line, "try", scope);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::OpenTry(row_idx));
+                }
+            }
+            StepKind::Catch { binding, .. } => {
+                self.push_plain(line, "catch", scope);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::Catch {
+                        line,
+                        binding: binding.clone(),
+                    });
+                }
+            }
+            StepKind::Finally => {
+                self.push_plain(line, "finally", scope);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::Finally { line });
+                }
+            }
+            StepKind::EndTry => {
+                self.push_plain(line, "end_try", scope);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::CloseTry);
+                }
+            }
+            StepKind::ReadCallInput { .. } => self.push_leaf(line, "call_input", scope),
             StepKind::UseFolder { path } => {
                 let mut row = Row::plain(line, "use_folder", scope);
                 row.cwd_change = Some(true);
                 self.change_folder(&mut row, path);
-                self.rows.push(row);
+                self.push_leaf_row(row);
             }
-            StepKind::UseValue { .. } => self.push_plain(line, "use_value", scope),
+            StepKind::UseValue { .. } => self.push_leaf(line, "use_value", scope),
             StepKind::BindValue { binding, .. } => {
                 let mut row = Row::plain(line, "bind_value", scope);
                 row.binding = Some(binding.clone());
                 row.process = Some(false);
-                self.rows.push(row);
+                self.push_leaf_row(row);
             }
-            StepKind::CaptureBytes { .. } => self.push_plain(line, "capture_bytes", scope),
-            StepKind::UseBytes { .. } => self.push_plain(line, "use_bytes", scope),
+            StepKind::CaptureBytes { .. } => self.push_leaf(line, "capture_bytes", scope),
+            StepKind::UseBytes { .. } => self.push_leaf(line, "use_bytes", scope),
             StepKind::OnInterrupt { .. } => self.push_plain(line, "on_interrupt", scope),
             StepKind::Read { path, .. } => {
                 let mut row = Row::plain(line, "read", scope);
                 row.reads = Some(true);
                 set_path(&mut row, path);
-                self.rows.push(row);
+                self.push_leaf_row(row);
             }
             StepKind::ReadStdin { .. } => {
                 // Standard input may be a file, so treat it as a read.
                 let mut row = Row::plain(line, "read_stdin", scope);
                 row.reads = Some(true);
-                self.rows.push(row);
+                self.push_leaf_row(row);
             }
-            StepKind::ParseJson { .. } => self.push_plain(line, "parse_json", scope),
-            StepKind::TakeJson { .. } => self.push_plain(line, "take_json", scope),
-            StepKind::TakeJsonDynamic { .. } => self.push_plain(line, "take_json", scope),
-            StepKind::EncodeJson { .. } => self.push_plain(line, "encode_json", scope),
+            StepKind::ParseJson { .. } => self.push_leaf(line, "parse_json", scope),
+            StepKind::TakeJson { .. } => self.push_leaf(line, "take_json", scope),
+            StepKind::TakeJsonDynamic { .. } => self.push_leaf(line, "take_json", scope),
+            StepKind::EncodeJson { .. } => self.push_leaf(line, "encode_json", scope),
             StepKind::Invoke { call, connection } => {
                 // A `pipe to` stage continues the current pipeline group, so it
                 // inherits that group's taint. Other connections start a group.
                 let starts_group = *connection != Connection::Pipe;
-                self.invocation(line, "invoke", call, scope, starts_group);
+                self.invocation(line, "invoke", call, scope, starts_group, TreeSlot::Leaf);
             }
-            StepKind::Save { path, .. } => self.file_write(line, "save", Some(path), scope),
-            StepKind::Append { path } => self.file_write(line, "append", Some(path), scope),
+            StepKind::Save { path, .. } => {
+                let row_idx = self.rows.len();
+                self.file_write(line, "save", Some(path), scope);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::Leaf(row_idx));
+                }
+            }
+            StepKind::Append { path } => {
+                let row_idx = self.rows.len();
+                self.file_write(line, "append", Some(path), scope);
+                if self.build_tree {
+                    self.tree_events.push(TreeEvent::Leaf(row_idx));
+                }
+            }
             StepKind::Environment {
                 set,
                 unset,
@@ -1086,44 +1749,52 @@ impl Walker<'_> {
                 } else {
                     self.environment_path_next = path_update;
                 }
-                self.rows.push(row);
+                self.push_leaf_row(row);
             }
             StepKind::Interactive => {
                 // Hands the terminal to the next native command.
                 let mut row = Row::plain(line, "interactive", scope);
                 row.modifies_next_invocation = true;
-                self.rows.push(row);
+                self.push_leaf_row(row);
             }
             StepKind::HandOver => {
                 // Replaces the script with the next native command.
                 let mut row = Row::plain(line, "hand over to", scope);
                 row.modifies_next_invocation = true;
-                self.rows.push(row);
+                self.push_leaf_row(row);
             }
             StepKind::LaunchDetached { output } => {
                 // Starts the next native command unowned; the script does not wait for it.
                 // Its output file is a write, reported like a redirect target.
                 if let Some(path) = output {
+                    let out_idx = self.rows.len();
                     self.file_write(line, "launch detached output", Some(path), scope);
                     if let Some(row) = self.rows.last_mut() {
                         row.modifies_next_invocation = true;
                     }
+                    if self.build_tree {
+                        self.tree_events.push(TreeEvent::Leaf(out_idx));
+                    }
                 }
                 let mut row = Row::plain(line, "launch detached", scope);
                 row.modifies_next_invocation = true;
-                self.rows.push(row);
+                self.push_leaf_row(row);
             }
             StepKind::Redirect { target, path } => match target {
                 RedirectTarget::StderrFile | RedirectTarget::StderrAppend => {
+                    let row_idx = self.rows.len();
                     self.file_write(line, "redirect", path.as_ref(), scope);
                     if let Some(row) = self.rows.last_mut() {
                         row.modifies_next_invocation = true;
+                    }
+                    if self.build_tree {
+                        self.tree_events.push(TreeEvent::Leaf(row_idx));
                     }
                 }
                 RedirectTarget::StderrMerged | RedirectTarget::StdoutToStderr => {
                     let mut row = Row::plain(line, "redirect", scope);
                     row.modifies_next_invocation = true;
-                    self.rows.push(row);
+                    self.push_leaf_row(row);
                 }
             },
         }
@@ -1131,6 +1802,18 @@ impl Walker<'_> {
 
     fn push_plain(&mut self, line: usize, kind: &'static str, scope: Option<&str>) {
         self.rows.push(Row::plain(line, kind, scope));
+    }
+
+    fn push_leaf(&mut self, line: usize, kind: &'static str, scope: Option<&str>) {
+        self.push_leaf_row(Row::plain(line, kind, scope));
+    }
+
+    fn push_leaf_row(&mut self, row: Row) {
+        let row_idx = self.rows.len();
+        self.rows.push(row);
+        if self.build_tree {
+            self.tree_events.push(TreeEvent::Leaf(row_idx));
+        }
     }
 
     /// A step that writes a file. The path is normalised against the working
@@ -1218,6 +1901,7 @@ impl Walker<'_> {
         call: &Invocation,
         scope: Option<&str>,
         starts_group: bool,
+        slot: TreeSlot,
     ) {
         // An environment change before a group's first command taints the whole
         // group. A change before a `pipe to` stage taints the group from there on.
@@ -1373,7 +2057,7 @@ impl Walker<'_> {
                 row.resolved_path_inferred = inferred_printf_path && row.resolved_path.is_some();
             }
             row.undeclared = true;
-            self.rows.push(row);
+            self.push_slot_row(row, slot);
             return;
         }
         let Ok(manifest) = self.registry.resolve_call(call) else {
@@ -1384,7 +2068,7 @@ impl Walker<'_> {
             row.sudo_session = sudo_session_action(&call.operation);
             row.resolved = Some(false);
             row.undeclared = true;
-            self.rows.push(row);
+            self.push_slot_row(row, slot);
             return;
         };
         row.legacy_argv = if sensitive_output || call.parameters.values().any(has_reference) {
@@ -1514,6 +2198,7 @@ impl Walker<'_> {
             }
             None => row.undeclared = true,
         }
+        let row_idx = self.rows.len();
         self.rows.push(row);
         if manifest.execution_backend() == crate::manifest::AppletBackend::ProgramModule {
             // A module whose body calls itself, directly or through another module, is
@@ -1538,8 +2223,15 @@ impl Walker<'_> {
                     row.effects = None;
                     row.capabilities = None;
                 }
+                self.emit_slot_event(row_idx, slot);
                 return;
             };
+            let opened_module_body = self.build_tree && matches!(slot, TreeSlot::Leaf);
+            if opened_module_body {
+                self.tree_events.push(TreeEvent::OpenBody(row_idx));
+            } else {
+                self.emit_slot_event(row_idx, slot);
+            }
             self.stack.push(key);
             self.depth += 1;
             if let Some(definition) = module.finite_definition() {
@@ -1551,12 +2243,48 @@ impl Walker<'_> {
                     ..
                 }) = &module.program.trigger
                 {
-                    self.invocation(*line, "listen_source", source, Some(&call.operation), true);
+                    let trigger_idx = self.rows.len();
+                    self.invocation(
+                        *line,
+                        "listen_source",
+                        source,
+                        Some(&call.operation),
+                        true,
+                        TreeSlot::Leaf,
+                    );
+                    if self.build_tree {
+                        if let Some(row) = self.rows.get_mut(trigger_idx) {
+                            row.label =
+                                Some(format!("listen to {}", format_invocation_label(source)));
+                        }
+                    }
                 }
                 self.steps(&module.program.steps, Some(&call.operation));
             }
             self.depth = self.depth.saturating_sub(1);
             self.stack.pop();
+            if opened_module_body {
+                self.tree_events.push(TreeEvent::CloseBody);
+            }
+        } else {
+            self.emit_slot_event(row_idx, slot);
+        }
+    }
+
+    fn push_slot_row(&mut self, row: Row, slot: TreeSlot) {
+        let row_idx = self.rows.len();
+        self.rows.push(row);
+        self.emit_slot_event(row_idx, slot);
+    }
+
+    fn emit_slot_event(&mut self, row_idx: usize, slot: TreeSlot) {
+        if !self.build_tree {
+            return;
+        }
+        match slot {
+            TreeSlot::Leaf => self.tree_events.push(TreeEvent::Leaf(row_idx)),
+            TreeSlot::If => self.tree_events.push(TreeEvent::OpenIf(row_idx)),
+            TreeSlot::Body => self.tree_events.push(TreeEvent::OpenBody(row_idx)),
         }
     }
 
@@ -1583,7 +2311,12 @@ impl Walker<'_> {
         if self.stack.contains(&name) {
             row.resolved = Some(false);
             row.undeclared = true;
+            let row_idx = self.rows.len();
             self.rows.push(row);
+            if self.build_tree {
+                self.tree_events.push(TreeEvent::OpenBody(row_idx));
+                self.tree_events.push(TreeEvent::CloseBody);
+            }
             return;
         }
         // Copy the shared reference so the definition does not borrow `self`.
@@ -1591,11 +2324,20 @@ impl Walker<'_> {
         let Some(definition) = definitions.get(&name) else {
             row.resolved = Some(false);
             row.undeclared = true;
+            let row_idx = self.rows.len();
             self.rows.push(row);
+            if self.build_tree {
+                self.tree_events.push(TreeEvent::OpenBody(row_idx));
+                self.tree_events.push(TreeEvent::CloseBody);
+            }
             return;
         };
         row.resolved = Some(true);
+        let row_idx = self.rows.len();
         self.rows.push(row);
+        if self.build_tree {
+            self.tree_events.push(TreeEvent::OpenBody(row_idx));
+        }
         let saved_cwd = self.cwd.clone();
         let saved_workflow_path = self.workflow_path.clone();
         let saved_workflow_taint = self.workflow_environment_tainted;
@@ -1606,11 +2348,341 @@ impl Walker<'_> {
         self.steps(&definition.steps, Some(&name));
         self.depth = self.depth.saturating_sub(1);
         self.stack.pop();
+        if self.build_tree {
+            self.tree_events.push(TreeEvent::CloseBody);
+        }
         self.cwd = saved_cwd;
         self.workflow_path = saved_workflow_path;
         self.workflow_environment_tainted = saved_workflow_taint;
         self.workflow_environment_path_only = saved_workflow_path_only;
     }
+}
+
+enum TreeFrame {
+    Body {
+        node: Json,
+        body: Vec<Json>,
+    },
+    If {
+        node: Json,
+        body: Vec<Json>,
+        otherwise: Option<Vec<Json>>,
+        otherwise_line: Option<usize>,
+        in_otherwise: bool,
+    },
+    Try {
+        node: Json,
+        body: Vec<Json>,
+        catch: Option<Vec<Json>>,
+        catch_binding: Option<String>,
+        catch_line: Option<usize>,
+        finally: Option<Vec<Json>>,
+        finally_line: Option<usize>,
+        clause: TryClause,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum TryClause {
+    Body,
+    Catch,
+    Finally,
+}
+
+fn push_tree_child(roots: &mut Vec<Json>, frames: &mut [TreeFrame], child: Json) {
+    match frames.last_mut() {
+        None => roots.push(child),
+        Some(TreeFrame::Body { body, .. }) => body.push(child),
+        Some(TreeFrame::If {
+            body,
+            otherwise,
+            in_otherwise,
+            ..
+        }) => {
+            if *in_otherwise {
+                otherwise.get_or_insert_with(Vec::new).push(child);
+            } else {
+                body.push(child);
+            }
+        }
+        Some(TreeFrame::Try {
+            body,
+            catch,
+            finally,
+            clause,
+            ..
+        }) => match clause {
+            TryClause::Body => body.push(child),
+            TryClause::Catch => catch.get_or_insert_with(Vec::new).push(child),
+            TryClause::Finally => finally.get_or_insert_with(Vec::new).push(child),
+        },
+    }
+}
+
+fn finalize_tree_frame(frame: TreeFrame) -> Json {
+    match frame {
+        TreeFrame::Body { mut node, body } => {
+            node["body"] = Json::Array(body);
+            node
+        }
+        TreeFrame::If {
+            mut node,
+            body,
+            otherwise,
+            otherwise_line,
+            ..
+        } => {
+            node["body"] = Json::Array(body);
+            if let Some(otherwise_line) = otherwise_line {
+                node["otherwise_line"] = json!(otherwise_line);
+            }
+            if let Some(otherwise) = otherwise {
+                node["otherwise"] = Json::Array(otherwise);
+            }
+            node
+        }
+        TreeFrame::Try {
+            mut node,
+            body,
+            catch,
+            catch_binding,
+            catch_line,
+            finally,
+            finally_line,
+            ..
+        } => {
+            node["body"] = Json::Array(body);
+            if let Some(catch_line) = catch_line {
+                node["catch_line"] = json!(catch_line);
+            }
+            if let Some(catch_binding) = catch_binding {
+                node["catch_binding"] = json!(catch_binding);
+            }
+            if let Some(catch) = catch {
+                node["catch"] = Json::Array(catch);
+            }
+            if let Some(finally_line) = finally_line {
+                node["finally_line"] = json!(finally_line);
+            }
+            if let Some(finally) = finally {
+                node["finally"] = Json::Array(finally);
+            }
+            node
+        }
+    }
+}
+
+fn row_to_tree_node(row: &Row, legacy: bool) -> Json {
+    let mut node = json!({
+        "id": row.id,
+        "line": row.line,
+        "kind": row.kind,
+    });
+    if let Some(scope) = &row.scope {
+        node["scope"] = json!(scope);
+    }
+    if let Some(label) = &row.label {
+        node["label"] = json!(label);
+    }
+    if let Some(condition) = &row.condition {
+        node["condition"] = condition.clone();
+    }
+    if let Some(condition_text) = &row.condition_text {
+        node["condition_text"] = json!(condition_text);
+    }
+    if let Some(expect_success) = row.expect_success {
+        node["expect_success"] = json!(expect_success);
+    }
+    if let Some(iterates) = &row.iterates {
+        node["iterates"] = iterates.clone();
+    }
+    if let Some(loop_source) = &row.loop_source {
+        node["source"] = json!(loop_source);
+    }
+    if let Some(count) = &row.repeat_count {
+        node["count"] = count.clone();
+    }
+    if let Some(applet) = &row.applet {
+        node["applet"] = json!(applet);
+    }
+    if let Some(binary) = &row.binary {
+        node["binary"] = json!(binary);
+    }
+    if legacy {
+        if let Some(argv) = &row.legacy_argv {
+            node["argv"] = json!(argv);
+        }
+    } else {
+        if let Some(argv) = &row.argv {
+            node["argv"] = json!(argv);
+        }
+        if let Some(parameters) = &row.parameters {
+            node["parameters"] = parameters.clone();
+        }
+    }
+    if row.invocation {
+        node["effects"] = json!(row.effects);
+        node["capabilities"] = json!(row.capabilities);
+    }
+    if let Some(binds) = &row.binds {
+        node["binds"] = json!(binds);
+    }
+    if !row.reads_bindings.is_empty() {
+        node["reads_bindings"] = json!(row.reads_bindings);
+    }
+    if row.writes == Some(true) {
+        node["writes"] = json!(true);
+    }
+    if row.network == Some(true) {
+        node["network"] = json!(true);
+    }
+    if row.reads == Some(true) {
+        node["reads"] = json!(true);
+    }
+    if row.cwd_change == Some(true) {
+        node["cwd_change"] = json!(true);
+    }
+    if row.undeclared {
+        node["undeclared"] = json!(true);
+    }
+    if row_privileged(row) {
+        node["privileged"] = json!(true);
+    }
+    if let Some(path) = &row.path {
+        node["path"] = json!(path);
+    }
+    if row.path_is_runtime {
+        node["path_is_runtime"] = json!(true);
+    }
+    if row.escapes_cwd {
+        node["escapes_cwd"] = json!(true);
+    }
+    if let Some(resolved) = row.resolved {
+        node["resolved"] = json!(resolved);
+    }
+    if let Some(resolved_path) = &row.resolved_path {
+        node["resolved_path"] = json!(resolved_path);
+    }
+    if let Some(binding) = &row.binding {
+        node["binding"] = json!(binding);
+    }
+    if let Some(status_binding) = &row.status_binding {
+        node["status_binding"] = json!(status_binding);
+    }
+    node
+}
+
+fn build_tree(rows: &[Row], events: &[TreeEvent], legacy: bool) -> Vec<Json> {
+    let mut roots: Vec<Json> = Vec::new();
+    let mut frames: Vec<TreeFrame> = Vec::new();
+    for event in events {
+        match event {
+            TreeEvent::Leaf(idx) => {
+                if let Some(row) = rows.get(*idx) {
+                    push_tree_child(&mut roots, &mut frames, row_to_tree_node(row, legacy));
+                }
+            }
+            TreeEvent::OpenBody(idx) => {
+                if let Some(row) = rows.get(*idx) {
+                    frames.push(TreeFrame::Body {
+                        node: row_to_tree_node(row, legacy),
+                        body: Vec::new(),
+                    });
+                }
+            }
+            TreeEvent::CloseBody => {
+                if matches!(frames.last(), Some(TreeFrame::Body { .. })) {
+                    if let Some(frame) = frames.pop() {
+                        push_tree_child(&mut roots, &mut frames, finalize_tree_frame(frame));
+                    }
+                }
+            }
+            TreeEvent::OpenIf(idx) => {
+                if let Some(row) = rows.get(*idx) {
+                    frames.push(TreeFrame::If {
+                        node: row_to_tree_node(row, legacy),
+                        body: Vec::new(),
+                        otherwise: None,
+                        otherwise_line: None,
+                        in_otherwise: false,
+                    });
+                }
+            }
+            TreeEvent::Otherwise { line } => {
+                if let Some(TreeFrame::If {
+                    otherwise,
+                    otherwise_line,
+                    in_otherwise,
+                    ..
+                }) = frames.last_mut()
+                {
+                    *in_otherwise = true;
+                    *otherwise_line = Some(*line);
+                    otherwise.get_or_insert_with(Vec::new);
+                }
+            }
+            TreeEvent::CloseIf => {
+                if matches!(frames.last(), Some(TreeFrame::If { .. })) {
+                    if let Some(frame) = frames.pop() {
+                        push_tree_child(&mut roots, &mut frames, finalize_tree_frame(frame));
+                    }
+                }
+            }
+            TreeEvent::OpenTry(idx) => {
+                if let Some(row) = rows.get(*idx) {
+                    frames.push(TreeFrame::Try {
+                        node: row_to_tree_node(row, legacy),
+                        body: Vec::new(),
+                        catch: None,
+                        catch_binding: None,
+                        catch_line: None,
+                        finally: None,
+                        finally_line: None,
+                        clause: TryClause::Body,
+                    });
+                }
+            }
+            TreeEvent::Catch { line, binding } => {
+                if let Some(TreeFrame::Try {
+                    catch,
+                    catch_binding,
+                    catch_line,
+                    clause,
+                    ..
+                }) = frames.last_mut()
+                {
+                    *clause = TryClause::Catch;
+                    *catch_line = Some(*line);
+                    *catch_binding = Some(binding.clone());
+                    catch.get_or_insert_with(Vec::new);
+                }
+            }
+            TreeEvent::Finally { line } => {
+                if let Some(TreeFrame::Try {
+                    finally,
+                    finally_line,
+                    clause,
+                    ..
+                }) = frames.last_mut()
+                {
+                    *clause = TryClause::Finally;
+                    *finally_line = Some(*line);
+                    finally.get_or_insert_with(Vec::new);
+                }
+            }
+            TreeEvent::CloseTry => {
+                if matches!(frames.last(), Some(TreeFrame::Try { .. })) {
+                    if let Some(frame) = frames.pop() {
+                        push_tree_child(&mut roots, &mut frames, finalize_tree_frame(frame));
+                    }
+                }
+            }
+        }
+    }
+    while let Some(frame) = frames.pop() {
+        push_tree_child(&mut roots, &mut frames, finalize_tree_frame(frame));
+    }
+    roots
 }
 
 // Keep literal records structurally distinct from references and secret markers.

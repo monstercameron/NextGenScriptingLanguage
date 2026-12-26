@@ -272,3 +272,338 @@ run \"echo\" with arguments [\"done\"]
         .is_some_and(|nodes| nodes.iter().any(|node| node["line"] == json!(5)));
     assert!(rm_under_if, "the rm on line 5 sits under the if on line 4");
 }
+
+enum ExpectedFrame {
+    Body {
+        id: String,
+        line: u64,
+        body: Vec<Value>,
+    },
+    If {
+        id: String,
+        line: u64,
+        body: Vec<Value>,
+        otherwise: Option<Vec<Value>>,
+        in_otherwise: bool,
+    },
+    Try {
+        id: String,
+        line: u64,
+        body: Vec<Value>,
+        catch: Option<Vec<Value>>,
+        finally: Option<Vec<Value>>,
+        clause: u8, // 0 = body, 1 = catch, 2 = finally
+    },
+}
+
+fn push_expected_child(roots: &mut Vec<Value>, frames: &mut [ExpectedFrame], child: Value) {
+    match frames.last_mut() {
+        None => roots.push(child),
+        Some(ExpectedFrame::Body { body, .. }) => body.push(child),
+        Some(ExpectedFrame::If {
+            body,
+            otherwise,
+            in_otherwise,
+            ..
+        }) => {
+            if *in_otherwise {
+                otherwise.get_or_insert_with(Vec::new).push(child);
+            } else {
+                body.push(child);
+            }
+        }
+        Some(ExpectedFrame::Try {
+            body,
+            catch,
+            finally,
+            clause,
+            ..
+        }) => match clause {
+            0 => body.push(child),
+            1 => catch.get_or_insert_with(Vec::new).push(child),
+            _ => finally.get_or_insert_with(Vec::new).push(child),
+        },
+    }
+}
+
+fn finish_expected_frame(frame: ExpectedFrame) -> Value {
+    match frame {
+        ExpectedFrame::Body { id, line, body } => {
+            json!({"id": id, "line": line, "body": body})
+        }
+        ExpectedFrame::If {
+            id,
+            line,
+            body,
+            otherwise,
+            ..
+        } => {
+            let mut node = json!({"id": id, "line": line, "body": body});
+            if let Some(otherwise) = otherwise {
+                node["otherwise"] = Value::Array(otherwise);
+            }
+            node
+        }
+        ExpectedFrame::Try {
+            id,
+            line,
+            body,
+            catch,
+            finally,
+            ..
+        } => {
+            let mut node = json!({"id": id, "line": line, "body": body});
+            if let Some(catch) = catch {
+                node["catch"] = Value::Array(catch);
+            }
+            if let Some(finally) = finally {
+                node["finally"] = Value::Array(finally);
+            }
+            node
+        }
+    }
+}
+
+/// Independent parser-side nested tree matching `explain::explain_tree`'s shape.
+fn expected_tree(steps: &[Step]) -> (Vec<Value>, BTreeSet<String>) {
+    let ids = step_ids(steps);
+    let top_ids: BTreeSet<String> = ids.iter().cloned().collect();
+    let mut roots = Vec::new();
+    let mut frames: Vec<ExpectedFrame> = Vec::new();
+    let mut pending_interrupt_closes: Vec<usize> = Vec::new();
+    let mut index = 0;
+    while index < steps.len() {
+        while let Some(pos) = pending_interrupt_closes
+            .iter()
+            .position(|&target| target <= index)
+        {
+            pending_interrupt_closes.swap_remove(pos);
+            if matches!(frames.last(), Some(ExpectedFrame::Body { .. })) {
+                if let Some(frame) = frames.pop() {
+                    push_expected_child(&mut roots, &mut frames, finish_expected_frame(frame));
+                }
+            }
+        }
+        let step = &steps[index];
+        let id = ids[index].clone();
+        let line = step.line as u64;
+        if let StepKind::CallProgram { end, .. } = &step.kind {
+            if let Some(target) = index
+                .checked_add(*end)
+                .filter(|target| *target > index && *target <= steps.len())
+            {
+                push_expected_child(
+                    &mut roots,
+                    &mut frames,
+                    json!({"id": id, "line": line, "body": []}),
+                );
+                index = target;
+                continue;
+            }
+        }
+        match &step.kind {
+            StepKind::If { .. } | StepKind::IfCommand { .. } => {
+                frames.push(ExpectedFrame::If {
+                    id,
+                    line,
+                    body: Vec::new(),
+                    otherwise: None,
+                    in_otherwise: false,
+                });
+            }
+            StepKind::Otherwise { .. } => {
+                if let Some(ExpectedFrame::If {
+                    otherwise,
+                    in_otherwise,
+                    ..
+                }) = frames.last_mut()
+                {
+                    *in_otherwise = true;
+                    otherwise.get_or_insert_with(Vec::new);
+                }
+            }
+            StepKind::EndIf => {
+                if matches!(frames.last(), Some(ExpectedFrame::If { .. })) {
+                    if let Some(frame) = frames.pop() {
+                        push_expected_child(&mut roots, &mut frames, finish_expected_frame(frame));
+                    }
+                }
+            }
+            StepKind::Loop { .. } | StepKind::TempScope { .. } | StepKind::CallProgram { .. } => {
+                frames.push(ExpectedFrame::Body {
+                    id,
+                    line,
+                    body: Vec::new(),
+                });
+            }
+            StepKind::EndLoop { .. } | StepKind::EndTempScope { .. } | StepKind::EndCall => {
+                if matches!(frames.last(), Some(ExpectedFrame::Body { .. })) {
+                    if let Some(frame) = frames.pop() {
+                        push_expected_child(&mut roots, &mut frames, finish_expected_frame(frame));
+                    }
+                }
+            }
+            StepKind::Try { .. } => {
+                frames.push(ExpectedFrame::Try {
+                    id,
+                    line,
+                    body: Vec::new(),
+                    catch: None,
+                    finally: None,
+                    clause: 0,
+                });
+            }
+            StepKind::Catch { .. } => {
+                if let Some(ExpectedFrame::Try { catch, clause, .. }) = frames.last_mut() {
+                    *clause = 1;
+                    catch.get_or_insert_with(Vec::new);
+                }
+            }
+            StepKind::Finally => {
+                if let Some(ExpectedFrame::Try {
+                    finally, clause, ..
+                }) = frames.last_mut()
+                {
+                    *clause = 2;
+                    finally.get_or_insert_with(Vec::new);
+                }
+            }
+            StepKind::EndTry => {
+                if matches!(frames.last(), Some(ExpectedFrame::Try { .. })) {
+                    if let Some(frame) = frames.pop() {
+                        push_expected_child(&mut roots, &mut frames, finish_expected_frame(frame));
+                    }
+                }
+            }
+            StepKind::OnInterrupt { end } => {
+                let close_at = index.saturating_add(*end).min(steps.len());
+                frames.push(ExpectedFrame::Body {
+                    id,
+                    line,
+                    body: Vec::new(),
+                });
+                if close_at > index + 1 {
+                    pending_interrupt_closes.push(close_at);
+                } else if let Some(frame) = frames.pop() {
+                    push_expected_child(&mut roots, &mut frames, finish_expected_frame(frame));
+                }
+            }
+            _ => {
+                push_expected_child(&mut roots, &mut frames, json!({"id": id, "line": line}));
+            }
+        }
+        index += 1;
+    }
+    while let Some(frame) = frames.pop() {
+        push_expected_child(&mut roots, &mut frames, finish_expected_frame(frame));
+    }
+    (roots, top_ids)
+}
+
+fn normalize_plan_tree(nodes: &[Value], top_ids: &BTreeSet<String>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    for node in nodes {
+        let Some(id) = node["id"].as_str() else {
+            // Skip synthetic trigger rows (`listen_source`).
+            continue;
+        };
+        if !top_ids.contains(id) {
+            continue;
+        }
+        if !seen_ids.insert(id.to_owned()) {
+            // Multi-row steps (`task_group`, `spawn_job`, `launch_detached`) share one id.
+            continue;
+        }
+        let mut norm = json!({"id": id, "line": node["line"]});
+        if let Some(body) = node.get("body").and_then(Value::as_array) {
+            if id.starts_with("CallProgram:") {
+                // `explain_tree` expands reusable definition bodies; the parser-only
+                // reference tree inspects top-level `program.steps` without inlining.
+                norm["body"] = Value::Array(Vec::new());
+            } else {
+                norm["body"] = Value::Array(normalize_plan_tree(body, top_ids));
+            }
+        }
+        if let Some(otherwise) = node.get("otherwise").and_then(Value::as_array) {
+            norm["otherwise"] = Value::Array(normalize_plan_tree(otherwise, top_ids));
+        }
+        if let Some(catch) = node.get("catch").and_then(Value::as_array) {
+            norm["catch"] = Value::Array(normalize_plan_tree(catch, top_ids));
+        }
+        if let Some(finally) = node.get("finally").and_then(Value::as_array) {
+            norm["finally"] = Value::Array(normalize_plan_tree(finally, top_ids));
+        }
+        out.push(norm);
+    }
+    out
+}
+
+fn check_program_tree(source: &str, label: &str) -> Result<(), String> {
+    let program = parser::parse(source).map_err(|e| format!("{label}: parse: {e}"))?;
+    let plan = explain::explain_tree(&program, &Registry::default(), label, &BTreeMap::new())
+        .map_err(|e| format!("{label}: explain_tree: {e}"))?;
+    let tree = plan["tree"]
+        .as_array()
+        .ok_or_else(|| format!("{label}: missing tree array"))?;
+    let (expected, top_ids) = expected_tree(&program.steps);
+    let actual = normalize_plan_tree(tree, &top_ids);
+    if actual != expected {
+        return Err(format!(
+            "{label}: explain_tree hierarchy differs from parser AST\nexpected: {expected:?}\nactual: {actual:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn every_example_tree_matches_parser_nesting() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut programs = Vec::new();
+    example_programs(&root, &mut programs);
+    programs.sort();
+    assert!(!programs.is_empty(), "no example programs found");
+
+    let mut mismatches = Vec::new();
+    let mut checked = 0;
+    for path in &programs {
+        let label = path.display().to_string();
+        let Ok(source) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if parser::parse(&source).is_err() {
+            continue;
+        }
+        checked += 1;
+        if let Err(message) = check_program_tree(&source, &label) {
+            mismatches.push(message);
+        }
+    }
+    assert!(checked >= 40, "only {checked} examples parsed");
+    assert!(
+        mismatches.is_empty(),
+        "{} of {checked} example trees differ from the parser AST:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn tree_round_trips_otherwise_if_and_try_catch_finally() {
+    let source = "accept mode as text with default \"x\"
+for each item in [\"a\", \"b\"]
+  if mode is \"a\"
+    run \"echo\" with arguments [item]
+  otherwise if mode is not \"b\"
+    try
+      repeat 2 times
+        run \"printf\" with arguments [\"%s\", item]
+    catch err
+      run \"echo\" with arguments [\"err\"]
+    finally
+      run \"echo\" with arguments [\"fin\"]
+  otherwise
+    run \"echo\" with arguments [\"fallback\"]
+";
+    check_program_tree(source, "branches.program").expect("nested tree round-trips");
+}

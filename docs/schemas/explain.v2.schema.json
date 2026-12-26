@@ -455,6 +455,13 @@
         }
       }
     },
+    "tree": {
+      "type": "array",
+      "description": "Optional nested control-flow tree emitted by `explain_tree`. Absent from default flat `explain --json` output.",
+      "items": {
+        "$ref": "#/$defs/tree_node"
+      }
+    },
     "summary": {
       "type": "object",
       "additionalProperties": false,
@@ -550,6 +557,174 @@
     }
   },
   "$defs": {
+    "tree_node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "line",
+        "kind"
+      ],
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "kind": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "condition": {
+          "$ref": "#/$defs/condition"
+        },
+        "condition_text": {
+          "type": "string"
+        },
+        "expect_success": {
+          "type": "boolean"
+        },
+        "iterates": {
+          "$ref": "#/$defs/iterates"
+        },
+        "source": {
+          "type": "string"
+        },
+        "count": {
+          "$ref": "#/$defs/condition_operand"
+        },
+        "applet": {
+          "type": "string"
+        },
+        "binary": {
+          "type": "string"
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/argv_item"
+          }
+        },
+        "parameters": {
+          "$ref": "#/$defs/parameters"
+        },
+        "effects": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "capabilities": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "binds": {
+          "type": "string"
+        },
+        "reads_bindings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "writes": {
+          "type": "boolean"
+        },
+        "network": {
+          "type": "boolean"
+        },
+        "reads": {
+          "type": "boolean"
+        },
+        "cwd_change": {
+          "type": "boolean"
+        },
+        "undeclared": {
+          "type": "boolean"
+        },
+        "privileged": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "path_is_runtime": {
+          "type": "boolean"
+        },
+        "escapes_cwd": {
+          "type": "boolean"
+        },
+        "resolved": {
+          "type": "boolean"
+        },
+        "resolved_path": {
+          "type": "string"
+        },
+        "binding": {
+          "type": "string"
+        },
+        "status_binding": {
+          "type": "string"
+        },
+        "body": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tree_node"
+          }
+        },
+        "otherwise": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tree_node"
+          }
+        },
+        "otherwise_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tree_node"
+          }
+        },
+        "catch_binding": {
+          "type": "string"
+        },
+        "catch_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "finally": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tree_node"
+          }
+        },
+        "finally_line": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
     "condition": {
       "type": "object",
       "required": [

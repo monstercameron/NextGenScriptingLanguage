@@ -1,6 +1,6 @@
 {
   "name": "llm.ask",
-  "description": "Sends an instruction to the selected OpenAI model and returns its generated text with request usage metadata.",
+  "description": "Sends an instruction to the selected OpenAI model and returns its generated text with request usage metadata. The env_file and fixture options read files, and live requests connect to the model endpoint.",
   "binary": "@execute-model",
   "accepts_stdin": true,
   "cacheable": false,
@@ -259,6 +259,182 @@
         "usage",
         "text"
       ]
+    },
+    "capabilities": [
+      "process.exec",
+      "filesystem.read",
+      "network.connect"
+    ],
+    "effects": [
+      "filesystem.read",
+      "network.connect"
+    ],
+    "ports": {
+      "inputs": {
+        "model": {
+          "schema": {
+            "type": "text",
+            "nonempty": true
+          },
+          "delivery": "single",
+          "sensitivity": "public"
+        },
+        "instruction": {
+          "schema": {
+            "type": "text",
+            "nonempty": true
+          },
+          "delivery": "single",
+          "sensitivity": "unknown"
+        },
+        "endpoint": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single",
+          "sensitivity": "public"
+        },
+        "api_key_env": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single",
+          "sensitivity": "public"
+        },
+        "api": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "responses",
+              "chat_completions"
+            ]
+          },
+          "delivery": "single",
+          "sensitivity": "public"
+        },
+        "effort": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          },
+          "delivery": "single",
+          "sensitivity": "public"
+        },
+        "temperature": {
+          "schema": {
+            "type": "number"
+          },
+          "delivery": "single",
+          "sensitivity": "public"
+        },
+        "max_tokens": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single",
+          "sensitivity": "public"
+        },
+        "max_bytes": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single",
+          "sensitivity": "public"
+        },
+        "timeout_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single",
+          "sensitivity": "public"
+        },
+        "env_file": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single",
+          "sensitivity": "unknown"
+        },
+        "fixture": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single",
+          "sensitivity": "unknown"
+        },
+        "stdin": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single",
+          "encoding": "raw",
+          "sensitivity": "unknown"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "protocol": {
+                "type": "text"
+              },
+              "provider": {
+                "type": "text"
+              },
+              "model": {
+                "type": "text"
+              },
+              "kind": {
+                "type": "text"
+              },
+              "transport": {
+                "type": "text"
+              },
+              "usage": {
+                "type": "record",
+                "fields": {
+                  "input_tokens": {
+                    "type": "integer"
+                  },
+                  "output_tokens": {
+                    "type": "integer"
+                  },
+                  "total_tokens": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "input_tokens",
+                  "output_tokens",
+                  "total_tokens"
+                ]
+              },
+              "text": {
+                "type": "text"
+              }
+            },
+            "required": [
+              "protocol",
+              "provider",
+              "model",
+              "kind",
+              "transport",
+              "usage",
+              "text"
+            ]
+          },
+          "delivery": "single",
+          "sensitivity": "unknown"
+        }
+      }
     }
   }
 }

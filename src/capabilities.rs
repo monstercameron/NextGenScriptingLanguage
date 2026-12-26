@@ -8,7 +8,7 @@
 //! select the historical declaration-only mode.
 
 use crate::ast::{Program, Step, StepKind, Trigger, Value};
-use crate::contracts::AppletBackend;
+use crate::contracts::{AppletBackend, Sensitivity};
 use crate::manifest::Registry;
 use crate::security::{
     record_policy_decision, PolicyDecisionOutcome, PolicyDecisionReason, PolicyRisk, SensitivitySet,
@@ -4263,6 +4263,13 @@ pub fn authorize_model_endpoint(
 ) -> Result<Option<String>> {
     let configured = registry.host_state::<Option<CapabilityPolicy>>();
     let Some(policy) = configured.as_ref() else {
+        if !allow_loopback
+            && (local_sink_policy(registry).is_some()
+                || crate::security::data_flow_policy_active(registry))
+        {
+            authorize_model_sink(registry, applet_name, endpoint, false, sensitivities)?;
+            return Ok(None);
+        }
         record_policy_decision(
             registry,
             applet_name,
@@ -4416,7 +4423,8 @@ pub fn authorize_model_endpoint(
     }
     // The request body plus any explicit credential travels to this origin, so
     // the data-flow policy must authorize the sink for the call's labels.
-    crate::security::authorize_data_flow_set(registry, applet_name, endpoint, sensitivities)?;
+    // Loopback origins use the `local` sink class when configured.
+    authorize_model_sink(registry, applet_name, endpoint, false, sensitivities)?;
     Ok(grant.network_origins.contains(&origin).then_some(origin))
 }
 
@@ -4476,6 +4484,311 @@ const MODEL_PROVIDER_DEFAULT_ENDPOINTS: [(&str, &str); 2] = [
     ("openai", "https://api.openai.com/v1/responses"),
 ];
 
+/// Data-flow sink classification for `@execute-model` destinations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelSinkClass {
+    /// Loopback-only origins (`127.0.0.0/8`, `::1`, `localhost`).
+    Local,
+    /// Non-loopback network origins (including provider default hosts).
+    Remote,
+    /// Hermetic `--fixture` or `--fixture-dir` replay (no egress).
+    Fixture,
+}
+
+impl ModelSinkClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+            Self::Fixture => "fixture",
+        }
+    }
+}
+
+/// Sensitivity labels permitted at loopback-only (`local`) model sinks.
+///
+/// Loopback origins (`127.0.0.0/8`, `::1`, `localhost`) form a separate sink
+/// class from `remote_sinks` so a policy can allow confidential data to a
+/// local model server without allowing it to leave the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalSinkGrant {
+    pub allow: BTreeSet<Sensitivity>,
+}
+
+impl LocalSinkGrant {
+    /// Construct a `local` sink grant from an iterator of allowed labels.
+    pub fn new(allow: impl IntoIterator<Item = Sensitivity>) -> Self {
+        Self {
+            allow: allow.into_iter().collect(),
+        }
+    }
+
+    /// Parse a strict `{"allow": [...]}` grant object.
+    pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_CAPABILITY_POLICY_BYTES {
+            bail!("local sink policy exceeds size limit");
+        }
+        let grant: Self = serde_json::from_slice(bytes).context("invalid local sink grant JSON")?;
+        if grant.allow.is_empty() {
+            bail!("local sink grant allow list must not be empty");
+        }
+        Ok(grant)
+    }
+}
+
+/// Extract and strictly validate the optional `"local"` sink section from a
+/// data-flow policy JSON document. Returns `Ok(None)` when `"local"` is absent.
+pub fn parse_local_sink_from_policy_json(bytes: &[u8]) -> Result<Option<LocalSinkGrant>> {
+    if bytes.len() > MAX_CAPABILITY_POLICY_BYTES {
+        bail!("data-flow policy exceeds size limit");
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(bytes).context("invalid data-flow policy JSON")?;
+    let object = root
+        .as_object()
+        .ok_or_else(|| anyhow!("data-flow policy root must be a JSON object"))?;
+    let Some(local) = object.get("local") else {
+        return Ok(None);
+    };
+    let grant: LocalSinkGrant =
+        serde_json::from_value(local.clone()).context("invalid \"local\" sink policy entry")?;
+    if grant.allow.is_empty() {
+        bail!("local sink grant allow list must not be empty");
+    }
+    Ok(Some(grant))
+}
+
+/// Install or clear the host-configured `local` sink grant for loopback model
+/// endpoints on `registry`.
+pub fn set_local_sink_policy(registry: &Registry, grant: Option<LocalSinkGrant>) {
+    registry.set_host_state(grant);
+}
+
+/// Return the host-configured `local` sink grant, if any.
+pub fn local_sink_policy(registry: &Registry) -> Option<LocalSinkGrant> {
+    registry
+        .host_state::<Option<LocalSinkGrant>>()
+        .as_ref()
+        .clone()
+}
+
+/// True when `endpoint` is a valid HTTP(S) URL without fragments whose host is
+/// strictly loopback (`127.0.0.0/8`, `::1`, or `localhost` case-insensitively,
+/// with an optional trailing dot).
+pub fn is_loopback_origin(endpoint: &str) -> bool {
+    let Ok(parsed) = parse_http_url(endpoint, "model endpoint") else {
+        return false;
+    };
+    if parsed.fragment {
+        return false;
+    }
+    match ssrf::classify_host(&parsed.host) {
+        ssrf::HostClass::LoopbackName => true,
+        ssrf::HostClass::BlockedLiteral(ip) => ip.is_loopback(),
+        ssrf::HostClass::PublicLiteral(_) | ssrf::HostClass::OtherName => false,
+    }
+}
+
+/// Classify an `@execute-model` destination into `fixture`, `local`, or `remote`.
+pub fn classify_model_sink(endpoint: &str, hermetic: bool) -> ModelSinkClass {
+    if hermetic {
+        ModelSinkClass::Fixture
+    } else if is_loopback_origin(endpoint) {
+        ModelSinkClass::Local
+    } else {
+        ModelSinkClass::Remote
+    }
+}
+
+/// Data-flow sink decision metadata for one model call, reusable by audit and
+/// `explain --json` renderers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelSinkDecision {
+    pub origin: String,
+    pub sink_class: ModelSinkClass,
+    pub labels: Vec<String>,
+    pub allowed: bool,
+}
+
+fn sensitivity_label_name(label: Sensitivity) -> &'static str {
+    match label {
+        Sensitivity::Public => "public",
+        Sensitivity::Internal => "internal",
+        Sensitivity::Confidential => "confidential",
+        Sensitivity::Secret => "secret",
+        Sensitivity::Unknown => "unknown",
+    }
+}
+
+fn effective_model_labels(sensitivities: &SensitivitySet) -> BTreeSet<Sensitivity> {
+    let labels: BTreeSet<Sensitivity> = sensitivities.iter().collect();
+    if labels.is_empty() {
+        BTreeSet::from([Sensitivity::Unknown])
+    } else {
+        labels
+    }
+}
+
+/// Authorize one `@execute-model` call against the data-flow policy, applying
+/// the `local` sink class to loopback origins (`127.0.0.0/8`, `::1`, `localhost`)
+/// and exempting hermetic fixture replays (no egress).
+///
+/// When a `LocalSinkGrant` is installed:
+/// - `Fixture` calls are always allowed without egress.
+/// - `Local` calls must satisfy `labels ⊆ local.allow`.
+/// - `Remote` calls never inherit `local.allow`; if a `DataFlowPolicy` is also
+///   active they are checked against `remote_sinks`, and otherwise they fail
+///   closed with `PolicyError::DataFlowDenied`.
+///
+/// When no `LocalSinkGrant` is installed, both `Local` and `Remote` calls
+/// delegate directly to [`crate::security::authorize_data_flow_set`].
+pub fn authorize_model_sink(
+    registry: &Registry,
+    subject: &str,
+    endpoint: &str,
+    hermetic: bool,
+    sensitivities: &SensitivitySet,
+) -> Result<ModelSinkDecision> {
+    let labels_set = effective_model_labels(sensitivities);
+    let labels: Vec<String> = labels_set
+        .iter()
+        .copied()
+        .map(sensitivity_label_name)
+        .map(str::to_owned)
+        .collect();
+    if hermetic {
+        let origin = canonical_http_origin(endpoint).unwrap_or_else(|_| endpoint.to_owned());
+        return Ok(ModelSinkDecision {
+            origin,
+            sink_class: ModelSinkClass::Fixture,
+            labels,
+            allowed: true,
+        });
+    }
+    let origin = match canonical_http_origin(endpoint) {
+        Ok(origin) => origin,
+        Err(_) => {
+            record_policy_decision(
+                registry,
+                subject,
+                "network.egress",
+                None,
+                PolicyRisk::High,
+                PolicyDecisionOutcome::Denied,
+                PolicyDecisionReason::NetworkOriginNotGranted,
+            );
+            return Err(crate::security::PolicyError::InvalidOrigin.into());
+        }
+    };
+    let sink_class = classify_model_sink(endpoint, false);
+    let local_grant = local_sink_policy(registry);
+    match (sink_class, local_grant) {
+        (ModelSinkClass::Local, Some(grant)) => {
+            let allowed = labels_set.iter().all(|label| grant.allow.contains(label));
+            let reason = if allowed {
+                PolicyDecisionReason::DataFlowGranted
+            } else if labels_set.contains(&Sensitivity::Unknown) {
+                PolicyDecisionReason::UnclassifiedDataDenied
+            } else {
+                PolicyDecisionReason::DataFlowDenied
+            };
+            record_policy_decision(
+                registry,
+                subject,
+                "network.egress",
+                Some(&origin),
+                PolicyRisk::Elevated,
+                if allowed {
+                    PolicyDecisionOutcome::Approved
+                } else {
+                    PolicyDecisionOutcome::Denied
+                },
+                reason,
+            );
+            if allowed {
+                Ok(ModelSinkDecision {
+                    origin,
+                    sink_class,
+                    labels,
+                    allowed: true,
+                })
+            } else {
+                Err(crate::security::PolicyError::DataFlowDenied.into())
+            }
+        }
+        (ModelSinkClass::Remote, Some(_))
+            if !crate::security::data_flow_policy_active(registry) =>
+        {
+            let reason = if labels_set.contains(&Sensitivity::Unknown) {
+                PolicyDecisionReason::UnclassifiedDataDenied
+            } else {
+                PolicyDecisionReason::DataFlowDenied
+            };
+            record_policy_decision(
+                registry,
+                subject,
+                "network.egress",
+                Some(&origin),
+                PolicyRisk::High,
+                PolicyDecisionOutcome::Denied,
+                reason,
+            );
+            Err(crate::security::PolicyError::DataFlowDenied.into())
+        }
+        _ => {
+            crate::security::authorize_data_flow_set(registry, subject, endpoint, sensitivities)?;
+            Ok(ModelSinkDecision {
+                origin,
+                sink_class,
+                labels,
+                allowed: true,
+            })
+        }
+    }
+}
+
+/// Enforce data-flow policy rules before persisting labeled values (including
+/// model inputs/outputs) to a checkpoint or cache sink.
+pub fn authorize_model_persistence(
+    registry: &Registry,
+    subject: &str,
+    kind: crate::security::PersistenceKind,
+    sensitivities: &SensitivitySet,
+) -> Result<()> {
+    crate::security::authorize_persistence_set(registry, subject, kind, sensitivities)?;
+    Ok(())
+}
+
+/// Enforce `persistence.checkpoint` data-flow policy checks on labeled values.
+pub fn authorize_checkpoint_persistence(
+    registry: &Registry,
+    subject: &str,
+    sensitivities: &SensitivitySet,
+) -> Result<()> {
+    authorize_model_persistence(
+        registry,
+        subject,
+        crate::security::PersistenceKind::Checkpoint,
+        sensitivities,
+    )
+}
+
+/// Enforce `persistence.cache` data-flow policy checks on labeled values.
+pub fn authorize_cache_persistence(
+    registry: &Registry,
+    subject: &str,
+    sensitivities: &SensitivitySet,
+) -> Result<()> {
+    authorize_model_persistence(
+        registry,
+        subject,
+        crate::security::PersistenceKind::Cache,
+        sensitivities,
+    )
+}
+
 /// Authorize the data-flow sink of a model call that uses the provider default
 /// endpoint (no `endpoint` parameter). The request body and any provider key
 /// travel to the provider's default origin, so an active data-flow policy must
@@ -4493,7 +4806,10 @@ fn authorize_default_model_sink(
     sensitivities: &SensitivitySet,
 ) -> Result<()> {
     let hermetic = parameters.contains_key("fixture") || run_model_fixture_dir(registry).is_some();
-    if hermetic || !crate::security::data_flow_policy_active(registry) {
+    if hermetic
+        || (!crate::security::data_flow_policy_active(registry)
+            && local_sink_policy(registry).is_none())
+    {
         return Ok(());
     }
     let mut values = BTreeMap::new();
@@ -4524,12 +4840,7 @@ fn authorize_default_model_sink(
             .iter()
             .find(|(name, _)| *name == provider)
         {
-            crate::security::authorize_data_flow_set(
-                registry,
-                &manifest.name,
-                endpoint,
-                sensitivities,
-            )?;
+            authorize_model_sink(registry, &manifest.name, endpoint, false, sensitivities)?;
         }
     }
     for endpoint in argv
@@ -4537,12 +4848,7 @@ fn authorize_default_model_sink(
         .filter(|pair| pair[0] == "--endpoint")
         .map(|pair| pair[1].as_str())
     {
-        crate::security::authorize_data_flow_set(
-            registry,
-            &manifest.name,
-            endpoint,
-            sensitivities,
-        )?;
+        authorize_model_sink(registry, &manifest.name, endpoint, false, sensitivities)?;
     }
     Ok(())
 }

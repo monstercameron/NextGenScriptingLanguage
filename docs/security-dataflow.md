@@ -25,6 +25,9 @@ Administrators.
 ~~~json
 {
   "version": 1,
+  "local": {
+    "allow": ["public", "internal", "confidential"]
+  },
   "remote_sinks": {
     "https://api.example.test": {
       "allow": ["public", "internal"]
@@ -76,8 +79,54 @@ policy entry https://api.example.test applies to endpoint paths on that origin,
 but not to a different host or port. Unknown data is denied unless the policy
 explicitly includes unknown for that origin.
 
-This origin and label check applies to host-managed remote applet requests. A
-data-flow policy does not inspect or mediate network traffic opened directly by
+This origin and label check applies to host-managed remote applet requests and
+model helper calls (`@execute-model`, covering `jev.*`, `llm.ask` and
+`llm.extract`). Model manifests declare `capabilities` (`process.exec`,
+`filesystem.read`, `network.connect`) and `effects` (`filesystem.read`,
+`network.connect`), and `llm.ask`/`llm.extract` declare conservative `unknown`
+sensitivity on `stdin`, `instruction`, `env_file`, `fixture` (plus `schema` on
+`llm.extract`) and their output value. Before spawning the helper, the runtime
+resolves the effective origin (provider default host or custom `endpoint`) and
+checks the run-scoped label union against the data-flow policy.
+
+## Local sink class and model calls
+
+Model destinations fall into three sink classes (`ModelSinkClass`):
+
+- `fixture`: hermetic `--fixture` or `--fixture-dir` replay. Fixture mode has no
+  network egress and is always allowed by the data-flow policy (non-public
+  non-loopback literal endpoints remain subject to SSRF checks).
+- `local`: loopback-only HTTP(S) origins (`127.0.0.0/8`, `::1`, or `localhost`
+  case-insensitively, with an optional trailing dot). Non-loopback private or
+  metadata addresses (`10.0.0.1`, `169.254.169.254`, `0.0.0.0`) and lookalike
+  hostnames (`localhost.evil.test`) are never classified as `local`.
+- `remote`: any non-loopback origin, including the provider defaults
+  (`https://api.typesafe.ai` and `https://api.openai.com`).
+
+A `local` grant (`{"allow": ["public", "internal", "confidential"]}`) lets a
+policy permit sensitive data to reach a loopback model server while denying
+remote/external model endpoints. `remote` sinks never inherit `local.allow`;
+when a `local` grant is configured without an active `remote_sinks` policy,
+remote model egress fails closed with `data_flow_denied`. When no `local` grant
+is installed, loopback model endpoints fall back to the `remote_sinks` check.
+
+Default provider credentials (`OPENAI_API_KEY`, `JEV_API_KEY`,
+`TYPESAFE_API_KEY`, and their lowercase aliases) are attached only to the
+provider's default HTTPS host and are never sent to a custom or loopback
+endpoint; a custom endpoint receives a bearer key only when explicitly selected
+with `api_key_env` (`EXECUTE_MODEL_KEY_*`). Live loopback requests also require
+the explicit loopback opt-in (`EXECUTE_MODEL_ALLOW_LOOPBACK`) or an exact
+`network_origins` grant conveyed via `EXECUTE_MODEL_GRANTED_ORIGIN`.
+
+Note: wiring the `"local"` key into `DataFlowPolicy::from_json` in
+`src/security.rs` (for `--data-flow-policy` CLI files) and emitting per-call
+`origin`, `sink_class`, and `labels` rows from `src/agent/explain.rs` are
+separate integration steps; `src/capabilities.rs` exposes `LocalSinkGrant`,
+`parse_local_sink_from_policy_json`, `set_local_sink_policy`,
+`classify_model_sink`, `is_loopback_origin`, `ModelSinkDecision`, and
+`authorize_model_sink` for both.
+
+A data-flow policy does not inspect or mediate network traffic opened directly by
 an arbitrary native child process. The in-process HTTP GET request (`http.get`,
 in progress under #323) is checked through the same origin and label rules
 before each connection, including each redirect hop. It is not yet callable
@@ -99,6 +148,16 @@ policy entry; this runtime does not encrypt these stores.
 When the data-flow policy is absent, existing persistence behavior is retained
 except that Secret data is still never written as plaintext. A present policy
 also activates the cache-purity checks below.
+
+Model inputs and outputs persisted through `persistence.checkpoint` or
+`persistence.cache` follow these same rules via
+`capabilities::authorize_checkpoint_persistence` and
+`capabilities::authorize_cache_persistence` (delegating to
+`security::authorize_persistence_set`): confidential model results are denied
+from checkpoints unless `persistence.checkpoint` grants `confidential`, cached
+results require `persistence.cache` grants for `internal`/`confidential`,
+`unknown` is denied when a policy is active, and `secret` is always denied as
+plaintext.
 
 The runtime also treats an applet that declares the `filesystem.write` effect
 as a persistence sink and checks the run-scoped labels before launching it.

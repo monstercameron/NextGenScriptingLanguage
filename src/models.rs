@@ -1440,11 +1440,23 @@ pub fn validate_endpoint(endpoint: &str) -> Result<()> {
     }
 }
 
+/// Classify a model endpoint into the data-flow sink class (`fixture`, `local`,
+/// or `remote`) using the shared policy classification in [`crate::capabilities`].
+pub fn endpoint_sink_class(
+    endpoint: &str,
+    fixture_mode: bool,
+) -> crate::capabilities::ModelSinkClass {
+    crate::capabilities::classify_model_sink(endpoint, fixture_mode)
+}
+
 fn is_loopback(host: Host<&str>) -> bool {
     match host {
         Host::Ipv4(address) => address.is_loopback(),
         Host::Ipv6(address) => address.is_loopback(),
-        Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+        Host::Domain(name) => name
+            .strip_suffix('.')
+            .unwrap_or(name)
+            .eq_ignore_ascii_case("localhost"),
     }
 }
 
@@ -3661,6 +3673,51 @@ mod unit_tests {
         // `MODEL_PROVIDER_DEFAULT_ENDPOINTS` in capabilities.rs must stay in step.
         assert_eq!(JEV_ENDPOINT, "https://api.typesafe.ai/v1/systemone");
         assert_eq!(OPENAI_ENDPOINT, "https://api.openai.com/v1/responses");
+    }
+
+    #[test]
+    fn issue_375_endpoint_sink_class_matches_loopback_and_fixture_rules() {
+        use crate::capabilities::ModelSinkClass;
+        for endpoint in [
+            "http://127.0.0.1:8000/v1",
+            "https://127.0.0.1:8443/v1",
+            "http://127.0.0.2:11434/v1",
+            "http://[::1]:8000/v1",
+            "http://localhost:8000/v1",
+            "http://LOCALHOST./v1",
+        ] {
+            assert_eq!(
+                endpoint_sink_class(endpoint, false),
+                ModelSinkClass::Local,
+                "{endpoint}"
+            );
+            assert_eq!(
+                endpoint_sink_class(endpoint, true),
+                ModelSinkClass::Fixture,
+                "{endpoint} (fixture)"
+            );
+        }
+        for endpoint in [
+            JEV_ENDPOINT,
+            OPENAI_ENDPOINT,
+            "https://api.example.com/v1",
+            "http://localhost.evil/v1",
+            "http://10.0.0.1:8000/v1",
+            "http://169.254.169.254/latest/meta-data",
+        ] {
+            assert_eq!(
+                endpoint_sink_class(endpoint, false),
+                ModelSinkClass::Remote,
+                "{endpoint}"
+            );
+            assert_eq!(
+                endpoint_sink_class(endpoint, true),
+                ModelSinkClass::Fixture,
+                "{endpoint} (fixture)"
+            );
+        }
+        // Trailing-dot localhost matches ssrf::classify_host and capabilities::is_loopback_origin.
+        assert!(validate_endpoint("http://localhost.:8000/v1").is_ok());
     }
 
     #[test]

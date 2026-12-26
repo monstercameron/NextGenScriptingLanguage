@@ -486,10 +486,42 @@ pub(super) fn check_native_abort(
 #[cfg(unix)]
 const TERMINAL_STOP_POLL_MS: libc::c_int = 50;
 
+/// Build command-specific non-interactive flag advice for a stopped invocation (issue #524).
+#[cfg(unix)]
+fn prompt_command_hint(call: &Invocation, manifest: &Manifest) -> Option<&'static str> {
+    let binary = if !manifest.binary.is_empty() && !manifest.binary.starts_with('@') {
+        manifest.binary.as_str()
+    } else {
+        manifest.name_for(call)
+    };
+    let borrowed = manifest.build_arguments_borrowed(&call.parameters).ok();
+    let argv_refs: Vec<&str> = match &borrowed {
+        Some(args) => args.iter().map(std::borrow::Cow::as_ref).collect(),
+        None => call
+            .parameters
+            .get("arguments")
+            .and_then(|value| match value {
+                Value::List(items) => Some(
+                    items
+                        .iter()
+                        .map(|item| match item {
+                            Value::String(text) => text.as_str(),
+                            _ => "<arg>",
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default(),
+    };
+    execution_result::detect_interactive_prompt_command(binary, &argv_refs)
+}
+
 /// Fail the group when one of its unreaped commands stopped itself to read or write the
 /// terminal (issue #524). Such a command runs in a background process group, so the kernel
-/// stops it with SIGTTIN or SIGTTOU and it never exits. The stopped group is killed here,
-/// so the failure never waits on it. Jobs and parallel elements take the same path.
+/// stops it with SIGTTIN or SIGTTOU and it never exits. The stopped group is killed here
+/// and reaped when `children` drops, so the failure never waits on it. Jobs and parallel
+/// elements take the same path.
 #[cfg(unix)]
 pub(super) fn check_terminal_stops(
     calls: &[(&Invocation, &Manifest, usize)],
@@ -508,23 +540,36 @@ pub(super) fn check_terminal_stops(
     };
     kill_group(pid);
     let (call, manifest, line) = calls[index];
-    let name = if signal == libc::SIGTTOU {
-        "SIGTTOU"
+    let (signal_name, action) = if signal == libc::SIGTTOU {
+        ("SIGTTOU", "writes to or configures the terminal")
     } else {
-        "SIGTTIN"
+        ("SIGTTIN", "reads the terminal")
     };
-    Err(native_execution_failure(
+    let advice = prompt_command_hint(call, manifest).unwrap_or(
+        "run it with `interactively` to give it the terminal, or pass non-interactive flags (such as `sudo -n` or `ssh -o BatchMode=yes`) or input without the terminal",
+    );
+    let mut stages = collect_native_stages(calls, observed, children, signals);
+    let stage_stderr = stages.get(index).and_then(|stage| stage.stderr.clone());
+    if let Some(stage) = stages.get_mut(index) {
+        *stage = execution_result::StageResult::terminal_input_required(
+            line,
+            manifest.name_for(call),
+            Some(signal),
+            stage_stderr,
+        );
+    }
+    let mut result = execution_result::ExecutionResult::runtime_failure(
         execution_result::ExecutionKind::TerminalInputRequired,
         format!(
-            "line {line}: {} stopped by {name} because it reads the terminal; run it with `interactively` to give it the terminal, or pass its input without the terminal",
+            "line {line}: {} stopped by {signal_name} because it {action}; {advice}",
             manifest.name_for(call)
         ),
-        calls,
-        children,
-        observed,
-        signals,
-    )
-    .into())
+        execution_result::EffectCertainty::Uncertain,
+    );
+    result.signal = Some(signal);
+    result.stderr = stages.iter().rev().find_map(|stage| stage.stderr.clone());
+    result.stages = stages;
+    Err(execution_result::ExecutionFailure::new(result).into())
 }
 
 /// Carry already-captured stdout on a timeout/cancel abort so a later

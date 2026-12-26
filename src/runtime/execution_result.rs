@@ -236,6 +236,29 @@ impl StageResult {
         }
     }
 
+    /// A stage stopped by `SIGTTIN` or `SIGTTOU` because it attempted to read
+    /// or write the controlling terminal from a background process group (issue #524).
+    /// The state stays `signaled` while the kind is `TerminalInputRequired`.
+    pub fn terminal_input_required(
+        line: usize,
+        applet: impl Into<String>,
+        signal: Option<i32>,
+        stderr: Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            line,
+            applet: applet.into(),
+            state: StageState::Signaled,
+            status: None,
+            signal,
+            outcome: None,
+            kind: Some(ExecutionKind::TerminalInputRequired),
+            effect_certainty: EffectCertainty::Uncertain,
+            broken_pipe: false,
+            stderr,
+        }
+    }
+
     pub fn to_value(&self) -> Value {
         let mut fields = BTreeMap::new();
         fields.insert("line".into(), Value::Integer(self.line as i64));
@@ -1487,6 +1510,185 @@ pub(crate) fn signal_name(_signal: i32) -> Option<&'static str> {
     None
 }
 
+/// Detect common command invocations that may prompt on the controlling terminal
+/// unless passed an explicit non-interactive flag (issue #524).
+///
+/// Returns actionable flag advice for runtime `SIGTTIN`/`SIGTTOU` diagnostics
+/// and static `check`/`explain` lints, or `None` when the command is unrecognized
+/// or already requests non-interactive mode.
+pub fn detect_interactive_prompt_command(binary: &str, argv: &[&str]) -> Option<&'static str> {
+    let program = binary.rsplit(['/', '\\']).next().unwrap_or(binary);
+    match program {
+        "sudo" => (!has_sudo_non_interactive(argv))
+            .then_some("pass `-n` (`--non-interactive`) to `sudo`, or run it with `interactively`"),
+        "ssh" => (!has_ssh_batch_mode("ssh", argv))
+            .then_some("pass `-o BatchMode=yes` to `ssh`, or run it with `interactively`"),
+        "scp" => (!has_ssh_batch_mode("scp", argv))
+            .then_some("pass `-o BatchMode=yes` to `scp`, or run it with `interactively`"),
+        "sftp" => (!has_ssh_batch_mode("sftp", argv))
+            .then_some("pass `-o BatchMode=yes` to `sftp`, or run it with `interactively`"),
+        "su" => (!has_su_non_interactive(argv)).then_some(
+            "`su` prompts for a password on the terminal; run it with `interactively` or use `sudo -n`",
+        ),
+        _ => None,
+    }
+}
+
+fn has_sudo_non_interactive(argv: &[&str]) -> bool {
+    let mut index = 0;
+    while index < argv.len() {
+        let arg = argv[index];
+        if arg == "--" {
+            return false;
+        }
+        if arg == "--non-interactive" {
+            return true;
+        }
+        if let Some(flags) = arg
+            .strip_prefix('-')
+            .filter(|rest| !rest.starts_with('-') && !rest.is_empty())
+        {
+            let mut chars = flags.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch == 'n' {
+                    return true;
+                }
+                if matches!(
+                    ch,
+                    'a' | 'C'
+                        | 'c'
+                        | 'D'
+                        | 'd'
+                        | 'g'
+                        | 'h'
+                        | 'p'
+                        | 'R'
+                        | 'r'
+                        | 'T'
+                        | 't'
+                        | 'U'
+                        | 'u'
+                ) {
+                    if chars.peek().is_none() {
+                        index += 1;
+                    }
+                    break;
+                }
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+fn has_su_non_interactive(argv: &[&str]) -> bool {
+    for &arg in argv {
+        if arg == "--" {
+            return false;
+        }
+        if arg == "--non-interactive" {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_batch_mode_option(option: &str) -> Option<bool> {
+    let trimmed = option.trim();
+    let (key, value) = trimmed
+        .split_once('=')
+        .or_else(|| trimmed.split_once(char::is_whitespace))?;
+    if !key.trim().eq_ignore_ascii_case("batchmode") {
+        return None;
+    }
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("yes") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("no") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn ssh_option_takes_value(program: &str, ch: char) -> bool {
+    match program {
+        "ssh" => matches!(
+            ch,
+            'B' | 'b'
+                | 'c'
+                | 'D'
+                | 'E'
+                | 'e'
+                | 'F'
+                | 'I'
+                | 'i'
+                | 'J'
+                | 'L'
+                | 'l'
+                | 'm'
+                | 'O'
+                | 'o'
+                | 'p'
+                | 'Q'
+                | 'R'
+                | 'S'
+                | 'W'
+                | 'w'
+        ),
+        "scp" => matches!(ch, 'c' | 'F' | 'i' | 'J' | 'l' | 'o' | 'P' | 'S' | 'X'),
+        "sftp" => matches!(
+            ch,
+            'B' | 'b' | 'c' | 'D' | 'F' | 'i' | 'J' | 'l' | 'o' | 'P' | 'R' | 'S' | 's' | 'X'
+        ),
+        _ => false,
+    }
+}
+
+fn has_ssh_batch_mode(program: &str, argv: &[&str]) -> bool {
+    // OpenSSH uses the first value obtained for each option (first-match-wins).
+    let mut batch_mode: Option<bool> = None;
+    let mut index = 0;
+    while index < argv.len() {
+        let arg = argv[index];
+        if arg == "--" {
+            break;
+        }
+        if let Some(flags) = arg
+            .strip_prefix('-')
+            .filter(|rest| !rest.starts_with('-') && !rest.is_empty())
+        {
+            let mut chars = flags.char_indices();
+            while let Some((pos, ch)) = chars.next() {
+                if ch == 'o' {
+                    let rest = &flags[pos + ch.len_utf8()..];
+                    let option = if !rest.is_empty() {
+                        Some(rest)
+                    } else {
+                        index += 1;
+                        argv.get(index).copied()
+                    };
+                    if let Some(parsed) = option.and_then(parse_batch_mode_option) {
+                        batch_mode.get_or_insert(parsed);
+                    }
+                    break;
+                }
+                if ssh_option_takes_value(program, ch) {
+                    if chars.as_str().is_empty() {
+                        index += 1;
+                    }
+                    break;
+                }
+            }
+        } else if program == "ssh" {
+            // `ssh` stops option parsing at the first non-option destination operand.
+            break;
+        }
+        index += 1;
+    }
+    batch_mode == Some(true)
+}
+
 /// Errno name for an I/O error kind, only where the kind identifies exactly
 /// one errno. Ambiguous kinds (`WouldBlock`, `InvalidInput`, `Unsupported`,
 /// `Other`, and anything new) have no name. std maps Windows error codes to
@@ -2434,5 +2636,112 @@ mod tests {
             started,
         );
         assert!(!fields(error_value(&error)).contains_key("elapsed_ms"));
+    }
+
+    #[test]
+    fn stage_result_terminal_input_required_records_kind_and_signal() {
+        let stage =
+            StageResult::terminal_input_required(3, "sudo", Some(21), Some(b"prompt".to_vec()));
+        assert_eq!(stage.line, 3);
+        assert_eq!(stage.applet, "sudo");
+        assert_eq!(stage.state, StageState::Signaled);
+        assert_eq!(stage.status, None);
+        assert_eq!(stage.signal, Some(21));
+        assert_eq!(stage.kind, Some(ExecutionKind::TerminalInputRequired));
+        assert_eq!(stage.effect_certainty, EffectCertainty::Uncertain);
+        assert_eq!(stage.stderr, Some(b"prompt".to_vec()));
+    }
+
+    #[test]
+    fn detect_interactive_prompt_command_flags_prompting_forms() {
+        // sudo
+        assert!(
+            detect_interactive_prompt_command("sudo", &["apt", "update"])
+                .is_some_and(|hint| hint.contains("-n") && hint.contains("interactively"))
+        );
+        assert!(
+            detect_interactive_prompt_command("/usr/bin/sudo", &["-u", "root", "ls"]).is_some()
+        );
+        assert!(detect_interactive_prompt_command("sudo", &["-p", "-n", "ls"]).is_some());
+        assert!(detect_interactive_prompt_command("sudo", &["-un", "ls"]).is_some());
+        assert!(detect_interactive_prompt_command("sudo", &["--", "-n", "ls"]).is_some());
+        assert_eq!(
+            detect_interactive_prompt_command("sudo", &["-n", "ls"]),
+            None
+        );
+        assert_eq!(
+            detect_interactive_prompt_command("sudo", &["-En", "ls"]),
+            None
+        );
+        assert_eq!(
+            detect_interactive_prompt_command("sudo", &["--non-interactive", "ls"]),
+            None
+        );
+
+        // ssh / scp / sftp
+        for tool in ["ssh", "scp", "sftp"] {
+            assert!(
+                detect_interactive_prompt_command(tool, &["user@host"]).is_some_and(|hint| hint
+                    .contains("BatchMode=yes")
+                    && hint.contains("interactively"))
+            );
+            assert_eq!(
+                detect_interactive_prompt_command(tool, &["-o", "BatchMode=yes", "user@host"]),
+                None
+            );
+            assert_eq!(
+                detect_interactive_prompt_command(tool, &["-oBatchMode=yes", "user@host"]),
+                None
+            );
+            assert_eq!(
+                detect_interactive_prompt_command(tool, &["-o", "batchmode yes", "user@host"]),
+                None
+            );
+            assert_eq!(
+                detect_interactive_prompt_command(tool, &["-qoBatchMode=yes", "user@host"]),
+                None
+            );
+            assert!(
+                detect_interactive_prompt_command(tool, &["-o", "BatchMode=no", "user@host"])
+                    .is_some()
+            );
+            // OpenSSH first-match-wins semantics.
+            assert_eq!(
+                detect_interactive_prompt_command(
+                    tool,
+                    &["-o", "BatchMode=yes", "-o", "BatchMode=no", "user@host"]
+                ),
+                None
+            );
+            assert!(detect_interactive_prompt_command(
+                tool,
+                &["-o", "BatchMode=no", "-o", "BatchMode=yes", "user@host"]
+            )
+            .is_some());
+        }
+        assert_eq!(
+            detect_interactive_prompt_command(
+                "/usr/bin/ssh",
+                &["-p", "2222", "-o", "BatchMode=yes", "user@host"]
+            ),
+            None
+        );
+        // Options after the ssh destination host are remote command arguments.
+        assert!(
+            detect_interactive_prompt_command("ssh", &["user@host", "-o", "BatchMode=yes"])
+                .is_some()
+        );
+
+        // su
+        assert!(detect_interactive_prompt_command("su", &["-", "root"])
+            .is_some_and(|hint| hint.contains("interactively")));
+        assert_eq!(
+            detect_interactive_prompt_command("su", &["--non-interactive", "-", "root"]),
+            None
+        );
+
+        // Non-prompting commands
+        assert_eq!(detect_interactive_prompt_command("ls", &["-la"]), None);
+        assert_eq!(detect_interactive_prompt_command("echo", &["sudo"]), None);
     }
 }

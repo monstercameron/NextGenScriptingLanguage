@@ -362,30 +362,42 @@ fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
 fn terminal_stop_signal(pid: u32) -> Option<libc::c_int> {
     // SAFETY: siginfo_t is plain data, and all-zero is a valid bit pattern for it.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: waitid writes only into `info`, a live siginfo_t. WNOWAIT leaves the child
-    // unreaped, and WNOHANG makes the call return at once.
-    if unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WSTOPPED | libc::WNOWAIT | libc::WNOHANG,
-        )
-    } != 0
-        || info.si_signo != libc::SIGCHLD
-        || info.si_code != libc::CLD_STOPPED
-    {
+    loop {
+        // SAFETY: `info` is a live siginfo_t; WNOWAIT leaves child unreaped and WNOHANG never blocks.
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WSTOPPED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if waited == 0 {
+            break;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return None;
+        }
+    }
+    if info.si_signo != libc::SIGCHLD || info.si_code != libc::CLD_STOPPED {
         return None;
     }
     let mut status: libc::c_int = 0;
-    // SAFETY: waitpid writes only into `status`. The child is stopped and unreaped, so this
-    // reports its stop and cannot reap an exit; WNOHANG keeps the call from blocking.
-    let reported = unsafe {
-        libc::waitpid(
-            pid as libc::pid_t,
-            &mut status,
-            libc::WUNTRACED | libc::WNOHANG,
-        )
+    let reported = loop {
+        // SAFETY: `status` is live; child is stopped and unreaped, and WNOHANG never blocks.
+        let pid_or_err = unsafe {
+            libc::waitpid(
+                pid as libc::pid_t,
+                &mut status,
+                libc::WUNTRACED | libc::WNOHANG,
+            )
+        };
+        if pid_or_err == -1
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {
+            continue;
+        }
+        break pid_or_err;
     };
     if reported != pid as libc::pid_t || !libc::WIFSTOPPED(status) {
         return None;

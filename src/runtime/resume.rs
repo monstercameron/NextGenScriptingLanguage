@@ -1173,12 +1173,38 @@ pub(super) fn trigger_fingerprint(
     Ok(format!("{:x}", hash.finalize()))
 }
 
+/// Additional options controlling how an interrupted checkpoint is resumed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResumeOptions {
+    /// Terminate verified-identity still-running processes recorded in the
+    /// checkpoint's in-flight node (SIGTERM, grace wait, then SIGKILL) before
+    /// resuming.
+    pub kill_orphans: bool,
+}
+
 /// Run with durable state at each finite node boundary. Completed effects are skipped.
 pub fn run_checkpointed(
     program: &Program,
     registry: &Registry,
     options: &RunOptions,
     checkpoint: &CheckpointOptions,
+) -> Result<RunResult> {
+    run_checkpointed_with_options(
+        program,
+        registry,
+        options,
+        checkpoint,
+        ResumeOptions::default(),
+    )
+}
+
+/// Like [`run_checkpointed`], with explicit [`ResumeOptions`] (such as `kill_orphans`).
+pub fn run_checkpointed_with_options(
+    program: &Program,
+    registry: &Registry,
+    options: &RunOptions,
+    checkpoint: &CheckpointOptions,
+    resume_options: ResumeOptions,
 ) -> Result<RunResult> {
     #[cfg(target_os = "linux")]
     let _sandbox_probe_run = crate::platform::sandbox::begin_probe_run();
@@ -1251,6 +1277,9 @@ pub fn run_checkpointed(
         options.max_output_bytes,
         &|key| input_signature(program, &options.inputs, key),
     )?;
+    if journal.is_resuming() {
+        journal.check_or_kill_active_processes(resume_options.kill_orphans, options.kill_grace)?;
+    }
     prepare_with_modules(program, registry, &journal, module_session.fingerprints())?;
     // Issue #536: a node-level `committed` resolution completes the in-flight
     // node with operator-supplied output before execution resumes.
@@ -1610,6 +1639,142 @@ mod retry_rule_tests {
         assert!(
             !reads(&["fs.read.file", "fs.write.file"]),
             "one write makes the stage uncertain"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod active_process_resume_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+
+    fn wait_for_exit(child: &mut std::process::Child, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn setup_in_flight_checkpoint(
+        root: &Path,
+        record: checkpoint::ProcessRecord,
+    ) -> (Program, Registry, RunOptions, CheckpointOptions) {
+        let cwd = root.join("work");
+        let ckpt = root.join("ckpt");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&ckpt).unwrap();
+        fs::set_permissions(&ckpt, fs::Permissions::from_mode(0o700)).unwrap();
+        let tool = cwd.join("ok.sh");
+        fs::write(&tool, "#!/bin/sh\nprintf done\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let program_path = cwd.join("main.program");
+        let source = "run \"./ok.sh\"\n";
+        fs::write(&program_path, source).unwrap();
+        let program = crate::parser::parse(source).unwrap();
+        let registry = Registry::default();
+        let options = RunOptions {
+            kill_grace: Duration::from_millis(150),
+            ..RunOptions::new(cwd.clone())
+        };
+        let checkpoint = CheckpointOptions {
+            directory: ckpt,
+            program_path,
+            resume: false,
+            retry_uncertain: false,
+        };
+        let mut journal =
+            Journal::open_with_inputs(&checkpoint, &cwd, "finite", options.max_output_bytes, None)
+                .unwrap();
+        journal.begin_node("effect", 0, 1, 1, &cwd, false).unwrap();
+        journal
+            .set_in_flight_processes_for_test(vec![record])
+            .unwrap();
+        drop(journal);
+        (program, registry, options, checkpoint)
+    }
+
+    #[test]
+    fn resume_with_kill_orphans_terminates_live_child_and_applies_uncertain_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let record = checkpoint::capture_process_record(child.id(), Some("step-1".to_owned()));
+        let (program, registry, options, mut checkpoint) =
+            setup_in_flight_checkpoint(temp.path(), record);
+
+        checkpoint.resume = true;
+        // Without kill_orphans, resume refuses and names the live PID.
+        let refused = run_checkpointed(&program, &registry, &options, &checkpoint)
+            .err()
+            .expect("resume must refuse while recorded child is alive");
+        let message = format!("{refused:#}");
+        assert!(message.contains(&child.id().to_string()), "{message}");
+        assert!(message.contains("--kill-orphans"), "{message}");
+        assert!(child.try_wait().unwrap().is_none(), "child must stay alive");
+
+        // With kill_orphans and retry_uncertain=false, orphan is terminated and
+        // the usual uncertain-node rule still applies.
+        let uncertain = run_checkpointed_with_options(
+            &program,
+            &registry,
+            &options,
+            &checkpoint,
+            ResumeOptions { kill_orphans: true },
+        )
+        .err()
+        .expect("uncertain node still requires --retry-uncertain");
+        assert!(
+            format!("{uncertain:#}").contains("--retry-uncertain"),
+            "{uncertain:#}"
+        );
+        assert!(
+            wait_for_exit(&mut child, Duration::from_secs(2)),
+            "kill_orphans must terminate the live child"
+        );
+    }
+
+    #[test]
+    fn resume_with_kill_orphans_escalates_from_sigterm_to_sigkill() {
+        let temp = tempfile::tempdir().unwrap();
+        let ready = temp.path().join("ready");
+        let script = format!("trap '' TERM\ntouch '{}'\nsleep 30\n", ready.display());
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !ready.exists() && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "stubborn child did not install TERM trap");
+        let record = checkpoint::capture_process_record(child.id(), Some("step-term".to_owned()));
+        let (program, registry, options, mut checkpoint) =
+            setup_in_flight_checkpoint(temp.path(), record);
+
+        checkpoint.resume = true;
+        checkpoint.retry_uncertain = true;
+        let result = run_checkpointed_with_options(
+            &program,
+            &registry,
+            &options,
+            &checkpoint,
+            ResumeOptions { kill_orphans: true },
+        )
+        .unwrap();
+        assert_eq!(result.output, b"done");
+        assert!(
+            wait_for_exit(&mut child, Duration::from_secs(2)),
+            "kill_orphans must escalate to SIGKILL after grace"
         );
     }
 }

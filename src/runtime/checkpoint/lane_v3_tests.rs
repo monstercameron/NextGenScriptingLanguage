@@ -117,6 +117,9 @@ pub(super) fn journal() -> (tempfile::TempDir, CheckpointOptions, Journal) {
         element_buffer: Vec::new(),
         element_cwd_reference: None,
         listener_stream_offset: None,
+        active_recorder: std::sync::Arc::new(std::sync::Mutex::new(
+            super::ActiveJournalRecorder::new(options.directory.clone()),
+        )),
         _lock: super::DirectoryLock(lock),
     };
     journal.persist().unwrap();

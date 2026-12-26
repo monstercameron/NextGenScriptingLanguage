@@ -302,14 +302,499 @@ pub(crate) enum ElementNodeKind {
 /// together identify the process, so a reused pid is not mistaken for the original.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProcessRecord {
+pub(crate) struct ProcessRecord {
+    pub(crate) pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) process_group: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) start_time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) step_id: Option<String>,
+}
+
+/// Active journal state shared between a `Journal` and `spawn.rs` on the same
+/// thread so launched stage processes are durably recorded in `journal.json`
+/// before returning control and cleared once reaped.
+struct ActiveJournalRecorder {
+    directory: PathBuf,
+    #[cfg(unix)]
+    directory_handle: Option<File>,
+    generation: u64,
+    snapshot: Option<JournalDisk>,
+    processes: Vec<ProcessRecord>,
+    failed: bool,
+}
+
+impl ActiveJournalRecorder {
+    fn new(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            #[cfg(unix)]
+            directory_handle: None,
+            generation: 0,
+            snapshot: None,
+            processes: Vec::new(),
+            failed: false,
+        }
+    }
+
+    fn persist_snapshot(&mut self) -> Result<()> {
+        let Some(disk) = self.snapshot.as_mut() else {
+            return Ok(());
+        };
+        if let Some(node) = disk.in_flight.as_mut() {
+            node.processes = self.processes.clone();
+        } else {
+            return Ok(());
+        }
+        let result = {
+            #[cfg(unix)]
+            {
+                let handle = self
+                    .directory_handle
+                    .as_ref()
+                    .context("missing pinned checkpoint directory handle")?;
+                write_envelope(
+                    &self.directory,
+                    handle,
+                    disk,
+                    "checkpoint journal",
+                    "checkpoint.journal.body.write",
+                    Some("checkpoint.journal.header.write"),
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                write_envelope(
+                    &self.directory,
+                    disk,
+                    "checkpoint journal",
+                    "checkpoint.journal.body.write",
+                    Some("checkpoint.journal.header.write"),
+                )
+            }
+        };
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+thread_local! {
+    static ACTIVE_PROCESS_RECORDER: std::cell::RefCell<
+        Option<std::sync::Arc<std::sync::Mutex<ActiveJournalRecorder>>>
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard that removes a launched stage process from the active checkpoint
+/// journal when dropped (after the child has been reaped).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct ActiveProcessGuard {
+    recorder: std::sync::Arc<std::sync::Mutex<ActiveJournalRecorder>>,
+    generation: u64,
     pid: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    process_group: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     boot_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     start_time: Option<u64>,
+}
+
+impl Drop for ActiveProcessGuard {
+    fn drop(&mut self) {
+        let Ok(mut recorder) = self.recorder.lock() else {
+            return;
+        };
+        if recorder.generation != self.generation || recorder.snapshot.is_none() {
+            return;
+        }
+        let before = recorder.processes.len();
+        recorder.processes.retain(|record| {
+            !(record.pid == self.pid
+                && record.boot_id == self.boot_id
+                && record.start_time == self.start_time)
+        });
+        if recorder.processes.len() != before {
+            let _ = recorder.persist_snapshot();
+        }
+    }
+}
+
+/// Capture a `ProcessRecord` for the given live PID using current OS identity
+/// (`process_group`, Linux `boot_id`, and Linux `/proc/<pid>/stat` `start_time`).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn capture_process_record(pid: u32, step_id: Option<String>) -> ProcessRecord {
+    ProcessRecord {
+        pid,
+        process_group: process_group_id(pid),
+        boot_id: current_boot_id(),
+        start_time: process_start_time(pid),
+        step_id,
+    }
+}
+
+/// Durably record a newly launched stage PID in the current thread's active
+/// checkpoint journal, if any. Returns `Ok(None)` when execution is not
+/// checkpointed or has no in-flight node.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn record_active_process(pid: u32) -> Result<Option<ActiveProcessGuard>> {
+    let recorder = ACTIVE_PROCESS_RECORDER.with(|slot| slot.borrow().clone());
+    let Some(recorder) = recorder else {
+        return Ok(None);
+    };
+    let (generation, boot_id, start_time) = {
+        let mut state = recorder
+            .lock()
+            .map_err(|_| anyhow!("checkpoint active process recorder lock is poisoned"))?;
+        let Some(step_id) = state
+            .snapshot
+            .as_ref()
+            .and_then(|disk| disk.in_flight.as_ref())
+            .map(|node| node.step_id.clone())
+        else {
+            return Ok(None);
+        };
+        let record = capture_process_record(pid, step_id);
+        let duplicate = state.processes.iter().any(|existing| {
+            existing.pid == record.pid
+                && existing.boot_id == record.boot_id
+                && existing.start_time == record.start_time
+        });
+        let previous_len = state.processes.len();
+        if !duplicate {
+            state.processes.push(record.clone());
+        }
+        if let Err(error) = state.persist_snapshot() {
+            state.processes.truncate(previous_len);
+            return Err(error);
+        }
+        (state.generation, record.boot_id, record.start_time)
+    };
+    Ok(Some(ActiveProcessGuard {
+        recorder,
+        generation,
+        pid,
+        boot_id,
+        start_time,
+    }))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn current_boot_id() -> Option<String> {
+    let raw = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn current_boot_id() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_stat(pid: u32) -> Option<(char, u64)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_command = stat.rsplit_once(')')?.1;
+    let mut fields = after_command.split_whitespace();
+    let state = fields.next()?.chars().next()?; // field 3
+    let start_time = fields.nth(18)?.parse::<u64>().ok()?; // field 22
+    Some((state, start_time))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_start_time(pid: u32) -> Option<u64> {
+    read_proc_stat(pid).map(|(_, start_time)| start_time)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn process_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(unix)]
+fn process_group_id(pid: u32) -> Option<u32> {
+    let raw_pid = i32::try_from(pid).ok()?;
+    if raw_pid <= 0 {
+        return None;
+    }
+    // SAFETY: getpgid takes only a pid_t integer and no pointers. Negative return values
+    // (such as ESRCH) are rejected below.
+    let pgid = unsafe { libc::getpgid(raw_pid) };
+    (pgid > 0).then(|| pgid as u32)
+}
+
+#[cfg(not(unix))]
+fn process_group_id(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// Return true when `record` matches the current host boot id and process start
+/// time and refers to a live (non-zombie) process.
+pub(crate) fn process_is_still_running(record: &ProcessRecord, current_boot: Option<&str>) -> bool {
+    if record.pid <= 1 {
+        return false;
+    }
+    if let Some(expected_boot) = record.boot_id.as_deref() {
+        if current_boot != Some(expected_boot) {
+            return false;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(expected_start) = record.start_time else {
+            return false;
+        };
+        let Some((state, actual_start)) = read_proc_stat(record.pid) else {
+            return false;
+        };
+        if matches!(state, 'Z' | 'X' | 'x') {
+            return false;
+        }
+        actual_start == expected_start
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = current_boot;
+        if record.start_time.is_some() {
+            return false;
+        }
+        let Ok(raw_pid) = i32::try_from(record.pid) else {
+            return false;
+        };
+        // SAFETY: kill(pid, 0) sends no signal and takes no pointers; it only probes
+        // whether `raw_pid` exists and is visible to this process.
+        let rc = unsafe { libc::kill(raw_pid, 0) };
+        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = current_boot;
+        false
+    }
+}
+
+/// Filter `records` to the processes verified to still be running.
+pub(crate) fn still_running_processes(records: &[ProcessRecord]) -> Vec<ProcessRecord> {
+    if records.is_empty() {
+        return Vec::new();
+    }
+    let boot = current_boot_id();
+    records
+        .iter()
+        .filter(|record| process_is_still_running(record, boot.as_deref()))
+        .cloned()
+        .collect()
+}
+
+/// Format a structured error message listing still-running processes.
+pub(crate) fn format_still_running_error(alive: &[ProcessRecord]) -> String {
+    let details: Vec<String> = alive
+        .iter()
+        .map(|record| {
+            let mut parts = vec![format!("pid={}", record.pid)];
+            if let Some(pgid) = record.process_group {
+                parts.push(format!("pgid={pgid}"));
+            }
+            if let Some(step_id) = record.step_id.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(format!("step_id={step_id}"));
+            }
+            parts.join(" ")
+        })
+        .collect();
+    format!(
+        "checkpoint has still-running process(es): [{}]; stop them or pass --kill-orphans before resuming",
+        details.join(", ")
+    )
+}
+
+/// Cleanly terminate a verified-identity orphan process (SIGTERM, grace wait,
+/// then SIGKILL). Returns `Ok(true)` if a live verified process was signalled,
+/// `Ok(false)` if it was already dead or its identity did not match.
+#[cfg(unix)]
+pub(crate) fn terminate_verified_process(
+    record: &ProcessRecord,
+    grace: std::time::Duration,
+) -> Result<bool> {
+    let boot = current_boot_id();
+    if !process_is_still_running(record, boot.as_deref()) {
+        return Ok(false);
+    }
+    // Only signal the process group when the target is its own dedicated group
+    // leader (and never this process's own group).
+    let own_group = record
+        .process_group
+        .filter(|&pgid| pgid > 1 && pgid == record.pid && pgid != std::process::id())
+        .filter(|&pgid| process_group_id(record.pid) == Some(pgid));
+    let send =
+        |signal: crate::process_table::SignalKind, raw_signal: libc::c_int| -> Result<bool> {
+            if !process_is_still_running(record, boot.as_deref()) {
+                return Ok(false);
+            }
+            if let Some(pgid) = own_group {
+                if let Ok(raw_pgid) = i32::try_from(pgid) {
+                    if process_group_id(record.pid) == Some(pgid)
+                        && process_is_still_running(record, boot.as_deref())
+                    {
+                        // SAFETY: kill(-pgid, sig) takes no pointers. `pgid` was verified to be
+                        // strictly greater than 1, equal to the verified live leader's pid, and
+                        // not this process's pid, so -pgid addresses only that child's group.
+                        unsafe { libc::kill(-raw_pgid, raw_signal) };
+                    }
+                }
+            }
+            match crate::process_table::send_signal(record.pid, record.start_time, signal) {
+                Ok(crate::process_table::SignalOutcome::Signalled) => Ok(true),
+                Ok(crate::process_table::SignalOutcome::AlreadyExited) => Ok(false),
+                Ok(crate::process_table::SignalOutcome::PermissionDenied) => {
+                    bail!(
+                        "permission denied terminating still-running checkpoint process pid {}",
+                        record.pid
+                    )
+                }
+                Err(crate::process_table::ProcessError::IdentityMismatch { .. }) => Ok(false),
+                Err(error) => {
+                    // If we already signalled the dedicated process group above, the leader may
+                    // have raced to exit; otherwise fail closed.
+                    if own_group.is_some() && !process_is_still_running(record, boot.as_deref()) {
+                        Ok(true)
+                    } else {
+                        bail!(
+                            "failed to signal still-running checkpoint process pid {}: {error}",
+                            record.pid
+                        )
+                    }
+                }
+            }
+        };
+
+    let signalled = send(crate::process_table::SignalKind::Term, libc::SIGTERM)?;
+    if !signalled && !process_is_still_running(record, boot.as_deref()) {
+        return Ok(false);
+    }
+    let deadline = std::time::Instant::now() + grace;
+    while std::time::Instant::now() < deadline {
+        if !process_is_still_running(record, boot.as_deref()) {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !process_is_still_running(record, boot.as_deref()) {
+        return Ok(true);
+    }
+    let _ = send(crate::process_table::SignalKind::Kill, libc::SIGKILL)?;
+    let kill_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < kill_deadline {
+        if !process_is_still_running(record, boot.as_deref()) {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if process_is_still_running(record, boot.as_deref()) {
+        bail!(
+            "still-running checkpoint process pid {} did not exit after SIGKILL",
+            record.pid
+        );
+    }
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn terminate_verified_process(
+    record: &ProcessRecord,
+    _grace: std::time::Duration,
+) -> Result<bool> {
+    let boot = current_boot_id();
+    if !process_is_still_running(record, boot.as_deref()) {
+        return Ok(false);
+    }
+    bail!(
+        "cannot terminate still-running checkpoint process pid {} on this platform",
+        record.pid
+    )
+}
+
+/// Terminate verified-identity still-running processes recorded in a checkpoint
+/// directory's `journal.json`, clear them durably, and return the terminated PIDs.
+/// Acquires the checkpoint resolve lock first so it fails closed when locked.
+#[cfg(all(feature = "agent-advisory", not(target_arch = "wasm32")))]
+pub(crate) fn kill_recorded_orphans(
+    directory: &Path,
+    grace: std::time::Duration,
+) -> Result<Vec<u32>> {
+    let _lock = acquire_resolve_lock(directory)?;
+    #[cfg(unix)]
+    let pinned = open_pinned_directory(directory)?;
+    let raw = {
+        #[cfg(unix)]
+        {
+            let file = open_journal_for_read_at(&pinned, std::ffi::OsStr::new("journal.json"))?;
+            let mut bytes = Vec::new();
+            file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+            bytes
+        }
+        #[cfg(not(unix))]
+        {
+            let journal_path = directory.join("journal.json");
+            let file = open_regular_readonly(&journal_path, "checkpoint journal")?;
+            let mut bytes = Vec::new();
+            file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+            bytes
+        }
+    };
+    let envelope: JournalEnvelope =
+        serde_json::from_slice(&raw).context("checkpoint journal is malformed or corrupt")?;
+    let body = envelope.data.get();
+    if is_graph_body(body) {
+        return Ok(Vec::new());
+    }
+    let version: JournalVersion =
+        serde_json::from_str(body).context("checkpoint journal has no version")?;
+    if !matches!(
+        version.version,
+        SEGMENTED_JOURNAL_VERSION
+            | ELEMENTS_JOURNAL_VERSION
+            | STEP_ID_JOURNAL_VERSION
+            | JOURNAL_VERSION
+    ) {
+        return Ok(Vec::new());
+    }
+    let mut disk: JournalDisk =
+        serde_json::from_str(body).context("checkpoint journal is malformed or corrupt")?;
+    if serialized_digest(&disk)? != envelope.checksum {
+        bail!("checkpoint journal checksum mismatch");
+    }
+    let Some(node) = disk.in_flight.as_mut() else {
+        return Ok(Vec::new());
+    };
+    if node.processes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let alive = still_running_processes(&node.processes);
+    let mut killed = Vec::new();
+    for record in &alive {
+        if terminate_verified_process(record, grace)? {
+            killed.push(record.pid);
+        }
+    }
+    node.processes.clear();
+    #[cfg(unix)]
+    write_envelope(
+        directory,
+        &pinned,
+        &disk,
+        "checkpoint journal",
+        "checkpoint.journal.body.write",
+        Some("checkpoint.journal.header.write"),
+    )?;
+    #[cfg(not(unix))]
+    write_envelope(
+        directory,
+        &disk,
+        "checkpoint journal",
+        "checkpoint.journal.body.write",
+        Some("checkpoint.journal.header.write"),
+    )?;
+    Ok(killed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -637,7 +1122,28 @@ pub(super) struct Journal {
     element_cwd_reference: Option<EncodedPath>,
     /// Reused for element and binding JSON; erased after every write, including errors.
     element_buffer: Vec<u8>,
+    /// Shared active-process recorder installed while an in-flight node runs on this thread.
+    active_recorder: std::sync::Arc<std::sync::Mutex<ActiveJournalRecorder>>,
     _lock: DirectoryLock,
+}
+
+impl Journal {
+    pub(super) fn cleanup_active_recorder_on_drop(&mut self) {
+        if let Ok(mut recorder) = self.active_recorder.lock() {
+            recorder.generation = recorder.generation.saturating_add(1);
+            recorder.snapshot = None;
+            recorder.processes.clear();
+        }
+        ACTIVE_PROCESS_RECORDER.with(|slot| {
+            let matches = slot
+                .borrow()
+                .as_ref()
+                .is_some_and(|current| std::sync::Arc::ptr_eq(current, &self.active_recorder));
+            if matches {
+                *slot.borrow_mut() = None;
+            }
+        });
+    }
 }
 
 impl Journal {
@@ -919,6 +1425,9 @@ impl Journal {
                 .with_context(|| format!("syncing directory {}", blobs_directory.display()))?;
             #[cfg(not(unix))]
             sync_directory(&blobs_directory)?;
+            let active_recorder = std::sync::Arc::new(std::sync::Mutex::new(
+                ActiveJournalRecorder::new(directory.clone()),
+            ));
             let mut journal = Self {
                 directory,
                 #[cfg(unix)]
@@ -945,6 +1454,7 @@ impl Journal {
                 element_buffer: Vec::new(),
                 element_cwd_reference: None,
                 listener_stream_offset: None,
+                active_recorder,
                 _lock: lock,
             };
             // Fail at open on truncated, missing, oversized, or corrupt state blobs.
@@ -1055,6 +1565,9 @@ impl Journal {
                 emitted_sha256: None,
                 failure_exit_code: None,
             };
+            let active_recorder = std::sync::Arc::new(std::sync::Mutex::new(
+                ActiveJournalRecorder::new(directory.clone()),
+            ));
             let mut journal = Self {
                 directory,
                 #[cfg(unix)]
@@ -1081,6 +1594,7 @@ impl Journal {
                 element_buffer: Vec::new(),
                 element_cwd_reference: None,
                 listener_stream_offset: None,
+                active_recorder,
                 _lock: lock,
             };
             journal.persist()?;
@@ -1142,6 +1656,121 @@ impl Journal {
     /// a known execution failure over it.
     pub fn persistence_failed(&self) -> bool {
         self.persistence_failed
+    }
+
+    /// Refuse to resume while any recorded process from the in-flight node is
+    /// verified alive, unless `kill_orphans` is true — in which case terminate
+    /// each verified-identity orphan (SIGTERM, `kill_grace`, then SIGKILL) and
+    /// durably clear `in_flight.processes`.
+    pub fn check_or_kill_active_processes(
+        &mut self,
+        kill_orphans: bool,
+        kill_grace: std::time::Duration,
+    ) -> Result<()> {
+        let Some(node) = self.data.in_flight.as_ref() else {
+            return Ok(());
+        };
+        if node.processes.is_empty() {
+            return Ok(());
+        }
+        let alive = still_running_processes(&node.processes);
+        if alive.is_empty() {
+            return Ok(());
+        }
+        if !kill_orphans {
+            bail!("{}", format_still_running_error(&alive));
+        }
+        for record in &alive {
+            terminate_verified_process(record, kill_grace)?;
+        }
+        let previous = self
+            .data
+            .in_flight
+            .as_mut()
+            .map(|node| std::mem::take(&mut node.processes))
+            .unwrap_or_default();
+        if let Err(error) = self.persist() {
+            if let Some(node) = self.data.in_flight.as_mut() {
+                node.processes = previous;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn install_active_recorder(&self, in_flight: &Option<InFlightNode>) {
+        if let Ok(mut recorder) = self.active_recorder.lock() {
+            recorder.generation = recorder.generation.saturating_add(1);
+            recorder.processes.clear();
+            recorder.failed = false;
+            let Some(node) = in_flight.clone() else {
+                recorder.snapshot = None;
+                return;
+            };
+            #[cfg(unix)]
+            if recorder.directory_handle.is_none() {
+                match self.directory_handle.try_clone() {
+                    Ok(handle) => recorder.directory_handle = Some(handle),
+                    Err(_) => {
+                        recorder.snapshot = None;
+                        return;
+                    }
+                }
+            }
+            recorder.processes = node.processes.clone();
+            recorder.snapshot = Some(JournalDisk {
+                version: JOURNAL_VERSION,
+                identity: self.data.identity.clone(),
+                status: self.data.status,
+                completed_count: self.data.completed.len(),
+                completed_chain: self.completed_chain.clone(),
+                in_flight: Some(node),
+                snapshot: self.data.snapshot.clone(),
+                error: self.data.error.clone(),
+                listener_cursor: self.data.listener_cursor.clone(),
+                emitted_sha256: self.data.emitted_sha256.clone(),
+                failure_exit_code: self.data.failure_exit_code,
+            });
+        }
+        ACTIVE_PROCESS_RECORDER.with(|slot| {
+            *slot.borrow_mut() = Some(std::sync::Arc::clone(&self.active_recorder));
+        });
+    }
+
+    fn clear_active_recorder(&self) {
+        if let Ok(mut recorder) = self.active_recorder.lock() {
+            recorder.generation = recorder.generation.saturating_add(1);
+            recorder.snapshot = None;
+            recorder.processes.clear();
+        }
+    }
+
+    fn sync_active_processes(&mut self) {
+        let Some(node) = self.data.in_flight.as_mut() else {
+            return;
+        };
+        if let Ok(recorder) = self.active_recorder.lock() {
+            if recorder.failed {
+                self.persistence_failed = true;
+            }
+            if recorder.snapshot.is_some() {
+                node.processes = recorder.processes.clone();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_in_flight_processes_for_test(
+        &mut self,
+        processes: Vec<ProcessRecord>,
+    ) -> Result<()> {
+        let node = self
+            .data
+            .in_flight
+            .as_mut()
+            .ok_or_else(|| anyhow!("no checkpoint node is in flight"))?;
+        node.processes = processes;
+        self.persist()
     }
 
     pub fn ensure_retry_allowed(&self) -> Result<()> {
@@ -1624,6 +2253,14 @@ impl Journal {
             self.data.in_flight = previous_in_flight;
             return Err(error);
         }
+        let active_in_flight = self.data.in_flight.clone().map(|mut node| {
+            node.elements = (self.elements_lines > 0).then(|| elements::ElementAnchor {
+                lines: self.elements_lines,
+                chain: self.elements_chain.clone(),
+            });
+            node
+        });
+        self.install_active_recorder(&active_in_flight);
         Ok(())
     }
 
@@ -1699,6 +2336,7 @@ impl Journal {
             return Err(error);
         }
         self.preloaded_state = None;
+        self.clear_active_recorder();
         // The durable snapshot supersedes this node's element log. A crash before
         // this truncation leaves its references intact for the collector to retain.
         let _ = self.reset_elements("", 0, 0, false);
@@ -1783,6 +2421,7 @@ impl Journal {
             self.data.in_flight = previous_in_flight;
             return Err(error);
         }
+        self.clear_active_recorder();
         Ok(())
     }
 
@@ -2028,6 +2667,7 @@ impl Journal {
         // atomic replacement file, without materializing either full JSON buffer.
         // The anchor is what the element log holds now, which is the state this write
         // makes durable. Later element commits lag behind it until the next write.
+        self.sync_active_processes();
         let in_flight = self.data.in_flight.clone().map(|mut node| {
             node.elements = (self.elements_lines > 0).then(|| elements::ElementAnchor {
                 lines: self.elements_lines,
@@ -5363,6 +6003,7 @@ mod tests {
             process_group: Some(4242),
             boot_id: Some("boot-a".to_owned()),
             start_time: Some(918_273),
+            step_id: None,
         };
         journal.data.in_flight.as_mut().unwrap().processes = vec![record.clone()];
         journal.persist().unwrap();
@@ -5606,6 +6247,7 @@ mod record_size_and_log_bound_tests {
             process_group: Some(7),
             boot_id: Some("boot-a".to_owned()),
             start_time: Some(99),
+            step_id: None,
         };
         let json = serde_json::to_value(&full).unwrap();
         assert_eq!(serde_json::from_value::<ProcessRecord>(json).unwrap(), full);
@@ -5615,6 +6257,7 @@ mod record_size_and_log_bound_tests {
             process_group: None,
             boot_id: None,
             start_time: None,
+            step_id: None,
         };
         let json = serde_json::to_value(&bare).unwrap();
         assert_eq!(json, serde_json::json!({ "pid": 8 }));

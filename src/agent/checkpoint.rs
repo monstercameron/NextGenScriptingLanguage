@@ -641,7 +641,8 @@ pub fn summarize(directory: &Path) -> Result<Value> {
     } else {
         "missing"
     };
-    Ok(json!({
+    let still_running = still_running_from_journal_data(data)?;
+    let mut summary = json!({
         "protocol": PROTOCOL,
         "directory": directory.to_string_lossy(),
         "journal": {
@@ -660,7 +661,60 @@ pub fn summarize(directory: &Path) -> Result<Value> {
         "resume_action": resume_action,
         "resolutions": resolutions,
         "unresolved_uncertain": unresolved_uncertain,
-    }))
+    });
+    // Omit `still_running` when empty so completed/failed status objects keep
+    // conforming to `docs/schemas/checkpoint-status.v1.schema.json`.
+    if !still_running.is_empty() {
+        summary["still_running"] = Value::Array(still_running);
+    }
+    Ok(summary)
+}
+
+/// Terminate verified-identity still-running processes recorded in a checkpoint
+/// directory's `journal.json` (SIGTERM, grace wait, then SIGKILL) and clear them
+/// durably. Returns the PIDs that were terminated.
+pub fn kill_orphans(directory: &Path, grace: std::time::Duration) -> Result<Vec<u32>> {
+    crate::runtime::checkpoint::kill_recorded_orphans(directory, grace)
+}
+
+/// Inspect `in_flight.processes` in a journal body and return JSON entries for
+/// processes verified to match the current `boot_id` and `start_time` and still
+/// be alive.
+fn still_running_from_journal_data(data: &serde_json::Map<String, Value>) -> Result<Vec<Value>> {
+    let Some(in_flight) = data.get("in_flight").filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(raw_processes) = in_flight.get("processes").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    if raw_processes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let in_flight_step = in_flight
+        .get("step_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let mut records = Vec::with_capacity(raw_processes.len());
+    for entry in raw_processes {
+        let record: crate::runtime::checkpoint::ProcessRecord =
+            serde_json::from_value(entry.clone())
+                .context("checkpoint in_flight.processes entry is malformed")?;
+        records.push(record);
+    }
+    Ok(
+        crate::runtime::checkpoint::still_running_processes(&records)
+            .into_iter()
+            .map(|record| {
+                json!({
+                    "pid": record.pid,
+                    "pgid": record.process_group,
+                    "boot_id": record.boot_id,
+                    "start_time": record.start_time,
+                    "step_id": record.step_id.as_deref().or(in_flight_step),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// One element that began without committing, from the element log.
@@ -984,6 +1038,20 @@ fn render_text(summary: &Value) -> String {
     }
     if let Some(error) = journal["error"].as_str() {
         text.push_str(&format!("error: {}\n", escape_controls(error)));
+    }
+    if let Some(running) = summary.get("still_running").and_then(Value::as_array) {
+        for entry in running {
+            let step = entry["step_id"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map_or(String::new(), |id| {
+                    format!(" (step {})", escape_controls(id))
+                });
+            text.push_str(&format!(
+                "still running: pid {}{step}\n",
+                entry["pid"].as_u64().unwrap_or(0)
+            ));
+        }
     }
     text.push_str(&format!(
         "blobs: {} files, {} bytes\n",

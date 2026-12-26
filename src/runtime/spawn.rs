@@ -795,6 +795,9 @@ fn execute_group_from(
     } = request;
     validate_kill_grace(options.kill_grace)?;
     let mut writer = InputWriter::default();
+    // Declared before `children` so reverse drop order kills and reaps every
+    // child before clearing its durable checkpoint active-process record.
+    let mut active_process_guards = Vec::with_capacity(calls.len());
     let mut children = Children(
         Vec::with_capacity(calls.len()),
         signals.job_diagnostic_truncation.clone(),
@@ -1098,6 +1101,15 @@ fn execute_group_from(
                 return Err(error).context("handing the terminal to an interactive command");
             }
         }
+        let active_process_guard = match checkpoint::record_active_process(child.id()) {
+            Ok(guard) => guard,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error).context("recording checkpoint active process");
+            }
+        };
+        active_process_guards.push(active_process_guard);
         let observer_failed = child_observer
             .as_ref()
             .and_then(|observer| observer.observe(child.id()).err())

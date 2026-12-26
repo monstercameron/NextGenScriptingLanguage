@@ -1655,6 +1655,7 @@ impl Journal {
 
 impl Drop for Journal {
     fn drop(&mut self) {
+        self.cleanup_active_recorder_on_drop();
         // A normal exit makes the buffered element commits durable.
         let _ = self.sync_elements();
     }

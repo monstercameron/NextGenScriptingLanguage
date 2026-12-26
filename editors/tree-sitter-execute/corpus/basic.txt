@@ -1,0 +1,336 @@
+==================
+Version, declarations, and headers
+==================
+
+# execute-description: Greet the user
+#   and print a status line.
+# execute-example: execute greet.program --input name=world
+execute 1
+accept name as text
+accept count as integer with default 3 described as "Repeat count"
+accept mode as text one of ["light", "dark"] with default "light"
+produce json described as "Greeting report"
+
+---
+
+(source_file
+  (header_comment)
+  (comment)
+  (header_comment)
+  (version_declaration
+    version: (number))
+  (accept_declaration
+    name: (identifier)
+    type: (type_name))
+  (accept_declaration
+    name: (identifier)
+    type: (type_name)
+    (declaration_option
+      (number))
+    (declaration_option
+      (string)))
+  (accept_declaration
+    name: (identifier)
+    type: (type_name)
+    (one_of_clause
+      (list
+        (string)
+        (string)))
+    (declaration_option
+      (string)))
+  (produce_declaration
+    type: (output_type
+      (type_name))
+    description: (string)))
+
+==================
+Pipeline, raw string, lists, and records
+==================
+
+use value """
+first line
+second line
+"""
+then capture bytes as payload
+use bytes payload
+then "cat"
+run json.stringify with value {"path": path, "count": count, "ok": true, "empty": null} as report
+then save to "summary.json"
+
+---
+
+(source_file
+  (use_statement
+    value: (raw_string))
+  (then_statement
+    binding: (identifier))
+  (use_statement
+    binding: (identifier))
+  (then_statement
+    target: (command_target
+      (string)))
+  (run_statement
+    target: (command_target
+      (applet_name))
+    (with_arguments
+      (argument
+        name: (identifier)
+        value: (record
+          (record_pair
+            key: (string)
+            value: (identifier))
+          (record_pair
+            key: (string)
+            value: (identifier))
+          (record_pair
+            key: (string)
+            value: (boolean))
+          (record_pair
+            key: (string)
+            value: (null)))))
+    (command_suffix
+      binding: (identifier)))
+  (then_statement
+    path: (string)))
+
+==================
+Control flow, loops, and exceptions
+==================
+
+if present is 0
+  run "printf" with arguments ["ok\n"]
+otherwise if present is 1
+  run "printf" with arguments ["warn\n"]
+otherwise
+  run "printf" with arguments ["missing\n"]
+for each item in arguments
+  run "printf" with arguments ["%s\n", item]
+parallel for each item in items at most 2 as results
+  run text.trim_final_lf with text item
+repeat 2 times
+  run "printf" with arguments ["tick\n"]
+while status is not "done"
+  run "printf" with arguments ["wait\n"]
+try
+  run "false"
+catch err
+  run "printf" with arguments [err]
+finally
+  run "printf" with arguments ["done\n"]
+on interrupt
+  run "printf" with arguments ["stopping\n"]
+
+---
+
+(source_file
+  (if_statement
+    condition: (condition
+      left: (identifier)
+      right: (number)))
+  (run_statement
+    target: (command_target
+      (string))
+    (with_arguments
+      (argument
+        (list
+          (string)))))
+  (otherwise_if_statement
+    condition: (condition
+      left: (identifier)
+      right: (number)))
+  (run_statement
+    target: (command_target
+      (string))
+    (with_arguments
+      (argument
+        (list
+          (string)))))
+  (otherwise_statement)
+  (run_statement
+    target: (command_target
+      (string))
+    (with_arguments
+      (argument
+        (list
+          (string)))))
+  (for_each_statement
+    item: (identifier)
+    collection: (identifier))
+  (run_statement
+    target: (command_target
+      (string))
+    (with_arguments
+      (argument
+        (list
+          (string)
+          (identifier)))))
+  (parallel_for_each_statement
+    item: (identifier)
+    collection: (identifier)
+    limit: (number)
+    binding: (identifier))
+  (run_statement
+    target: (command_target
+      (applet_name))
+    (with_arguments
+      (argument
+        name: (identifier)
+        value: (identifier))))
+  (repeat_statement
+    count: (number))
+  (run_statement
+    target: (command_target
+      (string))
+    (with_arguments
+      (argument
+        (list
+          (string)))))
+  (while_statement
+    left: (identifier)
+    right: (string))
+  (run_statement
+    target: (command_target
+      (string))
+    (with_arguments
+      (argument
+        (list
+          (string)))))
+  (try_statement)
+  (run_statement
+    target: (command_target
+      (string)))
+  (catch_statement
+    binding: (identifier))
+  (run_statement
+    target: (command_target
+      (string))
+    (with_arguments
+      (argument
+        (list
+          (identifier)))))
+  (finally_statement)
+  (run_statement
+    target: (command_target
+      (string))
+    (with_arguments
+      (argument
+        (list
+          (string)))))
+  (on_lifecycle_statement)
+  (run_statement
+    target: (command_target
+      (string))
+    (with_arguments
+      (argument
+        (list
+          (string))))))
+
+==================
+Reusable programs, triggers, streams, screens, and graphs
+==================
+
+define a program named greet
+  accept name as text
+  run "printf" with arguments ["hello %s\n", name]
+run program greet with name "world"
+on schedule "*/5 * * * *"
+  run "printf" with arguments ["tick\n"]
+every 5 seconds
+  run "printf" with arguments ["heartbeat\n"]
+listen to stdin
+whenever a line arrives as message
+  then "cat"
+stream from "printf" with arguments ["a\nb\n"]
+pipe to "tr" with arguments ["a-z", "A-Z"]
+take the first 2 lines
+show each line
+open a screen titled "Greeter"
+graph ticks
+every 1 second as clock
+listen to stdin as input
+run text.trim_final_lf with text "hello\n" as trimmed
+end graph
+
+---
+
+(source_file
+  (define_program_statement
+    name: (identifier))
+  (accept_declaration
+    name: (identifier)
+    type: (type_name))
+  (run_statement
+    target: (command_target
+      (string))
+    (with_arguments
+      (argument
+        (list
+          (string)
+          (identifier)))))
+  (run_program_statement
+    name: (identifier)
+    (with_arguments
+      (argument
+        name: (identifier)
+        value: (string))))
+  (on_schedule_statement
+    cron: (string))
+  (run_statement
+    target: (command_target
+      (string))
+    (with_arguments
+      (argument
+        (list
+          (string)))))
+  (every_statement
+    interval: (number)
+    unit: (time_unit))
+  (run_statement
+    target: (command_target
+      (string))
+    (with_arguments
+      (argument
+        (list
+          (string)))))
+  (listen_statement)
+  (whenever_statement
+    binding: (identifier))
+  (then_statement
+    target: (command_target
+      (string)))
+  (stream_statement
+    source: (command_target
+      (string))
+    (with_arguments
+      (argument
+        (list
+          (string)))))
+  (pipe_statement
+    target: (command_target
+      (string))
+    (with_arguments
+      (argument
+        (list
+          (string)
+          (string)))))
+  (stream_limit_statement
+    count: (number))
+  (stream_sink_statement)
+  (screen_open_statement
+    title: (string))
+  (graph_block
+    name: (graph_identifier)
+    (graph_every_statement
+      interval: (number)
+      unit: (time_unit)
+      node: (graph_identifier))
+    (graph_listen_statement
+      node: (graph_identifier))
+    (graph_run_statement
+      target: (command_target
+        (applet_name))
+      (with_arguments
+        (argument
+          name: (identifier)
+          value: (string)))
+      node: (graph_identifier))))

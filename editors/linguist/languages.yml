@@ -1,0 +1,16 @@
+# Ready-to-submit GitHub Linguist stanza for Execute (.program) files.
+# When opening an upstream pull request against github-linguist/linguist:
+#   - Reuse editors/vscode/syntaxes/execute.tmLanguage.json (scopeName: source.execute)
+#   - Provide representative .program sample files in samples/Execute/
+#   - Leave language_id unset until a Linguist maintainer assigns one.
+Execute:
+  type: programming
+  color: "#2E6F95"
+  extensions:
+    - ".program"
+  interpreters:
+    - execute
+  tm_scope: source.execute
+  ace_mode: text
+  codemirror_mode: shell
+  codemirror_mime_type: text/x-sh

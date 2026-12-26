@@ -1,0 +1,50 @@
+{
+  "name": "tree-sitter-execute",
+  "version": "0.1.0",
+  "description": "Tree-sitter grammar for Execute (.program) workflows, streams, screens, and graphs",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/monstercameron/NextGenScriptingLanguage.git",
+    "directory": "editors/tree-sitter-execute"
+  },
+  "homepage": "https://monstercameron.github.io/NextGenScriptingLanguage/",
+  "bugs": {
+    "url": "https://github.com/monstercameron/NextGenScriptingLanguage/issues"
+  },
+  "keywords": [
+    "incremental",
+    "parsing",
+    "tree-sitter",
+    "execute",
+    "program",
+    "pipeline"
+  ],
+  "main": "bindings/node",
+  "types": "bindings/node",
+  "scripts": {
+    "generate": "tree-sitter generate",
+    "test": "tree-sitter test",
+    "parse": "tree-sitter parse"
+  },
+  "peerDependencies": {
+    "tree-sitter": "^0.22.0"
+  },
+  "devDependencies": {
+    "tree-sitter-cli": "^0.25.0"
+  },
+  "tree-sitter": [
+    {
+      "scope": "source.execute",
+      "file-types": [
+        "program"
+      ],
+      "first-line-regex": "^#!.*\\bexecute\\b",
+      "injection-regex": "^execute$",
+      "class-name": "TreeSitterExecute",
+      "highlights": "queries/highlights.scm",
+      "indents": "queries/indents.scm",
+      "folds": "queries/folds.scm"
+    }
+  ]
+}

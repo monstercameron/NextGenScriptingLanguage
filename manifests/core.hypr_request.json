@@ -1,0 +1,272 @@
+{
+  "name": "hypr.request",
+  "description": "Sends one command or a batch of commands directly over Hyprland's native Unix control socket without spawning hyprctl or jq, decoding typed records while preserving unknown fields.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "verb": {
+      "type": "string",
+      "description": "Hyprland command verb such as monitors, workspaces, clients, activewindow, activeworkspace, binds, devices, configerrors, instances, dispatch, reload, eval, getoption, keyword, setcursor, switchxkblayout, setenv, or plugin."
+    },
+    "json": {
+      "type": "boolean",
+      "description": "Request a JSON reply using the j/ prefix where supported; defaults to true."
+    },
+    "dispatcher": {
+      "type": "string",
+      "description": "Explicit dispatcher name when sending a dispatch command."
+    },
+    "args": {
+      "type": "list",
+      "items": "string",
+      "description": "Positional arguments for dispatch; when dispatcher is omitted, the first element is used as the dispatcher name."
+    },
+    "option": {
+      "type": "string",
+      "description": "Configuration option path such as general:gaps_in for getoption or keyword."
+    },
+    "value": {
+      "type": "string",
+      "description": "Argument payload for keyword, eval, or setenv commands."
+    },
+    "theme": {
+      "type": "string",
+      "description": "Cursor theme name for setcursor."
+    },
+    "size": {
+      "type": "integer",
+      "description": "Cursor pixel size for setcursor."
+    },
+    "device": {
+      "type": "string",
+      "description": "Keyboard device name for switchxkblayout."
+    },
+    "cmd": {
+      "type": "string",
+      "description": "Layout switch command for switchxkblayout: next, prev, or a non-negative layout index."
+    },
+    "name": {
+      "type": "string",
+      "description": "Environment variable identifier for setenv."
+    },
+    "action": {
+      "type": "string",
+      "description": "Plugin subcommand for plugin: list, load, or unload."
+    },
+    "target": {
+      "type": "string",
+      "description": "Plugin path or identifier passed to plugin load or unload."
+    },
+    "batch": {
+      "type": "list",
+      "items": "json",
+      "description": "List of request records to encode and send as one [[BATCH]] round trip."
+    },
+    "socket_path": {
+      "type": "string",
+      "description": "Explicit Unix socket path override for connecting directly to .socket.sock."
+    },
+    "runtime_dir": {
+      "type": "string",
+      "description": "Explicit XDG_RUNTIME_DIR override used when resolving the instance socket."
+    },
+    "signature": {
+      "type": "string",
+      "description": "Explicit HYPRLAND_INSTANCE_SIGNATURE override; when omitted, the newest reachable instance is discovered."
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "description": "Socket read and write timeout in milliseconds, from 1 through 60000; defaults to 5000."
+    },
+    "typed": {
+      "type": "boolean",
+      "description": "Validate JSON query replies against typed Hyprland records while keeping unknown fields in rest; defaults to true."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "When true, validate and encode the command without opening a socket, returning dry_run and encoded."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "hypr.request"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "json",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "compositor.inspect",
+      "compositor.control",
+      "compositor.dispatch"
+    ],
+    "effects": [
+      "compositor.dispatch"
+    ],
+    "ports": {
+      "inputs": {
+        "verb": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "json": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "dispatcher": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "args": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "option": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "value": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "theme": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "size": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "device": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "cmd": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "name": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "action": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "target": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "batch": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "json"
+            }
+          },
+          "delivery": "single"
+        },
+        "socket_path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "runtime_dir": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "signature": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "timeout_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "typed": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "hyprland request",
+    "hyprland socket command"
+  ],
+  "examples": [
+    {
+      "program": "run hypr.request with verb \"monitors\" and json true and dry_run true as result",
+      "expected_output": {
+        "dry_run": true,
+        "encoded": "j/monitors"
+      }
+    }
+  ]
+}

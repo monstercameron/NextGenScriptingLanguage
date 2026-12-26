@@ -17,6 +17,7 @@ mod file_test;
 mod filesystem;
 mod glob;
 mod hash;
+mod hypr;
 mod i18n;
 mod ini;
 // #357: nothing calls the encoder until the journald socket send (NEEDS) lands.
@@ -411,6 +412,8 @@ pub fn execute_with_context(
         "sys.facts" => sys_facts::facts(args, context),
         "system.restart_required" => system_restart::assess(args, context),
         "unix.request" => unix_socket::request(args, cwd, context),
+        "hypr.request" => hypr::request(args, cwd, context),
+        "hypr.events" => hypr::events(args, cwd, context),
         "sudo.authorize" => sudo_authorize(args),
         "sudo.revoke" => sudo_revoke(),
         "sudo.withhold" => sudo_withhold(),

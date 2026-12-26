@@ -1,0 +1,155 @@
+{
+  "name": "hypr.events",
+  "description": "Reads, decodes, filters, and optionally coalesces Hyprland socket2 event lines directly over the Unix event socket or from a recorded raw event trace without spawning socat.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "events": {
+      "type": "list",
+      "items": "string",
+      "description": "Optional allow-list of event names to keep; when omitted or empty, all events are returned."
+    },
+    "max_events": {
+      "type": "integer",
+      "description": "Maximum number of decoded events to collect before returning, from 0 through 10000; defaults to 1."
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "description": "Total wait timeout in milliseconds for socket reads, from 1 through 300000; defaults to 5000."
+    },
+    "coalesce_ms": {
+      "type": "integer",
+      "description": "Optional coalescing window in milliseconds (0 through 60000) that collapses bursts of repeated event names to the latest occurrence."
+    },
+    "socket_path": {
+      "type": "string",
+      "description": "Explicit Unix socket path override for connecting directly to .socket2.sock."
+    },
+    "runtime_dir": {
+      "type": "string",
+      "description": "Explicit XDG_RUNTIME_DIR override used when resolving the instance event socket."
+    },
+    "signature": {
+      "type": "string",
+      "description": "Explicit HYPRLAND_INSTANCE_SIGNATURE override; when omitted, the newest reachable instance is discovered."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Optional recorded socket2 event lines to decode, filter, and coalesce in memory instead of opening a Unix socket."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "hypr.events"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "json",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "compositor.events"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "events": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "max_events": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "timeout_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "coalesce_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "socket_path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "runtime_dir": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "signature": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "hyprland events",
+    "listen to hyprland socket2"
+  ],
+  "examples": [
+    {
+      "program": "run hypr.events with raw \"monitoradded>>DP-1\" as result",
+      "expected_output": {
+        "events": [
+          {
+            "name": "monitoradded",
+            "data": "DP-1",
+            "fields": [
+              "DP-1"
+            ]
+          }
+        ],
+        "coalesced": 0,
+        "malformed": 0,
+        "eof": false,
+        "timed_out": false
+      }
+    }
+  ]
+}

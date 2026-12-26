@@ -2883,15 +2883,18 @@ pub(super) fn run_finite_state(run: FiniteRun<'_>, start: FiniteStart<'_>) -> Re
                         } else {
                             // An observer needs the bytes, so a streamed step is captured
                             // and written after it completes, as streaming already does.
-                            // A TTY sink is captured for the same reason: model text
-                            // becomes an ordinary pipeline value, so the sink cannot
-                            // tell it apart later, and every TTY byte must go through
-                            // the escaped pipeline sinks. Pipes keep the inherited
-                            // fast path with exact bytes (H17).
+                            // On Unix, a TTY sink streams unbound native command output
+                            // incrementally through `TerminalEscaper` so first bytes
+                            // arrive before exit and no `--max-output-bytes` cap applies,
+                            // while control sequences and bidi characters stay escaped
+                            // across chunk and UTF-8 boundaries (#734). Pipes keep the
+                            // inherited fast path with exact bytes (H17).
+                            let stdout_is_tty =
+                                streamed && crate::terminal_text::stdout_is_terminal();
                             let _inherit = InheritTerminalStdout::enter(
                                 streamed
                                     && !observe::captures_streamed_stdout(signals)
-                                    && !crate::terminal_text::stdout_is_terminal(),
+                                    && !stdout_is_tty,
                             );
                             let _handoff = terminal::Scope::enter(handoff);
                             // One native command receives a file or stdout redirect as
@@ -2915,6 +2918,64 @@ pub(super) fn run_finite_state(run: FiniteRun<'_>, start: FiniteStart<'_>) -> Re
                                 }) || sensitive_terminal_output,
                             );
                             let stream_scope = StreamScope::enter(stream);
+                            #[cfg(unix)]
+                            let completed = if stdout_is_tty
+                                && !handoff
+                                && !sensitive_terminal_output
+                                && !observe::captures_streamed_stdout(signals)
+                                && !observe::is_installed(signals)
+                                && !crate::github_actions::enabled()
+                                && redirect.is_none()
+                                && calls.iter().all(|(stage, stage_manifest, _)| {
+                                    stage_manifest.execution_backend() == AppletBackend::Command
+                                        && stage_manifest.binary != "@execute-model"
+                                        && stage_manifest.build_unavailable_message().is_none()
+                                        && !stage.cache
+                                })
+                                && calls.last().is_some_and(
+                                    |(terminal_call, terminal_manifest, _)| {
+                                        terminal_call.binding.is_none()
+                                            && terminal_call.result_binding.is_none()
+                                            && invocation_io::ResolvedStdio::resolve(
+                                                terminal_manifest.stdio(),
+                                                invocation_io::StdioDisposition::Capture,
+                                                if signals.capture_diagnostics {
+                                                    invocation_io::StdioDisposition::Capture
+                                                } else {
+                                                    invocation_io::StdioDisposition::Inherit
+                                                },
+                                            )
+                                            .captures_terminal_stdout()
+                                    },
+                                ) {
+                                spawn::redact_command_failure(
+                                    registry,
+                                    execute_streamed_tty_group(GroupRequest {
+                                        calls: &calls_for_execution,
+                                        input,
+                                        prepared_first_call: None,
+                                        bindings: &bindings,
+                                        cwd: &cwd,
+                                        options,
+                                        launched: &mut result.launched_processes,
+                                        signals,
+                                        registry,
+                                    }),
+                                )
+                            } else {
+                                execute_call_group(GroupRequest {
+                                    calls: &calls_for_execution,
+                                    input,
+                                    prepared_first_call: None,
+                                    bindings: &bindings,
+                                    cwd: &cwd,
+                                    options,
+                                    launched: &mut result.launched_processes,
+                                    signals,
+                                    registry,
+                                })
+                            };
+                            #[cfg(not(unix))]
                             let completed = execute_call_group(GroupRequest {
                                 calls: &calls_for_execution,
                                 input,
@@ -3780,6 +3841,532 @@ pub(super) fn run_finite_state(run: FiniteRun<'_>, start: FiniteStart<'_>) -> Re
     result.dropped_executions = execution_history.dropped_executions;
     result.dropped_stages = execution_history.dropped_stages;
     Ok(result)
+}
+
+#[cfg(unix)]
+fn write_streamed_tty_chunk(bytes: Vec<u8>, signals: &Signals) -> Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    stdio::write_with_deadline_owned_reusing(
+        &signals.output_writers,
+        1,
+        bytes,
+        &signals.cancelled,
+        signals.deadline,
+    )
+    .context("could not stream workflow stdout")
+}
+
+#[cfg(unix)]
+fn drain_streamed_tty_pipe(
+    pipe: Option<&mut std::process::ChildStdout>,
+    escaper: &mut crate::terminal_text::TerminalEscaper,
+    signals: &Signals,
+) {
+    const MAX_FAILURE_DRAIN_BYTES: usize = 1024 * 1024;
+    let mut drained = 0usize;
+    let mut chunk = [0u8; 32768];
+    if let Some(pipe) = pipe {
+        while drained < MAX_FAILURE_DRAIN_BYTES {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => {
+                    let take = count.min(MAX_FAILURE_DRAIN_BYTES - drained);
+                    drained += take;
+                    let mut escaped = Vec::new();
+                    escaper.push(&chunk[..take], &mut escaped);
+                    if !escaped.is_empty() && write_streamed_tty_chunk(escaped, signals).is_err() {
+                        return;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    let mut tail = Vec::new();
+    escaper.finish(&mut tail);
+    if !tail.is_empty() {
+        let _ = write_streamed_tty_chunk(tail, signals);
+    }
+}
+
+/// Run an unbound non-interactive native command group whose stdout is a TTY,
+/// reading from the final stage's pipe and streaming chunks immediately through
+/// [`crate::terminal_text::TerminalEscaper`]. Output is never buffered until exit
+/// and never capped by `--max-output-bytes`; non-TTY pipes keep the inherited
+/// fast path in `execute_group_from`, and `interactively` commands keep direct
+/// terminal inheritance.
+#[cfg(unix)]
+fn execute_streamed_tty_group(request: GroupRequest<'_>) -> Result<GroupOutput> {
+    let started = Instant::now();
+    execute_streamed_tty_group_from(request, started)
+        .map_err(|error| execution_result::attach_timeout_elapsed(error, started))
+}
+
+#[cfg(unix)]
+fn execute_streamed_tty_group_from(
+    request: GroupRequest<'_>,
+    started: Instant,
+) -> Result<GroupOutput> {
+    const TERMINAL_STOP_POLL_MS: libc::c_int = 50;
+    let GroupRequest {
+        registry,
+        calls,
+        input,
+        prepared_first_call: _,
+        bindings,
+        cwd,
+        options,
+        launched,
+        signals,
+    } = request;
+    validate_kill_grace(options.kill_grace)?;
+    let mut writer = InputWriter::default();
+    let mut children = Children(
+        Vec::with_capacity(calls.len()),
+        signals.job_diagnostic_truncation.clone(),
+    );
+    let mut observed_stages = vec![None; calls.len()];
+    let mut input = Some(input);
+    let mut previous = None;
+    let mut child_observer = ChildObserver::new();
+    let mut observer_ready = false;
+    let background_job = signals.job_launch_ack.is_some();
+    let mut pending_spawn_events = Vec::new();
+    let bounded_signals = Signals {
+        cancelled: signals.cancelled.clone(),
+        drain: Arc::clone(&signals.drain),
+        cleanup_cancel: Arc::clone(&signals.cleanup_cancel),
+        cancel_signal: Arc::clone(&signals.cancel_signal),
+        drain_stop: None,
+        registrations: Vec::new(),
+        owns_signal_handlers: false,
+        capture_diagnostics: signals.capture_diagnostics,
+        graph_service_cancellation: signals.graph_service_cancellation,
+        background_jobs_allowed: signals.background_jobs_allowed,
+        program_modules: Arc::clone(&signals.program_modules),
+        sensitivity_floor: Arc::clone(&signals.sensitivity_floor),
+        process_launches: Arc::clone(&signals.process_launches),
+        process_observer: Arc::clone(&signals.process_observer),
+        worker_pool: signals.worker_pool.clone(),
+        outer_cancelled: signals.outer_cancelled.clone(),
+        cancel_wakes: signals.cancel_wakes.clone(),
+        unnotified_cancellation: signals.unnotified_cancellation,
+        job_cancelled: signals.job_cancelled.clone(),
+        job_launch_ack: signals.job_launch_ack.clone(),
+        job_output_budget: signals.job_output_budget.clone(),
+        job_output_limit: signals.job_output_limit,
+        group_diagnostic_budget: signals.group_diagnostic_budget.clone(),
+        prepared_job_commands: signals.prepared_job_commands.clone(),
+        job_diagnostic_truncation: signals.job_diagnostic_truncation.clone(),
+        job_stage_results: signals.job_stage_results.clone(),
+        job_run_context: Arc::clone(&signals.job_run_context),
+        output_writers: Arc::clone(&signals.output_writers),
+        fs_timeout: signals.fs_timeout,
+        observer: signals.observer.clone(),
+        kill_grace: options.kill_grace,
+        #[cfg(test)]
+        job_panic_before_ack: signals.job_panic_before_ack.clone(),
+        deadline: {
+            let per_command = calls
+                .iter()
+                .filter_map(|(call, _, _)| call.timeout_ms)
+                .min()
+                .map(std::time::Duration::from_millis);
+            let command_deadline = options
+                .command_timeout
+                .into_iter()
+                .chain(per_command)
+                .min()
+                .map(|duration| {
+                    started
+                        .checked_add(duration)
+                        .context("command timeout is too large")
+                })
+                .transpose()?;
+            match (signals.deadline, command_deadline) {
+                (Some(total), Some(command)) => Some(total.min(command)),
+                (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+                (None, None) => None,
+            }
+        },
+    };
+    let signals = &bounded_signals;
+    if calls.is_empty() {
+        bail!("cannot execute an empty native command group");
+    }
+    let sensitivities = signals.sensitivity_floor();
+    for (_, manifest, _) in calls {
+        crate::security::authorize_declared_filesystem_write(registry, manifest, &sensitivities)?;
+    }
+    for (index, (_, manifest, line)) in calls.iter().enumerate() {
+        if index + 1 != calls.len()
+            && manifest.stdio().is_some_and(|stdio| {
+                stdio
+                    .stdout
+                    .is_some_and(|mode| mode != invocation_io::StdioDisposition::Capture)
+            })
+        {
+            bail!("line {line}: only the final pipeline applet can discard or inherit stdout");
+        }
+    }
+    for (index, (call, manifest, line)) in calls.iter().enumerate() {
+        spawn::check_native_abort(calls, &children, &observed_stages, signals)?;
+        let argv = arguments_for_group_call(call, manifest, bindings)?;
+        let binary = binary_path_for_launch(manifest, call, cwd, registry).map_err(|error| {
+            spawn::native_spawn_failure(
+                format!(
+                    "line {line}: resolving executable for {}: {error:#}",
+                    manifest.name_for(call)
+                ),
+                index,
+                calls,
+                &children,
+                &mut observed_stages,
+                signals,
+            )
+        })?;
+        let mut command = match &argv {
+            GroupArguments::Owned(argv) => crate::capabilities::command_for(
+                &binary,
+                argv.iter().map(|argument| OsStr::new(argument.as_str())),
+                registry,
+                &manifest.name,
+                cwd,
+            )?,
+            GroupArguments::Borrowed(argv) => crate::capabilities::command_for(
+                &binary,
+                argv.iter().map(|argument| OsStr::new(argument.as_ref())),
+                registry,
+                &manifest.name,
+                cwd,
+            )?,
+        };
+        let resolved_io = spawn::resolved_call_stdio(call, manifest, signals);
+        let stdout_disposition = resolved_io.stdout_for_stage(index + 1 == calls.len());
+        command
+            .stdout(invocation_io::process_stdio(stdout_disposition))
+            .stderr(invocation_io::process_stdio(resolved_io.stderr))
+            .process_group(0);
+        let mut bytes = None;
+        let mut prefilled_input = None;
+        let stdin = if index != 0 {
+            Stdio::from(previous.take().expect("prior child stdout"))
+        } else {
+            match input.take().expect("first input") {
+                Input::File(file) => Stdio::from(file),
+                Input::Stdin => Stdio::inherit(),
+                Input::Bytes(data) if !data.is_empty() && data.len() <= libc::PIPE_BUF => {
+                    let (reader, mut pipe_writer) =
+                        std::io::pipe().context("creating applet stdin pipe")?;
+                    pipe_writer
+                        .write_all(&data)
+                        .context("prefilling applet stdin pipe")?;
+                    drop(pipe_writer);
+                    Stdio::from(reader)
+                }
+                Input::Bytes(data)
+                    if !data.is_empty() && data.len() <= SMALL_STDIN_PREFILL_LIMIT =>
+                {
+                    let (reader, remainder) = prefill_stdin_pipe(data)?;
+                    prefilled_input = remainder;
+                    Stdio::from(reader)
+                }
+                Input::Bytes(data) if !data.is_empty() => {
+                    bytes = Some(data);
+                    Stdio::piped()
+                }
+                _ => Stdio::null(),
+            }
+        };
+        command.stdin(stdin);
+        spawn::check_native_abort(calls, &children, &observed_stages, signals)?;
+        let mut child = command.spawn().map_err(|error| {
+            let failure = spawn::native_spawn_failure(
+                format!("line {line}: spawning {}: {error}", binary.display()),
+                index,
+                calls,
+                &children,
+                &mut observed_stages,
+                signals,
+            );
+            spawn::attach_launch_io_error(failure, Some(&error))
+        })?;
+        let observer_failed = child_observer
+            .as_ref()
+            .and_then(|observer| observer.observe(child.id()).err())
+            .is_some_and(|error| error.raw_os_error() != Some(libc::ESRCH));
+        if observer_failed {
+            child_observer = None;
+        }
+        signals.record_process_launch();
+        *launched += 1;
+        let child_stdin = bytes
+            .as_ref()
+            .map(|_| child.stdin.take().expect("piped child stdin"));
+        previous = child.stdout.take();
+        let stderr = child.stderr.take();
+        children.0.push(ManagedChild {
+            child,
+            reaped: false,
+            stderr,
+            diagnostic: Vec::new(),
+            diagnostic_truncated: false,
+        });
+        signals.record_job_stage_launch(jobs::StageLaunch {
+            line: *line,
+            applet: manifest.name_for(call).to_owned(),
+            pid: children.0.last().expect("just pushed child").child.id(),
+        });
+        if let Some((pipe_writer, data, offset)) = prefilled_input {
+            writer.spawn(
+                pipe_writer,
+                data,
+                offset,
+                signals.cancelled.clone(),
+                signals.deadline,
+            );
+        } else if let Some(data) = bytes {
+            writer.spawn(
+                child_stdin.expect("piped child stdin"),
+                data,
+                0,
+                signals.cancelled.clone(),
+                signals.deadline,
+            );
+        }
+        if let Some(stderr) = &children.0.last().unwrap().stderr {
+            crate::platform::unix_ffi::set_nonblocking(stderr.as_raw_fd())
+                .context("setting diagnostics nonblocking")?;
+        }
+        let pid = children.0.last().expect("just pushed child").child.id();
+        if background_job {
+            if options.trace {
+                pending_spawn_events.push((line, manifest.name_for(call).to_owned(), binary, pid));
+            }
+        } else {
+            lazy_event(
+                options.trace,
+                signals,
+                || serde_json::json!({"event":"spawn","line":line,"applet":manifest.name_for(call),"binary":binary,"pid":pid}),
+            )?;
+        }
+    }
+    signals.acknowledge_job_launch(calls, &children)?;
+    for (line, applet, binary, pid) in pending_spawn_events {
+        lazy_event(
+            options.trace,
+            signals,
+            || serde_json::json!({"event":"spawn","line":line,"applet":applet,"binary":binary,"pid":pid}),
+        )?;
+    }
+    let mut stdout = previous;
+    let (fd, mut eof) = if let Some(stdout) = stdout.as_ref() {
+        let fd = stdout.as_raw_fd();
+        crate::platform::unix_ffi::set_nonblocking(fd)
+            .context("setting terminal pipe nonblocking")?;
+        (fd, false)
+    } else {
+        (-1, true)
+    };
+    let capture_diagnostics = children.0.iter().any(|child| child.stderr.is_some());
+    let cancellation_fds = signals
+        .cancel_wakes
+        .iter()
+        .map(|wake| wake.raw_fd())
+        .collect::<Vec<_>>();
+    let mut diagnostic_poll_descriptors = Vec::with_capacity(if capture_diagnostics {
+        children.0.len() + 2 + cancellation_fds.len()
+    } else {
+        0
+    });
+    if capture_diagnostics {
+        for _ in 0..children.0.len() + 2 + cancellation_fds.len() {
+            diagnostic_poll_descriptors.push(libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+    }
+    let mut escaper = crate::terminal_text::TerminalEscaper::default();
+    let mut chunk = [0u8; 32768];
+    loop {
+        spawn::check_native_abort(calls, &children, &observed_stages, signals)?;
+        spawn::check_terminal_stops(calls, &children, &observed_stages, signals)?;
+        if let Err(error) = scan_child_statuses(
+            &mut children,
+            StatusScan {
+                calls,
+                trace: options.trace,
+                signals,
+                started,
+            },
+            &mut observed_stages,
+            &mut child_observer,
+            &mut observer_ready,
+        ) {
+            if error.downcast_ref::<CommandFailed>().is_some() {
+                drain_streamed_tty_pipe(stdout.as_mut().filter(|_| !eof), &mut escaper, signals);
+            }
+            return Err(error);
+        }
+        let mut reached_eof = false;
+        if !eof {
+            loop {
+                let pipe = stdout.as_mut().expect("streamed stdout pipe");
+                match pipe.read(&mut chunk) {
+                    Ok(0) => {
+                        eof = true;
+                        reached_eof = true;
+                        let mut escaped = Vec::new();
+                        escaper.finish(&mut escaped);
+                        write_streamed_tty_chunk(escaped, signals)?;
+                        break;
+                    }
+                    Ok(count) => {
+                        let mut escaped = Vec::new();
+                        escaper.push(&chunk[..count], &mut escaped);
+                        write_streamed_tty_chunk(escaped, signals)?;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error).context("reading terminal pipe"),
+                }
+                spawn::check_native_abort(calls, &children, &observed_stages, signals)?;
+            }
+        }
+        if reached_eof && children.0.iter().any(|child| !child.reaped) {
+            spawn::check_native_abort(calls, &children, &observed_stages, signals)?;
+            if let Err(error) = scan_child_statuses(
+                &mut children,
+                StatusScan {
+                    calls,
+                    trace: options.trace,
+                    signals,
+                    started,
+                },
+                &mut observed_stages,
+                &mut child_observer,
+                &mut observer_ready,
+            ) {
+                if error.downcast_ref::<CommandFailed>().is_some() {
+                    drain_streamed_tty_pipe(None, &mut escaper, signals);
+                }
+                return Err(error);
+            }
+        }
+        if eof && children.0.iter().all(|child| child.reaped) {
+            break;
+        }
+        let maximum_wait_ms = if signals.unnotified_cancellation
+            || cancellation_fds.is_empty()
+            || (eof && child_observer.is_none())
+            || (eof && cfg!(target_os = "macos") && children.0.iter().any(|child| !child.reaped))
+        {
+            100
+        } else {
+            -1
+        };
+        let timeout_ms = deadline_poll_timeout(signals.deadline, maximum_wait_ms);
+        let timeout_ms = if children.0.iter().any(|child| !child.reaped)
+            && !(0..=TERMINAL_STOP_POLL_MS).contains(&timeout_ms)
+        {
+            TERMINAL_STOP_POLL_MS
+        } else {
+            timeout_ms
+        };
+        let observer_notified;
+        let ready = if capture_diagnostics {
+            let descriptors = &mut diagnostic_poll_descriptors;
+            descriptors[0].fd = if eof { -1 } else { fd };
+            descriptors[0].events = libc::POLLIN;
+            descriptors[0].revents = 0;
+            descriptors[1].fd = child_observer.as_ref().map_or(-1, ChildObserver::raw_fd);
+            descriptors[1].events = libc::POLLIN;
+            descriptors[1].revents = 0;
+            for (descriptor, cancellation_fd) in descriptors[2..2 + cancellation_fds.len()]
+                .iter_mut()
+                .zip(&cancellation_fds)
+            {
+                descriptor.fd = *cancellation_fd;
+                descriptor.events = libc::POLLIN;
+                descriptor.revents = 0;
+            }
+            for (descriptor, child) in descriptors[2 + cancellation_fds.len()..]
+                .iter_mut()
+                .zip(&children.0)
+            {
+                descriptor.fd = child
+                    .stderr
+                    .as_ref()
+                    .map_or(-1, |stderr| stderr.as_raw_fd());
+                descriptor.events = libc::POLLIN;
+                descriptor.revents = 0;
+            }
+            let ready = {
+                // SAFETY: `descriptors` is a Vec of `pollfd` sized to children + 2 + cancellation
+                // descriptors, and `poll` writes only `revents` within it. Each descriptor is -1
+                // (ignored by poll) or an open pipe/event held by `stdout`, `children`,
+                // `child_observer`, or `signals` for this iteration.
+                unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout_ms) }
+            };
+            observer_notified = ready > 0 && descriptors[1].revents != 0;
+            ready
+        } else {
+            let mut descriptors = Vec::with_capacity(2 + cancellation_fds.len());
+            descriptors.push(libc::pollfd {
+                fd: if eof { -1 } else { fd },
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            descriptors.push(libc::pollfd {
+                fd: child_observer.as_ref().map_or(-1, ChildObserver::raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            descriptors.extend(cancellation_fds.iter().map(|fd| libc::pollfd {
+                fd: *fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }));
+            let ready = {
+                // SAFETY: `descriptors` is a live Vec of `pollfd` and the count is its length.
+                // Entries are stdout, child observer, and cancellation events; negative fds are ignored.
+                unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout_ms) }
+            };
+            observer_notified = ready > 0 && descriptors[1].revents != 0;
+            ready
+        };
+        observer_ready |= observer_notified;
+        if ready == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error).context("polling terminal pipe");
+            }
+        }
+    }
+
+    writer
+        .join()
+        .with_context(|| format!("line {}: feeding applet stdin", calls[0].2))?;
+    let status = observed_stages
+        .last()
+        .and_then(Option::as_ref)
+        .and_then(|stage| stage.status);
+    Ok(GroupOutput {
+        bytes: Vec::new(),
+        typed_json: None,
+        status,
+        diagnostic: children
+            .0
+            .last()
+            .map_or_else(Vec::new, |child| child.diagnostic.clone()),
+        stdout_captured: false,
+        stages: spawn::collect_native_stages(calls, &observed_stages, &children, signals),
+    })
 }
 
 #[cfg(test)]

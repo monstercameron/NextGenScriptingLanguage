@@ -434,12 +434,30 @@ pub(crate) enum PointerSelection {
     Failed(String),
 }
 
+/// What one JSON pointer's type tag was in a document parsed by [`walk_pointer_type`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum PointerTypeSelection {
+    Absent,
+    Found(&'static str),
+    /// The pointer cannot select a value; the text is the applet error message.
+    Failed(String),
+}
+
 /// The result of [`walk_pointer`]: the whole document's measured size and depth, plus the
 /// pointer's selection. The size is the compact length that `applets` checks against its limit.
 pub(crate) struct PointerWalk {
     pub(crate) encoded_bytes: usize,
     pub(crate) max_depth: usize,
     pub(crate) selected: PointerSelection,
+}
+
+/// The result of [`walk_pointer_type`]: the whole document's measured size and depth,
+/// plus the selected value's JSON type tag without materializing the value.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct PointerTypeWalk {
+    pub(crate) encoded_bytes: usize,
+    pub(crate) max_depth: usize,
+    pub(crate) selected: PointerTypeSelection,
 }
 
 /// The summary returned by [`walk_map_array`] and [`walk_filter_array`].
@@ -452,13 +470,19 @@ pub(crate) struct ArrayWalk {
 
 /// What a node does during the parse. `Skip` validates and measures a node that cannot
 /// affect the selection, `Path(n)` follows the target pointer segment `n`, `Build`
-/// materializes the value, `MapTarget`/`FilterTarget` stream over the selected array,
-/// and `MapSelect(n)` extracts one item's projection pointer without building sibling fields.
+/// materializes the value, `Exists` records presence without materializing the target,
+/// `TypeOf` records the JSON type tag without materializing the target, `Multi(base, len)`
+/// tracks multiple candidate pointers simultaneously via `Walk::multi_stack`,
+/// `MapTarget`/`FilterTarget` stream over the selected array, and `MapSelect(n)` extracts
+/// one item's projection pointer without building sibling fields.
 #[derive(Clone, Copy)]
 enum WalkMode {
     Skip,
     Path(usize),
     Build,
+    Exists,
+    TypeOf,
+    Multi(usize, usize),
     MapTarget,
     MapSelect(usize),
     FilterTarget,
@@ -466,6 +490,9 @@ enum WalkMode {
 
 enum WalkGoal<'s, 'f> {
     Pointer,
+    Exists,
+    TypeOf,
+    Multi,
     Skip,
     Map {
         select_segments: &'s [String],
@@ -480,19 +507,53 @@ const LINEAR_KEY_LIMIT: usize = 32;
 
 struct Walk<'p, 'de, 's, 'f> {
     segments: &'p [String],
+    multi_pointers: &'p [Vec<String>],
     goal: WalkGoal<'s, 'f>,
     encoded_bytes: usize,
     max_depth: usize,
     selected: Option<PointerSelection>,
+    selected_type: Option<PointerTypeSelection>,
     elem_selected: Option<PointerSelection>,
     found_array: bool,
     keep_streaming: bool,
     /// Reusable buffer for duplicate-key checks on small objects in non-`Build` modes,
     /// avoiding a per-object `HashSet` allocation across large arrays.
     key_stack: Vec<Cow<'de, str>>,
+    /// Active `(pointer_index, segment_index)` cursors for `WalkMode::Multi`.
+    multi_stack: Vec<(usize, usize)>,
+    /// Per-pointer outcomes for `WalkMode::Multi`, indexed by caller order.
+    multi_outcomes: Vec<Option<PointerSelection>>,
+    /// Smallest pointer index holding a `Failed` or non-null `Found` outcome; pointers at
+    /// or after this index can never win and are skipped.
+    multi_resolved_limit: usize,
 }
 
-impl Walk<'_, '_, '_, '_> {
+impl<'p, 's, 'f> Walk<'p, '_, 's, 'f> {
+    fn new(
+        segments: &'p [String],
+        multi_pointers: &'p [Vec<String>],
+        goal: WalkGoal<'s, 'f>,
+        keep_streaming: bool,
+    ) -> Self {
+        let multi_len = multi_pointers.len();
+        Self {
+            segments,
+            multi_pointers,
+            goal,
+            encoded_bytes: 0,
+            max_depth: 0,
+            selected: None,
+            selected_type: None,
+            elem_selected: None,
+            found_array: false,
+            keep_streaming,
+            key_stack: Vec::new(),
+            multi_stack: Vec::new(),
+            multi_outcomes: (0..multi_len).map(|_| None).collect(),
+            multi_resolved_limit: multi_len,
+        }
+    }
+
     /// A pointer identifies at most one node, so the first outcome written is the only one.
     fn select(&mut self, outcome: PointerSelection) {
         if self.selected.is_none() {
@@ -507,7 +568,89 @@ impl Walk<'_, '_, '_, '_> {
                     self.elem_selected = Some(outcome);
                 }
             }
-            _ => self.select(outcome),
+            _ => {
+                if matches!(self.goal, WalkGoal::TypeOf) && self.selected_type.is_none() {
+                    match &outcome {
+                        PointerSelection::Absent => {
+                            self.selected_type = Some(PointerTypeSelection::Absent);
+                        }
+                        PointerSelection::Failed(message) => {
+                            self.selected_type =
+                                Some(PointerTypeSelection::Failed(message.clone()));
+                        }
+                        PointerSelection::Found(_) => {}
+                    }
+                }
+                self.select(outcome);
+            }
+        }
+    }
+
+    fn record_multi(&mut self, ptr_idx: usize, outcome: PointerSelection) {
+        if ptr_idx >= self.multi_resolved_limit {
+            return;
+        }
+        if self.multi_outcomes[ptr_idx].is_some() {
+            return;
+        }
+        let resolves = match &outcome {
+            PointerSelection::Failed(_) => true,
+            PointerSelection::Found(value) => !value.is_null(),
+            PointerSelection::Absent => false,
+        };
+        self.multi_outcomes[ptr_idx] = Some(outcome);
+        if resolves {
+            self.multi_resolved_limit = ptr_idx;
+            for slot in &mut self.multi_outcomes[ptr_idx + 1..] {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Returns the lowest pointer index that finishes at this node, if any.
+    fn begin_multi(&self, base: usize, len: usize) -> Option<usize> {
+        let mut min_finished: Option<usize> = None;
+        for &(ptr_idx, seg_idx) in &self.multi_stack[base..base + len] {
+            if ptr_idx >= self.multi_resolved_limit {
+                continue;
+            }
+            if seg_idx == self.multi_pointers[ptr_idx].len() {
+                min_finished = Some(min_finished.map_or(ptr_idx, |current| current.min(ptr_idx)));
+            }
+        }
+        min_finished
+    }
+
+    /// Records the materialized value for a node where at least one pointer finished, and
+    /// resolves any higher-priority continuing pointers directly against that value.
+    fn finish_multi(&mut self, base: usize, len: usize, win: usize, value: serde_json::Value) {
+        if value.is_null() {
+            for i in 0..len {
+                let (ptr_idx, seg_idx) = self.multi_stack[base + i];
+                if ptr_idx >= self.multi_resolved_limit {
+                    continue;
+                }
+                if seg_idx == self.multi_pointers[ptr_idx].len() {
+                    self.record_multi(ptr_idx, PointerSelection::Found(serde_json::Value::Null));
+                } else {
+                    self.record_multi(ptr_idx, PointerSelection::Absent);
+                }
+            }
+            return;
+        }
+        for i in 0..len {
+            let (ptr_idx, seg_idx) = self.multi_stack[base + i];
+            if ptr_idx >= win || ptr_idx >= self.multi_resolved_limit {
+                continue;
+            }
+            if seg_idx < self.multi_pointers[ptr_idx].len() {
+                let outcome =
+                    lookup_value_outcome(&value, &self.multi_pointers[ptr_idx][seg_idx..]);
+                self.record_multi(ptr_idx, outcome);
+            }
+        }
+        if win < self.multi_resolved_limit {
+            self.record_multi(win, PointerSelection::Found(value));
         }
     }
 
@@ -529,6 +672,20 @@ impl Walk<'_, '_, '_, '_> {
             (WalkMode::Path(position), WalkGoal::Pointer) => {
                 if position + 1 == self.segments.len() {
                     WalkMode::Build
+                } else {
+                    WalkMode::Path(position + 1)
+                }
+            }
+            (WalkMode::Path(position), WalkGoal::Exists) => {
+                if position + 1 == self.segments.len() {
+                    WalkMode::Exists
+                } else {
+                    WalkMode::Path(position + 1)
+                }
+            }
+            (WalkMode::Path(position), WalkGoal::TypeOf) => {
+                if position + 1 == self.segments.len() {
+                    WalkMode::TypeOf
                 } else {
                     WalkMode::Path(position + 1)
                 }
@@ -561,6 +718,32 @@ impl Walk<'_, '_, '_, '_> {
             }
             _ => WalkMode::Skip,
         }
+    }
+}
+
+fn lookup_value_outcome(root: &serde_json::Value, segments: &[String]) -> PointerSelection {
+    let mut current = root;
+    for segment in segments {
+        current = match current {
+            serde_json::Value::Object(fields) => match fields.get(segment) {
+                Some(value) => value,
+                None => return PointerSelection::Absent,
+            },
+            serde_json::Value::Array(items) => match index_status(segment) {
+                IndexStatus::At(index) => match items.get(index) {
+                    Some(value) => value,
+                    None => return PointerSelection::Absent,
+                },
+                IndexStatus::Absent => return PointerSelection::Absent,
+                IndexStatus::Failed(error) => return PointerSelection::Failed(error),
+            },
+            _ => return PointerSelection::Absent,
+        };
+    }
+    if current.is_null() {
+        PointerSelection::Found(serde_json::Value::Null)
+    } else {
+        PointerSelection::Found(current.clone())
     }
 }
 
@@ -678,6 +861,7 @@ impl<'de> Node<'_, '_, 'de, '_, '_> {
     fn scalar<E: serde::de::Error>(
         mut self,
         length: usize,
+        type_tag: &'static str,
         build: impl FnOnce() -> serde_json::Value,
     ) -> Result<serde_json::Value, E> {
         self.enter(length);
@@ -686,6 +870,24 @@ impl<'de> Node<'_, '_, 'de, '_, '_> {
                 Ok(serde_json::Value::Null)
             }
             WalkMode::Build => Ok(build()),
+            WalkMode::Exists => {
+                self.walk
+                    .select(PointerSelection::Found(serde_json::Value::Null));
+                Ok(serde_json::Value::Null)
+            }
+            WalkMode::TypeOf => {
+                if self.walk.selected_type.is_none() {
+                    self.walk.selected_type = Some(PointerTypeSelection::Found(type_tag));
+                }
+                Ok(serde_json::Value::Null)
+            }
+            WalkMode::Multi(base, len) => {
+                if let Some(win) = self.walk.begin_multi(base, len) {
+                    let value = build();
+                    self.walk.finish_multi(base, len, win, value);
+                }
+                Ok(serde_json::Value::Null)
+            }
             // A scalar has no children, so a pointer with segments left cannot reach a value.
             WalkMode::Path(_) | WalkMode::MapSelect(_) => {
                 self.walk
@@ -698,7 +900,28 @@ impl<'de> Node<'_, '_, 'de, '_, '_> {
     fn sequence<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<serde_json::Value, A::Error> {
         self.enter(2);
         let mode = self.mode;
-        let is_empty_select = match mode {
+        let (multi_base, multi_len, multi_finished) = match mode {
+            WalkMode::Multi(base, len) => (base, len, self.walk.begin_multi(base, len)),
+            _ => (0, 0, None),
+        };
+        let effective_mode = if multi_finished.is_some() {
+            WalkMode::Build
+        } else {
+            mode
+        };
+        match effective_mode {
+            WalkMode::Exists => {
+                self.walk
+                    .select(PointerSelection::Found(serde_json::Value::Null));
+            }
+            WalkMode::TypeOf => {
+                if self.walk.selected_type.is_none() {
+                    self.walk.selected_type = Some(PointerTypeSelection::Found("array"));
+                }
+            }
+            _ => {}
+        }
+        let is_empty_select = match effective_mode {
             WalkMode::MapTarget => {
                 self.walk.found_array = true;
                 matches!(
@@ -715,34 +938,92 @@ impl<'de> Node<'_, '_, 'de, '_, '_> {
             }
             _ => false,
         };
-        let target = match mode {
+        let target = match effective_mode {
             WalkMode::Path(_) | WalkMode::MapSelect(_) => {
-                match index_status(self.walk.active_segment(mode).unwrap_or("")) {
+                match index_status(self.walk.active_segment(effective_mode).unwrap_or("")) {
                     IndexStatus::At(index) => Some(index),
                     IndexStatus::Absent => {
-                        self.walk.record_selection(mode, PointerSelection::Absent);
+                        self.walk
+                            .record_selection(effective_mode, PointerSelection::Absent);
                         None
                     }
                     IndexStatus::Failed(error) => {
                         self.walk
-                            .record_selection(mode, PointerSelection::Failed(error));
+                            .record_selection(effective_mode, PointerSelection::Failed(error));
                         None
                     }
                 }
             }
-            WalkMode::Skip | WalkMode::Build | WalkMode::MapTarget | WalkMode::FilterTarget => None,
+            WalkMode::Skip
+            | WalkMode::Build
+            | WalkMode::Exists
+            | WalkMode::TypeOf
+            | WalkMode::Multi(_, _)
+            | WalkMode::MapTarget
+            | WalkMode::FilterTarget => None,
         };
+        let mut multi_targets = Vec::new();
+        let mut max_multi_target: Option<usize> = None;
+        if matches!(effective_mode, WalkMode::Multi(_, _)) {
+            for i in 0..multi_len {
+                let (ptr_idx, seg_idx) = self.walk.multi_stack[multi_base + i];
+                if ptr_idx >= self.walk.multi_resolved_limit {
+                    continue;
+                }
+                let segment = self
+                    .walk
+                    .multi_pointers
+                    .get(ptr_idx)
+                    .and_then(|segments| segments.get(seg_idx))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                match index_status(segment) {
+                    IndexStatus::At(idx) => {
+                        max_multi_target =
+                            Some(max_multi_target.map_or(idx, |current| current.max(idx)));
+                        multi_targets.push((idx, ptr_idx, seg_idx + 1));
+                    }
+                    IndexStatus::Absent => {
+                        self.walk.record_multi(ptr_idx, PointerSelection::Absent);
+                    }
+                    IndexStatus::Failed(error) => {
+                        self.walk
+                            .record_multi(ptr_idx, PointerSelection::Failed(error));
+                    }
+                }
+            }
+        }
         let child_depth = self.depth + 1;
-        let mut items = if matches!(mode, WalkMode::Build) {
+        let mut items = if matches!(effective_mode, WalkMode::Build) {
             Vec::with_capacity(seq.size_hint().unwrap_or(0))
         } else {
             Vec::new()
         };
         let mut index = 0usize;
         loop {
-            let child_mode = match mode {
-                WalkMode::Skip => WalkMode::Skip,
+            let mut pushed_multi = None;
+            let child_mode = match effective_mode {
+                WalkMode::Skip | WalkMode::Exists | WalkMode::TypeOf => WalkMode::Skip,
                 WalkMode::Build => WalkMode::Build,
+                WalkMode::Multi(_, _) => {
+                    if max_multi_target.is_some_and(|max_idx| index <= max_idx) {
+                        let child_base = self.walk.multi_stack.len();
+                        for &(target_idx, ptr_idx, next_seg) in &multi_targets {
+                            if target_idx == index && ptr_idx < self.walk.multi_resolved_limit {
+                                self.walk.multi_stack.push((ptr_idx, next_seg));
+                            }
+                        }
+                        let child_len = self.walk.multi_stack.len() - child_base;
+                        if child_len == 0 {
+                            WalkMode::Skip
+                        } else {
+                            pushed_multi = Some(child_base);
+                            WalkMode::Multi(child_base, child_len)
+                        }
+                    } else {
+                        WalkMode::Skip
+                    }
+                }
                 WalkMode::MapTarget => {
                     if !self.walk.keep_streaming {
                         WalkMode::Skip
@@ -761,22 +1042,25 @@ impl<'de> Node<'_, '_, 'de, '_, '_> {
                     }
                 }
                 WalkMode::Path(_) | WalkMode::MapSelect(_) if target == Some(index) => {
-                    self.walk.descend_from(mode)
+                    self.walk.descend_from(effective_mode)
                 }
                 WalkMode::Path(_) | WalkMode::MapSelect(_) => WalkMode::Skip,
             };
-            let Some(value) = seq.next_element_seed(Node {
+            let next = seq.next_element_seed(Node {
                 walk: &mut *self.walk,
                 mode: child_mode,
                 depth: child_depth,
-            })?
-            else {
+            });
+            if let Some(child_base) = pushed_multi {
+                self.walk.multi_stack.truncate(child_base);
+            }
+            let Some(value) = next? else {
                 break;
             };
             if index > 0 {
                 self.enter(1);
             }
-            match mode {
+            match effective_mode {
                 WalkMode::Build => items.push(value),
                 WalkMode::MapTarget if self.walk.keep_streaming => {
                     let outcome = if is_empty_select {
@@ -804,7 +1088,7 @@ impl<'de> Node<'_, '_, 'de, '_, '_> {
                     if matches!(child_mode, WalkMode::Build) =>
                 {
                     self.walk
-                        .record_selection(mode, PointerSelection::Found(value));
+                        .record_selection(effective_mode, PointerSelection::Found(value));
                 }
                 _ => {}
             }
@@ -812,10 +1096,16 @@ impl<'de> Node<'_, '_, 'de, '_, '_> {
         }
         if let Some(target) = target {
             if target >= index {
-                self.walk.record_selection(mode, PointerSelection::Absent);
+                self.walk
+                    .record_selection(effective_mode, PointerSelection::Absent);
             }
         }
-        Ok(match mode {
+        if let Some(win) = multi_finished {
+            self.walk
+                .finish_multi(multi_base, multi_len, win, serde_json::Value::Array(items));
+            return Ok(serde_json::Value::Null);
+        }
+        Ok(match effective_mode {
             WalkMode::Build => serde_json::Value::Array(items),
             _ => serde_json::Value::Null,
         })
@@ -824,6 +1114,27 @@ impl<'de> Node<'_, '_, 'de, '_, '_> {
     fn object<A: MapAccess<'de>>(mut self, mut map: A) -> Result<serde_json::Value, A::Error> {
         self.enter(2);
         let mode = self.mode;
+        let (multi_base, multi_len, multi_finished) = match mode {
+            WalkMode::Multi(base, len) => (base, len, self.walk.begin_multi(base, len)),
+            _ => (0, 0, None),
+        };
+        let effective_mode = if multi_finished.is_some() {
+            WalkMode::Build
+        } else {
+            mode
+        };
+        match effective_mode {
+            WalkMode::Exists => {
+                self.walk
+                    .select(PointerSelection::Found(serde_json::Value::Null));
+            }
+            WalkMode::TypeOf => {
+                if self.walk.selected_type.is_none() {
+                    self.walk.selected_type = Some(PointerTypeSelection::Found("object"));
+                }
+            }
+            _ => {}
+        }
         let child_depth = self.depth + 1;
         let mut fields = serde_json::Map::new();
         let key_base = self.walk.key_stack.len();
@@ -835,29 +1146,59 @@ impl<'de> Node<'_, '_, 'de, '_, '_> {
             }
             count += 1;
             self.enter(encoded_str_len(&key) + 1);
-            let child_mode = match mode {
+            let mut pushed_multi = None;
+            let child_mode = match effective_mode {
                 WalkMode::Build => WalkMode::Build,
+                WalkMode::Multi(_, _) => {
+                    let child_base = self.walk.multi_stack.len();
+                    for i in 0..multi_len {
+                        let (ptr_idx, seg_idx) = self.walk.multi_stack[multi_base + i];
+                        if ptr_idx < self.walk.multi_resolved_limit
+                            && self
+                                .walk
+                                .multi_pointers
+                                .get(ptr_idx)
+                                .and_then(|segments| segments.get(seg_idx))
+                                .is_some_and(|segment| segment == key.as_ref())
+                        {
+                            self.walk.multi_stack.push((ptr_idx, seg_idx + 1));
+                        }
+                    }
+                    let child_len = self.walk.multi_stack.len() - child_base;
+                    if child_len == 0 {
+                        WalkMode::Skip
+                    } else {
+                        pushed_multi = Some(child_base);
+                        WalkMode::Multi(child_base, child_len)
+                    }
+                }
                 WalkMode::Path(_) | WalkMode::MapSelect(_)
                     if self
                         .walk
-                        .active_segment(mode)
+                        .active_segment(effective_mode)
                         .is_some_and(|segment| segment == key.as_ref()) =>
                 {
-                    self.walk.descend_from(mode)
+                    self.walk.descend_from(effective_mode)
                 }
                 WalkMode::Skip
+                | WalkMode::Exists
+                | WalkMode::TypeOf
                 | WalkMode::Path(_)
                 | WalkMode::MapSelect(_)
                 | WalkMode::MapTarget
                 | WalkMode::FilterTarget => WalkMode::Skip,
             };
-            let value = map.next_value_seed(Node {
+            let next = map.next_value_seed(Node {
                 walk: &mut *self.walk,
                 mode: child_mode,
                 depth: child_depth,
-            })?;
+            });
+            if let Some(child_base) = pushed_multi {
+                self.walk.multi_stack.truncate(child_base);
+            }
+            let value = next?;
             // Duplicate keys are checked after each value, as the typed parser does.
-            if matches!(mode, WalkMode::Build) {
+            if matches!(effective_mode, WalkMode::Build) {
                 match fields.entry(key.into_owned()) {
                     serde_json::map::Entry::Vacant(entry) => {
                         entry.insert(value);
@@ -897,20 +1238,30 @@ impl<'de> Node<'_, '_, 'de, '_, '_> {
                         large_seen = Some(seen);
                     }
                 }
-                if matches!(mode, WalkMode::Path(_) | WalkMode::MapSelect(_))
+                if matches!(effective_mode, WalkMode::Path(_) | WalkMode::MapSelect(_))
                     && matches!(child_mode, WalkMode::Build)
                 {
                     self.walk
-                        .record_selection(mode, PointerSelection::Found(value));
+                        .record_selection(effective_mode, PointerSelection::Found(value));
                 }
             }
         }
         self.walk.key_stack.truncate(key_base);
-        if matches!(mode, WalkMode::Path(_) | WalkMode::MapSelect(_)) {
+        if matches!(effective_mode, WalkMode::Path(_) | WalkMode::MapSelect(_)) {
             // Reached only when no matching child selected anything.
-            self.walk.record_selection(mode, PointerSelection::Absent);
+            self.walk
+                .record_selection(effective_mode, PointerSelection::Absent);
         }
-        Ok(match mode {
+        if let Some(win) = multi_finished {
+            self.walk.finish_multi(
+                multi_base,
+                multi_len,
+                win,
+                serde_json::Value::Object(fields),
+            );
+            return Ok(serde_json::Value::Null);
+        }
+        Ok(match effective_mode {
             WalkMode::Build => serde_json::Value::Object(fields),
             _ => serde_json::Value::Null,
         })
@@ -939,7 +1290,7 @@ impl<'de> Visitor<'de> for Node<'_, '_, 'de, '_, '_> {
     where
         E: serde::de::Error,
     {
-        self.scalar(4, || serde_json::Value::Null)
+        self.scalar(4, "null", || serde_json::Value::Null)
     }
 
     fn visit_none<E>(self) -> std::result::Result<Self::Value, E>
@@ -953,21 +1304,27 @@ impl<'de> Visitor<'de> for Node<'_, '_, 'de, '_, '_> {
     where
         E: serde::de::Error,
     {
-        self.scalar(if value { 4 } else { 5 }, || serde_json::Value::Bool(value))
+        self.scalar(if value { 4 } else { 5 }, "boolean", || {
+            serde_json::Value::Bool(value)
+        })
     }
 
     fn visit_i64<E>(self, value: i64) -> std::result::Result<Self::Value, E>
     where
         E: serde::de::Error,
     {
-        self.scalar(display_len(value), || serde_json::Value::from(value))
+        self.scalar(display_len(value), "number", || {
+            serde_json::Value::from(value)
+        })
     }
 
     fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E>
     where
         E: serde::de::Error,
     {
-        self.scalar(display_len(value), || serde_json::Value::from(value))
+        self.scalar(display_len(value), "number", || {
+            serde_json::Value::from(value)
+        })
     }
 
     fn visit_f64<E>(self, value: f64) -> std::result::Result<Self::Value, E>
@@ -976,7 +1333,7 @@ impl<'de> Visitor<'de> for Node<'_, '_, 'de, '_, '_> {
     {
         let number =
             serde_json::Number::from_f64(value).ok_or_else(|| E::custom("invalid JSON number"))?;
-        self.scalar(display_len(&number), move || {
+        self.scalar(display_len(&number), "number", move || {
             serde_json::Value::Number(number)
         })
     }
@@ -985,7 +1342,7 @@ impl<'de> Visitor<'de> for Node<'_, '_, 'de, '_, '_> {
     where
         E: serde::de::Error,
     {
-        self.scalar(encoded_str_len(value), || {
+        self.scalar(encoded_str_len(value), "string", || {
             serde_json::Value::String(value.to_owned())
         })
     }
@@ -995,7 +1352,7 @@ impl<'de> Visitor<'de> for Node<'_, '_, 'de, '_, '_> {
         E: serde::de::Error,
     {
         let length = encoded_str_len(&value);
-        self.scalar(length, move || serde_json::Value::String(value))
+        self.scalar(length, "string", move || serde_json::Value::String(value))
     }
 
     fn visit_seq<A>(self, seq: A) -> std::result::Result<Self::Value, A::Error>
@@ -1019,17 +1376,7 @@ impl<'de> Visitor<'de> for Node<'_, '_, 'de, '_, '_> {
 /// encoded size and depth as the typed tree would. The applet layer applies the limits
 /// and the default, in the same order as `get_typed`.
 pub(crate) fn walk_pointer(bytes: &[u8], segments: &[String]) -> Result<PointerWalk> {
-    let mut walk = Walk {
-        segments,
-        goal: WalkGoal::Pointer,
-        encoded_bytes: 0,
-        max_depth: 0,
-        selected: None,
-        elem_selected: None,
-        found_array: false,
-        keep_streaming: false,
-        key_stack: Vec::new(),
-    };
+    let mut walk = Walk::new(segments, &[], WalkGoal::Pointer, false);
     let mode = if segments.is_empty() {
         WalkMode::Build
     } else {
@@ -1054,21 +1401,116 @@ pub(crate) fn walk_pointer(bytes: &[u8], segments: &[String]) -> Result<PointerW
     })
 }
 
+/// Parses `bytes` with full validation, duplicate-key checking, and size/depth measurement
+/// while resolving multiple candidate JSON pointers in a single pass. Returns the first
+/// present non-null value (or `Null` if a candidate was null and none was non-null, or the
+/// first earlier error) without materializing unreferenced sibling branches.
+pub(crate) fn walk_pointers(bytes: &[u8], pointers: &[Vec<String>]) -> Result<PointerWalk> {
+    let mut walk = Walk::new(&[], pointers, WalkGoal::Multi, false);
+    let mode = if pointers.is_empty() {
+        WalkMode::Skip
+    } else {
+        walk.multi_stack
+            .extend((0..pointers.len()).map(|ptr_idx| (ptr_idx, 0)));
+        WalkMode::Multi(0, pointers.len())
+    };
+    let mut deserializer = serde_json::Deserializer::from_slice(strip_utf8_bom(bytes));
+    Node {
+        walk: &mut walk,
+        mode,
+        depth: 0,
+    }
+    .deserialize(&mut deserializer)
+    .context("parsing JSON")?;
+    deserializer.end().context("parsing JSON")?;
+    let mut saw_null = false;
+    let mut selected = PointerSelection::Absent;
+    for outcome in walk.multi_outcomes.into_iter().flatten() {
+        match outcome {
+            PointerSelection::Failed(message) => {
+                selected = PointerSelection::Failed(message);
+                saw_null = false;
+                break;
+            }
+            PointerSelection::Found(serde_json::Value::Null) => {
+                saw_null = true;
+            }
+            PointerSelection::Found(value) => {
+                selected = PointerSelection::Found(value);
+                saw_null = false;
+                break;
+            }
+            PointerSelection::Absent => {}
+        }
+    }
+    if saw_null {
+        selected = PointerSelection::Found(serde_json::Value::Null);
+    }
+    Ok(PointerWalk {
+        encoded_bytes: walk.encoded_bytes,
+        max_depth: walk.max_depth,
+        selected,
+    })
+}
+
+/// Parses `bytes` with full validation, duplicate-key checking, and size/depth measurement
+/// while checking only whether `segments` identifies a value (including `null`), allocating
+/// no `serde_json::Value` for the target or any sibling branch.
+pub(crate) fn walk_pointer_exists(bytes: &[u8], segments: &[String]) -> Result<PointerWalk> {
+    let mut walk = Walk::new(segments, &[], WalkGoal::Exists, false);
+    let mode = if segments.is_empty() {
+        WalkMode::Exists
+    } else {
+        WalkMode::Path(0)
+    };
+    let mut deserializer = serde_json::Deserializer::from_slice(strip_utf8_bom(bytes));
+    Node {
+        walk: &mut walk,
+        mode,
+        depth: 0,
+    }
+    .deserialize(&mut deserializer)
+    .context("parsing JSON")?;
+    deserializer.end().context("parsing JSON")?;
+    Ok(PointerWalk {
+        encoded_bytes: walk.encoded_bytes,
+        max_depth: walk.max_depth,
+        selected: walk.selected.unwrap_or(PointerSelection::Absent),
+    })
+}
+
+/// Parses `bytes` with full validation, duplicate-key checking, and size/depth measurement
+/// while extracting only the JSON type tag (`"null"`, `"boolean"`, `"number"`, `"string"`,
+/// `"array"`, or `"object"`) at `segments` without materializing the target or siblings.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn walk_pointer_type(bytes: &[u8], segments: &[String]) -> Result<PointerTypeWalk> {
+    let mut walk = Walk::new(segments, &[], WalkGoal::TypeOf, false);
+    let mode = if segments.is_empty() {
+        WalkMode::TypeOf
+    } else {
+        WalkMode::Path(0)
+    };
+    let mut deserializer = serde_json::Deserializer::from_slice(strip_utf8_bom(bytes));
+    Node {
+        walk: &mut walk,
+        mode,
+        depth: 0,
+    }
+    .deserialize(&mut deserializer)
+    .context("parsing JSON")?;
+    deserializer.end().context("parsing JSON")?;
+    Ok(PointerTypeWalk {
+        encoded_bytes: walk.encoded_bytes,
+        max_depth: walk.max_depth,
+        selected: walk.selected_type.unwrap_or(PointerTypeSelection::Absent),
+    })
+}
+
 /// Validates and measures `bytes` without materializing any `serde_json::Value`.
 /// Used when a pointer argument is invalid so document errors are still reported first
 /// without allocating the full tree.
 pub(crate) fn walk_pointer_skip(bytes: &[u8]) -> Result<PointerWalk> {
-    let mut walk = Walk {
-        segments: &[],
-        goal: WalkGoal::Skip,
-        encoded_bytes: 0,
-        max_depth: 0,
-        selected: None,
-        elem_selected: None,
-        found_array: false,
-        keep_streaming: false,
-        key_stack: Vec::new(),
-    };
+    let mut walk = Walk::new(&[], &[], WalkGoal::Skip, false);
     let mut deserializer = serde_json::Deserializer::from_slice(strip_utf8_bom(bytes));
     Node {
         walk: &mut walk,
@@ -1094,20 +1536,15 @@ pub(crate) fn walk_map_array(
     select_segments: &[String],
     mut on_item: impl FnMut(usize, PointerSelection) -> bool,
 ) -> Result<ArrayWalk> {
-    let mut walk = Walk {
-        segments: array_segments,
-        goal: WalkGoal::Map {
+    let mut walk = Walk::new(
+        array_segments,
+        &[],
+        WalkGoal::Map {
             select_segments,
             on_item: &mut on_item,
         },
-        encoded_bytes: 0,
-        max_depth: 0,
-        selected: None,
-        elem_selected: None,
-        found_array: false,
-        keep_streaming: true,
-        key_stack: Vec::new(),
-    };
+        true,
+    );
     let mode = if array_segments.is_empty() {
         WalkMode::MapTarget
     } else {
@@ -1142,19 +1579,14 @@ pub(crate) fn walk_filter_array(
     array_segments: &[String],
     mut on_item: impl FnMut(serde_json::Value) -> bool,
 ) -> Result<ArrayWalk> {
-    let mut walk = Walk {
-        segments: array_segments,
-        goal: WalkGoal::Filter {
+    let mut walk = Walk::new(
+        array_segments,
+        &[],
+        WalkGoal::Filter {
             on_item: &mut on_item,
         },
-        encoded_bytes: 0,
-        max_depth: 0,
-        selected: None,
-        elem_selected: None,
-        found_array: false,
-        keep_streaming: true,
-        key_stack: Vec::new(),
-    };
+        true,
+    );
     let mode = if array_segments.is_empty() {
         WalkMode::FilterTarget
     } else {

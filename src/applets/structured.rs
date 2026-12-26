@@ -13,9 +13,14 @@
 //!
 //! When reading raw JSON bytes from stdin or `args.text` (without a bound
 //! `args.document`):
-//! - `json.get` (single `pointer`) uses [`get_while_parsing`] /
-//!   `crate::structured::walk_pointer` to extract the target pointer in a single
-//!   streaming pass without constructing the full `serde_json::Value` tree.
+//! - `json.get` (single `pointer` and multi-pointer `pointers`) uses
+//!   [`get_while_parsing`] / `crate::structured::walk_pointer` and
+//!   `crate::structured::walk_pointers` to extract the target value in a single
+//!   streaming pass without constructing unreferenced sibling branches.
+//! - `json.has` uses `crate::structured::walk_pointer_exists` to check pointer
+//!   existence without materializing the target value or sibling branches.
+//! - `json.type` helper ([`value_type`]) uses `crate::structured::walk_pointer_type`
+//!   to extract the JSON type tag without materializing arrays, objects, or strings.
 //! - `json.map` uses `crate::structured::walk_map_array` to project only the
 //!   selected field of each array element without materializing discarded sibling
 //!   fields or the surrounding document.
@@ -81,13 +86,22 @@ pub(super) fn get(
     input: &[u8],
     context: &ExecutionContext<'_>,
 ) -> Result<Value, AppletError> {
-    if !args.contains_key("document") && !args.contains_key("pointers") {
+    if !args.contains_key("document") {
         let (bytes, source_name, limit_label) = raw_json_source(args, input)?;
         context.checkpoint()?;
         if bytes.len() > MAX_JSON_BYTES {
             return Err(invalid(format!(
                 "{limit_label} exceeds the {MAX_JSON_BYTES}-byte limit"
             )));
+        }
+        if args.contains_key("pointers") {
+            let pointers = get_pointers(args);
+            let walk = match &pointers {
+                Ok(pointers) => crate::structured::walk_pointers(bytes, pointers),
+                Err(_) => crate::structured::walk_pointer_skip(bytes),
+            }
+            .map_err(|error| invalid(format!("{source_name} is not valid JSON: {error:#}")))?;
+            return finish_while_parsing_multi(walk, pointers, args.get("default"), context);
         }
         let pointer = optional_pointer(args, "pointer");
         let (walk, segments) = match pointer {
@@ -157,7 +171,6 @@ fn checked_default_value(
 /// The result equals `parse` followed by `get_typed` with `{pointer, default}`, including
 /// error text and the order in which errors are reported: parse errors first, then the
 /// document's size and depth, then the pointer, then the lookup and the default.
-/// Only the single pointer form is handled; `pointers` still goes through `get_typed`.
 #[cfg(test)]
 pub(crate) fn get_while_parsing(
     bytes: &[u8],
@@ -181,20 +194,31 @@ fn finish_while_parsing(
     default: Option<&Value>,
     context: &ExecutionContext<'_>,
 ) -> Result<Value, AppletError> {
-    use crate::structured::PointerSelection;
     context.checkpoint()?;
-    if walk.max_depth > MAX_DEPTH {
-        return Err(invalid(format!(
-            "JSON value exceeds the {MAX_DEPTH}-level depth limit"
-        )));
-    }
-    if walk.encoded_bytes > MAX_JSON_BYTES {
-        return Err(invalid(format!(
-            "JSON value exceeds the {MAX_JSON_BYTES}-byte limit"
-        )));
-    }
+    check_walk_limits(walk.max_depth, walk.encoded_bytes)?;
     segments?;
-    match walk.selected {
+    finish_pointer_selection(walk.selected, default, context)
+}
+
+fn finish_while_parsing_multi(
+    walk: crate::structured::PointerWalk,
+    pointers: Result<Vec<Vec<String>>, AppletError>,
+    default: Option<&Value>,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    check_walk_limits(walk.max_depth, walk.encoded_bytes)?;
+    pointers?;
+    finish_pointer_selection(walk.selected, default, context)
+}
+
+fn finish_pointer_selection(
+    selected: crate::structured::PointerSelection,
+    default: Option<&Value>,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    use crate::structured::PointerSelection;
+    match selected {
         PointerSelection::Failed(message) => Err(invalid(message)),
         PointerSelection::Found(Value::Null) => {
             Ok(checked_default_value(default, context)?.unwrap_or(Value::Null))
@@ -202,6 +226,41 @@ fn finish_while_parsing(
         PointerSelection::Found(value) => Ok(value),
         PointerSelection::Absent => checked_default_value(default, context)?
             .ok_or_else(|| absence("not_found", "no JSON Pointer identifies a value")),
+    }
+}
+
+fn finish_has_while_parsing(
+    walk: crate::structured::PointerWalk,
+    segments: Result<Vec<String>, AppletError>,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    use crate::structured::PointerSelection;
+    context.checkpoint()?;
+    check_walk_limits(walk.max_depth, walk.encoded_bytes)?;
+    segments?;
+    match walk.selected {
+        PointerSelection::Failed(message) => Err(invalid(message)),
+        PointerSelection::Found(_) => Ok(Value::Bool(true)),
+        PointerSelection::Absent => Ok(Value::Bool(false)),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn finish_type_while_parsing(
+    walk: crate::structured::PointerTypeWalk,
+    segments: Result<Vec<String>, AppletError>,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    use crate::structured::PointerTypeSelection;
+    context.checkpoint()?;
+    check_walk_limits(walk.max_depth, walk.encoded_bytes)?;
+    segments?;
+    match walk.selected {
+        PointerTypeSelection::Failed(message) => Err(invalid(message)),
+        PointerTypeSelection::Found(kind) => Ok(Value::String(kind.to_owned())),
+        PointerTypeSelection::Absent => {
+            Err(absence("not_found", "no JSON Pointer identifies a value"))
+        }
     }
 }
 
@@ -980,9 +1039,63 @@ pub(super) fn has(
     input: &[u8],
     context: &ExecutionContext<'_>,
 ) -> Result<Value, AppletError> {
-    let document = document(args, input, context)?;
+    if !args.contains_key("document") {
+        let (bytes, source_name, limit_label) = raw_json_source(args, input)?;
+        context.checkpoint()?;
+        if bytes.len() > MAX_JSON_BYTES {
+            return Err(invalid(format!(
+                "{limit_label} exceeds the {MAX_JSON_BYTES}-byte limit"
+            )));
+        }
+        let pointer = optional_pointer(args, "path").and_then(parse_pointer);
+        let walk = match &pointer {
+            Ok(segments) => crate::structured::walk_pointer_exists(bytes, segments),
+            Err(_) => crate::structured::walk_pointer_skip(bytes),
+        }
+        .map_err(|error| invalid(format!("{source_name} is not valid JSON: {error:#}")))?;
+        return finish_has_while_parsing(walk, pointer, context);
+    }
+    let document = document_ref(args, input, context)?;
     let pointer = parse_pointer(optional_pointer(args, "path")?)?;
     Ok(Value::Bool(lookup(&document, &pointer)?.is_some()))
+}
+
+/// Zero-materialization `json.type` over raw JSON bytes (`args.text` or stdin) or a
+/// bound `args.document`. Returns `"null"`, `"boolean"`, `"number"`, `"string"`,
+/// `"array"`, or `"object"` without materializing arrays, objects, or strings.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn value_type(
+    args: &Map<String, Value>,
+    input: &[u8],
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    if !args.contains_key("document") {
+        let (bytes, source_name, limit_label) = raw_json_source(args, input)?;
+        context.checkpoint()?;
+        if bytes.len() > MAX_JSON_BYTES {
+            return Err(invalid(format!(
+                "{limit_label} exceeds the {MAX_JSON_BYTES}-byte limit"
+            )));
+        }
+        let pointer = optional_pointer(args, "pointer").and_then(parse_pointer);
+        let walk = match &pointer {
+            Ok(segments) => crate::structured::walk_pointer_type(bytes, segments),
+            Err(_) => crate::structured::walk_pointer_skip(bytes).map(|w| {
+                crate::structured::PointerTypeWalk {
+                    encoded_bytes: w.encoded_bytes,
+                    max_depth: w.max_depth,
+                    selected: crate::structured::PointerTypeSelection::Absent,
+                }
+            }),
+        }
+        .map_err(|error| invalid(format!("{source_name} is not valid JSON: {error:#}")))?;
+        return finish_type_while_parsing(walk, pointer, context);
+    }
+    let document = document_ref(args, input, context)?;
+    let pointer = parse_pointer(optional_pointer(args, "pointer")?)?;
+    let selected = lookup(&document, &pointer)?
+        .ok_or_else(|| absence("not_found", "no JSON Pointer identifies a value"))?;
+    Ok(Value::String(json_type(selected).to_owned()))
 }
 
 pub(super) fn delete(
@@ -3421,5 +3534,198 @@ mod tests {
                 .unwrap_err()
                 .to_string()
         );
+    }
+
+    #[test]
+    fn fused_value_type_matches_document_path_across_types_and_errors() {
+        let context = ExecutionContext::new(&|| Ok(()));
+        let raw = br#"{"n":null,"b":true,"f":false,"i":42,"d":3.5,"s":"hello","a":[1,{"k":2}],"o":{"x":1},"a/b":{"c~d":9}}"#;
+        let doc: Value = serde_json::from_slice(raw).expect("valid JSON");
+        let text = std::str::from_utf8(raw).expect("utf8");
+
+        let cases = [
+            ("", Ok(Value::String("object".to_owned()))),
+            ("/n", Ok(Value::String("null".to_owned()))),
+            ("/b", Ok(Value::String("boolean".to_owned()))),
+            ("/f", Ok(Value::String("boolean".to_owned()))),
+            ("/i", Ok(Value::String("number".to_owned()))),
+            ("/d", Ok(Value::String("number".to_owned()))),
+            ("/s", Ok(Value::String("string".to_owned()))),
+            ("/a", Ok(Value::String("array".to_owned()))),
+            ("/a/0", Ok(Value::String("number".to_owned()))),
+            ("/a/1", Ok(Value::String("object".to_owned()))),
+            ("/o", Ok(Value::String("object".to_owned()))),
+            ("/a~1b/c~0d", Ok(Value::String("number".to_owned()))),
+        ];
+
+        for (pointer, expected) in cases {
+            let stdin_args =
+                Map::from_iter([("pointer".to_owned(), Value::String(pointer.into()))]);
+            let mut text_args = stdin_args.clone();
+            text_args.insert("text".to_owned(), Value::String(text.to_owned()));
+            let mut doc_args = stdin_args.clone();
+            doc_args.insert("document".to_owned(), doc.clone());
+
+            let from_stdin = value_type(&stdin_args, raw, &context).map_err(|e| e.to_string());
+            let from_text = value_type(&text_args, &[], &context).map_err(|e| e.to_string());
+            let from_doc = value_type(&doc_args, &[], &context).map_err(|e| e.to_string());
+            let want = expected.map_err(|e: AppletError| e.to_string());
+
+            assert_eq!(from_stdin, want, "stdin pointer {pointer:?}");
+            assert_eq!(from_text, want, "text pointer {pointer:?}");
+            assert_eq!(from_doc, want, "doc pointer {pointer:?}");
+        }
+
+        // Absent, invalid array index, invalid pointer, duplicate key, malformed tail, limits.
+        for pointer in ["/missing", "/a/5", "/a/-", "/a/x", "/a/01", "bad", "/a~2"] {
+            let stdin_args =
+                Map::from_iter([("pointer".to_owned(), Value::String(pointer.into()))]);
+            let mut doc_args = stdin_args.clone();
+            doc_args.insert("document".to_owned(), doc.clone());
+            assert_eq!(
+                value_type(&stdin_args, raw, &context).map_err(|e| e.to_string()),
+                value_type(&doc_args, &[], &context).map_err(|e| e.to_string()),
+                "pointer {pointer:?}"
+            );
+        }
+
+        let dup = br#"{"keep":{"x":1},"skip":{"d":1,"d":2}}"#;
+        let args = Map::from_iter([("pointer".to_owned(), Value::String("/keep".into()))]);
+        assert!(value_type(&args, dup, &context)
+            .unwrap_err()
+            .message
+            .contains("duplicate key"));
+
+        assert!(value_type(&args, br#"{"keep":1} trailing"#, &context)
+            .unwrap_err()
+            .message
+            .contains("stdin is not valid JSON"));
+
+        let too_deep = nested_bytes(MAX_DEPTH + 1);
+        let root_args = Map::from_iter([("pointer".to_owned(), Value::String(String::new()))]);
+        assert!(value_type(&root_args, &too_deep, &context)
+            .unwrap_err()
+            .message
+            .contains("recursion limit"));
+
+        let oversized = format!(r#"{{"keep":1,"big":"{}"}}"#, "x".repeat(MAX_JSON_BYTES));
+        assert!(value_type(&args, oversized.as_bytes(), &context)
+            .unwrap_err()
+            .message
+            .contains(&format!("{MAX_JSON_BYTES}-byte limit")));
+
+        // Cancellation is honored.
+        let cancelled =
+            ExecutionContext::new(&|| Err(crate::applets::ExecutionBudgetExceeded::Cancelled));
+        assert!(value_type(&args, raw, &cancelled).is_err());
+
+        // Document errors take precedence over malformed pointer arguments.
+        let bad_ptr = Map::from_iter([("pointer".to_owned(), Value::String("bad".into()))]);
+        assert!(value_type(&bad_ptr, br#"{"a":1"#, &context)
+            .unwrap_err()
+            .message
+            .contains("stdin is not valid JSON"));
+    }
+
+    #[test]
+    fn fused_multi_pointer_and_has_match_document_path_across_edge_cases() {
+        let context = ExecutionContext::new(&|| Ok(()));
+        let raw = br#"{"c":"third","b":{"x":1,"y":[10,null,30]},"a":null,"p/q":{"r~s":7}}"#;
+        let doc: Value = serde_json::from_slice(raw).expect("valid JSON");
+        let text = std::str::from_utf8(raw).expect("utf8");
+        let fallback = Value::String("fallback".to_owned());
+
+        let pointer_lists = [
+            serde_json::json!([]),
+            serde_json::json!(["/missing"]),
+            serde_json::json!(["/a"]),
+            serde_json::json!(["/a", "/missing"]),
+            serde_json::json!(["/missing", "/a"]),
+            serde_json::json!(["/a", "/b/x"]),
+            serde_json::json!(["/b/x", "/c"]),
+            serde_json::json!(["/b/y/1", "/b/y/2"]),
+            serde_json::json!(["/b/y/01", "/c"]),
+            serde_json::json!(["/c", "/b/y/01"]),
+            serde_json::json!(["/a", "/b/y/01"]),
+            serde_json::json!(["/b/x", "/b"]),
+            serde_json::json!(["/b", "/b/x"]),
+            serde_json::json!(["/b/y/1", "/b"]),
+            serde_json::json!(["/b/y/01", "/b"]),
+            serde_json::json!(["/b", "/b"]),
+            serde_json::json!(["/a", "/a"]),
+            serde_json::json!(["", "/b/y/01"]),
+            serde_json::json!(["/b/y/01", ""]),
+            serde_json::json!(["/p~1q/r~0s", "/c"]),
+            serde_json::json!(["/b/y/name", "/b/y/-", "/b/y/0"]),
+            serde_json::json!(["/b/y/99", "/c"]),
+        ];
+
+        for pointers in pointer_lists {
+            for default in [None, Some(fallback.clone())] {
+                let mut stdin_args = Map::from_iter([("pointers".to_owned(), pointers.clone())]);
+                if let Some(default) = &default {
+                    stdin_args.insert("default".to_owned(), default.clone());
+                }
+                let mut text_args = stdin_args.clone();
+                text_args.insert("text".to_owned(), Value::String(text.to_owned()));
+                let mut doc_args = stdin_args.clone();
+                doc_args.insert("document".to_owned(), doc.clone());
+
+                let from_doc = get(&doc_args, &[], &context).map_err(|e| e.to_string());
+                let from_stdin = get(&stdin_args, raw, &context).map_err(|e| e.to_string());
+                let from_text = get(&text_args, &[], &context).map_err(|e| e.to_string());
+
+                assert_eq!(
+                    from_stdin, from_doc,
+                    "stdin pointers={pointers} default={default:?}"
+                );
+                assert_eq!(
+                    from_text, from_doc,
+                    "text pointers={pointers} default={default:?}"
+                );
+            }
+        }
+
+        // Duplicate keys in skipped branches still fail for multi-pointer get and has.
+        let dup = br#"{"a":1,"skip":{"x":1,"x":2}}"#;
+        let multi_args =
+            Map::from_iter([("pointers".to_owned(), serde_json::json!(["/a", "/skip"]))]);
+        assert!(get(&multi_args, dup, &context)
+            .unwrap_err()
+            .message
+            .contains("duplicate key"));
+        let has_args = Map::from_iter([("path".to_owned(), Value::String("/a".into()))]);
+        assert!(has(&has_args, dup, &context)
+            .unwrap_err()
+            .message
+            .contains("duplicate key"));
+
+        // json.has over stdin, text, and document agree on null, missing, escaped, and invalid.
+        for path in [
+            "",
+            "/a",
+            "/b/y/1",
+            "/b/y/2",
+            "/b/y/3",
+            "/b/y/-",
+            "/b/y/name",
+            "/b/y/01",
+            "/p~1q/r~0s",
+            "/missing",
+            "bad",
+            "/a~2",
+        ] {
+            let stdin_args = Map::from_iter([("path".to_owned(), Value::String(path.into()))]);
+            let mut text_args = stdin_args.clone();
+            text_args.insert("text".to_owned(), Value::String(text.to_owned()));
+            let mut doc_args = stdin_args.clone();
+            doc_args.insert("document".to_owned(), doc.clone());
+
+            let from_doc = has(&doc_args, &[], &context).map_err(|e| e.to_string());
+            let from_stdin = has(&stdin_args, raw, &context).map_err(|e| e.to_string());
+            let from_text = has(&text_args, &[], &context).map_err(|e| e.to_string());
+            assert_eq!(from_stdin, from_doc, "has stdin path={path:?}");
+            assert_eq!(from_text, from_doc, "has text path={path:?}");
+        }
     }
 }

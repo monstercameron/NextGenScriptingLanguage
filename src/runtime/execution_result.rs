@@ -64,6 +64,172 @@ impl ExecutionKind {
             OutcomeKind::Retryable => Self::Retryable,
         }
     }
+
+    /// Coarse-grained error category suitable for retry policies and envelopes.
+    pub const fn category(self) -> ErrorCategory {
+        match self {
+            Self::Success => ErrorCategory::Success,
+            Self::Absence => ErrorCategory::Absence,
+            Self::Failure => ErrorCategory::Execution,
+            Self::Retryable => ErrorCategory::Transient,
+            Self::Timeout => ErrorCategory::Timeout,
+            Self::Cancelled => ErrorCategory::Cancellation,
+            Self::Signaled => ErrorCategory::Signal,
+            Self::SpawnError => ErrorCategory::Launch,
+            Self::TransportError => ErrorCategory::Transport,
+            Self::ContractDecodeError => ErrorCategory::Contract,
+            Self::IoError => ErrorCategory::Io,
+            Self::OutputLimit | Self::CapacityError | Self::ResourceExhaust => {
+                ErrorCategory::Resource
+            }
+            Self::TerminalInputRequired => ErrorCategory::Interaction,
+            Self::UnknownError => ErrorCategory::Unknown,
+        }
+    }
+
+    /// Whether this kind represents an execution failure rather than a normal
+    /// success or absence outcome.
+    pub const fn is_error(self) -> bool {
+        !matches!(self, Self::Success | Self::Absence)
+    }
+
+    /// Whether this kind may be retried automatically when effect certainty
+    /// proves retrying is safe (i.e. not `EffectCertainty::Uncertain`).
+    pub const fn is_potentially_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::Retryable | Self::Timeout | Self::TransportError | Self::CapacityError
+        )
+    }
+
+    /// Stable symbolic fallback code when no exit-status, HTTP, errno, or
+    /// signal code is available.
+    pub const fn default_code(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+/// Coarse-grained error category derived from [`ExecutionKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCategory {
+    Success,
+    Absence,
+    Execution,
+    Transient,
+    Timeout,
+    Cancellation,
+    Signal,
+    Launch,
+    Transport,
+    Contract,
+    Io,
+    Resource,
+    Interaction,
+    Unknown,
+}
+
+impl ErrorCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Absence => "absence",
+            Self::Execution => "execution",
+            Self::Transient => "transient",
+            Self::Timeout => "timeout",
+            Self::Cancellation => "cancellation",
+            Self::Signal => "signal",
+            Self::Launch => "launch",
+            Self::Transport => "transport",
+            Self::Contract => "contract",
+            Self::Io => "io",
+            Self::Resource => "resource",
+            Self::Interaction => "interaction",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for ErrorCategory {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Machine-readable error envelope synthesizing classification, retryability,
+/// source step line, exit status, transport/OS codes, and formatted error chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorEnvelope {
+    pub kind: ExecutionKind,
+    pub category: ErrorCategory,
+    pub code: String,
+    pub retryable: bool,
+    pub effect_certainty: EffectCertainty,
+    pub step_line: Option<usize>,
+    pub exit_status: Option<i32>,
+    pub signal: Option<i32>,
+    pub signal_name: Option<String>,
+    pub errno_name: Option<String>,
+    pub os_error: Option<i32>,
+    pub http_status: Option<u16>,
+    pub http_class: Option<String>,
+    pub outcome: Option<String>,
+    pub message: String,
+    pub chain: Vec<String>,
+}
+
+impl ErrorEnvelope {
+    /// Render the deduplicated error cause chain as a single line.
+    pub fn formatted_chain(&self) -> String {
+        self.chain.join(": ")
+    }
+
+    /// Project the envelope into a structured runtime record value.
+    pub fn to_value(&self) -> Value {
+        let mut fields = BTreeMap::new();
+        fields.insert("kind".into(), Value::String(self.kind.as_str().into()));
+        fields.insert(
+            "category".into(),
+            Value::String(self.category.as_str().into()),
+        );
+        fields.insert("code".into(), Value::String(self.code.clone()));
+        fields.insert("retryable".into(), Value::Bool(self.retryable));
+        fields.insert(
+            "effect_certainty".into(),
+            Value::String(self.effect_certainty.as_str().into()),
+        );
+        fields.insert(
+            "step_line".into(),
+            self.step_line
+                .map(|line| Value::Integer(i64::try_from(line).unwrap_or(i64::MAX)))
+                .unwrap_or(Value::Null),
+        );
+        fields.insert("exit_status".into(), optional_integer(self.exit_status));
+        fields.insert("signal".into(), optional_integer(self.signal));
+        fields.insert(
+            "signal_name".into(),
+            optional_text(self.signal_name.as_deref()),
+        );
+        fields.insert(
+            "errno_name".into(),
+            optional_text(self.errno_name.as_deref()),
+        );
+        fields.insert("os_error".into(), optional_integer(self.os_error));
+        fields.insert(
+            "http_status".into(),
+            optional_integer(self.http_status.map(i32::from)),
+        );
+        fields.insert(
+            "http_class".into(),
+            optional_text(self.http_class.as_deref()),
+        );
+        fields.insert("outcome".into(), optional_text(self.outcome.as_deref()));
+        fields.insert("message".into(), Value::String(self.message.clone()));
+        fields.insert(
+            "error_chain".into(),
+            Value::List(self.chain.iter().cloned().map(Value::String).collect()),
+        );
+        Value::Record(fields)
+    }
 }
 
 /// Which capture budget a genuine output-limit failure exhausted. The
@@ -781,6 +947,38 @@ impl ExecutionResult {
         fields.insert("message".into(), optional_text(self.message.as_deref()));
         Value::Record(fields)
     }
+
+    /// Return the source line most closely associated with this result:
+    /// the last started failing stage, else the last started stage, else the
+    /// final recorded stage.
+    pub fn step_line(&self) -> Option<usize> {
+        self.stages
+            .iter()
+            .rev()
+            .find(|stage| {
+                stage.state != StageState::NotStarted
+                    && stage.kind.is_some_and(ExecutionKind::is_error)
+            })
+            .or_else(|| {
+                self.stages
+                    .iter()
+                    .rev()
+                    .find(|stage| stage.state != StageState::NotStarted)
+            })
+            .or_else(|| self.stages.last())
+            .map(|stage| stage.line)
+    }
+
+    /// Whether this result is conservatively safe to retry without an explicit
+    /// uncertain-effect override.
+    pub fn is_retryable(&self) -> bool {
+        self.kind.is_potentially_retryable() && self.effect_certainty != EffectCertainty::Uncertain
+    }
+
+    /// Build a structured [`ErrorEnvelope`] from this execution result.
+    pub fn error_envelope(&self, line: Option<usize>) -> ErrorEnvelope {
+        build_error_envelope(self, None, None, line, Vec::new())
+    }
 }
 
 /// Typed error wrapper used by backend adapters that know why an invocation
@@ -822,6 +1020,11 @@ impl ExecutionFailure {
         }
         value
     }
+
+    /// Build a structured [`ErrorEnvelope`] including attached I/O and HTTP metadata.
+    pub fn error_envelope(&self) -> ErrorEnvelope {
+        build_error_envelope(&self.result, self.io, self.http, None, Vec::new())
+    }
 }
 
 /// Timeout policy metadata surfaced on a timeout failure record (issue #310).
@@ -841,13 +1044,21 @@ impl TimeoutDetail {
 
 /// Record the spawn-to-reap time on a timeout failure (issue #310). Other errors pass through.
 pub(crate) fn attach_timeout_elapsed(mut error: anyhow::Error, started: Instant) -> anyhow::Error {
+    attach_timeout_elapsed_in_place(&mut error, started);
+    error
+}
+
+fn attach_timeout_elapsed_in_place(error: &mut anyhow::Error, started: Instant) {
     if let Some(failure) = error.downcast_mut::<ExecutionFailure>() {
         if failure.result.kind == ExecutionKind::Timeout {
             failure.elapsed_ms =
                 Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         }
+        return;
     }
-    error
+    if let Some(wrapper) = error.downcast_mut::<super::AppletInvocationError>() {
+        attach_timeout_elapsed_in_place(&mut wrapper.source, started);
+    }
 }
 
 /// Add `elapsed_ms` to a timeout record. Records of other failures keep their shape.
@@ -1053,6 +1264,132 @@ impl fmt::Display for ExecutionFailure {
 
 impl std::error::Error for ExecutionFailure {}
 
+/// The typed execution failure attached to a runtime error, looking through an
+/// applet invocation wrapper.
+fn execution_failure_for_error(error: &anyhow::Error) -> Option<&ExecutionFailure> {
+    if let Some(failure) = error.downcast_ref::<ExecutionFailure>() {
+        return Some(failure);
+    }
+    if let Some(wrapper) = error.downcast_ref::<super::AppletInvocationError>() {
+        return execution_failure_for_error(&wrapper.source);
+    }
+    None
+}
+
+/// The typed task-group failure attached to a runtime error, looking through an
+/// applet invocation wrapper.
+fn task_group_failure_for_error(error: &anyhow::Error) -> Option<&super::tasks::TaskGroupFailure> {
+    if let Some(failure) = error.downcast_ref::<super::tasks::TaskGroupFailure>() {
+        return Some(failure);
+    }
+    if let Some(wrapper) = error.downcast_ref::<super::AppletInvocationError>() {
+        return task_group_failure_for_error(&wrapper.source);
+    }
+    None
+}
+
+fn resolve_envelope_code(
+    result: &ExecutionResult,
+    io: Option<IoErrorDetail>,
+    http: Option<crate::contracts::HttpErrorInfo>,
+) -> String {
+    if let Some(code) = result.status.and_then(exit_status_code) {
+        return code.to_owned();
+    }
+    if let Some(code) = http.and_then(|info| info.code) {
+        return code.to_owned();
+    }
+    if result.kind == ExecutionKind::Timeout {
+        return result.kind.default_code().to_owned();
+    }
+    if let Some(name) = io.and_then(|detail| errno_name_for_kind(detail.kind)) {
+        return name.to_owned();
+    }
+    if let Some(name) = result.signal.and_then(signal_name) {
+        return name.to_owned();
+    }
+    result.kind.default_code().to_owned()
+}
+
+fn build_error_envelope(
+    result: &ExecutionResult,
+    io: Option<IoErrorDetail>,
+    http: Option<crate::contracts::HttpErrorInfo>,
+    line_override: Option<usize>,
+    chain: Vec<String>,
+) -> ErrorEnvelope {
+    let message = result
+        .message
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .or_else(|| chain.first().map(String::as_str))
+        .unwrap_or_else(|| result.kind.as_str())
+        .to_owned();
+    let chain = if chain.is_empty() {
+        vec![message.clone()]
+    } else {
+        chain
+    };
+    ErrorEnvelope {
+        kind: result.kind,
+        category: result.kind.category(),
+        code: resolve_envelope_code(result, io, http),
+        retryable: result.is_retryable(),
+        effect_certainty: result.effect_certainty,
+        step_line: line_override.or_else(|| result.step_line()),
+        exit_status: result.status,
+        signal: result.signal,
+        signal_name: result.signal.and_then(signal_name).map(str::to_owned),
+        errno_name: io
+            .and_then(|detail| errno_name_for_kind(detail.kind))
+            .map(str::to_owned),
+        os_error: io.and_then(|detail| detail.os_error),
+        http_status: http.map(|info| info.status),
+        http_class: http.and_then(|info| info.class).map(str::to_owned),
+        outcome: result.outcome.clone(),
+        message,
+        chain,
+    }
+}
+
+/// Collect the deduplicated cause messages from a runtime error chain,
+/// skipping redundant [`AppletInvocationError`] wrapper frames whose `Display`
+/// already renders the full inner chain.
+pub fn error_chain_messages(error: &anyhow::Error) -> Vec<String> {
+    let mut messages = Vec::new();
+    for cause in error.chain() {
+        if cause.is::<super::AppletInvocationError>() {
+            continue;
+        }
+        let text = cause.to_string();
+        if text.is_empty() || messages.last().is_some_and(|prev| prev == &text) {
+            continue;
+        }
+        messages.push(text);
+    }
+    if messages.is_empty() {
+        let fallback = format!("{error:#}");
+        if !fallback.is_empty() {
+            messages.push(fallback);
+        }
+    }
+    messages
+}
+
+/// Format a runtime error chain into a single non-redundant diagnostic string.
+pub fn format_error_chain(error: &anyhow::Error) -> String {
+    error_chain_messages(error).join(": ")
+}
+
+/// Build a structured [`ErrorEnvelope`] for any runtime error.
+pub fn error_envelope(error: &anyhow::Error) -> ErrorEnvelope {
+    let result = result_for_error(error);
+    let io = io_detail_for_error(error);
+    let http = http_error_for_error(error);
+    let chain = error_chain_messages(error);
+    build_error_envelope(&result, io, http, None, chain)
+}
+
 /// Convert a runtime error into the stable value exposed by `catch`.
 /// Unrecognized errors are conservative: the effect may have happened.
 /// A caught task-group failure also carries a `task_group` record with its
@@ -1062,19 +1399,13 @@ pub fn error_value(error: &anyhow::Error) -> Value {
     if let Value::Record(fields) = &mut value {
         insert_io_fields(fields, io_detail_for_error(error));
         insert_http_fields(fields, http_error_for_error(error));
-        let elapsed_ms = error
-            .downcast_ref::<ExecutionFailure>()
-            .and_then(|failure| failure.elapsed_ms);
-        insert_elapsed_field(fields, elapsed_ms);
-        let timeout = error
-            .downcast_ref::<ExecutionFailure>()
-            .and_then(|failure| failure.timeout);
-        insert_timeout_fields(fields, timeout);
+        let failure = execution_failure_for_error(error);
+        insert_elapsed_field(fields, failure.and_then(|item| item.elapsed_ms));
+        insert_timeout_fields(fields, failure.and_then(|item| item.timeout));
     }
-    if let (Value::Record(fields), Some(failure)) = (
-        &mut value,
-        error.downcast_ref::<super::tasks::TaskGroupFailure>(),
-    ) {
+    if let (Value::Record(fields), Some(failure)) =
+        (&mut value, task_group_failure_for_error(error))
+    {
         fields.insert("task_group".into(), task_group_value(failure));
     }
     value
@@ -1122,18 +1453,30 @@ fn task_group_value(failure: &super::tasks::TaskGroupFailure) -> Value {
 /// Preserve the typed execution metadata carried by a runtime error.
 pub(crate) fn result_for_error(error: &anyhow::Error) -> ExecutionResult {
     if let Some(failure) = error.downcast_ref::<ExecutionFailure>() {
-        return failure.result.clone();
+        let mut result = failure.result.clone();
+        if let Some(context) = error.downcast_ref::<FinallyUnwindContext>() {
+            retain_unwind_context(&mut result, context);
+        }
+        return result;
     }
     if let Some(error) = error.downcast_ref::<super::AppletInvocationError>() {
         return result_for_error(&error.source);
     }
 
-    if let Some(error) = error.downcast_ref::<super::jobs::JobSpawnFailure>() {
-        return error.result.clone();
+    if let Some(job) = error.downcast_ref::<super::jobs::JobSpawnFailure>() {
+        let mut result = job.result.clone();
+        if let Some(context) = error.downcast_ref::<FinallyUnwindContext>() {
+            retain_unwind_context(&mut result, context);
+        }
+        return result;
     }
 
     if let Some(failure) = error.downcast_ref::<super::tasks::TaskGroupFailure>() {
-        return task_group_failure_result(failure);
+        let mut result = task_group_failure_result(failure);
+        if let Some(context) = error.downcast_ref::<FinallyUnwindContext>() {
+            retain_unwind_context(&mut result, context);
+        }
+        return result;
     }
 
     if let Some(command) = error.downcast_ref::<super::CommandFailed>() {
@@ -1144,15 +1487,36 @@ pub(crate) fn result_for_error(error: &anyhow::Error) -> ExecutionResult {
         return result;
     }
 
-    if error.downcast_ref::<super::CommandTimedOut>().is_some() {
-        return ExecutionResult::runtime_failure(
+    if let Some(timed_out) = error.downcast_ref::<super::CommandTimedOut>() {
+        let unwind = error.downcast_ref::<FinallyUnwindContext>();
+        let mut result = ExecutionResult::runtime_failure(
             ExecutionKind::Timeout,
-            error.to_string(),
+            if unwind.is_some() {
+                timed_out.to_string()
+            } else {
+                error.to_string()
+            },
             // A bare runtime deadline can occur after earlier steps have
             // completed, so only a backend that knows no work began may
             // claim NotStarted.
             EffectCertainty::Uncertain,
         );
+        if let Some(context) = unwind {
+            retain_unwind_context(&mut result, context);
+        }
+        return result;
+    }
+
+    if let Some(budget) = error.downcast_ref::<super::control_flow::CleanupBudgetExceeded>() {
+        let mut result = ExecutionResult::runtime_failure(
+            ExecutionKind::CapacityError,
+            budget.to_string(),
+            EffectCertainty::Uncertain,
+        );
+        if let Some(context) = error.downcast_ref::<FinallyUnwindContext>() {
+            retain_unwind_context(&mut result, context);
+        }
+        return result;
     }
 
     if error.downcast_ref::<std::io::Error>().is_some() {
@@ -1163,18 +1527,26 @@ pub(crate) fn result_for_error(error: &anyhow::Error) -> ExecutionResult {
         );
     }
 
-    if let Some(error) = error.downcast_ref::<super::worker_backend::WorkerError>() {
-        return worker_error_result(error, None);
+    if let Some(worker) = error.downcast_ref::<super::worker_backend::WorkerError>() {
+        let mut result = worker_error_result(worker, None);
+        if let Some(context) = error.downcast_ref::<FinallyUnwindContext>() {
+            retain_unwind_context(&mut result, context);
+        }
+        return result;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(error) = error.downcast_ref::<crate::contracts::RemoteError>() {
-        let (kind, message) = remote_error_kind(error);
-        return ExecutionResult::runtime_failure(
+    if let Some(remote) = error.downcast_ref::<crate::contracts::RemoteError>() {
+        let (kind, message) = remote_error_kind(remote);
+        let mut result = ExecutionResult::runtime_failure(
             kind,
             message,
-            remote_effect_certainty(error.effect_certainty),
+            remote_effect_certainty(remote.effect_certainty),
         );
+        if let Some(context) = error.downcast_ref::<FinallyUnwindContext>() {
+            retain_unwind_context(&mut result, context);
+        }
+        return result;
     }
 
     #[cfg(all(feature = "model", not(target_arch = "wasm32")))]
@@ -1341,6 +1713,9 @@ pub fn effect_certainty(error: &anyhow::Error) -> EffectCertainty {
     if let Some(error) = error.downcast_ref::<super::jobs::JobSpawnFailure>() {
         return error.result.effect_certainty;
     }
+    if let Some(failure) = error.downcast_ref::<super::tasks::TaskGroupFailure>() {
+        return task_group_failure_result(failure).effect_certainty;
+    }
     if let Some(error) = error.downcast_ref::<super::CommandFailed>() {
         return command_failure_result(error).effect_certainty;
     }
@@ -1420,8 +1795,14 @@ fn command_failure_result(error: &super::CommandFailed) -> ExecutionResult {
     } else {
         let signal = exit_signal(error.status);
         let exhausted = signal.and_then(resource_limit_signal);
+        let terminal_input = error
+            .stages
+            .iter()
+            .any(|stage| stage.kind == Some(ExecutionKind::TerminalInputRequired));
         let mut result = ExecutionResult::runtime_failure(
-            if exhausted.is_some() {
+            if terminal_input {
+                ExecutionKind::TerminalInputRequired
+            } else if exhausted.is_some() {
                 ExecutionKind::ResourceExhaust
             } else if signal.is_some() {
                 ExecutionKind::Signaled
@@ -2874,5 +3255,254 @@ mod tests {
         // Non-prompting commands
         assert_eq!(detect_interactive_prompt_command("ls", &["-la"]), None);
         assert_eq!(detect_interactive_prompt_command("echo", &["sudo"]), None);
+    }
+
+    #[test]
+    fn execution_kind_categories_and_retryability_are_exhaustive_and_consistent() {
+        let cases = [
+            (ExecutionKind::Success, ErrorCategory::Success, false, false),
+            (ExecutionKind::Absence, ErrorCategory::Absence, false, false),
+            (
+                ExecutionKind::Failure,
+                ErrorCategory::Execution,
+                true,
+                false,
+            ),
+            (
+                ExecutionKind::Retryable,
+                ErrorCategory::Transient,
+                true,
+                true,
+            ),
+            (ExecutionKind::Timeout, ErrorCategory::Timeout, true, true),
+            (
+                ExecutionKind::Cancelled,
+                ErrorCategory::Cancellation,
+                true,
+                false,
+            ),
+            (ExecutionKind::Signaled, ErrorCategory::Signal, true, false),
+            (
+                ExecutionKind::SpawnError,
+                ErrorCategory::Launch,
+                true,
+                false,
+            ),
+            (
+                ExecutionKind::TransportError,
+                ErrorCategory::Transport,
+                true,
+                true,
+            ),
+            (
+                ExecutionKind::ContractDecodeError,
+                ErrorCategory::Contract,
+                true,
+                false,
+            ),
+            (ExecutionKind::IoError, ErrorCategory::Io, true, false),
+            (
+                ExecutionKind::OutputLimit,
+                ErrorCategory::Resource,
+                true,
+                false,
+            ),
+            (
+                ExecutionKind::CapacityError,
+                ErrorCategory::Resource,
+                true,
+                true,
+            ),
+            (
+                ExecutionKind::ResourceExhaust,
+                ErrorCategory::Resource,
+                true,
+                false,
+            ),
+            (
+                ExecutionKind::TerminalInputRequired,
+                ErrorCategory::Interaction,
+                true,
+                false,
+            ),
+            (
+                ExecutionKind::UnknownError,
+                ErrorCategory::Unknown,
+                true,
+                false,
+            ),
+        ];
+        for (kind, category, is_error, potentially_retryable) in cases {
+            assert_eq!(kind.category(), category, "{kind:?}");
+            assert_eq!(kind.category().to_string(), category.as_str(), "{kind:?}");
+            assert_eq!(kind.is_error(), is_error, "{kind:?}");
+            assert_eq!(
+                kind.is_potentially_retryable(),
+                potentially_retryable,
+                "{kind:?}"
+            );
+            assert_eq!(kind.default_code(), kind.as_str(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn error_envelope_synthesizes_metadata_and_respects_effect_certainty() {
+        let outcome = Outcome {
+            status: 75,
+            name: "busy".into(),
+            kind: OutcomeKind::Retryable,
+            effect_certainty: EffectCertainty::NotStarted,
+        };
+        let result = ExecutionResult::from_outcome(
+            outcome.clone(),
+            None,
+            None,
+            None,
+            vec![
+                StageResult::exited(
+                    10,
+                    "upstream",
+                    0,
+                    Outcome {
+                        status: 0,
+                        name: "success".into(),
+                        kind: OutcomeKind::Success,
+                        effect_certainty: EffectCertainty::KnownResponse,
+                    },
+                    None,
+                ),
+                StageResult::exited(11, "worker", 75, outcome, None),
+                StageResult::not_started(12, "downstream"),
+            ],
+        );
+        let env = result.error_envelope(None);
+        assert_eq!(env.kind, ExecutionKind::Retryable);
+        assert_eq!(env.category, ErrorCategory::Transient);
+        assert_eq!(env.code, "temp_fail");
+        assert!(env.retryable);
+        assert_eq!(env.step_line, Some(11));
+        assert_eq!(env.exit_status, Some(75));
+        assert_eq!(env.outcome.as_deref(), Some("busy"));
+
+        let record = fields(env.to_value());
+        assert_eq!(
+            record.get("category"),
+            Some(&Value::String("transient".into()))
+        );
+        assert_eq!(record.get("code"), Some(&Value::String("temp_fail".into())));
+        assert_eq!(record.get("retryable"), Some(&Value::Bool(true)));
+        assert_eq!(record.get("step_line"), Some(&Value::Integer(11)));
+        assert_eq!(record.get("exit_status"), Some(&Value::Integer(75)));
+
+        // Uncertain timeout must never advertise automatic retryability.
+        let uncertain_timeout = ExecutionResult::runtime_failure(
+            ExecutionKind::Timeout,
+            "timed out after launch",
+            EffectCertainty::Uncertain,
+        );
+        assert!(!uncertain_timeout.is_retryable());
+        assert!(!uncertain_timeout.error_envelope(Some(4)).retryable);
+    }
+
+    #[test]
+    fn applet_invocation_wrapper_preserves_timeout_details_and_clean_chain() {
+        let mut inner = ExecutionResult::runtime_failure(
+            ExecutionKind::Timeout,
+            "pipeline timed out",
+            EffectCertainty::Uncertain,
+        );
+        inner.stages.push(StageResult::unknown(17, "slow-tool"));
+        let mut failure = ExecutionFailure::new(inner);
+        failure.timeout = Some(TimeoutDetail {
+            timeout_ms: Some(500),
+            kill_after_ms: Some(100),
+            timeout_signal: Some(crate::ast::TimeoutSignal::Term),
+        });
+        let started = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let wrapped = anyhow::Error::new(super::super::AppletInvocationError {
+            source: anyhow::Error::new(failure).context("running step"),
+            launched_processes: 1,
+        });
+        let wrapped = attach_timeout_elapsed(wrapped, started);
+
+        let caught = fields(error_value(&wrapped));
+        assert_eq!(caught.get("kind"), Some(&Value::String("timeout".into())));
+        assert_eq!(caught.get("timeout_ms"), Some(&Value::Integer(500)));
+        assert_eq!(caught.get("kill_after_ms"), Some(&Value::Integer(100)));
+        assert_eq!(
+            caught.get("timeout_signal"),
+            Some(&Value::String("TERM".into()))
+        );
+        assert!(matches!(caught.get("elapsed_ms"), Some(Value::Integer(ms)) if *ms >= 2));
+
+        let env = error_envelope(&wrapped);
+        assert_eq!(env.category, ErrorCategory::Timeout);
+        assert_eq!(env.code, "timeout");
+        assert_eq!(env.step_line, Some(17));
+        assert_eq!(env.chain, vec!["running step", "pipeline timed out"]);
+        assert_eq!(env.formatted_chain(), "running step: pipeline timed out");
+    }
+
+    #[test]
+    fn finally_unwind_context_is_retained_on_typed_runtime_failures() {
+        let prior = anyhow!("primary step failed");
+        let failure = ExecutionFailure::new(ExecutionResult::runtime_failure(
+            ExecutionKind::IoError,
+            "cleanup io failed",
+            EffectCertainty::Uncertain,
+        ));
+        let error = anyhow::Error::new(failure).context(FinallyUnwindContext::new(&prior));
+        let caught = fields(error_value(&error));
+        let Some(Value::String(message)) = caught.get("message") else {
+            panic!("expected a message");
+        };
+        assert!(message.contains("primary step failed"), "{message}");
+        assert!(message.contains("cleanup io failed"), "{message}");
+
+        let budget = anyhow::Error::new(super::super::control_flow::CleanupBudgetExceeded {
+            after_success: false,
+        })
+        .context(FinallyUnwindContext::new(&prior));
+        let budget_caught = fields(error_value(&budget));
+        assert_eq!(
+            budget_caught.get("kind"),
+            Some(&Value::String("capacity_error".into()))
+        );
+        let Some(Value::String(budget_msg)) = budget_caught.get("message") else {
+            panic!("expected a message");
+        };
+        assert!(budget_msg.contains("primary step failed"), "{budget_msg}");
+        assert!(budget_msg.contains("cleanup step budget"), "{budget_msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_failure_preserves_terminal_input_required_classification() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let error = super::super::CommandFailed {
+            line: 6,
+            operation: "sudo".into(),
+            status: std::process::ExitStatus::from_raw(libc::SIGTTIN),
+            outcome: None,
+            diagnostic: "stopped waiting for terminal input".into(),
+            stderr: None,
+            stdout: None,
+            stages: vec![StageResult::terminal_input_required(
+                6,
+                "sudo",
+                Some(libc::SIGTTIN),
+                None,
+            )],
+        };
+        let env = error_envelope(&anyhow::Error::new(error));
+        assert_eq!(env.kind, ExecutionKind::TerminalInputRequired);
+        assert_eq!(env.category, ErrorCategory::Interaction);
+        assert_eq!(env.signal, Some(libc::SIGTTIN));
+        assert_eq!(env.signal_name.as_deref(), Some("SIGTTIN"));
+        assert_eq!(env.code, "SIGTTIN");
+        assert_eq!(env.step_line, Some(6));
+        assert_eq!(env.exit_status, None);
     }
 }

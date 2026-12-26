@@ -6,12 +6,29 @@ Each benchmark writes its own program into a temporary directory and runs it thr
 POSIX, the peak resident set size of each run. A checkpointed benchmark gets a fresh
 checkpoint directory on every run, so no run resumes another run's journal.
 
-The budget file holds `<name>_median_ms` and `<name>_max_rss_kb`. A null or missing
-budget reports the value without enforcing it. Benchmarks that need a POSIX tool are
-marked as such and skipped elsewhere. Python 3.9+, standard library only.
+The budget file holds `<name>_median_ms` and `<name>_max_rss_kb` (plus optional
+`<name>_p95_ms`, `<name>_max_threads`, and
+`parallel_native_idle_group_max_wakeups_per_sec`). A null or missing budget reports
+the value without enforcing it. Benchmarks that need a POSIX tool are marked as such
+and skipped elsewhere.
+
+Deterministic offline modes require no built binary:
+  --check-report REPORT.json --budget BUDGET.json
+      Verify a saved benchmark report against latency (ms/us), RSS (KiB),
+      thread-count, and idle wakeup budgets.
+  --compare BASELINE.json CANDIDATE.json --tolerance PCT [--budget BUDGET.json]
+      Compare two saved benchmark reports and fail when latency, RSS, threads,
+      or idle wakeup rate regress by more than PCT percent.
+
+Structured JSON output conforms to `protocol: "execute.bench-budget/1"`.
+Exit codes: 0 pass, 1 regression or budget breach, 2 invalid input.
+Python 3.9+, standard library only.
 """
+from __future__ import annotations
+
 import argparse
 import json
+import math
 import os
 import signal
 import statistics
@@ -20,9 +37,17 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_latency import percentile, run_once  # noqa: E402
+
+PROTOCOL = "execute.bench-budget/1"
+EXIT_OK = 0
+EXIT_BREACH = 1
+EXIT_INVALID = 2
+REGRESSION_EPS = 1e-12
+DEFAULT_TOLERANCE_PCT = 0.0
 
 PIPE_1MB_BYTES = 1048576
 PARALLEL_ITEMS = 32
@@ -90,6 +115,731 @@ BENCHMARKS = [
     ("parallel_limit_8", parallel_limit_8, False, "32 parallel elements at limit 8"),
     ("parallel_each_10000", parallel_each_10000, False, "10,000 in-process parallel elements at limit 64"),
 ]
+
+BENCHMARK_DESCRIPTIONS = {name: desc for name, _, _, desc in BENCHMARKS}
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+    )
+
+
+def _require_non_negative(value: Any, label: str) -> float:
+    if not _is_finite_number(value) or value < 0:
+        raise ValueError(f"{label} must be a non-negative finite number, got {value!r}")
+    return float(value)
+
+
+def _require_positive(value: Any, label: str) -> float:
+    if not _is_finite_number(value) or value <= 0:
+        raise ValueError(f"{label} must be a positive finite number, got {value!r}")
+    return float(value)
+
+
+def _read_json_object(path: Path, kind: str) -> dict[str, Any]:
+    if not path.is_file():
+        raise ValueError(f"{kind} file {path} does not exist")
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError(f"could not read {kind} file {path}: {error}") from error
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise ValueError(f"invalid JSON in {kind} file {path}: {error}") from error
+    if not isinstance(data, dict):
+        raise ValueError(f"{kind} file {path} must contain a JSON object")
+    return data
+
+
+def validate_budget(budget: Any, source: str = "budget") -> dict[str, Any]:
+    """Validate a budget mapping.
+
+    Every key other than ``note`` must be ``null`` (reported, not enforced) or
+    a positive finite number (booleans are rejected).
+    """
+    if not isinstance(budget, dict):
+        raise ValueError(f"{source} must be a JSON object")
+    validated: dict[str, Any] = {}
+    for key, value in budget.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"{source}: budget keys must be non-empty strings")
+        if key == "note":
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{source}: 'note' must be a string")
+            validated[key] = value
+            continue
+        if value is None:
+            validated[key] = None
+            continue
+        validated[key] = _require_positive(value, f"{source}[{key!r}]")
+    return validated
+
+
+def load_budget(path: Path) -> dict[str, Any]:
+    return validate_budget(_read_json_object(path, "budget"), source=str(path))
+
+
+def _normalize_latency_pair(
+    entry: dict[str, Any], ms_key: str, us_key: str, context: str
+) -> tuple[float | None, float | None]:
+    has_ms = ms_key in entry and entry[ms_key] is not None
+    has_us = us_key in entry and entry[us_key] is not None
+    if not has_ms and not has_us:
+        return None, None
+    ms_val = _require_non_negative(entry[ms_key], f"{context}.{ms_key}") if has_ms else None
+    us_val = _require_non_negative(entry[us_key], f"{context}.{us_key}") if has_us else None
+    if ms_val is not None and us_val is not None:
+        expected_ms = us_val / 1000.0
+        if abs(ms_val - expected_ms) > max(1e-6, abs(ms_val) * 1e-3):
+            raise ValueError(
+                f"{context}: conflicting {ms_key}={ms_val} and {us_key}={us_val}"
+            )
+    elif ms_val is not None:
+        us_val = ms_val * 1000.0
+    else:
+        ms_val = us_val / 1000.0
+    return ms_val, us_val
+
+
+def normalize_report(data: Any, source: str = "report") -> dict[str, Any]:
+    """Validate and normalize a benchmark report dictionary.
+
+    Accepts either ``benchmarks`` (this tool's ``execute.bench-budget/1`` format)
+    or ``results`` (matching ``check_latency.py`` output). Latency metrics may be
+    supplied in milliseconds (``median_ms``/``p95_ms``) or microseconds
+    (``median_us``/``p95_us``).
+    """
+    if not isinstance(data, dict):
+        raise ValueError(f"{source} must be a JSON object")
+    if "protocol" in data and data["protocol"] is not None:
+        if data["protocol"] != PROTOCOL:
+            raise ValueError(
+                f"{source}: unsupported protocol {data['protocol']!r} (expected {PROTOCOL!r})"
+            )
+
+    if "benchmarks" in data:
+        raw_benchmarks = data["benchmarks"]
+    elif "results" in data:
+        raw_benchmarks = data["results"]
+    else:
+        raise ValueError(f"{source} must contain a 'benchmarks' or 'results' object")
+
+    if not isinstance(raw_benchmarks, dict):
+        raise ValueError(f"{source}: 'benchmarks' must be a JSON object")
+
+    benchmarks: dict[str, dict[str, Any]] = {}
+    for name, entry in raw_benchmarks.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"{source}: benchmark names must be non-empty strings")
+        if not isinstance(entry, dict):
+            raise ValueError(f"{source}.benchmarks[{name!r}] must be a JSON object")
+        ctx = f"{source}.benchmarks[{name!r}]"
+        median_ms, median_us = _normalize_latency_pair(entry, "median_ms", "median_us", ctx)
+        p95_ms, p95_us = _normalize_latency_pair(entry, "p95_ms", "p95_us", ctx)
+        if median_ms is None and p95_ms is None:
+            raise ValueError(f"{ctx} must specify median_ms/median_us or p95_ms/p95_us")
+        max_rss_kb = None
+        if "max_rss_kb" in entry and entry["max_rss_kb"] is not None:
+            max_rss_kb = _require_non_negative(entry["max_rss_kb"], f"{ctx}.max_rss_kb")
+        runs = None
+        if "runs" in entry and entry["runs"] is not None:
+            if isinstance(entry["runs"], bool) or not isinstance(entry["runs"], int) or entry["runs"] < 1:
+                raise ValueError(f"{ctx}.runs must be a positive integer, got {entry['runs']!r}")
+            runs = entry["runs"]
+        max_threads = None
+        if "max_threads" in entry and entry["max_threads"] is not None:
+            if (
+                isinstance(entry["max_threads"], bool)
+                or not isinstance(entry["max_threads"], (int, float))
+                or not math.isfinite(entry["max_threads"])
+                or entry["max_threads"] <= 0
+            ):
+                raise ValueError(
+                    f"{ctx}.max_threads must be a positive number, got {entry['max_threads']!r}"
+                )
+            max_threads = int(entry["max_threads"]) if float(entry["max_threads"]).is_integer() else float(entry["max_threads"])
+        normalized: dict[str, Any] = {
+            "median_ms": median_ms,
+            "median_us": median_us,
+            "p95_ms": p95_ms,
+            "p95_us": p95_us,
+            "max_rss_kb": max_rss_kb,
+            "runs": runs,
+        }
+        if max_threads is not None:
+            normalized["max_threads"] = max_threads
+        benchmarks[name] = normalized
+
+    idle_group = None
+    if "parallel_native_idle_group" in data and data["parallel_native_idle_group"] is not None:
+        raw_idle = data["parallel_native_idle_group"]
+        if not isinstance(raw_idle, dict):
+            raise ValueError(f"{source}.parallel_native_idle_group must be a JSON object")
+        wake_rate = _require_non_negative(
+            raw_idle.get("wake_rate_per_sec"),
+            f"{source}.parallel_native_idle_group.wake_rate_per_sec",
+        )
+        wake_count = None
+        if "wake_count" in raw_idle and raw_idle["wake_count"] is not None:
+            wake_count = _require_non_negative(
+                raw_idle["wake_count"],
+                f"{source}.parallel_native_idle_group.wake_count",
+            )
+        elapsed_s = None
+        if "elapsed_s" in raw_idle and raw_idle["elapsed_s"] is not None:
+            elapsed_s = _require_positive(
+                raw_idle["elapsed_s"],
+                f"{source}.parallel_native_idle_group.elapsed_s",
+            )
+        idle_group = {
+            "wake_rate_per_sec": wake_rate,
+            "wake_count": wake_count,
+            "elapsed_s": elapsed_s,
+        }
+
+    if not benchmarks and idle_group is None:
+        raise ValueError(f"{source} contains no benchmark entries")
+
+    result: dict[str, Any] = {
+        "protocol": PROTOCOL,
+        "benchmarks": benchmarks,
+    }
+    if idle_group is not None:
+        result["parallel_native_idle_group"] = idle_group
+    if isinstance(data.get("metadata"), dict):
+        result["metadata"] = data["metadata"]
+    return result
+
+
+def load_report(path: Path) -> dict[str, Any]:
+    return normalize_report(_read_json_object(path, "report"), source=str(path))
+
+
+def _budget_metric_limit(budget: dict[str, Any], name: str, metric: str) -> float | None:
+    if metric == "median_ms":
+        if budget.get(f"{name}_median_ms") is not None:
+            return float(budget[f"{name}_median_ms"])
+        if budget.get(f"{name}_median_us") is not None:
+            return float(budget[f"{name}_median_us"]) / 1000.0
+        return None
+    if metric == "p95_ms":
+        if budget.get(f"{name}_p95_ms") is not None:
+            return float(budget[f"{name}_p95_ms"])
+        if budget.get(f"{name}_p95_us") is not None:
+            return float(budget[f"{name}_p95_us"]) / 1000.0
+        return None
+    value = budget.get(f"{name}_{metric}")
+    return None if value is None else float(value)
+
+
+def _check_entry(
+    benchmark: str,
+    metric: str,
+    unit: str,
+    value: float | None,
+    limit: float | None,
+    *,
+    effective_limit: float | None = None,
+    message: str | None = None,
+) -> dict[str, Any]:
+    if value is None:
+        status = "skipped"
+    elif limit is None:
+        status = "unbounded"
+    else:
+        bound = limit if effective_limit is None else effective_limit
+        status = "pass" if value <= bound + REGRESSION_EPS else "fail"
+    entry: dict[str, Any] = {
+        "benchmark": benchmark,
+        "metric": metric,
+        "unit": unit,
+        "value": value,
+        "limit": limit,
+        "status": status,
+    }
+    if effective_limit is not None and effective_limit != limit:
+        entry["effective_limit"] = effective_limit
+    if metric in ("median_ms", "p95_ms"):
+        entry["value_us"] = None if value is None else value * 1000.0
+        entry["limit_us"] = None if limit is None else limit * 1000.0
+    if message:
+        entry["message"] = message
+    return entry
+
+
+def evaluate_budget(
+    report: dict[str, Any],
+    budget: dict[str, Any],
+    *,
+    mode: str = "check-report",
+    budget_source: str | None = None,
+    report_source: str | None = None,
+    paired_comparison: dict[str, Any] | None = None,
+    extra_failures: list[str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a normalized benchmark report against a validated budget dict."""
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = list(extra_failures or [])
+
+    for name, measured in report["benchmarks"].items():
+        if measured.get("median_ms") is not None:
+            limit = _budget_metric_limit(budget, name, "median_ms")
+            entry = _check_entry(name, "median_ms", "ms", measured["median_ms"], limit)
+            checks.append(entry)
+            if entry["status"] == "fail":
+                failures.append(
+                    f"{name} median {measured['median_ms']:.3f} ms ({measured['median_ms'] * 1000.0:.1f} us) "
+                    f"exceeds {limit} ms"
+                )
+        if measured.get("p95_ms") is not None:
+            p95_limit = _budget_metric_limit(budget, name, "p95_ms")
+            if p95_limit is not None:
+                entry = _check_entry(name, "p95_ms", "ms", measured["p95_ms"], p95_limit)
+                checks.append(entry)
+                if entry["status"] == "fail":
+                    failures.append(
+                        f"{name} p95 {measured['p95_ms']:.3f} ms ({measured['p95_ms'] * 1000.0:.1f} us) "
+                        f"exceeds {p95_limit} ms"
+                    )
+        rss_limit = _budget_metric_limit(budget, name, "max_rss_kb")
+        rss_value = measured.get("max_rss_kb")
+        if rss_value is not None or rss_limit is not None:
+            entry = _check_entry(name, "max_rss_kb", "KiB", rss_value, rss_limit)
+            checks.append(entry)
+            if entry["status"] == "fail":
+                failures.append(
+                    f"{name} peak RSS {rss_value:.0f} KiB exceeds {rss_limit:.0f} KiB"
+                )
+        if "max_threads" in measured:
+            thread_limit = _budget_metric_limit(budget, name, "max_threads")
+            entry = _check_entry(name, "max_threads", "threads", measured["max_threads"], thread_limit)
+            checks.append(entry)
+            if entry["status"] == "fail":
+                failures.append(
+                    f"{name} peak threads {measured['max_threads']} exceeds {thread_limit:g}"
+                )
+
+    idle = report.get("parallel_native_idle_group")
+    if idle is not None:
+        wake_limit = budget.get("parallel_native_idle_group_max_wakeups_per_sec")
+        wake_rate = idle["wake_rate_per_sec"]
+        elapsed_s = idle.get("elapsed_s")
+        # The two /proc snapshots bound the sample, so a scheduler timeout can
+        # land at either edge. Allow one boundary switch when elapsed_s is known.
+        boundary_tolerance = (1.0 / elapsed_s) if elapsed_s else 0.0
+        effective_limit = (
+            (float(wake_limit) + boundary_tolerance) if wake_limit is not None else None
+        )
+        entry = _check_entry(
+            "parallel_native_idle_group",
+            "wake_rate_per_sec",
+            "wakeups/s",
+            wake_rate,
+            None if wake_limit is None else float(wake_limit),
+            effective_limit=effective_limit,
+        )
+        checks.append(entry)
+        if entry["status"] == "fail":
+            suffix = " beyond one boundary switch" if boundary_tolerance > 0 else ""
+            failures.append(
+                f"parallel native idle group wake rate {wake_rate:.1f}/s "
+                f"exceeds {wake_limit}/s{suffix}"
+            )
+
+    summary = {
+        "total_checks": len(checks),
+        "passed": sum(1 for c in checks if c["status"] == "pass"),
+        "failed": sum(1 for c in checks if c["status"] == "fail"),
+        "unbounded": sum(1 for c in checks if c["status"] == "unbounded"),
+        "skipped": sum(1 for c in checks if c["status"] == "skipped"),
+    }
+    payload: dict[str, Any] = {
+        "protocol": PROTOCOL,
+        "mode": mode,
+        "status": "fail" if failures else "pass",
+        "summary": summary,
+        "benchmarks": report["benchmarks"],
+        "checks": checks,
+        "failures": failures,
+    }
+    if idle is not None:
+        payload["parallel_native_idle_group"] = idle
+    if paired_comparison is not None:
+        payload["paired_comparison"] = paired_comparison
+    if budget_source is not None:
+        payload["budget_source"] = budget_source
+    if report_source is not None:
+        payload["report_source"] = report_source
+    return payload
+
+
+def _compare_metric(
+    benchmark: str,
+    metric: str,
+    unit: str,
+    baseline_val: float,
+    candidate_val: float,
+    tolerance_pct: float,
+) -> dict[str, Any]:
+    delta = candidate_val - baseline_val
+    if baseline_val > 0:
+        pct_change: float | None = (delta / baseline_val) * 100.0
+        max_allowed = baseline_val * (1.0 + tolerance_pct / 100.0)
+        regressed = candidate_val > max_allowed + REGRESSION_EPS
+    else:
+        pct_change = 0.0 if candidate_val == 0 else None
+        max_allowed = 0.0
+        regressed = candidate_val > REGRESSION_EPS
+    entry: dict[str, Any] = {
+        "benchmark": benchmark,
+        "metric": metric,
+        "unit": unit,
+        "baseline": baseline_val,
+        "candidate": candidate_val,
+        "delta": delta,
+        "pct_change": pct_change,
+        "max_allowed": max_allowed,
+        "tolerance_pct": tolerance_pct,
+        "status": "fail" if regressed else "pass",
+    }
+    if metric in ("median_ms", "p95_ms"):
+        entry["baseline_us"] = baseline_val * 1000.0
+        entry["candidate_us"] = candidate_val * 1000.0
+        entry["delta_us"] = delta * 1000.0
+    return entry
+
+
+def compare_reports(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    tolerance_pct: float = DEFAULT_TOLERANCE_PCT,
+    *,
+    budget: dict[str, Any] | None = None,
+    baseline_source: str | None = None,
+    candidate_source: str | None = None,
+    budget_source: str | None = None,
+) -> dict[str, Any]:
+    """Compare two normalized benchmark reports for latency/RSS/thread regressions."""
+    tolerance = _require_non_negative(tolerance_pct, "tolerance")
+    base_benches = baseline["benchmarks"]
+    cand_benches = candidate["benchmarks"]
+    common_names = [name for name in base_benches if name in cand_benches]
+    missing_in_candidate = [name for name in base_benches if name not in cand_benches]
+    missing_in_baseline = [name for name in cand_benches if name not in base_benches]
+
+    base_idle = baseline.get("parallel_native_idle_group")
+    cand_idle = candidate.get("parallel_native_idle_group")
+    has_idle_pair = base_idle is not None and cand_idle is not None
+
+    if not common_names and not has_idle_pair:
+        raise ValueError("baseline and candidate reports share no common benchmarks")
+
+    comparisons: list[dict[str, Any]] = []
+    failures: list[str] = []
+
+    metric_specs = (
+        ("median_ms", "ms"),
+        ("p95_ms", "ms"),
+        ("max_rss_kb", "KiB"),
+        ("max_threads", "threads"),
+    )
+    for name in common_names:
+        b = base_benches[name]
+        c = cand_benches[name]
+        for metric, unit in metric_specs:
+            b_val = b.get(metric)
+            c_val = c.get(metric)
+            if b_val is None or c_val is None:
+                continue
+            entry = _compare_metric(name, metric, unit, float(b_val), float(c_val), tolerance)
+            comparisons.append(entry)
+            if entry["status"] == "fail":
+                if entry["pct_change"] is None:
+                    pct_text = "from 0"
+                else:
+                    pct_text = f"{entry['pct_change']:+.2f}%"
+                failures.append(
+                    f"{name} {metric} regressed: {b_val:g} -> {c_val:g} {unit} "
+                    f"({pct_text}, tolerance +{tolerance:g}%)"
+                )
+
+    if has_idle_pair:
+        entry = _compare_metric(
+            "parallel_native_idle_group",
+            "wake_rate_per_sec",
+            "wakeups/s",
+            float(base_idle["wake_rate_per_sec"]),
+            float(cand_idle["wake_rate_per_sec"]),
+            tolerance,
+        )
+        comparisons.append(entry)
+        if entry["status"] == "fail":
+            pct_text = "from 0" if entry["pct_change"] is None else f"{entry['pct_change']:+.2f}%"
+            failures.append(
+                f"parallel_native_idle_group wake_rate_per_sec regressed: "
+                f"{base_idle['wake_rate_per_sec']:g} -> {cand_idle['wake_rate_per_sec']:g} wakeups/s "
+                f"({pct_text}, tolerance +{tolerance:g}%)"
+            )
+
+    if not comparisons:
+        raise ValueError("baseline and candidate reports share no comparable metrics")
+
+    budget_result = None
+    if budget is not None:
+        budget_result = evaluate_budget(
+            candidate,
+            budget,
+            mode="compare",
+            budget_source=budget_source,
+            report_source=candidate_source,
+        )
+        failures.extend(budget_result["failures"])
+
+    summary: dict[str, Any] = {
+        "total_comparisons": len(comparisons),
+        "passed": sum(1 for item in comparisons if item["status"] == "pass"),
+        "failed": sum(1 for item in comparisons if item["status"] == "fail"),
+        "missing_in_candidate": len(missing_in_candidate),
+        "missing_in_baseline": len(missing_in_baseline),
+    }
+    if budget_result is not None:
+        summary["budget_checks"] = budget_result["summary"]
+
+    payload: dict[str, Any] = {
+        "protocol": PROTOCOL,
+        "mode": "compare",
+        "status": "fail" if failures else "pass",
+        "tolerance_pct": tolerance,
+        "summary": summary,
+        "comparisons": comparisons,
+        "missing_in_candidate": missing_in_candidate,
+        "missing_in_baseline": missing_in_baseline,
+        "failures": failures,
+    }
+    if budget_result is not None:
+        payload["budget_checks"] = budget_result["checks"]
+    if baseline_source is not None:
+        payload["baseline_source"] = baseline_source
+    if candidate_source is not None:
+        payload["candidate_source"] = candidate_source
+    if budget_source is not None:
+        payload["budget_source"] = budget_source
+    return payload
+
+
+def _fmt_metric(value: float | None, unit: str) -> str:
+    if value is None:
+        return "n/a"
+    if unit == "ms":
+        return f"{value:.3f} ms ({value * 1000.0:.1f} us)"
+    if unit == "KiB":
+        return f"{value:.0f} KiB"
+    if unit == "threads":
+        return f"{value:g}"
+    if unit == "wakeups/s":
+        return f"{value:.2f}/s"
+    return f"{value:g} {unit}"
+
+
+def render_json(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+
+def render_markdown(payload: dict[str, Any]) -> str:
+    mode = payload.get("mode", "check-report")
+    status = str(payload.get("status", "unknown")).upper()
+    lines = [
+        "## Benchmark Budget Report",
+        "",
+        f"- **Protocol:** `{payload.get('protocol', PROTOCOL)}`",
+        f"- **Mode:** `{mode}`",
+        f"- **Status:** **{status}**",
+    ]
+    if mode == "compare":
+        tolerance = payload.get("tolerance_pct", 0.0)
+        summary = payload.get("summary", {})
+        lines.append(f"- **Tolerance:** `+{tolerance:g}%`")
+        lines.append(
+            f"- **Comparisons:** {summary.get('passed', 0)} passed, "
+            f"{summary.get('failed', 0)} failed / {summary.get('total_comparisons', 0)} total"
+        )
+        lines.extend([
+            "",
+            "| Benchmark | Metric | Baseline | Candidate | Delta | Change | Status |",
+            "| --- | --- | ---: | ---: | ---: | ---: | --- |",
+        ])
+        for item in payload.get("comparisons", []):
+            unit = item["unit"]
+            delta_str = _fmt_metric(abs(item["delta"]), unit)
+            sign = "+" if item["delta"] > 0 else ("-" if item["delta"] < 0 else "")
+            if unit == "ms":
+                delta_str = f"{sign}{abs(item['delta']):.3f} ms ({sign}{abs(item['delta']) * 1000.0:.1f} us)"
+            elif unit == "KiB":
+                delta_str = f"{sign}{abs(item['delta']):.0f} KiB"
+            elif unit == "wakeups/s":
+                delta_str = f"{sign}{abs(item['delta']):.2f}/s"
+            else:
+                delta_str = f"{sign}{abs(item['delta']):g}"
+            pct = item.get("pct_change")
+            pct_str = "n/a" if pct is None else f"{pct:+.2f}%"
+            lines.append(
+                f"| `{item['benchmark']}` | `{item['metric']}` | "
+                f"{_fmt_metric(item['baseline'], unit)} | "
+                f"{_fmt_metric(item['candidate'], unit)} | "
+                f"{delta_str} | {pct_str} | {item['status'].upper()} |"
+            )
+        missing_cand = payload.get("missing_in_candidate") or []
+        missing_base = payload.get("missing_in_baseline") or []
+        if missing_cand:
+            lines.append("")
+            lines.append("Missing in candidate: " + ", ".join(f"`{n}`" for n in missing_cand))
+        if missing_base:
+            lines.append("")
+            lines.append("Missing in baseline: " + ", ".join(f"`{n}`" for n in missing_base))
+        budget_checks = payload.get("budget_checks")
+        if budget_checks:
+            lines.extend([
+                "",
+                "### Candidate Budget Checks",
+                "",
+                "| Benchmark | Metric | Value | Limit | Status |",
+                "| --- | --- | ---: | ---: | --- |",
+            ])
+            for check in budget_checks:
+                unit = check["unit"]
+                lines.append(
+                    f"| `{check['benchmark']}` | `{check['metric']}` | "
+                    f"{_fmt_metric(check['value'], unit)} | "
+                    f"{_fmt_metric(check['limit'], unit)} | "
+                    f"{check['status'].upper()} |"
+                )
+    else:
+        summary = payload.get("summary", {})
+        lines.append(
+            f"- **Checks:** {summary.get('passed', 0)} passed, "
+            f"{summary.get('failed', 0)} failed, "
+            f"{summary.get('unbounded', 0)} unbounded, "
+            f"{summary.get('skipped', 0)} skipped"
+        )
+        lines.extend([
+            "",
+            "| Benchmark | Metric | Value | Limit | Status |",
+            "| --- | --- | ---: | ---: | --- |",
+        ])
+        for check in payload.get("checks", []):
+            unit = check["unit"]
+            lines.append(
+                f"| `{check['benchmark']}` | `{check['metric']}` | "
+                f"{_fmt_metric(check['value'], unit)} | "
+                f"{_fmt_metric(check['limit'], unit)} | "
+                f"{check['status'].upper()} |"
+            )
+
+    failures = payload.get("failures") or []
+    if failures:
+        lines.extend(["", "### Failures", ""])
+        for failure in failures:
+            lines.append(f"- {failure}")
+    return "\n".join(lines) + "\n"
+
+
+def _render_text(payload: dict[str, Any]) -> str:
+    mode = payload.get("mode", "check-report")
+    lines: list[str] = []
+    if mode == "compare":
+        tolerance = payload.get("tolerance_pct", 0.0)
+        lines.append(f"Benchmark regression comparison (tolerance +{tolerance:g}%):")
+        for item in payload.get("comparisons", []):
+            unit = item["unit"]
+            pct = item.get("pct_change")
+            pct_str = "from 0" if pct is None else f"{pct:+.2f}%"
+            lines.append(
+                f"  {item['benchmark']} {item['metric']}: "
+                f"{_fmt_metric(item['baseline'], unit)} -> {_fmt_metric(item['candidate'], unit)} "
+                f"({pct_str}) [{item['status'].upper()}]"
+            )
+        budget_checks = payload.get("budget_checks") or []
+        if budget_checks:
+            lines.append("Candidate budget checks:")
+            for check in budget_checks:
+                unit = check["unit"]
+                lines.append(
+                    f"  {check['benchmark']} {check['metric']}: "
+                    f"{_fmt_metric(check['value'], unit)} vs {_fmt_metric(check['limit'], unit)} "
+                    f"[{check['status'].upper()}]"
+                )
+    else:
+        for name, measured in payload.get("benchmarks", {}).items():
+            desc = BENCHMARK_DESCRIPTIONS.get(name, name)
+            parts = []
+            if measured.get("median_ms") is not None:
+                parts.append(f"median {measured['median_ms']:.1f} ms")
+            if measured.get("p95_ms") is not None:
+                parts.append(f"p95 {measured['p95_ms']:.1f} ms")
+            if measured.get("runs") is not None:
+                parts.append(f"over {measured['runs']} runs")
+            lines.append(f"{name}: {desc}: {', '.join(parts)}")
+            if "max_threads" in measured:
+                lines.append(f"  peak live process threads: {measured['max_threads']}")
+            if measured.get("max_rss_kb") is None:
+                lines.append("  peak RSS: not measured on this platform")
+            else:
+                lines.append(f"  peak RSS {measured['max_rss_kb']:.0f} KiB")
+        for check in payload.get("checks", []):
+            if check["status"] == "pass":
+                lines.append(
+                    f"  within budget: {check['benchmark']} {check['metric']} "
+                    f"{_fmt_metric(check['value'], check['unit'])} <= "
+                    f"{_fmt_metric(check['limit'], check['unit'])}"
+                )
+            elif check["status"] == "unbounded":
+                lines.append(
+                    f"  no {check['benchmark']}_{check['metric']} budget recorded; "
+                    "reported, not enforced"
+                )
+        paired = payload.get("paired_comparison")
+        if paired is not None:
+            lines.append(
+                f"parallel_each_10000 paired comparison: "
+                f"baseline {paired['baseline_ms']:.1f} ms, "
+                f"candidate {paired['candidate_ms']:.1f} ms"
+            )
+            if paired["status"] == "pass":
+                lines.append("  candidate is at least 2x faster than the baseline")
+        idle = payload.get("parallel_native_idle_group")
+        if idle is not None:
+            count_text = (
+                f"{int(idle['wake_count'])}" if idle.get("wake_count") is not None else "n/a"
+            )
+            elapsed_text = (
+                f"{idle['elapsed_s']:.1f} s" if idle.get("elapsed_s") is not None else "n/a"
+            )
+            lines.append(
+                f"parallel native idle group: {count_text} voluntary process context switches "
+                f"over {elapsed_text} ({idle['wake_rate_per_sec']:.1f}/s) across 64 slow native elements"
+            )
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def _emit_payload(payload: dict[str, Any], args: argparse.Namespace) -> None:
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(render_json(payload), encoding="utf-8")
+    if args.md_out is not None:
+        args.md_out.parent.mkdir(parents=True, exist_ok=True)
+        args.md_out.write_text(render_markdown(payload), encoding="utf-8")
+    if args.json:
+        sys.stdout.write(render_json(payload))
+    elif args.markdown:
+        sys.stdout.write(render_markdown(payload))
+    else:
+        sys.stdout.write(_render_text(payload))
+    for failure in payload.get("failures", []):
+        print(f"error: {failure}", file=sys.stderr)
 
 
 def measure(binary, manifests, source, checkpointed, runs, warmup, directory, name):
@@ -220,30 +970,138 @@ def measure_parallel_native_wake_rate(binary, manifests, directory):
                     process.wait()
 
 
-def main(argv=None):
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("binary", type=Path)
-    parser.add_argument("budget", type=Path)
+    parser.add_argument("binary", nargs="?", type=Path, help="built execute binary (live mode)")
+    parser.add_argument("budget", nargs="?", type=Path, help="budget JSON file (live mode)")
+    parser.add_argument(
+        "--check-report",
+        type=Path,
+        metavar="REPORT",
+        help="validate a saved benchmark report JSON against --budget without running binaries",
+    )
+    parser.add_argument(
+        "--budget",
+        dest="budget_file",
+        type=Path,
+        help="budget JSON file for --check-report or optional ceiling check in --compare",
+    )
+    parser.add_argument(
+        "--compare",
+        nargs=2,
+        type=Path,
+        metavar=("BASELINE", "CANDIDATE"),
+        help="compare two saved benchmark reports for latency/RSS regressions",
+    )
+    parser.add_argument(
+        "--tolerance",
+        type=float,
+        default=DEFAULT_TOLERANCE_PCT,
+        metavar="PCT",
+        help="allowed regression percentage in --compare mode (default: 0.0)",
+    )
+    parser.add_argument("--json", action="store_true", help="emit structured JSON report to stdout")
+    parser.add_argument("--markdown", action="store_true", help="emit Markdown summary report to stdout")
+    parser.add_argument("--json-out", type=Path, help="write structured JSON report to a file")
+    parser.add_argument("--md-out", type=Path, help="write Markdown summary report to a file")
     parser.add_argument("--manifest-dir", type=Path, help="select an explicit manifest directory")
     parser.add_argument("--baseline-binary", type=Path)
     parser.add_argument("--runs", type=int, default=10)
     parser.add_argument("--warmup", type=int, default=1)
+    return parser
+
+
+def main(argv=None):
+    parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.json and args.markdown:
+        print("error: --json and --markdown are mutually exclusive on stdout", file=sys.stderr)
+        return EXIT_INVALID
+    if args.check_report is not None and args.compare is not None:
+        print("error: --check-report and --compare cannot be used together", file=sys.stderr)
+        return EXIT_INVALID
+    if not _is_finite_number(args.tolerance) or args.tolerance < 0:
+        print("error: --tolerance must be a non-negative finite number", file=sys.stderr)
+        return EXIT_INVALID
+
+    if args.check_report is not None:
+        budget_path = args.budget_file or args.budget
+        if budget_path is None:
+            print("error: --check-report requires --budget", file=sys.stderr)
+            return EXIT_INVALID
+        try:
+            report = load_report(args.check_report)
+            budget = load_budget(budget_path)
+            payload = evaluate_budget(
+                report,
+                budget,
+                mode="check-report",
+                budget_source=str(budget_path),
+                report_source=str(args.check_report),
+            )
+        except ValueError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return EXIT_INVALID
+        _emit_payload(payload, args)
+        return EXIT_BREACH if payload["failures"] else EXIT_OK
+
+    if args.compare is not None:
+        baseline_path, candidate_path = args.compare
+        budget_path = args.budget_file or args.budget
+        try:
+            baseline = load_report(baseline_path)
+            candidate = load_report(candidate_path)
+            budget = load_budget(budget_path) if budget_path is not None else None
+            payload = compare_reports(
+                baseline,
+                candidate,
+                tolerance_pct=args.tolerance,
+                budget=budget,
+                baseline_source=str(baseline_path),
+                candidate_source=str(candidate_path),
+                budget_source=str(budget_path) if budget_path is not None else None,
+            )
+        except ValueError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return EXIT_INVALID
+        _emit_payload(payload, args)
+        return EXIT_BREACH if payload["failures"] else EXIT_OK
+
+    # Live execution mode
+    budget_path = args.budget or args.budget_file
+    if args.binary is None or budget_path is None:
+        print("error: live mode requires binary and budget positional arguments", file=sys.stderr)
+        return EXIT_INVALID
     if not args.binary.is_file():
         print(f"error: {args.binary} is not a built executable", file=sys.stderr)
-        return 1
+        return EXIT_INVALID
     if args.baseline_binary is not None and not args.baseline_binary.is_file():
         print(f"error: {args.baseline_binary} is not a built baseline executable", file=sys.stderr)
-        return 1
-    budget = json.loads(args.budget.read_text(encoding="utf-8"))
+        return EXIT_INVALID
+    if args.runs < 1:
+        print("error: --runs must be at least 1", file=sys.stderr)
+        return EXIT_INVALID
+    if args.warmup < 0:
+        print("error: --warmup must be non-negative", file=sys.stderr)
+        return EXIT_INVALID
+    try:
+        budget = load_budget(budget_path)
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return EXIT_INVALID
 
-    failures = []
+    extra_failures: list[str] = []
+    benchmarks_data: dict[str, dict[str, Any]] = {}
+    paired_comparison = None
+    idle_group = None
     parallel_candidate = None
     with tempfile.TemporaryDirectory(prefix="execute-bench-") as directory:
         for name, build, posix_only, description in BENCHMARKS:
             source, checkpointed = build()
             if posix_only and sys.platform == "win32":
-                print(f"{name}: {description}: skipped, needs a POSIX tool")
+                stream = sys.stderr if (args.json or args.markdown) else sys.stdout
+                print(f"{name}: {description}: skipped, needs a POSIX tool", file=stream)
                 continue
             try:
                 result = measure(
@@ -257,8 +1115,8 @@ def main(argv=None):
                     name,
                 )
             except RuntimeError as error:
-                print(f"{name}: {description}: failed: {error}")
-                failures.append(f"{name} failed to run")
+                print(f"{name}: {description}: failed: {error}", file=sys.stderr)
+                extra_failures.append(f"{name} failed to run")
                 continue
             if name == "parallel_each_10000" and sys.platform.startswith("linux"):
                 try:
@@ -272,47 +1130,16 @@ def main(argv=None):
                         args.warmup,
                     )
                 except RuntimeError as error:
-                    print(f"{name}: thread measurement failed: {error}")
-                    failures.append(f"{name} thread measurement failed")
+                    print(f"{name}: thread measurement failed: {error}", file=sys.stderr)
+                    extra_failures.append(f"{name} thread measurement failed")
+            result["median_us"] = result["median_ms"] * 1000.0
+            result["p95_us"] = result["p95_ms"] * 1000.0
+            benchmarks_data[name] = result
             if name == "parallel_each_10000":
                 parallel_candidate = result
-            print(
-                f"{name}: {description}: median {result['median_ms']:.1f} ms, "
-                f"p95 {result['p95_ms']:.1f} ms over {result['runs']} runs"
-            )
-            if "max_threads" in result:
-                print(f"  peak live process threads: {result['max_threads']}")
-                thread_limit = budget.get(f"{name}_max_threads")
-                if thread_limit is None:
-                    print(f"  no {name}_max_threads budget recorded; reported, not enforced")
-                elif result["max_threads"] > thread_limit:
-                    failures.append(
-                        f"{name} peak threads {result['max_threads']} exceeds {thread_limit}"
-                    )
-                else:
-                    print(f"  thread count within budget: {result['max_threads']} <= {thread_limit}")
-            if result["max_rss_kb"] is None:
-                print("  peak RSS: not measured on this platform")
-            else:
-                print(f"  peak RSS {result['max_rss_kb']:.0f} KiB")
-            limit = budget.get(f"{name}_median_ms")
-            if limit is None:
-                print(f"  no {name}_median_ms budget recorded; reported, not enforced")
-            elif result["median_ms"] > limit:
-                failures.append(f"{name} median {result['median_ms']:.1f} ms exceeds {limit} ms")
-            else:
-                print(f"  within budget: {result['median_ms']:.1f} <= {limit} ms")
-            rss_limit = budget.get(f"{name}_max_rss_kb")
-            if result["max_rss_kb"] is not None:
-                if rss_limit is None:
-                    print(f"  no {name}_max_rss_kb budget recorded; reported, not enforced")
-                elif result["max_rss_kb"] > rss_limit:
-                    failures.append(f"{name} peak RSS {result['max_rss_kb']:.0f} KiB exceeds {rss_limit} KiB")
-                else:
-                    print(f"  RSS within budget: {result['max_rss_kb']:.0f} <= {rss_limit} KiB")
         if args.baseline_binary is not None:
             if parallel_candidate is None:
-                failures.append("parallel_each_10000 candidate result is missing")
+                extra_failures.append("parallel_each_10000 candidate result is missing")
             else:
                 source, checkpointed = parallel_each_10000()
                 try:
@@ -327,22 +1154,23 @@ def main(argv=None):
                         "parallel_each_10000_baseline",
                     )
                 except RuntimeError as error:
-                    print(f"parallel_each_10000 baseline failed: {error}")
-                    failures.append("parallel_each_10000 baseline failed to run")
+                    print(f"parallel_each_10000 baseline failed: {error}", file=sys.stderr)
+                    extra_failures.append("parallel_each_10000 baseline failed to run")
                 else:
                     candidate_ms = parallel_candidate["median_ms"]
                     baseline_ms = baseline["median_ms"]
-                    print(
-                        f"parallel_each_10000 paired comparison: baseline {baseline_ms:.1f} ms, "
-                        f"candidate {candidate_ms:.1f} ms"
-                    )
-                    if candidate_ms * 2 > baseline_ms:
-                        failures.append(
+                    passed = candidate_ms * 2 <= baseline_ms
+                    paired_comparison = {
+                        "benchmark": "parallel_each_10000",
+                        "baseline_ms": baseline_ms,
+                        "candidate_ms": candidate_ms,
+                        "status": "pass" if passed else "fail",
+                    }
+                    if not passed:
+                        extra_failures.append(
                             "parallel_each_10000 candidate did not improve at least 2x "
                             f"({baseline_ms:.1f} ms baseline, {candidate_ms:.1f} ms candidate)"
                         )
-                    else:
-                        print("  candidate is at least 2x faster than the baseline")
         if sys.platform.startswith("linux"):
             try:
                 wake_rate, wake_count, wake_elapsed = measure_parallel_native_wake_rate(
@@ -351,32 +1179,32 @@ def main(argv=None):
                     directory,
                 )
             except RuntimeError as error:
-                print(f"parallel native wake-rate measurement failed: {error}")
-                failures.append("parallel native wake-rate measurement failed")
+                print(f"parallel native wake-rate measurement failed: {error}", file=sys.stderr)
+                extra_failures.append("parallel native wake-rate measurement failed")
             else:
-                print(
-                    "parallel native idle group: "
-                    f"{wake_count} voluntary process context switches over {wake_elapsed:.1f} s "
-                    f"({wake_rate:.1f}/s) across 64 slow native elements"
-                )
-                wake_limit = budget.get("parallel_native_idle_group_max_wakeups_per_sec")
-                # The two /proc snapshots bound the sample, so a scheduler
-                # timeout can land at either edge. Allow one boundary switch;
-                # sustained rates above the budget still fail.
-                boundary_tolerance = 1.0 / wake_elapsed
-                if wake_limit is not None and wake_rate > wake_limit + boundary_tolerance:
-                    failures.append(
-                        f"parallel native idle group wake rate {wake_rate:.1f}/s "
-                        f"exceeds {wake_limit}/s beyond one boundary switch"
-                    )
-                elif wake_limit is not None:
-                    print(
-                        f"  group wake rate within budget: {wake_rate:.1f}/s "
-                        f"(limit {wake_limit}/s plus one boundary switch)"
-                    )
-    for failure in failures:
-        print(f"error: {failure}", file=sys.stderr)
-    return 1 if failures else 0
+                idle_group = {
+                    "wake_rate_per_sec": wake_rate,
+                    "wake_count": wake_count,
+                    "elapsed_s": wake_elapsed,
+                }
+
+    report: dict[str, Any] = {
+        "protocol": PROTOCOL,
+        "benchmarks": benchmarks_data,
+    }
+    if idle_group is not None:
+        report["parallel_native_idle_group"] = idle_group
+
+    payload = evaluate_budget(
+        report,
+        budget,
+        mode="run",
+        budget_source=str(budget_path),
+        paired_comparison=paired_comparison,
+        extra_failures=extra_failures,
+    )
+    _emit_payload(payload, args)
+    return EXIT_BREACH if payload["failures"] else EXIT_OK
 
 
 if __name__ == "__main__":

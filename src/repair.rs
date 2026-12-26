@@ -12,7 +12,7 @@ use crate::manifest::Registry;
 use crate::parser;
 use crate::record::StoredRecord;
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -32,8 +32,53 @@ pub enum Target {
     Step(String),
 }
 
+impl Serialize for Target {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Line(line) => serializer.serialize_u64(*line as u64),
+            Self::Step(step) => serializer.serialize_str(step),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Target {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::Number(num) => {
+                let line = num
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| {
+                        serde::de::Error::custom("target line number must be an integer >= 1")
+                    })?;
+                Ok(Self::Line(line))
+            }
+            serde_json::Value::String(text) => {
+                parse_target_token(&text, "target").map_err(serde::de::Error::custom)
+            }
+            _ => Err(serde::de::Error::custom(
+                "target must be a positive line number or a step id or label string",
+            )),
+        }
+    }
+}
+
+/// Default catch binding name used by `wrap-try` when none is specified.
+const DEFAULT_CATCH_BINDING: &str = "failure";
+/// Default catch body used by `wrap-try` when none is specified.
+const DEFAULT_CATCH_BODY: &str = "fail with message \"step failed\"";
+
 /// The closed set of repairs. Each names its target: a physical line or a step.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
 pub enum Operation {
     /// Replace the value of an existing parameter on one statement.
     SetParameter {
@@ -49,6 +94,40 @@ pub enum Operation {
     Remove { target: Target },
     /// Add a retry policy to a compatible invocation.
     AddRetry { target: Target, count: u32 },
+    /// Remove a statement together with its indented body (and attached
+    /// `otherwise` or `catch`/`finally` clauses).
+    RemoveBlock { target: Target },
+    /// Wrap a statement or block in `try ... catch ...`.
+    WrapTry {
+        target: Target,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catch_binding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catch_body: Option<String>,
+    },
+    /// Attach an `otherwise` branch to an `if` block.
+    AddOtherwise { target: Target, body: String },
+    /// Add `and keep status as NAME` to a compatible invocation.
+    KeepStatus { target: Target, name: String },
+    /// Insert a multi-line block before a line, normalized to that line's indentation.
+    InsertBlockBefore { target: Target, text: String },
+}
+
+const VALID_OPERATIONS_LIST: &str = "set-parameter, replace-command, insert-before, remove, add-retry, remove-block, wrap-try, add-otherwise, keep-status or insert-block-before";
+
+/// Parse a JSON array of typed repair operations (the format of `--ops FILE`).
+pub fn parse_operations_json(text: &str) -> Result<Vec<Operation>> {
+    let operations: Vec<Operation> =
+        serde_json::from_str(text).context("parsing repair operations JSON array")?;
+    if operations.is_empty() {
+        bail!("repair operations array must contain at least one operation");
+    }
+    for (index, operation) in operations.iter().enumerate() {
+        operation
+            .validate()
+            .with_context(|| format!("repair operation at index {index}"))?;
+    }
+    Ok(operations)
 }
 
 impl Operation {
@@ -112,12 +191,174 @@ impl Operation {
                     .ok_or_else(|| anyhow!("add-retry expects LINE N with N at least 1"))?;
                 Ok(Self::AddRetry { target, count })
             }
-            "" => bail!(
-                "a repair operation is required: set-parameter, replace-command, insert-before, remove or add-retry"
-            ),
-            other => bail!(
-                "unknown repair operation {other:?}; expected set-parameter, replace-command, insert-before, remove or add-retry"
-            ),
+            "remove-block" => {
+                let (target, extra) = split_target(rest, verb)?;
+                if !extra.is_empty() {
+                    bail!("remove-block expects only LINE");
+                }
+                Ok(Self::RemoveBlock { target })
+            }
+            "wrap-try" => {
+                let (target, tail) = split_target_raw(rest, verb)?;
+                if tail.trim().is_empty() {
+                    return Ok(Self::WrapTry {
+                        target,
+                        catch_binding: None,
+                        catch_body: None,
+                    });
+                }
+                let (clause, after_catch) = split_first_token_raw(tail);
+                if clause != "catch" {
+                    bail!("wrap-try expects LINE or LINE catch [BINDING] STATEMENTS");
+                }
+                if after_catch.trim().is_empty() {
+                    bail!("wrap-try catch expects a catch body");
+                }
+                let (first, rest_after_first) = split_first_token_raw(after_catch);
+                let is_binding = !first.ends_with(':')
+                    && parser::is_identifier(first)
+                    && !matches!(first, "true" | "false" | "null")
+                    && !parser::STATEMENT_KEYWORDS.contains(&first);
+                if is_binding {
+                    if rest_after_first.trim().is_empty() {
+                        bail!("wrap-try catch expects a catch body");
+                    }
+                    Ok(Self::WrapTry {
+                        target,
+                        catch_binding: Some(first.to_owned()),
+                        catch_body: Some(rest_after_first.to_owned()),
+                    })
+                } else {
+                    Ok(Self::WrapTry {
+                        target,
+                        catch_binding: None,
+                        catch_body: Some(after_catch.to_owned()),
+                    })
+                }
+            }
+            "add-otherwise" => {
+                let (target, body) = split_target_raw(rest, verb)?;
+                if body.trim().is_empty() {
+                    bail!("add-otherwise expects LINE STATEMENTS");
+                }
+                Ok(Self::AddOtherwise {
+                    target,
+                    body: body.to_owned(),
+                })
+            }
+            "keep-status" => {
+                let (target, name) = split_target(rest, verb)?;
+                if name.is_empty() || name.contains(char::is_whitespace) {
+                    bail!("keep-status expects LINE NAME");
+                }
+                validate_binding_name(name, "status binding name")?;
+                Ok(Self::KeepStatus {
+                    target,
+                    name: name.to_owned(),
+                })
+            }
+            "insert-block-before" => {
+                let (target, block) = split_target_raw(rest, verb)?;
+                if block.trim().is_empty() {
+                    bail!("insert-block-before expects LINE TEXT");
+                }
+                Ok(Self::InsertBlockBefore {
+                    target,
+                    text: block.to_owned(),
+                })
+            }
+            "" => bail!("a repair operation is required: {VALID_OPERATIONS_LIST}"),
+            other => bail!("unknown repair operation {other:?}; expected {VALID_OPERATIONS_LIST}"),
+        }
+    }
+
+    /// Validate invariants on an operation loaded from structured input (such as JSON).
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::SetParameter { name, value, .. } => {
+                if name.trim().is_empty() || value.trim().is_empty() {
+                    bail!("set-parameter expects non-empty name and value");
+                }
+            }
+            Self::ReplaceCommand { statement, .. } => {
+                if statement.trim().is_empty() {
+                    bail!("replace-command expects a non-empty statement");
+                }
+            }
+            Self::InsertBefore { statement, .. } => {
+                if statement.trim().is_empty() {
+                    bail!("insert-before expects a non-empty statement");
+                }
+            }
+            Self::Remove { .. } | Self::RemoveBlock { .. } => {}
+            Self::AddRetry { count, .. } => {
+                if *count < 1 {
+                    bail!("add-retry expects count at least 1");
+                }
+            }
+            Self::WrapTry {
+                catch_binding,
+                catch_body,
+                ..
+            } => {
+                if let Some(binding) = catch_binding {
+                    validate_binding_name(binding, "catch binding")?;
+                }
+                if let Some(body) = catch_body {
+                    if body.trim().is_empty() {
+                        bail!("wrap-try catch_body must not be empty");
+                    }
+                }
+            }
+            Self::AddOtherwise { body, .. } => {
+                if body.trim().is_empty() {
+                    bail!("add-otherwise expects a non-empty body");
+                }
+            }
+            Self::KeepStatus { name, .. } => {
+                validate_binding_name(name, "status binding name")?;
+            }
+            Self::InsertBlockBefore { text, .. } => {
+                if text.trim().is_empty() {
+                    bail!("insert-block-before expects non-empty text");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Human-readable representation recorded in `repairs.jsonl`.
+    pub fn format_text(&self) -> String {
+        let target = match self.target() {
+            Target::Line(line) => line.to_string(),
+            Target::Step(step) => step.clone(),
+        };
+        match self {
+            Self::SetParameter { name, value, .. } => {
+                format!("set-parameter {target} {name} {value}")
+            }
+            Self::ReplaceCommand { statement, .. } => {
+                format!("replace-command {target} {statement}")
+            }
+            Self::InsertBefore { statement, .. } => {
+                format!("insert-before {target} {statement}")
+            }
+            Self::Remove { .. } => format!("remove {target}"),
+            Self::AddRetry { count, .. } => format!("add-retry {target} {count}"),
+            Self::RemoveBlock { .. } => format!("remove-block {target}"),
+            Self::WrapTry {
+                catch_binding,
+                catch_body,
+                ..
+            } => match (catch_binding.as_deref(), catch_body.as_deref()) {
+                (None, None) => format!("wrap-try {target}"),
+                (Some(binding), Some(body)) => format!("wrap-try {target} catch {binding} {body}"),
+                (None, Some(body)) => format!("wrap-try {target} catch {body}"),
+                (Some(binding), None) => format!("wrap-try {target} catch {binding}"),
+            },
+            Self::AddOtherwise { body, .. } => format!("add-otherwise {target} {body}"),
+            Self::KeepStatus { name, .. } => format!("keep-status {target} {name}"),
+            Self::InsertBlockBefore { text, .. } => format!("insert-block-before {target} {text}"),
         }
     }
 
@@ -127,7 +368,12 @@ impl Operation {
             | Self::ReplaceCommand { target, .. }
             | Self::InsertBefore { target, .. }
             | Self::Remove { target }
-            | Self::AddRetry { target, .. } => target,
+            | Self::AddRetry { target, .. }
+            | Self::RemoveBlock { target }
+            | Self::WrapTry { target, .. }
+            | Self::AddOtherwise { target, .. }
+            | Self::KeepStatus { target, .. }
+            | Self::InsertBlockBefore { target, .. } => target,
         }
     }
 
@@ -138,15 +384,27 @@ impl Operation {
             Self::InsertBefore { .. } => "insert-before",
             Self::Remove { .. } => "remove",
             Self::AddRetry { .. } => "add-retry",
+            Self::RemoveBlock { .. } => "remove-block",
+            Self::WrapTry { .. } => "wrap-try",
+            Self::AddOtherwise { .. } => "add-otherwise",
+            Self::KeepStatus { .. } => "keep-status",
+            Self::InsertBlockBefore { .. } => "insert-block-before",
         }
     }
 }
 
-fn split_target<'a>(rest: &'a str, verb: &str) -> Result<(Target, &'a str)> {
-    let (token, tail) = rest
-        .split_once(char::is_whitespace)
-        .map(|(token, tail)| (token, tail.trim()))
-        .unwrap_or((rest, ""));
+fn validate_binding_name(name: &str, description: &str) -> Result<()> {
+    if !parser::is_identifier(name) {
+        bail!("invalid {description} {name:?}");
+    }
+    if matches!(name, "true" | "false" | "null") {
+        bail!("reserved literal {name:?} cannot be used as a {description}");
+    }
+    Ok(())
+}
+
+fn parse_target_token(token: &str, verb: &str) -> Result<Target> {
+    let token = token.trim();
     if token.is_empty() {
         bail!("{verb} expects a line number from 1 or a step id or label");
     }
@@ -156,9 +414,46 @@ fn split_target<'a>(rest: &'a str, verb: &str) -> Result<(Target, &'a str)> {
             .ok()
             .filter(|line| *line >= 1)
             .ok_or_else(|| anyhow!("{verb} expects a line number from 1"))?;
-        return Ok((Target::Line(line), tail));
+        return Ok(Target::Line(line));
     }
-    Ok((Target::Step(token.to_owned()), tail))
+    Ok(Target::Step(token.to_owned()))
+}
+
+fn split_first_token_raw<'a>(text: &'a str) -> (&'a str, &'a str) {
+    let Some(split) = text.find(char::is_whitespace) else {
+        return (text, "");
+    };
+    let token = &text[..split];
+    let rest = &text[split..];
+    // Preserve leading spaces on the first line of a multi-line block following a newline.
+    let rest = if let Some(after_crlf) = rest.strip_prefix("\r\n") {
+        after_crlf
+    } else if let Some(after_lf) = rest.strip_prefix('\n') {
+        after_lf
+    } else {
+        let stripped = rest.trim_start_matches([' ', '\t']);
+        if let Some(after_crlf) = stripped.strip_prefix("\r\n") {
+            after_crlf
+        } else if let Some(after_lf) = stripped.strip_prefix('\n') {
+            after_lf
+        } else {
+            stripped
+        }
+    };
+    (token, rest)
+}
+
+fn split_target_raw<'a>(rest: &'a str, verb: &str) -> Result<(Target, &'a str)> {
+    let (token, tail) = split_first_token_raw(rest);
+    Ok((parse_target_token(token, verb)?, tail))
+}
+
+fn split_target<'a>(rest: &'a str, verb: &str) -> Result<(Target, &'a str)> {
+    let (token, tail) = rest
+        .split_once(char::is_whitespace)
+        .map(|(token, tail)| (token, tail.trim()))
+        .unwrap_or((rest, ""));
+    Ok((parse_target_token(token, verb)?, tail))
 }
 
 /// The 1-based physical line a target names. A step id or label is looked up among
@@ -201,12 +496,47 @@ pub struct Plan {
     pub diff: String,
 }
 
+/// Structured machine report emitted by `execute repair --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepairReport {
+    pub protocol: &'static str,
+    pub file: String,
+    pub applied_ops: Vec<Operation>,
+    pub changed: bool,
+    pub diff: String,
+    pub before_fingerprint: String,
+    pub after_fingerprint: String,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<usize>,
+}
+
+/// Content fingerprint (lowercase SHA-256 hex) used in repair reports and audit records.
+pub fn content_fingerprint(bytes: &[u8]) -> String {
+    sha256_hex(bytes)
+}
+
 impl Plan {
     /// The kind recorded in the audit: the operation's own kind, or `batch` for several.
     fn kind(&self) -> &'static str {
         match self.operations.as_slice() {
             [only] => only.kind(),
             _ => "batch",
+        }
+    }
+
+    /// Build the structured machine report for `execute repair --json`.
+    pub fn report(&self, file: &Path, dry_run: bool, sequence: Option<usize>) -> RepairReport {
+        RepairReport {
+            protocol: PROTOCOL,
+            file: file.display().to_string(),
+            applied_ops: self.operations.clone(),
+            changed: self.before != self.after,
+            diff: self.diff.clone(),
+            before_fingerprint: sha256_hex(self.before.as_bytes()),
+            after_fingerprint: sha256_hex(self.after.as_bytes()),
+            dry_run,
+            sequence,
         }
     }
 }
@@ -374,8 +704,328 @@ fn edit_text(
             }
             lines.remove(index);
         }
+        Operation::RemoveBlock { .. } => {
+            let (start_idx, end_idx) = block_line_range(&lines, source, line)?;
+            lines.drain(start_idx..end_idx);
+        }
+        Operation::WrapTry {
+            catch_binding,
+            catch_body,
+            ..
+        } => {
+            let binding = catch_binding.as_deref().unwrap_or(DEFAULT_CATCH_BINDING);
+            validate_binding_name(binding, "catch binding")?;
+            let body_text = catch_body.as_deref().unwrap_or(DEFAULT_CATCH_BODY);
+            let (start_idx, end_idx) = block_line_range(&lines, source, line)?;
+            let (header_body, header_ending) = line_body_and_ending(&lines[start_idx]);
+            let base_indent = indentation(header_body).to_owned();
+            let ending = if header_ending.is_empty() {
+                insert_line_ending(source)
+            } else {
+                header_ending
+            }
+            .to_owned();
+            let mut replacement = Vec::new();
+            replacement.push(format!("{base_indent}try{ending}"));
+            let mut in_raw = false;
+            for block_line in &lines[start_idx..end_idx] {
+                let (body, line_ending) = line_body_and_ending(block_line);
+                let line_ending = if line_ending.is_empty() {
+                    ending.as_str()
+                } else {
+                    line_ending
+                };
+                if in_raw {
+                    replacement.push(format!("{body}{line_ending}"));
+                    if body.trim() == "\"\"\"" {
+                        in_raw = false;
+                    }
+                } else if body.trim().is_empty() {
+                    replacement.push(line_ending.to_owned());
+                } else {
+                    replacement.push(format!("  {body}{line_ending}"));
+                    if parser::strip_comment(body).trim_end().ends_with(" \"\"\"") {
+                        in_raw = true;
+                    }
+                }
+            }
+            replacement.push(format!("{base_indent}catch {binding}{ending}"));
+            let catch_indent = format!("{base_indent}  ");
+            let normalized = normalize_block_lines(body_text, &catch_indent, &ending)?;
+            replacement.extend(normalized);
+            lines.splice(start_idx..end_idx, replacement);
+        }
+        Operation::AddOtherwise { body, .. } => {
+            let (start_idx, end_idx, has_plain_otherwise) = if_block_extent(&lines, source, line)?;
+            if has_plain_otherwise {
+                bail!("line {line} already has an otherwise branch");
+            }
+            let (header_body, header_ending) = line_body_and_ending(&lines[start_idx]);
+            let base_indent = indentation(header_body).to_owned();
+            let ending = if header_ending.is_empty() {
+                insert_line_ending(source)
+            } else {
+                header_ending
+            }
+            .to_owned();
+            if end_idx > 0 {
+                let (_, prev_ending) = line_body_and_ending(&lines[end_idx - 1]);
+                if prev_ending.is_empty() {
+                    lines[end_idx - 1].push_str(&ending);
+                }
+            }
+            let mut inserted = Vec::new();
+            inserted.push(format!("{base_indent}otherwise{ending}"));
+            let body_indent = format!("{base_indent}  ");
+            inserted.extend(normalize_block_lines(body, &body_indent, &ending)?);
+            lines.splice(end_idx..end_idx, inserted);
+        }
+        Operation::KeepStatus { name, .. } => {
+            validate_binding_name(name, "status binding name")?;
+            let statement = repair_statement(source, line)?;
+            let layout = parser::repair_invocation_layout(&statement.text)
+                .with_context(|| format!("line {line}"))?;
+            if layout.has_retry {
+                bail!("line {line}: `and keep status` cannot be combined with `and retry`");
+            }
+            let (tokens, ranges) = parser::tokenize_with_ranges(&statement.text)?;
+            let start_tok =
+                usize::from(parser::statement_label(&tokens, 1).ok().flatten().is_some());
+            let mut insert_before_tok = None;
+            for tok in start_tok..tokens.len() {
+                if token_is_word(tokens.get(tok), "and")
+                    && token_is_word(tokens.get(tok + 1), "keep")
+                    && token_is_word(tokens.get(tok + 2), "status")
+                {
+                    bail!("line {line} already keeps its exit status");
+                }
+                if insert_before_tok.is_none()
+                    && ((token_is_word(tokens.get(tok), "and")
+                        && token_is_word(tokens.get(tok + 1), "keep")
+                        && matches!(
+                            tokens.get(tok + 2),
+                            Some(parser::Token::Word("result" | "secret"))
+                        ))
+                        || (token_is_word(tokens.get(tok), "and")
+                            && token_is_word(tokens.get(tok + 1), "cache")))
+                {
+                    insert_before_tok = Some(tok);
+                }
+            }
+            let insert_pos = match insert_before_tok {
+                Some(tok) if tok > start_tok => ranges[tok - 1].end,
+                _ => layout.retry_insert,
+            };
+            let mut edited = source.to_owned();
+            if let Some(raw) = statement
+                .raw_token_spans
+                .iter()
+                .find(|span| span.end == insert_pos)
+            {
+                let start = statement.original_start(raw.start)?;
+                let end = statement.original_end(raw.end)?;
+                edited.replace_range(
+                    start..end,
+                    &format!("{} and keep status as {name}", &statement.text[raw.clone()]),
+                );
+            } else {
+                let offset = statement.original_end(insert_pos)?;
+                edited.insert_str(offset, &format!(" and keep status as {name}"));
+            }
+            lines = edited.split_inclusive('\n').map(str::to_owned).collect();
+        }
+        Operation::InsertBlockBefore { text, .. } => {
+            let current = lines
+                .get(index)
+                .ok_or_else(|| anyhow!("line {line} is past the end of the program"))?
+                .clone();
+            let (body, ending) = line_body_and_ending(&current);
+            let ending = if ending.is_empty() {
+                insert_line_ending(source)
+            } else {
+                ending
+            };
+            let inserted = normalize_block_lines(text, indentation(body), ending)?;
+            lines.splice(index..index, inserted);
+        }
     }
     Ok((line, lines.concat()))
+}
+
+fn token_is_word(token: Option<&parser::Token<'_>>, expected: &str) -> bool {
+    matches!(token, Some(parser::Token::Word(word)) if *word == expected)
+}
+
+fn first_statement_word(text: &str) -> Option<String> {
+    let tokens = parser::tokenize(text).ok()?;
+    let start = usize::from(parser::statement_label(&tokens, 1).ok().flatten().is_some());
+    match tokens.get(start) {
+        Some(parser::Token::Word(word)) => Some((*word).to_owned()),
+        _ => None,
+    }
+}
+
+fn is_otherwise_if_statement(text: &str) -> bool {
+    let Ok(tokens) = parser::tokenize(text) else {
+        return false;
+    };
+    token_is_word(tokens.first(), "otherwise") && token_is_word(tokens.get(1), "if")
+}
+
+/// Physical 0-based exclusive end line of the logical statement starting at `stmt_line`
+/// (1-based), stopping before `limit` (0-based exclusive). Trailing blank and comment-only
+/// lines outside raw blocks are excluded so inter-statement whitespace stays intact.
+fn logical_statement_end_index(physical: &[String], stmt_line: usize, limit: usize) -> usize {
+    let mut in_raw = false;
+    let mut last_code = stmt_line;
+    let mut index = stmt_line - 1;
+    while index < limit {
+        let (body, _) = line_body_and_ending(&physical[index]);
+        let trimmed = body.trim();
+        if in_raw {
+            last_code = index + 1;
+            if trimmed == "\"\"\"" {
+                in_raw = false;
+            }
+        } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            last_code = index + 1;
+            if parser::strip_comment(body).trim_end().ends_with(" \"\"\"") {
+                in_raw = true;
+            }
+        }
+        index += 1;
+    }
+    last_code
+}
+
+/// Compute the 0-based physical line range `start..end` belonging to the statement or
+/// block starting at 1-based `line`, including its indented body and attached
+/// `otherwise` / `catch` / `finally` clauses.
+fn block_line_range(physical: &[String], source: &str, line: usize) -> Result<(usize, usize)> {
+    let (start_idx, end_idx, _, _) = statement_block_info(physical, source, line)?;
+    Ok((start_idx, end_idx))
+}
+
+/// Compute the 0-based physical line range `start..end` for an `if` block and report
+/// whether it already ends with a plain `otherwise` clause.
+fn if_block_extent(physical: &[String], source: &str, line: usize) -> Result<(usize, usize, bool)> {
+    let (start_idx, end_idx, first_word, has_plain_otherwise) =
+        statement_block_info(physical, source, line)?;
+    if first_word.as_deref() != Some("if") {
+        bail!("line {line} is not an `if` statement");
+    }
+    Ok((start_idx, end_idx, has_plain_otherwise))
+}
+
+fn statement_block_info(
+    physical: &[String],
+    source: &str,
+    line: usize,
+) -> Result<(usize, usize, Option<String>, bool)> {
+    if line == 0 || line - 1 >= physical.len() {
+        bail!("line {line} is past the end of the program");
+    }
+    let statements = parser::logical_lines(source)?;
+    let start_stmt = statements
+        .iter()
+        .position(|statement| statement.number == line)
+        .ok_or_else(|| anyhow!("line {line} is not the start of a statement"))?;
+    let base_indent = statements[start_stmt].indent;
+    let first_word = first_statement_word(&statements[start_stmt].text);
+    let mut allow_otherwise = first_word.as_deref() == Some("if");
+    let allow_try_clause = first_word.as_deref() == Some("try");
+    let mut has_plain_otherwise = false;
+    let mut seen_finally = false;
+
+    let mut end_stmt = start_stmt + 1;
+    while end_stmt < statements.len() {
+        let next = &statements[end_stmt];
+        if next.indent > base_indent {
+            end_stmt += 1;
+            continue;
+        }
+        if next.indent == base_indent {
+            let next_word = first_statement_word(&next.text);
+            if allow_otherwise && next_word.as_deref() == Some("otherwise") {
+                if !is_otherwise_if_statement(&next.text) {
+                    allow_otherwise = false;
+                    has_plain_otherwise = true;
+                }
+                end_stmt += 1;
+                continue;
+            }
+            if allow_try_clause && !seen_finally && next_word.as_deref() == Some("catch") {
+                end_stmt += 1;
+                continue;
+            }
+            if allow_try_clause && !seen_finally && next_word.as_deref() == Some("finally") {
+                seen_finally = true;
+                end_stmt += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    let limit = statements
+        .get(end_stmt)
+        .map_or(physical.len(), |statement| statement.number - 1);
+    let last_stmt_line = statements[end_stmt - 1].number;
+    let end_idx = logical_statement_end_index(physical, last_stmt_line, limit);
+    Ok((line - 1, end_idx, first_word, has_plain_otherwise))
+}
+
+/// Dedent a multi-line block to its common minimum indentation and re-indent every
+/// non-empty line at `target_indent` with line ending `ending`.
+fn normalize_block_lines(text: &str, target_indent: &str, ending: &str) -> Result<Vec<String>> {
+    let raw_lines: Vec<&str> = text.lines().collect();
+    let Some(first) = raw_lines.iter().position(|line| !line.trim().is_empty()) else {
+        bail!("repair block text must contain at least one statement");
+    };
+    let last = raw_lines
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .expect("non-empty line exists");
+    let slice = &raw_lines[first..=last];
+    let mut in_raw = false;
+    let mut min_indent = usize::MAX;
+    for line in slice {
+        if in_raw {
+            if line.trim() == "\"\"\"" {
+                in_raw = false;
+            }
+            continue;
+        }
+        if !line.trim().is_empty() {
+            min_indent = min_indent.min(indentation(line).len());
+            if parser::strip_comment(line).trim_end().ends_with(" \"\"\"") {
+                in_raw = true;
+            }
+        }
+    }
+    let min_indent = if min_indent == usize::MAX {
+        0
+    } else {
+        min_indent
+    };
+    let mut out = Vec::with_capacity(slice.len());
+    let mut in_raw = false;
+    for line in slice {
+        if in_raw {
+            out.push(format!("{line}{ending}"));
+            if line.trim() == "\"\"\"" {
+                in_raw = false;
+            }
+        } else if line.trim().is_empty() {
+            out.push(ending.to_owned());
+        } else {
+            let dedented = &line[min_indent..];
+            out.push(format!("{target_indent}{dedented}{ending}"));
+            if parser::strip_comment(line).trim_end().ends_with(" \"\"\"") {
+                in_raw = true;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The repaired program must parse and pass the static checks `execute check` runs.

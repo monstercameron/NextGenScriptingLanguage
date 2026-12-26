@@ -9,20 +9,24 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str =
-    "usage: execute repair CHECKPOINT --op '<operation>' [--op '<operation>' ...] [--dry-run] [--manifest-dir DIR]\n\
-    usage: execute repair --from-record DIR --program FILE --op '<operation>' [--op '<operation>' ...] [--dry-run] [--manifest-dir DIR]\n\
+    "usage: execute repair CHECKPOINT (--op '<operation>' [--op '<operation>' ...] | --ops FILE) [--dry-run] [--json] [--manifest-dir DIR]\n\
+    usage: execute repair --from-record DIR --program FILE (--op '<operation>' [--op '<operation>' ...] | --ops FILE) [--dry-run] [--json] [--manifest-dir DIR]\n\
     usage: execute repair CHECKPOINT --suggest [--manifest-dir DIR]\n\
     operations: set-parameter LINE NAME VALUE | replace-command LINE STATEMENT | \
-    insert-before LINE STATEMENT | remove LINE | add-retry LINE N \
-    (LINE is a physical line, or a step id or label such as fetch; repeated --op values apply in order and the result is checked once)";
+    insert-before LINE STATEMENT | remove LINE | add-retry LINE N | \
+    remove-block LINE | wrap-try LINE [catch [BINDING] STATEMENTS] | \
+    add-otherwise LINE STATEMENTS | keep-status LINE NAME | insert-block-before LINE TEXT \
+    (LINE is a physical line, or a step id or label such as fetch; repeated --op values or --ops FILE apply in order and the result is checked once)";
 
 pub fn repair(arguments: &[String]) -> Result<()> {
     let mut directory = None;
     let mut from_record = None;
     let mut program_override = None;
     let mut operation_texts: Vec<String> = Vec::new();
+    let mut ops_file: Option<PathBuf> = None;
     let mut manifest_dir = None;
     let mut dry_run = false;
+    let mut json_output = false;
     let mut suggest = false;
     let mut index = 0;
     while index < arguments.len() {
@@ -31,6 +35,17 @@ pub fn repair(arguments: &[String]) -> Result<()> {
                 index += 1;
                 let text = arguments.get(index).context("--op requires an operation")?;
                 operation_texts.push(text.clone());
+            }
+            "--ops" => {
+                index += 1;
+                if ops_file.is_some() {
+                    bail!("--ops may be given only once; {USAGE}");
+                }
+                ops_file = Some(PathBuf::from(
+                    arguments
+                        .get(index)
+                        .context("--ops requires a JSON operations file")?,
+                ));
             }
             "--from-record" => {
                 index += 1;
@@ -63,6 +78,7 @@ pub fn repair(arguments: &[String]) -> Result<()> {
                 ));
             }
             "--dry-run" => dry_run = true,
+            "--json" => json_output = true,
             "--suggest" => suggest = true,
             option if option.starts_with("--") => {
                 bail!("unknown repair option {option:?}; {USAGE}")
@@ -74,15 +90,51 @@ pub fn repair(arguments: &[String]) -> Result<()> {
         }
         index += 1;
     }
-    if operation_texts.is_empty() && !suggest {
+    if suggest {
+        if !operation_texts.is_empty()
+            || ops_file.is_some()
+            || dry_run
+            || json_output
+            || from_record.is_some()
+            || program_override.is_some()
+        {
+            bail!("--suggest takes only a checkpoint directory and applies no operation; {USAGE}");
+        }
+        let registry = crate::load_workflow_registry(
+            manifest_dir,
+            None,
+            flow::manifest::ManifestCheck::Lazy,
+            None,
+            None,
+        )?;
+        let directory = directory.with_context(|| USAGE.to_owned())?;
+        return suggest_repair(&directory, &registry);
+    }
+    if !operation_texts.is_empty() && ops_file.is_some() {
+        bail!("--ops cannot be combined with --op; {USAGE}");
+    }
+    if operation_texts.is_empty() && ops_file.is_none() {
         bail!("{USAGE}");
     }
-    let operations = operation_texts
-        .iter()
-        .map(|text| Operation::parse(text))
-        .collect::<Result<Vec<_>>>()?;
-    // The audit record keeps every operation's text, one per line, in the order applied.
-    let operation_text = operation_texts.join("\n");
+    let (operations, operation_text) = if let Some(path) = ops_file {
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("reading operations file {}", path.display()))?;
+        let operations = repair::parse_operations_json(&content)
+            .with_context(|| format!("loading operations from {}", path.display()))?;
+        let text = operations
+            .iter()
+            .map(Operation::format_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        (operations, text)
+    } else {
+        let operations = operation_texts
+            .iter()
+            .map(|text| Operation::parse(text))
+            .collect::<Result<Vec<_>>>()?;
+        // The audit record keeps every operation's text, one per line, in the order applied.
+        (operations, operation_texts.join("\n"))
+    };
     let registry = crate::load_workflow_registry(
         manifest_dir,
         None,
@@ -90,18 +142,6 @@ pub fn repair(arguments: &[String]) -> Result<()> {
         None,
         None,
     )?;
-
-    if suggest {
-        if !operation_texts.is_empty()
-            || dry_run
-            || from_record.is_some()
-            || program_override.is_some()
-        {
-            bail!("--suggest takes only a checkpoint directory and applies no operation; {USAGE}");
-        }
-        let directory = directory.with_context(|| USAGE.to_owned())?;
-        return suggest_repair(&directory, &registry);
-    }
 
     if let Some(record) = from_record {
         if directory.is_some() {
@@ -116,6 +156,7 @@ pub fn repair(arguments: &[String]) -> Result<()> {
             &operations,
             &operation_text,
             dry_run,
+            json_output,
             &registry,
         );
     }
@@ -173,6 +214,7 @@ pub fn repair(arguments: &[String]) -> Result<()> {
         &plan,
         &operation_text,
         dry_run,
+        json_output,
         &format!(
             "next: execute resume {} --checkpoint {}",
             program_path.display(),
@@ -192,6 +234,7 @@ fn repair_from_record(
     operations: &[Operation],
     operation_text: &str,
     dry_run: bool,
+    json_output: bool,
     registry: &flow::manifest::Registry,
 ) -> Result<()> {
     // Hold the record directory's lock across the read, check and commit, so
@@ -252,6 +295,7 @@ fn repair_from_record(
         &plan,
         operation_text,
         dry_run,
+        json_output,
         &format!(
             "next: execute resume {} --from-record {}",
             program_path.display(),
@@ -284,14 +328,20 @@ fn finish_repair(
     plan: &repair::Plan,
     operation_text: &str,
     dry_run: bool,
+    json_output: bool,
     next: &str,
 ) -> Result<()> {
     let mut out = io::stdout().lock();
-    writeln!(out, "--- {}", program_path.display())?;
-    writeln!(out, "+++ {} (repaired)", program_path.display())?;
-    write!(out, "{}", plan.diff)?;
     if dry_run {
-        writeln!(out, "dry run: nothing was written")?;
+        if json_output {
+            let report = plan.report(program_path, true, None);
+            writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+        } else {
+            writeln!(out, "--- {}", program_path.display())?;
+            writeln!(out, "+++ {} (repaired)", program_path.display())?;
+            write!(out, "{}", plan.diff)?;
+            writeln!(out, "dry run: nothing was written")?;
+        }
         return Ok(());
     }
     // The plan was made from `plan.before`. If the program on disk no longer
@@ -299,12 +349,20 @@ fn finish_repair(
     // so refuse before anything is written.
     repair::ensure_program_unchanged(program_path, plan)?;
     let sequence = repair::commit(directory, program_path, plan, operation_text)?;
-    writeln!(
-        out,
-        "repair {sequence} applied; recorded in {}",
-        directory.join(repair::REPAIRS_FILE).display()
-    )?;
-    writeln!(out, "{next}")?;
+    if json_output {
+        let report = plan.report(program_path, false, Some(sequence));
+        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        writeln!(out, "--- {}", program_path.display())?;
+        writeln!(out, "+++ {} (repaired)", program_path.display())?;
+        write!(out, "{}", plan.diff)?;
+        writeln!(
+            out,
+            "repair {sequence} applied; recorded in {}",
+            directory.join(repair::REPAIRS_FILE).display()
+        )?;
+        writeln!(out, "{next}")?;
+    }
     Ok(())
 }
 
@@ -473,6 +531,7 @@ mod tests {
             &path,
             &[Operation::parse(operation_text).unwrap()],
             operation_text,
+            false,
             false,
             &flow::manifest::Registry::default(),
         )

@@ -1,0 +1,114 @@
+{
+  "name": "state.delete",
+  "description": "Deletes a named small text value from a state namespace, refusing symbolic links. Returns deleted true if a value was removed, or false if it was absent.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "name": {
+      "type": "string",
+      "required": true,
+      "description": "Value name: one or more slash-separated segments of ASCII letters, digits, '-', '_' or '.'. Segments may not be '.' or '..'."
+    },
+    "namespace": {
+      "type": "string",
+      "description": "Optional single-component state namespace (default \"execute\"): ASCII letters, digits, '.', '_' or '-', starting with an alphanumeric character, max 64 bytes, without '..', '/' or NUL."
+    },
+    "scope": {
+      "type": "string",
+      "enum": [
+        "user",
+        "system"
+      ],
+      "description": "Optional state directory scope: \"user\" (default) uses XDG state / LOCALAPPDATA; \"system\" uses /var/lib / ProgramData."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "state.delete"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "deleted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "deleted"
+      ]
+    },
+    "capabilities": [
+      "filesystem.write"
+    ],
+    "effects": [
+      "filesystem.write"
+    ],
+    "ports": {
+      "inputs": {
+        "name": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "namespace": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "scope": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "user",
+              "system"
+            ]
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "deleted": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "deleted"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "delete state value"
+  ],
+  "examples": [
+    {
+      "program": "run state.delete with namespace \"catalog-example-issue-351\" and name \"missing-value\" as result",
+      "expected_output": {
+        "deleted": false
+      }
+    }
+  ]
+}

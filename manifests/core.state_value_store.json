@@ -13,6 +13,18 @@
       "type": "string",
       "required": true,
       "description": "UTF-8 text to store."
+    },
+    "namespace": {
+      "type": "string",
+      "description": "Optional single-component state namespace (default \"execute\"): ASCII letters, digits, '.', '_' or '-', starting with an alphanumeric character, max 64 bytes, without '..', '/' or NUL."
+    },
+    "scope": {
+      "type": "string",
+      "enum": [
+        "user",
+        "system"
+      ],
+      "description": "Optional state directory scope: \"user\" (default) uses XDG state / LOCALAPPDATA; \"system\" uses /var/lib / ProgramData."
     }
   },
   "arguments": [
@@ -53,6 +65,22 @@
         "value": {
           "schema": {
             "type": "text"
+          },
+          "delivery": "single"
+        },
+        "namespace": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "scope": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "user",
+              "system"
+            ]
           },
           "delivery": "single"
         }

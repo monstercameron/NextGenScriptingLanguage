@@ -444,10 +444,9 @@ pub fn execute_with_context(
         "sudo.revoke" => sudo_revoke(),
         "sudo.withhold" => sudo_withhold(),
         "sudo.status" => sudo_status(),
-        "state.flag_set" | "state.flag_clear" | "state.flag_is_set" | "state.toggle"
-        | "state.value_load" | "state.value_store" | "state.debounce" => {
-            state::run(operation, args, context)
-        }
+        "state.flag_set" | "state.flag_clear" | "state.flag_is_set" | "state.flag_list"
+        | "state.toggle" | "state.value_load" | "state.value_store" | "state.delete"
+        | "state.debounce" => state::run(operation, args, context),
         "fs.write_atomic" => filesystem::write_atomic(args, input, cwd, context),
         "fs.unlink_checked" => filesystem::unlink_checked(args, cwd, context),
         "jsonc.set" => jsonc::set(args, cwd, context),

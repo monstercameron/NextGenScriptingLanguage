@@ -24,6 +24,7 @@
 //! read-decide-write, so concurrent callers in other processes or threads are
 //! serialised.
 
+use std::fmt;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -39,6 +40,12 @@ pub const MAX_NAME_BYTES: usize = 1024;
 pub const MAX_SEGMENT_BYTES: usize = 255;
 /// Largest value that [`value_write`] accepts and [`value_read`] returns.
 pub const MAX_VALUE_BYTES: usize = 1024 * 1024;
+/// Default state namespace when callers omit an explicit namespace.
+pub const DEFAULT_NAMESPACE: &str = "execute";
+/// Longest accepted state namespace in bytes.
+pub const MAX_NAMESPACE_BYTES: usize = 64;
+/// Maximum directory depth walked when listing or glob-clearing flags.
+const MAX_LIST_DEPTH: usize = 64;
 
 const FLAG_DIR: &str = "flags";
 const VALUE_DIR: &str = "values";
@@ -51,6 +58,212 @@ const MAX_STAMP_BYTES: usize = 32;
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// Pause between attempts to take a busy entry lock.
 const LOCK_POLL: Duration = Duration::from_millis(1);
+
+/// Error type for namespace, scope, listing, glob-clear, and delete operations.
+#[derive(Debug)]
+pub enum StateError {
+    InvalidInput(String),
+    PermissionDenied(String),
+    Unavailable(String),
+    Io(io::Error),
+}
+
+impl StateError {
+    pub fn kind(&self) -> io::ErrorKind {
+        match self {
+            Self::InvalidInput(_) => io::ErrorKind::InvalidInput,
+            Self::PermissionDenied(_) => io::ErrorKind::PermissionDenied,
+            Self::Unavailable(_) => io::ErrorKind::NotFound,
+            Self::Io(error) => error.kind(),
+        }
+    }
+
+    pub fn into_io_error(self) -> io::Error {
+        match self {
+            Self::InvalidInput(message) => io::Error::new(io::ErrorKind::InvalidInput, message),
+            Self::PermissionDenied(message) => {
+                io::Error::new(io::ErrorKind::PermissionDenied, message)
+            }
+            Self::Unavailable(message) => io::Error::new(io::ErrorKind::NotFound, message),
+            Self::Io(error) => error,
+        }
+    }
+}
+
+impl fmt::Display for StateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(message)
+            | Self::PermissionDenied(message)
+            | Self::Unavailable(message) => f.write_str(message),
+            Self::Io(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for StateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for StateError {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::InvalidInput => Self::InvalidInput(error.to_string()),
+            io::ErrorKind::PermissionDenied => Self::PermissionDenied(error.to_string()),
+            _ => Self::Io(error),
+        }
+    }
+}
+
+impl From<StateError> for io::Error {
+    fn from(error: StateError) -> Self {
+        error.into_io_error()
+    }
+}
+
+/// Scope selecting the default root directory for named state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StateScope {
+    /// Per-user state under `$XDG_STATE_HOME/<namespace>` (or
+    /// `$HOME/.local/state/<namespace>` on Unix, `%LOCALAPPDATA%\<namespace>`
+    /// on Windows).
+    #[default]
+    User,
+    /// System-wide state under `/var/lib/<namespace>` on Unix or
+    /// `%ProgramData%\<namespace>` on Windows.
+    System,
+}
+
+impl StateScope {
+    pub fn parse(raw: &str) -> Result<Self, StateError> {
+        match raw {
+            "user" => Ok(Self::User),
+            "system" => Ok(Self::System),
+            _ => Err(StateError::InvalidInput(format!(
+                "state scope must be \"user\" or \"system\", got {raw:?}"
+            ))),
+        }
+    }
+}
+
+/// Validate a single-component state namespace identifier.
+///
+/// Accepts `[A-Za-z0-9][A-Za-z0-9._-]*` up to [`MAX_NAMESPACE_BYTES`] bytes,
+/// rejecting `/`, `..`, NUL, backslashes, whitespace, non-ASCII text, and
+/// Windows reserved device names.
+pub fn validate_namespace(ns: &str) -> Result<(), StateError> {
+    if ns.is_empty() {
+        return Err(StateError::InvalidInput("state namespace is empty".into()));
+    }
+    if ns.len() > MAX_NAMESPACE_BYTES {
+        return Err(StateError::InvalidInput(format!(
+            "state namespace exceeds {MAX_NAMESPACE_BYTES} bytes"
+        )));
+    }
+    let bytes = ns.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(StateError::InvalidInput(
+            "state namespace must start with an ASCII letter or digit".into(),
+        ));
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(StateError::InvalidInput(
+            "state namespace may contain only ASCII letters, digits, '.', '_' and '-'".into(),
+        ));
+    }
+    if ns.contains("..") {
+        return Err(StateError::InvalidInput(
+            "state namespace must not contain '..'".into(),
+        ));
+    }
+    if is_reserved_device(ns) {
+        return Err(StateError::InvalidInput(
+            "state namespace is a reserved device name".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve the state directory for `scope` and optional `namespace`.
+///
+/// When `base_dir` is provided, returns `base_dir/<namespace>` directly after
+/// validating `namespace`. Otherwise resolves the platform default root for
+/// `scope` (`$XDG_STATE_HOME` / `$HOME/.local/state` / `%LOCALAPPDATA%` for
+/// [`StateScope::User`], `/var/lib` / `%ProgramData%` for
+/// [`StateScope::System`]).
+pub fn resolve_state_dir(
+    base_dir: Option<&Path>,
+    scope: StateScope,
+    namespace: Option<&str>,
+) -> Result<PathBuf, StateError> {
+    let ns = namespace.unwrap_or(DEFAULT_NAMESPACE);
+    validate_namespace(ns)?;
+    if let Some(base) = base_dir {
+        if base.as_os_str().is_empty() {
+            return Err(StateError::InvalidInput(
+                "state base directory is empty".into(),
+            ));
+        }
+        return Ok(base.join(ns));
+    }
+    let root = match scope {
+        StateScope::User => user_state_root()?,
+        StateScope::System => system_state_root()?,
+    };
+    Ok(root.join(ns))
+}
+
+#[cfg(windows)]
+fn user_state_root() -> Result<PathBuf, StateError> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            StateError::Unavailable(
+                "LOCALAPPDATA is not set, so the state directory has no location".into(),
+            )
+        })
+}
+
+#[cfg(not(windows))]
+fn user_state_root() -> Result<PathBuf, StateError> {
+    match std::env::var_os("XDG_STATE_HOME") {
+        Some(path) if Path::new(&path).is_absolute() => Ok(PathBuf::from(path)),
+        _ => std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(|home| PathBuf::from(home).join(".local").join("state"))
+            .ok_or_else(|| {
+                StateError::Unavailable(
+                    "HOME is not set, so the state directory has no location".into(),
+                )
+            }),
+    }
+}
+
+#[cfg(windows)]
+fn system_state_root() -> Result<PathBuf, StateError> {
+    std::env::var_os("ProgramData")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            StateError::Unavailable(
+                "ProgramData is not set, so the system state directory has no location".into(),
+            )
+        })
+}
+
+#[cfg(not(windows))]
+fn system_state_root() -> Result<PathBuf, StateError> {
+    Ok(PathBuf::from("/var/lib"))
+}
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -273,9 +486,26 @@ fn create_parents(path: &Path) -> io::Result<()> {
 /// Read a file of at most `limit` bytes. Returns `None` when it does not
 /// exist. A file over the limit is refused with [`io::ErrorKind::InvalidData`].
 fn read_bounded(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
-    let file = match File::open(path) {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing state path {}: it is a symbolic link or reparse point",
+                    path.display()
+                ),
+            ));
+        }
         Err(error) => return Err(error),
     };
     let mut bytes = Vec::new();
@@ -400,6 +630,7 @@ pub fn flag_toggle(state_dir: &Path, name: &str) -> io::Result<bool> {
 /// that are not UTF-8, or that exceed [`MAX_VALUE_BYTES`], are refused.
 pub fn value_read(state_dir: &Path, name: &str) -> io::Result<Option<String>> {
     let path = entry_path(state_dir, VALUE_DIR, name)?;
+    refuse_links(std::slice::from_ref(&path), probe_link)?;
     let Some(bytes) = read_bounded(&path, MAX_VALUE_BYTES)? else {
         return Ok(None);
     };
@@ -417,8 +648,219 @@ pub fn value_write(state_dir: &Path, name: &str, text: &str) -> io::Result<()> {
             "value exceeds the {MAX_VALUE_BYTES}-byte limit"
         )));
     }
+    refuse_links(std::slice::from_ref(&path), probe_link)?;
     create_parents(&path)?;
     replace_contents(&path, text.as_bytes())
+}
+
+/// Safely delete a named value file, refusing symbolic links. Returns `true`
+/// when a file was deleted and `false` when it was already absent. Never
+/// creates directories.
+pub fn delete_value(dir: &Path, name: &str) -> Result<bool, StateError> {
+    let path = entry_path(dir, VALUE_DIR, name)?;
+    if !path.parent().is_some_and(Path::is_dir) {
+        return Ok(false);
+    }
+    refuse_links(std::slice::from_ref(&path), probe_link)?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(StateError::from(error)),
+    }
+}
+
+fn validate_pattern(pattern: &str) -> Result<(), StateError> {
+    if pattern.is_empty() {
+        return Err(StateError::InvalidInput("flag pattern is empty".into()));
+    }
+    if pattern.len() > MAX_NAME_BYTES {
+        return Err(StateError::InvalidInput(format!(
+            "flag pattern exceeds {MAX_NAME_BYTES} bytes"
+        )));
+    }
+    if pattern.starts_with('/') {
+        return Err(StateError::InvalidInput(
+            "flag pattern must not start with '/'".into(),
+        ));
+    }
+    for segment in pattern.split('/') {
+        if segment.is_empty() {
+            return Err(StateError::InvalidInput(
+                "flag pattern has an empty segment".into(),
+            ));
+        }
+        if segment == "." || segment == ".." {
+            return Err(StateError::InvalidInput(
+                "flag pattern segment must not be '.' or '..'".into(),
+            ));
+        }
+        if segment.len() > MAX_SEGMENT_BYTES {
+            return Err(StateError::InvalidInput(format!(
+                "flag pattern segment exceeds {MAX_SEGMENT_BYTES} bytes"
+            )));
+        }
+        if !segment.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'*' | b'?')
+        }) {
+            return Err(StateError::InvalidInput(
+                "flag pattern may contain only ASCII letters, digits, '-', '_', '.', '/', '*' and '?'".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Iterative glob matcher supporting `*` and `?` with linear-memory,
+/// polynomial-time worst-case behavior (no recursion or exponential backtrack).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Whether `file_name` is an internal lock or atomic-replace temporary file
+/// created by this module (`.*~lock` or `.*~<pid>.<seq>.tmp`).
+fn is_internal_file(file_name: &str) -> bool {
+    file_name.starts_with('.')
+        && file_name.contains('~')
+        && (file_name.ends_with("~lock") || file_name.ends_with(".tmp"))
+}
+
+fn collect_flags_walk(
+    current: &Path,
+    prefix: &str,
+    depth: usize,
+    pattern: Option<&str>,
+    out: &mut Vec<String>,
+) -> Result<(), StateError> {
+    if depth > MAX_LIST_DEPTH {
+        return Err(StateError::InvalidInput(format!(
+            "flag directory depth exceeds {MAX_LIST_DEPTH}"
+        )));
+    }
+    let entries = match fs::read_dir(current) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(StateError::from(error)),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let os_name = entry.file_name();
+        let entry_path = entry.path();
+        let metadata = fs::symlink_metadata(&entry_path)?;
+        if is_link(&metadata) {
+            return Err(StateError::PermissionDenied(format!(
+                "refusing state path {}: it is a symbolic link or reparse point",
+                entry_path.display()
+            )));
+        }
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        if metadata.is_dir() {
+            if name == "." || name == ".." || validate_name(name).is_err() {
+                continue;
+            }
+            let sub_prefix = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            collect_flags_walk(&entry_path, &sub_prefix, depth + 1, pattern, out)?;
+        } else if metadata.is_file() {
+            if is_internal_file(name) {
+                continue;
+            }
+            let rel_name = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if validate_name(&rel_name).is_err() {
+                continue;
+            }
+            if pattern.is_none_or(|pat| glob_match(pat, &rel_name)) {
+                out.push(rel_name);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_flags(dir: &Path, pattern: Option<&str>) -> Result<Vec<String>, StateError> {
+    let flags_root = dir.join(FLAG_DIR);
+    refuse_links(&[dir.to_path_buf(), flags_root.clone()], probe_link)?;
+    match fs::symlink_metadata(&flags_root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(StateError::from(error)),
+        Ok(metadata) => {
+            if !metadata.is_dir() {
+                return Err(StateError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("flags path is not a directory: {}", flags_root.display()),
+                )));
+            }
+        }
+    }
+    let mut names = Vec::new();
+    collect_flags_walk(&flags_root, "", 0, pattern, &mut names)?;
+    names.sort();
+    Ok(names)
+}
+
+/// List sorted flag names under `dir/flags/`, optionally filtered by a glob
+/// pattern using `*` and `?`. Refuses symbolic links and ignores internal lock
+/// files and non-flag entries. Never creates directories.
+pub fn list_flags(dir: &Path, pattern: Option<&str>) -> Result<Vec<String>, StateError> {
+    if let Some(pat) = pattern {
+        validate_pattern(pat)?;
+    }
+    collect_flags(dir, pattern)
+}
+
+/// Remove all flag files under `dir/flags/` matching `pattern` (`*` and `?`)
+/// safely with symlink refusal and per-entry locking, returning the sorted
+/// names of flags actually removed. Never creates directories.
+pub fn clear_flags_matching(dir: &Path, pattern: &str) -> Result<Vec<String>, StateError> {
+    validate_pattern(pattern)?;
+    let matches = collect_flags(dir, Some(pattern))?;
+    let mut removed = Vec::new();
+    for name in matches {
+        let path = entry_path(dir, FLAG_DIR, &name)?;
+        if !path.parent().is_some_and(Path::is_dir) {
+            continue;
+        }
+        let _lock = lock_entry(&path)?;
+        if flag_present(&path)? {
+            flag_remove(&path)?;
+            removed.push(name);
+        }
+    }
+    removed.sort();
+    Ok(removed)
 }
 
 fn millis(duration: Duration) -> u64 {

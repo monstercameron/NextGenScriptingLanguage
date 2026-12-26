@@ -57,21 +57,18 @@ shape of an audit, not your machine.
 | Git log summary | `git-log.txt`, `git-authors.txt` | Top authors, commits by conventional type, reverts, and a release-notes draft (`release-notes.txt`). |
 | Action items from notes | `meeting-notes.txt` | Open and done items, urgent items, items per owner and items with no owner (`open-items.txt`). |
 
-These programs use only what the browser host supports, which shapes how they are
-written, and the same programs produce the same bytes under native Execute:
+The existing bundled demos in `web/examples.json` still use an earlier portable
+subset of the applet catalog (and produce the same bytes under native Execute):
 
-- Applets are the ones in the applet table under "What actually executes". Sorting is bytewise and has no numeric mode, so ranked
-  reports use right-aligned columns, which sort correctly as text (`df`, `ps`), or
-  `sort | uniq -c | sort -r | head`, whose count column is fixed width.
-- There is no arithmetic and equality is the only comparison on numbers. Counts come
-  from `wc -l` through the `count lines` applet, ISO dates compare by sorting two of
-  them, and thresholds are lists of literal patterns.
+- Applets in the current demos are drawn from the table under "What actually executes".
+  For new scripts, the browser host now also provides `record.make`, `record.set`,
+  `list.make`, `list.append`, `json.get`, `json.keys`, `json.length`, `json.merge`,
+  `text.upper`, `text.lower`, `text.replace`, `number.add`, and `number.compare`,
+  as well as `try`/`catch`/`finally` and dynamic JSON pointers.
 - Name a literal directly with `use value "CLEAR" as state`. For a JSON report,
-  build its object fields from literals and bindings, then use `json.stringify`;
-  append loop results to a typed list with `json.set` at `"/-"`. Use `text.format`
-  for text that needs placeholders or escaping.
-- Set differences use `sort | uniq -c` over the files concatenated with one of them
-  repeated, so a count of 1 or 2 shows which file a line came from.
+  build objects and lists with `record.make`/`record.set` and `list.make`/`list.append`
+  (or `json.set` at `"/-"`), then use `json.stringify` or `then encode ... as json`.
+  Use `text.format` for text that needs placeholders or escaping.
 - `grep` is literal only, so patterns such as `" ERROR "` or `"from 203.0.113."` stand
   in for regular expressions.
 
@@ -100,9 +97,13 @@ native runtime. The browser host in `src/browser.rs` supplies a separate finite
 execution loop, virtual files, memory caching, and Rust applet implementations.
 Application branching, finite loops and program calls execute in Rust from the parsed script.
 JavaScript supplies xterm.js, the editor, worker transport, and UI rendering.
-`break` and `continue` run in the browser with the native loop rules. The browser
-currently rejects reusable-program `return`, `try/catch/finally`, and dynamic JSON
-pointers during pre-effect validation; those constructs execute only on the native host.
+`break`, `continue`, reusable-program `return`, `try`/`catch`/`finally`, and dynamic
+JSON pointers (`take ... at pointer_var` and binding-interpolated `pointer` values in
+`json.get`/`json.set`) execute in the browser host with the native control-flow rules.
+Caught errors bind an error record with `kind`, `outcome`, `status`, `message`, and
+`effect_certainty`, and `finally` blocks run on normal exit, errors, `break`, `continue`,
+and `return`. `browser::supported_applets()` exposes the full sorted catalog of
+supported browser applets.
 
 The browser cannot spawn your installed executables. Its applets are deliberately
 small Rust ports, **not native binaries, BusyBox, a Linux VM, or full coreutils**.
@@ -119,8 +120,13 @@ and live-control sockets are native-only and are rejected here.
 | `cat` | Literal file paths or pipeline input, `--`, `-` for the provided input. No other options. |
 | `echo` | Literal argv joined by spaces, optional `-n`; no escape expansion. Quoted direct calls only. |
 | `printf` | A single format pass: `%s`, signed `%d`, `%%`, `\n`, `\r`, `\t`, `\\`. No width/precision, repeated format, or `%b`. |
-| `json.parse`, `json.stringify`, `json.set` | Parse, serialize, or update a typed JSON value. `json.set` can append to an existing list with pointer `"/-"`. |
-| `text.format` | Fill `{{name}}` placeholders from named values with an explicit escape mode. |
+| `record.make`, `record.set` | Build a record from a `fields` record or return a copy with one `key` set to `value`; keys are sorted. |
+| `list.make`, `list.append` | Build a list from `items` or return a copy extended with `item` or `items`. |
+| `json.parse`, `json.stringify`, `json.set` | Parse, serialize, or update a typed JSON value. `json.set` supports dynamic pointers and can append to an existing list with `"/-"`. |
+| `json.get`, `json.keys`, `json.length`, `json.merge` | Select values by pointer (or fallback `pointers` with optional `default`), list sorted object keys, count array/object/string length, or shallow-merge two objects. |
+| `text.format` | Fill `{{name}}` placeholders from named values with an explicit escape mode (`plain`). |
+| `text.upper`, `text.lower`, `text.replace` | Locale-independent Unicode case conversion and non-overlapping literal substring replacement. |
+| `number.add`, `number.compare` | Add two finite numbers or compare two finite numbers returning `-1`, `0`, or `1`. |
 | `sort` | Pipeline input, `-r`, `-u`, `--`; UTF-8 byte order, no locale or numeric mode. |
 | `uniq` | Adjacent input lines, optional `-c`; counts use a seven-column field. |
 | `wc` | Pipeline input; one of `-l`, `-w`, `-c`, or all three by default. Compact decimal output; byte count for `-c`, Unicode whitespace for `-w`. |

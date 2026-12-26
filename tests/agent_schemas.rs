@@ -39,6 +39,39 @@ fn matches_type(instance: &Value, kind: &str) -> bool {
     }
 }
 
+fn matches_pattern(pattern: &str, text: &str) -> bool {
+    match pattern {
+        "^[0-9a-f]{64}$" => {
+            text.len() == 64
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+        r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$" => {
+            let mut parts = text.split('.');
+            let Some(first) = parts.next() else {
+                return false;
+            };
+            let is_ident_byte = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+            let mut first_bytes = first.bytes();
+            if !first_bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+                || !first_bytes.all(is_ident_byte)
+            {
+                return false;
+            }
+            let mut saw_dot_segment = false;
+            for part in parts {
+                saw_dot_segment = true;
+                if part.is_empty() || !part.bytes().all(is_ident_byte) {
+                    return false;
+                }
+            }
+            saw_dot_segment
+        }
+        other => panic!("unsupported schema pattern: {other}"),
+    }
+}
+
 /// Collect every violation, so a failure names all of them at once.
 fn violations(schema: &Value, instance: &Value, path: &str, errors: &mut Vec<String>) {
     violations_inner(schema, schema, instance, path, errors);
@@ -83,15 +116,11 @@ fn violations_inner(
         }
     }
     if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
-        if pattern == "^[0-9a-f]{64}$"
-            && instance.as_str().is_some_and(|s| {
-                s.len() != 64
-                    || !s
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
+        if instance
+            .as_str()
+            .is_some_and(|text| !matches_pattern(pattern, text))
         {
-            errors.push(format!("{path}: invalid HMAC"));
+            errors.push(format!("{path}: does not match pattern {pattern}"));
         }
     }
 

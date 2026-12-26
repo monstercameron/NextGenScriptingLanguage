@@ -173,7 +173,7 @@ fn dispatcher_shim_is_written_executable() {
     let dir = networkmanager_dispatcher_directory(root.path());
     let shim = render_network_dispatcher(&dispatcher_spec()).unwrap();
     let plan = plan_hook_install(&dir, &shim).unwrap();
-    apply_hook_install(&dir, &plan).unwrap();
+    assert!(apply_hook_install(&dir, &plan).unwrap().is_installed());
     let mode = fs::metadata(dir.join("execute-network"))
         .unwrap()
         .permissions()

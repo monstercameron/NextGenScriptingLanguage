@@ -342,6 +342,10 @@ fn secret_task_group_values_remain_available_to_explicit_stdin_flow() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // Task-group JSON records always redact registered secrets (issue #411),
+    // while remaining available to explicit downstream stdin stages.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains(canary), "{stdout}");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let bytes = value["tasks"][0]["output"]
         .as_array()
@@ -349,7 +353,7 @@ fn secret_task_group_values_remain_available_to_explicit_stdin_flow() {
         .iter()
         .map(|byte| byte.as_u64().unwrap() as u8)
         .collect::<Vec<_>>();
-    assert!(String::from_utf8(bytes).unwrap().contains(canary));
+    assert_eq!(bytes, b"[REDACTED]");
 }
 
 #[test]

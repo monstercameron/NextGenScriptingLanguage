@@ -626,14 +626,14 @@ fn writable_manifest_named_binary_is_refused_before_launch() {
     // refused at resolution time: the binary decides what runs, so it passes
     // the same gate as the manifest itself.
     let directory = tempfile::tempdir().unwrap();
-    let tools = directory.path().join("tools");
+    let manifest =
+        r#"{"name":"probe.bin","binary":"tools/probe-bin","parameters":{},"arguments":[]}"#;
+    let manifests = write_manifests(directory.path(), &[("bin.json", manifest)]);
+    let tools = manifests.join("tools");
     fs::create_dir(&tools).unwrap();
     let executable = tools.join("probe-bin");
     fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o777)).unwrap();
-    let manifest =
-        r#"{"name":"probe.bin","binary":"tools/probe-bin","parameters":{},"arguments":[]}"#;
-    let manifests = write_manifests(directory.path(), &[("bin.json", manifest)]);
     let manifest_arg = manifests.to_string_lossy().into_owned();
 
     let output = run_cli(
@@ -654,15 +654,16 @@ fn writable_parent_of_manifest_named_binary_is_refused() {
     // manifest ancestor swap: a writable parent could replace the verified
     // binary before it is launched.
     let directory = tempfile::tempdir().unwrap();
-    let tools = directory.path().join("tools");
+    let manifest =
+        r#"{"name":"probe.bin","binary":"tools/probe-bin","parameters":{},"arguments":[]}"#;
+    let manifests = write_manifests(directory.path(), &[("bin.json", manifest)]);
+    let tools = manifests.join("tools");
     fs::create_dir(&tools).unwrap();
     let executable = tools.join("probe-bin");
     fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&tools, fs::Permissions::from_mode(0o777)).unwrap();
-    let manifest =
-        r#"{"name":"probe.bin","binary":"tools/probe-bin","parameters":{},"arguments":[]}"#;
-    let manifests = write_manifests(directory.path(), &[("bin.json", manifest)]);
+    let tools_canonical = fs::canonicalize(&tools).unwrap();
     let manifest_arg = manifests.to_string_lossy().into_owned();
 
     let output = run_cli(
@@ -675,7 +676,7 @@ fn writable_parent_of_manifest_named_binary_is_refused() {
         &output,
         &[
             "executable",
-            &tools.display().to_string(),
+            &tools_canonical.display().to_string(),
             "group/world-writable",
         ],
     );

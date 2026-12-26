@@ -47,11 +47,13 @@ for each supply in supplies
         if type_read is 0
           then parse json as type_value
           take text at "" from type_value as supply_type
-          run "test" with arguments ["0", "=", "1"] and keep status as supported
           if supply_type is "Mains"
             run "test" with arguments ["1", "=", "1"] and keep status as supported
-          if supply_type is "USB"
-            run "test" with arguments ["1", "=", "1"] and keep status as supported
+          otherwise
+            if supply_type is "USB"
+              run "test" with arguments ["1", "=", "1"] and keep status as supported
+            otherwise
+              run "test" with arguments ["0", "=", "1"] and keep status as supported
           if supported is 0
             run "jq" with arguments ["-Rs", "sub(\"\\n+$\"; \"\")", online_path] and keep status as online_read
             if online_read is 0

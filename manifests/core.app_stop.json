@@ -1,0 +1,179 @@
+{
+  "name": "app.stop",
+  "description": "Stops a transient systemd user unit via systemctl --user stop.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "uncertain_on_failure": true,
+  "parameters": {
+    "unit": {
+      "type": "string",
+      "required": true,
+      "description": "Validated transient systemd user unit name to stop."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Validate the unit name and return the planned systemctl stop argv without executing; defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "app.stop"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "planned"
+          ]
+        },
+        "unit": {
+          "type": "text"
+        },
+        "scope": {
+          "type": "text",
+          "enum": [
+            "user"
+          ]
+        },
+        "privileged": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "stopped": {
+          "type": "boolean"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "outcome",
+        "unit",
+        "scope",
+        "privileged",
+        "dry_run",
+        "stopped",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "systemd.control"
+    ],
+    "effects": [
+      "systemd.control"
+    ],
+    "ports": {
+      "inputs": {
+        "unit": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "planned"
+                ]
+              },
+              "unit": {
+                "type": "text"
+              },
+              "scope": {
+                "type": "text",
+                "enum": [
+                  "user"
+                ]
+              },
+              "privileged": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "stopped": {
+                "type": "boolean"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "outcome",
+              "unit",
+              "scope",
+              "privileged",
+              "dry_run",
+              "stopped",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "stop app scope",
+    "terminate app unit"
+  ],
+  "examples": [
+    {
+      "program": "run app.stop with unit \"app-spotify-1.scope\" and dry_run true as result",
+      "expected_output": {
+        "outcome": "planned",
+        "unit": "app-spotify-1.scope",
+        "scope": "user",
+        "privileged": false,
+        "dry_run": true,
+        "stopped": false,
+        "argv": [
+          "systemctl",
+          "--user",
+          "stop",
+          "--",
+          "app-spotify-1.scope"
+        ]
+      }
+    }
+  ]
+}

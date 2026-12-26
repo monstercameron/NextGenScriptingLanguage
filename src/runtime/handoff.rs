@@ -317,7 +317,350 @@ pub(crate) fn launch_detached(mut command: Command, output: Option<File>) -> Res
 }
 
 /// Longest unit name systemd accepts, counting the `.scope` suffix.
-const MAX_UNIT_NAME_LEN: usize = 256;
+pub(crate) const MAX_UNIT_NAME_LEN: usize = 256;
+
+/// Default slice for launched desktop applications.
+pub(crate) const DEFAULT_APP_SLICE: &str = "app.slice";
+
+/// Default unit glob pattern for `app.list`.
+pub(crate) const DEFAULT_APP_LIST_PATTERN: &str = "app-*.scope";
+
+/// Allow-listed systemd unit properties accepted for transient user scopes.
+/// Properties that change identity, capabilities, filesystem root, or execute
+/// arbitrary commands (`User`, `Group`, `ExecStart*`, `RootDirectory`,
+/// `AmbientCapabilities`, etc.) are intentionally excluded so `--user` launches
+/// with allow-listed properties never require privilege escalation.
+pub(crate) const ALLOWED_UNIT_PROPERTIES: &[&str] = &[
+    "CPUQuota",
+    "CPUWeight",
+    "CollectMode",
+    "ExitType",
+    "IOWeight",
+    "KillMode",
+    "ManagedOOMMemoryPressure",
+    "ManagedOOMMemoryPressureLimit",
+    "ManagedOOMSwap",
+    "MemoryHigh",
+    "MemoryMax",
+    "MemorySwapMax",
+    "OOMPolicy",
+    "OOMScoreAdjust",
+    "StandardError",
+    "StandardOutput",
+    "TasksMax",
+    "TimeoutStopSec",
+];
+
+/// Output routing for a launched transient user scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppOutputMode {
+    Null,
+    Journal,
+}
+
+impl AppOutputMode {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "null" => Ok(Self::Null),
+            "journal" => Ok(Self::Journal),
+            _ => bail!("invalid app output mode `{raw}`: expected \"null\" or \"journal\""),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Journal => "journal",
+        }
+    }
+}
+
+/// Launch backend selection for transient user scopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppLaunchBackend {
+    Auto,
+    SystemdRun,
+    Uwsm,
+}
+
+impl AppLaunchBackend {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "auto" => Ok(Self::Auto),
+            "systemd-run" => Ok(Self::SystemdRun),
+            "uwsm" => Ok(Self::Uwsm),
+            _ => bail!(
+                "invalid app launch backend `{raw}`: expected \"auto\", \"systemd-run\", or \"uwsm\""
+            ),
+        }
+    }
+}
+
+/// Validated specification for launching an application as a transient systemd
+/// user unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AppLaunchSpec {
+    pub(crate) unit: String,
+    pub(crate) description: Option<String>,
+    pub(crate) slice: String,
+    pub(crate) scope: bool,
+    pub(crate) quiet: bool,
+    pub(crate) collect: bool,
+    pub(crate) output: AppOutputMode,
+    pub(crate) working_directory: Option<String>,
+    pub(crate) environment: std::collections::BTreeMap<String, String>,
+    pub(crate) properties: std::collections::BTreeMap<String, String>,
+    pub(crate) argv: Vec<String>,
+}
+
+/// Captured result from executing an argv vector through a real or mocked runner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommandOutput {
+    pub(crate) status: i32,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+/// One parsed row from `systemctl --user list-units --plain --no-legend`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedUnit {
+    pub(crate) unit: String,
+    pub(crate) load: String,
+    pub(crate) active: String,
+    pub(crate) sub: String,
+    pub(crate) description: String,
+}
+
+/// Validate a systemd unit name (`*.scope` optional; stem uses `[A-Za-z0-9:_-]+`).
+pub(crate) fn validate_unit_name(unit: &str) -> Result<()> {
+    let stem = unit.strip_suffix(".scope").unwrap_or(unit);
+    let stem_ok = !stem.is_empty()
+        && !stem.starts_with('-')
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'));
+    if !stem_ok || unit.len() > MAX_UNIT_NAME_LEN {
+        bail!(
+            "invalid systemd unit name `{unit}`: use letters, digits, `:`, `_` and `-` \
+             (optionally ending in `.scope`), at most {MAX_UNIT_NAME_LEN} characters"
+        );
+    }
+    Ok(())
+}
+
+/// Validate a unit name and return it normalized with a trailing `.scope` suffix.
+pub(crate) fn normalize_scope_unit(unit: &str) -> Result<String> {
+    validate_unit_name(unit)?;
+    let normalized = if unit.ends_with(".scope") {
+        unit.to_owned()
+    } else {
+        format!("{unit}.scope")
+    };
+    if normalized.len() > MAX_UNIT_NAME_LEN {
+        bail!(
+            "invalid systemd unit name `{unit}`: normalized name exceeds {MAX_UNIT_NAME_LEN} characters"
+        );
+    }
+    Ok(normalized)
+}
+
+/// Sanitize arbitrary text (executable basename, desktop id, or suffix) into a
+/// safe lowercase systemd unit stem segment (`[a-z0-9_-]+`, capped to 64 bytes).
+pub(crate) fn sanitize_unit_stem(raw: &str) -> Result<String> {
+    const MAX_STEM_LEN: usize = 64;
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || lower == '_' {
+            out.push(lower);
+            last_dash = false;
+        } else if !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= MAX_STEM_LEN {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() || !out.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        bail!("cannot derive a valid systemd unit name from `{raw}`");
+    }
+    Ok(out)
+}
+
+/// Derive or validate a transient `.scope` unit name.
+///
+/// When `explicit` is supplied, it is validated and normalized to `*.scope`.
+/// Otherwise the basename of `program` is sanitized as `app-<stem>.scope` (or
+/// `app-<stem>-<suffix>.scope` when `suffix` is supplied).
+pub(crate) fn derive_unit_name(
+    explicit: Option<&str>,
+    program: &str,
+    suffix: Option<&str>,
+) -> Result<String> {
+    if let Some(name) = explicit {
+        return normalize_scope_unit(name);
+    }
+    let basename = program
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(program);
+    let stem = sanitize_unit_stem(basename)?;
+    let full = match suffix {
+        Some(extra) if !extra.is_empty() => {
+            let safe_extra = sanitize_unit_stem(extra)?;
+            format!("app-{stem}-{safe_extra}.scope")
+        }
+        _ => format!("app-{stem}.scope"),
+    };
+    normalize_scope_unit(&full)
+}
+
+/// Validate a systemd slice name (must end in `.slice`, safe stem characters).
+pub(crate) fn validate_slice_name(slice: &str) -> Result<()> {
+    let Some(stem) = slice.strip_suffix(".slice") else {
+        bail!("invalid systemd slice name `{slice}`: must end in `.slice`");
+    };
+    let stem_ok = !stem.is_empty()
+        && !stem.starts_with('-')
+        && !stem.contains("..")
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'));
+    if !stem_ok || slice.len() > MAX_UNIT_NAME_LEN {
+        bail!(
+            "invalid systemd slice name `{slice}`: use letters, digits, `:`, `_`, `-` \
+             (ending in `.slice`), at most {MAX_UNIT_NAME_LEN} characters"
+        );
+    }
+    Ok(())
+}
+
+/// Return true if `name` is in [`ALLOWED_UNIT_PROPERTIES`].
+pub(crate) fn is_allowed_unit_property(name: &str) -> bool {
+    ALLOWED_UNIT_PROPERTIES.contains(&name)
+}
+
+/// Validate a transient user-scope property key and value against the allow-list.
+pub(crate) fn validate_unit_property(key: &str, value: &str) -> Result<()> {
+    if !is_allowed_unit_property(key) {
+        bail!(
+            "disallowed systemd unit property `{key}`: only allow-listed user-scope properties are permitted"
+        );
+    }
+    if value.is_empty() {
+        bail!("systemd unit property `{key}` must not be empty");
+    }
+    if value.contains(['\0', '\r', '\n']) {
+        bail!("systemd unit property `{key}` contains a control character");
+    }
+    if matches!(key, "StandardOutput" | "StandardError")
+        && !matches!(value, "null" | "journal" | "inherit")
+    {
+        bail!(
+            "invalid value `{value}` for systemd property `{key}`: expected \"null\", \"journal\", or \"inherit\""
+        );
+    }
+    Ok(())
+}
+
+/// Validate an environment variable name for `--setenv=KEY=VALUE`.
+pub(crate) fn validate_env_key(key: &str) -> Result<()> {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        bail!("environment variable name must not be empty");
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_')
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        bail!("invalid environment variable name `{key}`");
+    }
+    Ok(())
+}
+
+/// Validate an environment variable value for `--setenv=KEY=VALUE`.
+pub(crate) fn validate_env_value(key: &str, value: &str) -> Result<()> {
+    if value.contains(['\0', '\r', '\n']) {
+        bail!("environment variable `{key}` contains a control character");
+    }
+    Ok(())
+}
+
+/// Validate a working directory path passed to `--working-directory=...`.
+pub(crate) fn validate_working_directory(dir: &str) -> Result<()> {
+    if dir.is_empty() {
+        bail!("working_directory must not be empty");
+    }
+    if !dir.starts_with('/') {
+        bail!("working_directory `{dir}` must be an absolute path");
+    }
+    if dir.contains(['\0', '\r', '\n']) {
+        bail!("working_directory contains a control character");
+    }
+    Ok(())
+}
+
+/// Validate a unit glob pattern passed to `systemctl --user list-units`.
+pub(crate) fn validate_unit_pattern(pattern: &str) -> Result<()> {
+    let ok = !pattern.is_empty()
+        && !pattern.starts_with('-')
+        && pattern.len() <= MAX_UNIT_NAME_LEN
+        && pattern.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b':' | b'_' | b'-' | b'.' | b'*' | b'?' | b'[' | b']')
+        });
+    if !ok {
+        bail!("invalid unit pattern `{pattern}`");
+    }
+    Ok(())
+}
+
+fn validate_command_argv(argv: &[String]) -> Result<()> {
+    match argv.first() {
+        None => bail!("no command given for the systemd scope"),
+        Some(program) if program.is_empty() => bail!("the systemd scope command is empty"),
+        Some(_) => {}
+    }
+    if argv.iter().any(|arg| arg.contains('\0')) {
+        bail!("a systemd scope argument contains a NUL byte");
+    }
+    Ok(())
+}
+
+/// Validate every field of an [`AppLaunchSpec`].
+pub(crate) fn validate_app_launch_spec(spec: &AppLaunchSpec) -> Result<()> {
+    validate_unit_name(&spec.unit)?;
+    validate_slice_name(&spec.slice)?;
+    if let Some(description) = &spec.description {
+        if description.contains(['\0', '\r', '\n']) {
+            bail!("the systemd scope description contains a control character");
+        }
+    }
+    if let Some(dir) = &spec.working_directory {
+        validate_working_directory(dir)?;
+    }
+    for (key, value) in &spec.properties {
+        validate_unit_property(key, value)?;
+    }
+    for (key, value) in &spec.environment {
+        validate_env_key(key)?;
+        validate_env_value(key, value)?;
+    }
+    validate_command_argv(&spec.argv)?;
+    Ok(())
+}
+
+/// Build the `uwsm-app -- <argv...>` wrapper argument vector.
+pub(crate) fn uwsm_app_argv(argv: &[String]) -> Result<Vec<String>> {
+    validate_command_argv(argv)?;
+    let mut wrapped = vec!["uwsm-app".to_owned(), "--".to_owned()];
+    wrapped.extend(argv.iter().cloned());
+    Ok(wrapped)
+}
 
 /// Build the `systemd-run` argument vector that starts `argv` detached as a transient
 /// user scope called `unit`. The arguments are kept apart from systemd-run's own
@@ -333,28 +676,11 @@ pub(crate) fn systemd_run_scope_args(
     description: &str,
     argv: &[String],
 ) -> Result<Vec<String>> {
-    let stem = unit.strip_suffix(".scope").unwrap_or(unit);
-    let stem_ok = !stem.is_empty()
-        && stem
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'));
-    if !stem_ok || unit.len() > MAX_UNIT_NAME_LEN {
-        bail!(
-            "invalid systemd unit name `{unit}`: use letters, digits, `:`, `_` and `-` \
-             (optionally ending in `.scope`), at most {MAX_UNIT_NAME_LEN} characters"
-        );
-    }
+    validate_unit_name(unit)?;
     if description.contains('\0') {
         bail!("the systemd scope description contains a NUL byte");
     }
-    match argv.first() {
-        None => bail!("no command given for the systemd scope"),
-        Some(program) if program.is_empty() => bail!("the systemd scope command is empty"),
-        Some(_) => {}
-    }
-    if argv.iter().any(|arg| arg.contains('\0')) {
-        bail!("a systemd scope argument contains a NUL byte");
-    }
+    validate_command_argv(argv)?;
     let mut args = vec![
         "--user".to_owned(),
         "--scope".to_owned(),
@@ -364,6 +690,162 @@ pub(crate) fn systemd_run_scope_args(
     ];
     args.extend(argv.iter().cloned());
     Ok(args)
+}
+
+/// Build the full `systemd-run --user ...` argv for launching an application
+/// according to `spec` and `backend` (`auto` selects `uwsm` when
+/// `uwsm_available` is true, else `systemd-run`). Returns `(backend_name, argv)`.
+pub(crate) fn app_launch_argv(
+    spec: &AppLaunchSpec,
+    backend: AppLaunchBackend,
+    uwsm_available: bool,
+) -> Result<(&'static str, Vec<String>)> {
+    validate_app_launch_spec(spec)?;
+    let use_uwsm = match backend {
+        AppLaunchBackend::Uwsm => true,
+        AppLaunchBackend::SystemdRun => false,
+        AppLaunchBackend::Auto => uwsm_available,
+    };
+
+    let mut argv = vec!["systemd-run".to_owned(), "--user".to_owned()];
+    if spec.scope {
+        argv.push("--scope".to_owned());
+    }
+    if spec.quiet {
+        argv.push("--quiet".to_owned());
+    }
+    if spec.collect {
+        argv.push("--collect".to_owned());
+    }
+    argv.push(format!("--unit={}", spec.unit));
+    argv.push(format!("--slice={}", spec.slice));
+    if let Some(description) = spec.description.as_deref().filter(|d| !d.is_empty()) {
+        argv.push(format!("--description={description}"));
+    }
+    if let Some(dir) = spec.working_directory.as_deref() {
+        argv.push(format!("--working-directory={dir}"));
+    }
+    let output_mode = spec.output.as_str();
+    if !spec.properties.contains_key("StandardOutput") {
+        argv.push(format!("--property=StandardOutput={output_mode}"));
+    }
+    if !spec.properties.contains_key("StandardError") {
+        argv.push(format!("--property=StandardError={output_mode}"));
+    }
+    for (key, value) in &spec.properties {
+        argv.push(format!("--property={key}={value}"));
+    }
+    for (key, value) in &spec.environment {
+        argv.push(format!("--setenv={key}={value}"));
+    }
+    argv.push("--".to_owned());
+
+    let selected_backend = if use_uwsm {
+        argv.extend(uwsm_app_argv(&spec.argv)?);
+        "uwsm"
+    } else {
+        argv.extend(spec.argv.iter().cloned());
+        "systemd-run"
+    };
+    Ok((selected_backend, argv))
+}
+
+/// Build the `systemctl --user stop -- <unit>` argv vector.
+pub(crate) fn systemctl_stop_user_argv(unit: &str) -> Result<Vec<String>> {
+    validate_unit_name(unit)?;
+    Ok(vec![
+        "systemctl".to_owned(),
+        "--user".to_owned(),
+        "stop".to_owned(),
+        "--".to_owned(),
+        unit.to_owned(),
+    ])
+}
+
+/// Build the `systemctl --user list-units --type=scope ... -- <pattern>` argv vector.
+pub(crate) fn systemctl_list_user_scopes_argv(pattern: Option<&str>) -> Result<Vec<String>> {
+    let selected = pattern.unwrap_or(DEFAULT_APP_LIST_PATTERN);
+    validate_unit_pattern(selected)?;
+    Ok(vec![
+        "systemctl".to_owned(),
+        "--user".to_owned(),
+        "list-units".to_owned(),
+        "--type=scope".to_owned(),
+        "--all".to_owned(),
+        "--plain".to_owned(),
+        "--no-legend".to_owned(),
+        "--no-pager".to_owned(),
+        "--".to_owned(),
+        selected.to_owned(),
+    ])
+}
+
+/// Build the `systemctl --user show -p MainPID --value -- <unit>` argv vector.
+pub(crate) fn systemctl_show_main_pid_argv(unit: &str) -> Result<Vec<String>> {
+    validate_unit_name(unit)?;
+    Ok(vec![
+        "systemctl".to_owned(),
+        "--user".to_owned(),
+        "show".to_owned(),
+        "-p".to_owned(),
+        "MainPID".to_owned(),
+        "--value".to_owned(),
+        "--".to_owned(),
+        unit.to_owned(),
+    ])
+}
+
+/// Validate an argv vector and execute it through a caller-provided runner closure.
+pub(crate) fn run_argv_with<F>(argv: &[String], runner: F) -> Result<CommandOutput>
+where
+    F: FnOnce(&[String]) -> Result<CommandOutput>,
+{
+    let Some((program, _)) = argv.split_first() else {
+        bail!("empty command argv");
+    };
+    if program.is_empty() {
+        bail!("command program name must not be empty");
+    }
+    if argv.iter().any(|arg| arg.contains('\0')) {
+        bail!("command argument contains a NUL byte");
+    }
+    runner(argv)
+}
+
+/// Parse `systemctl --user show -p MainPID --value` stdout into an optional PID.
+pub(crate) fn parse_main_pid(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|pid| *pid > 0)
+}
+
+/// Parse `systemctl --user list-units --plain --no-legend` output into typed rows.
+pub(crate) fn parse_list_units_output(raw: &str) -> Vec<ListedUnit> {
+    let mut units = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches('\r').trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("UNIT ")
+            || trimmed.contains(" loaded units listed.")
+            || trimmed.contains(" loaded unit listed.")
+            || trimmed.starts_with("To show all installed unit files")
+        {
+            continue;
+        }
+        let cleaned = trimmed.trim_start_matches(['●', '*', '×']).trim_start();
+        let mut parts = cleaned.split_whitespace();
+        let (Some(unit), Some(load), Some(active), Some(sub)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        units.push(ListedUnit {
+            unit: unit.to_owned(),
+            load: load.to_owned(),
+            active: active.to_owned(),
+            sub: sub.to_owned(),
+            description: parts.collect::<Vec<_>>().join(" "),
+        });
+    }
+    units
 }
 
 #[cfg(test)]
@@ -860,5 +1342,171 @@ mod tests {
         assert!(systemd_run_scope_args("app-x", "d", &owned(&[""])).is_err());
         assert!(systemd_run_scope_args("app-x", "d", &owned(&["a\0b"])).is_err());
         assert!(systemd_run_scope_args("app-x", "d\0", &owned(&["true"])).is_err());
+    }
+
+    #[test]
+    fn unit_naming_sanitization_and_slice_validation() {
+        assert_eq!(
+            derive_unit_name(None, "/usr/bin/Spotify Desktop", None).unwrap(),
+            "app-spotify-desktop.scope"
+        );
+        assert_eq!(
+            derive_unit_name(None, "/usr/bin/brave", Some("42")).unwrap(),
+            "app-brave-42.scope"
+        );
+        assert_eq!(
+            derive_unit_name(Some("app-custom"), "ignored", None).unwrap(),
+            "app-custom.scope"
+        );
+        assert_eq!(
+            derive_unit_name(Some("app-custom.scope"), "ignored", None).unwrap(),
+            "app-custom.scope"
+        );
+        assert!(derive_unit_name(None, "///", None).is_err());
+        assert!(validate_slice_name("app.slice").is_ok());
+        assert!(validate_slice_name("app-graphical.slice").is_ok());
+        assert!(validate_slice_name("app.scope").is_err());
+        assert!(validate_slice_name("-bad.slice").is_err());
+        assert!(validate_slice_name("a..b.slice").is_err());
+    }
+
+    #[test]
+    fn unit_property_allow_list_rejects_privileged_or_unknown_properties() {
+        assert!(validate_unit_property("MemoryMax", "2G").is_ok());
+        assert!(validate_unit_property("StandardOutput", "journal").is_ok());
+        assert!(validate_unit_property("StandardError", "null").is_ok());
+        assert!(validate_unit_property("StandardOutput", "file:/tmp/x").is_err());
+        for bad in [
+            "User",
+            "Group",
+            "ExecStart",
+            "ExecStartPre",
+            "RootDirectory",
+            "AmbientCapabilities",
+            "EnvironmentFile",
+            "UnknownProperty",
+        ] {
+            assert!(
+                validate_unit_property(bad, "value").is_err(),
+                "property {bad} must be rejected"
+            );
+        }
+        assert!(validate_unit_property("MemoryMax", "1G\nExecStart=/bin/sh").is_err());
+        assert!(validate_unit_property("MemoryMax", "").is_err());
+    }
+
+    #[test]
+    fn app_launch_argv_supports_systemd_run_and_uwsm_backends() {
+        let mut environment = std::collections::BTreeMap::new();
+        environment.insert("MOZ_ENABLE_WAYLAND".to_owned(), "1".to_owned());
+        let mut properties = std::collections::BTreeMap::new();
+        properties.insert("MemoryMax".to_owned(), "4G".to_owned());
+        let spec = AppLaunchSpec {
+            unit: "app-firefox-1.scope".to_owned(),
+            description: Some("Firefox".to_owned()),
+            slice: "app.slice".to_owned(),
+            scope: true,
+            quiet: true,
+            collect: true,
+            output: AppOutputMode::Null,
+            working_directory: Some("/home/user".to_owned()),
+            environment,
+            properties,
+            argv: owned(&["firefox", "--new-window", "https://example.com"]),
+        };
+
+        let (backend, argv) = app_launch_argv(&spec, AppLaunchBackend::Auto, false).unwrap();
+        assert_eq!(backend, "systemd-run");
+        assert_eq!(
+            argv,
+            owned(&[
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--unit=app-firefox-1.scope",
+                "--slice=app.slice",
+                "--description=Firefox",
+                "--working-directory=/home/user",
+                "--property=StandardOutput=null",
+                "--property=StandardError=null",
+                "--property=MemoryMax=4G",
+                "--setenv=MOZ_ENABLE_WAYLAND=1",
+                "--",
+                "firefox",
+                "--new-window",
+                "https://example.com",
+            ])
+        );
+
+        let (uwsm_backend, uwsm_argv) =
+            app_launch_argv(&spec, AppLaunchBackend::Auto, true).unwrap();
+        assert_eq!(uwsm_backend, "uwsm");
+        let tail = &uwsm_argv[uwsm_argv.len() - 5..];
+        assert_eq!(
+            tail,
+            &owned(&[
+                "uwsm-app",
+                "--",
+                "firefox",
+                "--new-window",
+                "https://example.com"
+            ])
+        );
+    }
+
+    #[test]
+    fn stop_list_and_mockable_runner_helpers() {
+        let stop = systemctl_stop_user_argv("app-spotify-1.scope").unwrap();
+        assert_eq!(
+            stop,
+            owned(&["systemctl", "--user", "stop", "--", "app-spotify-1.scope"])
+        );
+        assert!(systemctl_stop_user_argv("--help").is_err());
+
+        let list = systemctl_list_user_scopes_argv(None).unwrap();
+        assert_eq!(
+            list,
+            owned(&[
+                "systemctl",
+                "--user",
+                "list-units",
+                "--type=scope",
+                "--all",
+                "--plain",
+                "--no-legend",
+                "--no-pager",
+                "--",
+                "app-*.scope",
+            ])
+        );
+        assert!(systemctl_list_user_scopes_argv(Some("--all")).is_err());
+
+        let captured = run_argv_with(&stop, |cmd| {
+            assert_eq!(cmd, stop.as_slice());
+            Ok(CommandOutput {
+                status: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(captured.status, 0);
+        assert!(run_argv_with(&[], |_| unreachable!()).is_err());
+        assert!(run_argv_with(&owned(&["a\0b"]), |_| unreachable!()).is_err());
+
+        let parsed = parse_list_units_output(
+            "UNIT LOAD ACTIVE SUB DESCRIPTION\n\
+             ● app-spotify-1.scope loaded active running Spotify\n\
+             app-browser-2.scope loaded inactive dead Browser\n\
+             2 loaded units listed.\n",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].unit, "app-spotify-1.scope");
+        assert_eq!(parsed[0].description, "Spotify");
+        assert_eq!(parsed[1].unit, "app-browser-2.scope");
+        assert_eq!(parse_main_pid("1234\n"), Some(1234));
+        assert_eq!(parse_main_pid("0\n"), None);
     }
 }

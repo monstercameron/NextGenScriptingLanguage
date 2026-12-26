@@ -1,0 +1,384 @@
+{
+  "name": "app.launch",
+  "description": "Starts an application detached inside a transient systemd user scope via systemd-run --user (optionally wrapping uwsm-app). Accepts only user scope and allow-listed unit properties.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "uncertain_on_failure": true,
+  "parameters": {
+    "argv": {
+      "type": "list",
+      "items": "string",
+      "required": true,
+      "min_items": 1,
+      "description": "Executable and arguments to launch inside the transient systemd user scope."
+    },
+    "unit_name": {
+      "type": "string",
+      "description": "Optional transient systemd unit name (letters, digits, :, _, - and optional .scope suffix). Derived from argv[0] when omitted."
+    },
+    "description": {
+      "type": "string",
+      "description": "Optional human-readable systemd unit description passed via --description."
+    },
+    "slice": {
+      "type": "string",
+      "description": "Target systemd user slice ending in .slice; defaults to app.slice."
+    },
+    "collect": {
+      "type": "boolean",
+      "description": "Pass --collect so systemd unloads the transient unit after it exits; defaults to true."
+    },
+    "scope": {
+      "type": "boolean",
+      "description": "Pass --scope to run as a transient scope instead of a transient service; defaults to true."
+    },
+    "output": {
+      "type": "string",
+      "enum": [
+        "null",
+        "journal"
+      ],
+      "description": "Default StandardOutput and StandardError routing (null or journal); defaults to null."
+    },
+    "backend": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "systemd-run",
+        "uwsm"
+      ],
+      "description": "Launch backend selection: auto uses uwsm-app when installed at runtime, systemd-run launches directly, uwsm always wraps with uwsm-app. Defaults to auto."
+    },
+    "working_directory": {
+      "type": "string",
+      "description": "Optional absolute working directory passed via --working-directory."
+    },
+    "environment": {
+      "type": "record",
+      "fields": {},
+      "additional_properties": {
+        "type": "string"
+      },
+      "description": "Optional map of environment variable names to string values passed via --setenv."
+    },
+    "properties": {
+      "type": "record",
+      "fields": {},
+      "additional_properties": {
+        "type": "string"
+      },
+      "description": "Optional map of allow-listed systemd user-scope unit properties passed via --property."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Validate inputs and return the planned systemd-run argv deterministically without spawning; defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "app.launch"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "planned"
+          ]
+        },
+        "unit": {
+          "type": "text"
+        },
+        "slice": {
+          "type": "text"
+        },
+        "backend": {
+          "type": "text",
+          "enum": [
+            "systemd-run",
+            "uwsm"
+          ]
+        },
+        "scope": {
+          "type": "boolean"
+        },
+        "collect": {
+          "type": "boolean"
+        },
+        "output": {
+          "type": "text",
+          "enum": [
+            "null",
+            "journal"
+          ]
+        },
+        "privileged": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "started": {
+          "type": "boolean"
+        },
+        "pid": {
+          "type": "integer",
+          "nullable": true
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "outcome",
+        "unit",
+        "slice",
+        "backend",
+        "scope",
+        "collect",
+        "output",
+        "privileged",
+        "dry_run",
+        "started",
+        "pid",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "systemd.control"
+    ],
+    "effects": [
+      "systemd.control"
+    ],
+    "ports": {
+      "inputs": {
+        "argv": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            },
+            "min_items": 1
+          },
+          "delivery": "single"
+        },
+        "unit_name": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "description": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "slice": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "collect": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "scope": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "output": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "null",
+              "journal"
+            ]
+          },
+          "delivery": "single"
+        },
+        "backend": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "auto",
+              "systemd-run",
+              "uwsm"
+            ]
+          },
+          "delivery": "single"
+        },
+        "working_directory": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "environment": {
+          "schema": {
+            "type": "record",
+            "fields": {},
+            "additionalProperties": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "properties": {
+          "schema": {
+            "type": "record",
+            "fields": {},
+            "additionalProperties": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "planned"
+                ]
+              },
+              "unit": {
+                "type": "text"
+              },
+              "slice": {
+                "type": "text"
+              },
+              "backend": {
+                "type": "text",
+                "enum": [
+                  "systemd-run",
+                  "uwsm"
+                ]
+              },
+              "scope": {
+                "type": "boolean"
+              },
+              "collect": {
+                "type": "boolean"
+              },
+              "output": {
+                "type": "text",
+                "enum": [
+                  "null",
+                  "journal"
+                ]
+              },
+              "privileged": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "started": {
+                "type": "boolean"
+              },
+              "pid": {
+                "type": "integer",
+                "nullable": true
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "outcome",
+              "unit",
+              "slice",
+              "backend",
+              "scope",
+              "collect",
+              "output",
+              "privileged",
+              "dry_run",
+              "started",
+              "pid",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "launch desktop app",
+    "start app scope"
+  ],
+  "examples": [
+    {
+      "program": "run app.launch with argv [\"spotify\", \"--no-zygote\"] and unit_name \"app-spotify-1\" and description \"Spotify\" and dry_run true as result",
+      "expected_output": {
+        "outcome": "planned",
+        "unit": "app-spotify-1.scope",
+        "slice": "app.slice",
+        "backend": "systemd-run",
+        "scope": true,
+        "collect": true,
+        "output": "null",
+        "privileged": false,
+        "dry_run": true,
+        "started": false,
+        "pid": null,
+        "argv": [
+          "systemd-run",
+          "--user",
+          "--scope",
+          "--quiet",
+          "--collect",
+          "--unit=app-spotify-1.scope",
+          "--slice=app.slice",
+          "--description=Spotify",
+          "--property=StandardOutput=null",
+          "--property=StandardError=null",
+          "--",
+          "spotify",
+          "--no-zygote"
+        ]
+      }
+    }
+  ]
+}

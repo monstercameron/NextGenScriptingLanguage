@@ -1,0 +1,253 @@
+{
+  "name": "app.list",
+  "description": "Lists transient systemd user scopes matching a pattern via systemctl --user list-units, or parses pre-captured raw output.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "pattern": {
+      "type": "string",
+      "description": "Unit glob pattern passed to systemctl list-units; defaults to app-*.scope."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Optional pre-captured systemctl --user list-units output to parse without spawning systemctl."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Validate inputs and return the planned systemctl list-units argv without executing when raw is omitted; defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "app.list"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "planned"
+          ]
+        },
+        "scope": {
+          "type": "text",
+          "enum": [
+            "user"
+          ]
+        },
+        "pattern": {
+          "type": "text"
+        },
+        "privileged": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "count": {
+          "type": "integer"
+        },
+        "units": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "unit": {
+                "type": "text"
+              },
+              "load": {
+                "type": "text"
+              },
+              "active": {
+                "type": "text"
+              },
+              "sub": {
+                "type": "text"
+              },
+              "description": {
+                "type": "text"
+              }
+            },
+            "required": [
+              "unit",
+              "load",
+              "active",
+              "sub",
+              "description"
+            ]
+          }
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "outcome",
+        "scope",
+        "pattern",
+        "privileged",
+        "dry_run",
+        "count",
+        "units",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "systemd.inspect"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "pattern": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "planned"
+                ]
+              },
+              "scope": {
+                "type": "text",
+                "enum": [
+                  "user"
+                ]
+              },
+              "pattern": {
+                "type": "text"
+              },
+              "privileged": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "count": {
+                "type": "integer"
+              },
+              "units": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "unit": {
+                      "type": "text"
+                    },
+                    "load": {
+                      "type": "text"
+                    },
+                    "active": {
+                      "type": "text"
+                    },
+                    "sub": {
+                      "type": "text"
+                    },
+                    "description": {
+                      "type": "text"
+                    }
+                  },
+                  "required": [
+                    "unit",
+                    "load",
+                    "active",
+                    "sub",
+                    "description"
+                  ]
+                }
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "outcome",
+              "scope",
+              "pattern",
+              "privileged",
+              "dry_run",
+              "count",
+              "units",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "list app scopes",
+    "running app units"
+  ],
+  "examples": [
+    {
+      "program": "run app.list with pattern \"app-*.scope\" and dry_run true as result",
+      "expected_output": {
+        "outcome": "planned",
+        "scope": "user",
+        "pattern": "app-*.scope",
+        "privileged": false,
+        "dry_run": true,
+        "count": 0,
+        "units": [],
+        "argv": [
+          "systemctl",
+          "--user",
+          "list-units",
+          "--type=scope",
+          "--all",
+          "--plain",
+          "--no-legend",
+          "--no-pager",
+          "--",
+          "app-*.scope"
+        ]
+      }
+    }
+  ]
+}

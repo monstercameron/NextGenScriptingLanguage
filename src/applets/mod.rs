@@ -5,6 +5,7 @@
 //! operation to call.
 
 mod aggregation;
+mod app_launch;
 mod arithmetic;
 mod config;
 mod construct;
@@ -516,6 +517,9 @@ pub fn execute_with_context(
         "inhibit.acquire" => inhibit::acquire(args, context),
         "inhibit.release" => inhibit::release(args, context),
         "inhibit.list" => inhibit::list(args, context),
+        "app.launch" => app_launch::launch(args, context),
+        "app.stop" => app_launch::stop(args, context),
+        "app.list" => app_launch::list(args, context),
         _ => Err(AppletError::failed(
             "unknown_operation",
             format!("unknown operation {operation:?}"),

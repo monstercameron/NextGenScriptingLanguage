@@ -28,6 +28,7 @@ mod jsonc;
 mod list;
 mod lock;
 mod lua_config;
+mod omarchy_shell;
 mod packages;
 mod path;
 mod process;
@@ -453,6 +454,9 @@ pub fn execute_with_context(
         "systemd.list_failed" => systemd::list_failed(args, context),
         "systemd.list_timers" => systemd::list_timers(args, context),
         "unix.request" => unix_socket::request(args, cwd, context),
+        "omarchy.shell.summon" => omarchy_shell::summon(args, cwd, context),
+        "omarchy.shell.call" => omarchy_shell::call(args, cwd, context),
+        "omarchy.shell.pick_image" => omarchy_shell::pick_image(args, cwd, context),
         "hypr.request" => hypr::request(args, cwd, context),
         "hypr.events" => hypr::events(args, cwd, context),
         "log.emit" => journal::emit(args, cwd, context),

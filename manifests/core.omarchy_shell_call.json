@@ -1,0 +1,289 @@
+{
+  "name": "omarchy.shell.call",
+  "description": "Sends one typed target/function IPC call with positional arguments directly over the Omarchy shell Unix domain socket using unit-separator/record-separator framing and OK/SKIP reply parsing, without spawning socat or md5sum. Only not_connected and dry_run set may_retry_safely to true.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "target": {
+      "type": "string",
+      "required": true,
+      "description": "IPC target name on the Omarchy shell, such as shell, notifications, or omarchy.indicators."
+    },
+    "function": {
+      "type": "string",
+      "required": true,
+      "description": "IPC method name to invoke on the target, such as ping, refresh, or dismiss."
+    },
+    "args": {
+      "type": "list",
+      "items": "string",
+      "required": false,
+      "description": "Optional positional string arguments passed after target and function; defaults to an empty list."
+    },
+    "socket_path": {
+      "type": "string",
+      "required": false,
+      "description": "Explicit Unix domain socket path override; relative paths resolve from the program working directory."
+    },
+    "runtime_dir": {
+      "type": "string",
+      "required": false,
+      "description": "Explicit XDG_RUNTIME_DIR override used when deriving the default Omarchy shell socket path."
+    },
+    "omarchy_path": {
+      "type": "string",
+      "required": false,
+      "description": "Explicit OMARCHY_PATH override used when deriving the default Omarchy shell socket id."
+    },
+    "wayland_display": {
+      "type": "string",
+      "required": false,
+      "description": "Explicit WAYLAND_DISPLAY override used when deriving the default Omarchy shell socket id."
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "required": false,
+      "minimum": 1,
+      "maximum": 300000,
+      "description": "Total connect, write, and read timeout in milliseconds (1 through 300000; defaults to 5000)."
+    },
+    "max_reply_bytes": {
+      "type": "integer",
+      "required": false,
+      "minimum": 0,
+      "description": "Maximum reply body size in bytes (defaults to 67108864). Exceeding this limit reports reply_too_large with truncated true."
+    },
+    "check_owner": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true (the default), rejects world-writable parent directories and verifies the socket file and peer process belong to the current effective user before sending any byte."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true, validates and frames the IPC request without opening a socket, returning dry_run true and the framed encoded text."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "omarchy.shell.call"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "ok": {
+          "type": "boolean"
+        },
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "skip",
+            "not_connected",
+            "sent_no_reply",
+            "reply_truncated",
+            "timeout_after_send",
+            "reply_too_large",
+            "reply_trailing_bytes",
+            "invalid_reply",
+            "dry_run"
+          ]
+        },
+        "reply": {
+          "type": "text",
+          "nullable": true
+        },
+        "may_retry_safely": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "encoded": {
+          "type": "text",
+          "nullable": true
+        }
+      },
+      "required": [
+        "ok",
+        "outcome",
+        "reply",
+        "may_retry_safely",
+        "truncated",
+        "dry_run",
+        "encoded"
+      ]
+    },
+    "capabilities": [
+      "network.loopback"
+    ],
+    "effects": [
+      "network.loopback"
+    ],
+    "ports": {
+      "inputs": {
+        "target": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "function": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "args": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "socket_path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "runtime_dir": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "omarchy_path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "wayland_display": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "timeout_ms": {
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "delivery": "single"
+        },
+        "max_reply_bytes": {
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "delivery": "single"
+        },
+        "check_owner": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "ok": {
+                "type": "boolean"
+              },
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "skip",
+                  "not_connected",
+                  "sent_no_reply",
+                  "reply_truncated",
+                  "timeout_after_send",
+                  "reply_too_large",
+                  "reply_trailing_bytes",
+                  "invalid_reply",
+                  "dry_run"
+                ]
+              },
+              "reply": {
+                "type": "text",
+                "nullable": true
+              },
+              "may_retry_safely": {
+                "type": "boolean"
+              },
+              "truncated": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "encoded": {
+                "type": "text",
+                "nullable": true
+              }
+            },
+            "required": [
+              "ok",
+              "outcome",
+              "reply",
+              "may_retry_safely",
+              "truncated",
+              "dry_run",
+              "encoded"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "omarchy shell call",
+    "shell ipc call"
+  ],
+  "examples": [
+    {
+      "program": "run omarchy.shell.call with target \"shell\" and function \"ping\" and dry_run true as result",
+      "expected_output": {
+        "ok": true,
+        "outcome": "dry_run",
+        "reply": null,
+        "may_retry_safely": true,
+        "truncated": false,
+        "dry_run": true,
+        "encoded": "shell\u001fping\u001e"
+      }
+    }
+  ]
+}

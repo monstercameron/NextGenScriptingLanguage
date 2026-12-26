@@ -1,0 +1,311 @@
+{
+  "name": "omarchy.shell.pick_image",
+  "description": "Opens Omarchy's image-selector overlay directly over the Omarchy shell Unix domain socket, encodes rows to base64 in process, manages a private scoped temporary directory cleaned up unconditionally on return or drop, waits with deadline and cooperative cancellation, and returns the typed selection result.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "rows": {
+      "type": "list",
+      "items": "string",
+      "required": false,
+      "description": "Prebuilt picker rows (typically image_path and thumbnail_path separated by a tab) encoded internally as base64. Takes precedence over dirs when supplied."
+    },
+    "dirs": {
+      "type": "list",
+      "items": "string",
+      "required": false,
+      "description": "Image directories to scan non-recursively for supported image and video files when rows is omitted."
+    },
+    "selected": {
+      "type": "string",
+      "required": false,
+      "description": "Optional image path to highlight initially in the picker."
+    },
+    "show_labels": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true, asks the image selector to render text labels; defaults to false."
+    },
+    "filterable": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true, enables interactive filtering in the image selector; defaults to false."
+    },
+    "print_name": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true, returns the selected filename stem without directory or extension; defaults to false."
+    },
+    "socket_path": {
+      "type": "string",
+      "required": false,
+      "description": "Explicit Unix domain socket path override; relative paths resolve from the program working directory."
+    },
+    "runtime_dir": {
+      "type": "string",
+      "required": false,
+      "description": "Explicit XDG_RUNTIME_DIR override used when deriving the default Omarchy shell socket path."
+    },
+    "omarchy_path": {
+      "type": "string",
+      "required": false,
+      "description": "Explicit OMARCHY_PATH override used when deriving the default Omarchy shell socket id."
+    },
+    "wayland_display": {
+      "type": "string",
+      "required": false,
+      "description": "Explicit WAYLAND_DISPLAY override used when deriving the default Omarchy shell socket id."
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "required": false,
+      "minimum": 1,
+      "maximum": 300000,
+      "description": "Combined IPC and picker-wait deadline in milliseconds (1 through 300000; defaults to 60000)."
+    },
+    "max_reply_bytes": {
+      "type": "integer",
+      "required": false,
+      "minimum": 0,
+      "description": "Maximum reply body size in bytes for the open request (defaults to 67108864)."
+    },
+    "check_owner": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true (the default), rejects world-writable parent directories and verifies the socket file and peer process belong to the current effective user before sending any byte."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true, validates the inputs without creating temp files or opening a socket, returning outcome dry_run."
+    }
+  },
+  "parameter_alternatives": [
+    {
+      "message": "provide rows or dirs",
+      "any_of": [
+        [
+          {
+            "test": "present",
+            "parameter": "rows"
+          }
+        ],
+        [
+          {
+            "test": "present",
+            "parameter": "dirs"
+          }
+        ]
+      ]
+    }
+  ],
+  "arguments": [
+    {
+      "literal": "omarchy.shell.pick_image"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "selected": {
+          "type": "text",
+          "nullable": true
+        },
+        "cancelled": {
+          "type": "boolean"
+        },
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "selected",
+            "cancelled",
+            "timeout",
+            "empty",
+            "rejected",
+            "not_connected",
+            "sent_no_reply",
+            "reply_truncated",
+            "timeout_after_send",
+            "reply_too_large",
+            "reply_trailing_bytes",
+            "dry_run"
+          ]
+        }
+      },
+      "required": [
+        "selected",
+        "cancelled",
+        "outcome"
+      ]
+    },
+    "capabilities": [
+      "network.loopback"
+    ],
+    "effects": [
+      "network.loopback"
+    ],
+    "ports": {
+      "inputs": {
+        "rows": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "dirs": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "selected": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "show_labels": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "filterable": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "print_name": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "socket_path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "runtime_dir": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "omarchy_path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "wayland_display": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "timeout_ms": {
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "delivery": "single"
+        },
+        "max_reply_bytes": {
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "delivery": "single"
+        },
+        "check_owner": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "selected": {
+                "type": "text",
+                "nullable": true
+              },
+              "cancelled": {
+                "type": "boolean"
+              },
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "selected",
+                  "cancelled",
+                  "timeout",
+                  "empty",
+                  "rejected",
+                  "not_connected",
+                  "sent_no_reply",
+                  "reply_truncated",
+                  "timeout_after_send",
+                  "reply_too_large",
+                  "reply_trailing_bytes",
+                  "dry_run"
+                ]
+              }
+            },
+            "required": [
+              "selected",
+              "cancelled",
+              "outcome"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "omarchy pick image",
+    "shell image selector"
+  ],
+  "examples": [
+    {
+      "program": "run omarchy.shell.pick_image with rows [\"/tmp/example.png\"] and dry_run true as result",
+      "expected_output": {
+        "selected": null,
+        "cancelled": false,
+        "outcome": "dry_run"
+      }
+    }
+  ]
+}

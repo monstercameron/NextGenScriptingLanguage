@@ -1,12 +1,15 @@
-#![cfg(all(unix, feature = "records"))]
+#![cfg(feature = "records")]
 //! Issue #761: a recorded failure replays with the metadata the caught failure carried:
-//! the signal that killed a step, and the failing stage of a pipeline with its status.
+//! the signal that killed a step (Unix), and the failing stage of a pipeline with its status.
 //! Each program catches its failure, so the caught value is printed; the replay must
 //! print the same bytes without launching the commands again.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+#[path = "common/portable_shell.rs"]
+mod portable_shell;
 
 fn execute(directory: &Path, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_execute"))
@@ -58,10 +61,18 @@ fn record_and_replay(source: &str) -> (Output, Output) {
     (original, replayed)
 }
 
+fn sh_bin() -> String {
+    serde_json::to_string(&portable_shell::shell_binary("/bin/sh")).unwrap()
+}
+
+#[cfg(unix)]
 #[test]
 fn a_step_killed_by_a_signal_replays_the_same_caught_failure() {
-    let source = "try\n  run \"sh\" with arguments [\"-c\", \"kill -TERM $$\"]\ncatch problem\n  then encode problem as json\n";
-    let (original, replayed) = record_and_replay(source);
+    let sh = sh_bin();
+    let source = format!(
+        "try\n  run {sh} with arguments [\"-c\", \"kill -TERM $$\"]\ncatch problem\n  then encode problem as json\n"
+    );
+    let (original, replayed) = record_and_replay(&source);
     let caught = text(&original.stdout);
     assert!(
         caught.contains("15"),
@@ -78,8 +89,11 @@ fn a_step_killed_by_a_signal_replays_the_same_caught_failure() {
 
 #[test]
 fn a_pipeline_whose_producer_exits_7_replays_the_same_failing_stage() {
-    let source = "try\n  run \"sh\" with arguments [\"-c\", \"exit 7\"]\n  then \"sh\" with arguments [\"-c\", \"cat >/dev/null\"]\ncatch problem\n  then encode problem as json\n";
-    let (original, replayed) = record_and_replay(source);
+    let sh = sh_bin();
+    let source = format!(
+        "try\n  run {sh} with arguments [\"-c\", \"exit 7\"]\n  then {sh} with arguments [\"-c\", \"cat >/dev/null\"]\ncatch problem\n  then encode problem as json\n"
+    );
+    let (original, replayed) = record_and_replay(&source);
     let caught = text(&original.stdout);
     assert!(
         caught.contains("7"),
@@ -96,8 +110,11 @@ fn a_pipeline_whose_producer_exits_7_replays_the_same_failing_stage() {
 
 #[test]
 fn an_ordinary_nonzero_exit_still_replays_the_same_caught_failure() {
-    let source = "try\n  run \"sh\" with arguments [\"-c\", \"exit 3\"]\ncatch problem\n  then encode problem as json\n";
-    let (original, replayed) = record_and_replay(source);
+    let sh = sh_bin();
+    let source = format!(
+        "try\n  run {sh} with arguments [\"-c\", \"exit 3\"]\ncatch problem\n  then encode problem as json\n"
+    );
+    let (original, replayed) = record_and_replay(&source);
     let caught = text(&original.stdout);
     assert!(
         caught.contains("3"),

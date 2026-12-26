@@ -1,10 +1,12 @@
 //! `interactively` terminal handoff. The pty test needs a Linux controlling
-//! terminal and runs in Linux CI; the other test runs on every Unix.
-#![cfg(unix)]
+//! terminal and runs in Linux CI; the non-terminal test runs on every platform.
 
 use std::fs;
 use std::process::{Command, Stdio};
 use tempfile::tempdir;
+
+#[path = "common/portable_shell.rs"]
+mod portable_shell;
 
 fn write_program(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let directory = tempdir().unwrap();
@@ -15,8 +17,10 @@ fn write_program(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
 
 #[test]
 fn interactively_without_a_terminal_runs_the_command_normally() {
-    let (_directory, program) =
-        write_program("run \"sh\" with arguments [\"-c\", \"echo plain\"] interactively\n");
+    let sh = serde_json::to_string(&portable_shell::shell_binary("/bin/sh")).unwrap();
+    let (_directory, program) = write_program(&format!(
+        "run {sh} with arguments [\"-c\", \"echo plain\"] interactively\n"
+    ));
     let output = Command::new(env!("CARGO_BIN_EXE_execute"))
         .arg("run")
         .arg(&program)

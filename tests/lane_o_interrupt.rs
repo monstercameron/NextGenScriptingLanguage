@@ -1,14 +1,18 @@
 //! Interrupted runs clean up their children, then exit with the shell status
 //! for the signal: 130 SIGINT, 143 SIGTERM, 129 SIGHUP. Other errors stay 1.
-#![cfg(unix)]
 
+#[cfg(unix)]
 use std::fs;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::{Child, ExitStatus, Stdio};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 /// Start a native shell that writes a marker immediately before execing a 30-second sleep, and
 /// return after a short settle so a signal hits the idle native supervisor.
+#[cfg(unix)]
 fn spawn_sleeping_run() -> (tempfile::TempDir, Child) {
     let directory = tempdir().unwrap();
     let program = directory.path().join("sleep.program");
@@ -39,6 +43,7 @@ fn spawn_sleeping_run() -> (tempfile::TempDir, Child) {
     (directory, child)
 }
 
+#[cfg(unix)]
 fn wait_for(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
     let deadline = Instant::now() + limit;
     loop {
@@ -52,6 +57,7 @@ fn wait_for(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
     }
 }
 
+#[cfg(unix)]
 fn interrupt_with(signal: libc::c_int) -> Option<i32> {
     let (_directory, mut child) = spawn_sleeping_run();
     // SAFETY: the pid belongs to the child spawned above and is not reaped yet.
@@ -64,16 +70,19 @@ fn interrupt_with(signal: libc::c_int) -> Option<i32> {
     status.code()
 }
 
+#[cfg(unix)]
 #[test]
 fn sigint_wakes_idle_native_supervisor_and_exits_130() {
     assert_eq!(interrupt_with(libc::SIGINT), Some(130));
 }
 
+#[cfg(unix)]
 #[test]
 fn sigterm_exits_143() {
     assert_eq!(interrupt_with(libc::SIGTERM), Some(143));
 }
 
+#[cfg(unix)]
 #[test]
 fn sighup_exits_129() {
     assert_eq!(interrupt_with(libc::SIGHUP), Some(129));

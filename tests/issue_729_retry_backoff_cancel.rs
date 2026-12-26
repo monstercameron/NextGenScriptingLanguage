@@ -1,20 +1,29 @@
-#![cfg(unix)]
-//! Issue #729: a cancellation or the total deadline during a retry backoff. A cancel
-//! ends the backoff at once and takes the normal failure path, so `try`/`finally` and
-//! `on exit` still run and the statement is not retried. A deadline shorter than the
-//! backoff ends the run with the deadline failure, not a retry.
+//! Issue #729: a cancellation (Unix SIGINT) or the total deadline during a retry
+//! backoff. A cancel ends the backoff at once and takes the normal failure path, so
+//! `try`/`finally` and `on exit` still run and the statement is not retried. A deadline
+//! shorter than the backoff ends the run with the deadline failure, not a retry.
+#[cfg(unix)]
+use std::thread;
 use std::{
     fs,
     path::Path,
     process::{Command, Stdio},
-    thread,
     time::{Duration, Instant},
 };
 
+#[path = "common/portable_shell.rs"]
+mod portable_shell;
+
 /// A command that fails every time, logging each attempt to `attempts.txt`. The retry
 /// waits a minute, so the run is always in backoff after the first attempt.
-const FAILING: &str = "run \"sh\" with arguments [\"-c\", \"echo attempt >> attempts.txt; exit 1\"] and retry up to 3 times even if uncertain with backoff 60 seconds\n";
+fn failing_statement() -> String {
+    let sh = serde_json::to_string(&portable_shell::shell_binary("sh")).unwrap();
+    format!(
+        "run {sh} with arguments [\"-c\", \"echo attempt >> attempts.txt; exit 1\"] and retry up to 3 times even if uncertain with backoff 60 seconds\n"
+    )
+}
 
+#[cfg(unix)]
 fn wait_for_first_attempt(directory: &Path) {
     let marker = directory.join("attempts.txt");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -27,6 +36,7 @@ fn wait_for_first_attempt(directory: &Path) {
     }
 }
 
+#[cfg(unix)]
 fn interrupt(child: &std::process::Child) {
     // SAFETY: the pid belongs to a child this test spawned and has not yet reaped.
     let result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
@@ -37,6 +47,7 @@ fn write_program(directory: &Path, source: &str) {
     fs::write(directory.join("job.program"), source).unwrap();
 }
 
+#[cfg(unix)]
 fn spawn_run(directory: &Path, extra: &[&str]) -> std::process::Child {
     Command::new(env!("CARGO_BIN_EXE_execute"))
         .current_dir(directory)
@@ -56,12 +67,14 @@ fn attempt_count(directory: &Path) -> usize {
         .count()
 }
 
+#[cfg(unix)]
 #[test]
 fn cancel_during_backoff_runs_finally_and_on_exit_without_retrying() {
     let directory = tempfile::tempdir().unwrap();
+    let failing = failing_statement();
     // No `on interrupt` block, so the first interrupt is a cancellation.
     let source = format!(
-        "on exit\n  run printf with message \"exit\"\n  then save to file \"exit.txt\"\ntry\n  {FAILING}finally\n  run printf with message \"finally\"\n  then save to file \"finally.txt\"\n"
+        "on exit\n  run printf with message \"exit\"\n  then save to file \"exit.txt\"\ntry\n  {failing}finally\n  run printf with message \"finally\"\n  then save to file \"finally.txt\"\n"
     );
     write_program(directory.path(), &source);
     let mut child = spawn_run(directory.path(), &[]);
@@ -94,7 +107,11 @@ fn cancel_during_backoff_runs_finally_and_on_exit_without_retrying() {
 #[test]
 fn deadline_during_backoff_ends_the_run_without_retrying() {
     let directory = tempfile::tempdir().unwrap();
-    let source = format!("try\n  {FAILING}finally\n  run printf with message \"finally\"\n  then save to file \"finally.txt\"\n");
+    let failing = failing_statement();
+    let printf = serde_json::to_string(&portable_shell::shell_binary("printf")).unwrap();
+    let source = format!(
+        "try\n  {failing}finally\n  run {printf} with arguments [\"%s\\n\", \"finally\"]\n  then save to file \"finally.txt\"\n"
+    );
     write_program(directory.path(), &source);
     // The total deadline (3 seconds) is far shorter than the 60 second backoff.
     let started = Instant::now();

@@ -40,6 +40,18 @@ def listed_tests() -> dict[str, str]:
 
 
 class UnixOnlyListTests(unittest.TestCase):
+    # Ratchet ceiling matching the current checked Unix-only list so new
+    # `#![cfg(...unix...)]` integration test suites cannot creep in unnoticed.
+    MAX_UNIX_ONLY_TESTS = 21
+
+    def test_unix_only_count_does_not_exceed_ceiling(self) -> None:
+        listed = listed_tests()
+        self.assertLessEqual(
+            len(listed),
+            self.MAX_UNIX_ONLY_TESTS,
+            f"tools/unix_only_tests.json grew to {len(listed)} entries (ceiling {self.MAX_UNIX_ONLY_TESTS})",
+        )
+
     def test_every_unix_only_file_is_listed_with_a_reason(self) -> None:
         listed = listed_tests()
         for name in sorted(unix_only_tests() - set(listed)):

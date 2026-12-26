@@ -9,12 +9,13 @@
 //! one link), which mirrors an installed layout where helpers are real files.
 //!
 //! These tests pin both sides of that contract: the staged copy is an owned
-//! single-link duplicate that runs through the real gate, and adding a second
-//! link to an identical copy is still refused with the link error instead of
-//! launching anything. The hardlink fixture is built from a private copy so
-//! parallel tests sharing the staged original never observe a second link.
-#![cfg(unix)]
+//! single-link duplicate that runs through the real gate, and (on Unix) adding
+//! a second link to an identical copy is still refused with the link error
+//! instead of launching anything. The hardlink fixture is built from a private
+//! copy so parallel tests sharing the staged original never observe a second
+//! link.
 
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -54,22 +55,25 @@ fn staged_manifest(binary: &Path) -> serde_json::Value {
 #[test]
 fn staged_native_fixture_is_an_owned_single_link_duplicate() {
     let staged = staged_helpers::native_fixture();
-    let metadata = std::fs::symlink_metadata(staged).unwrap();
-    assert_eq!(
-        metadata.nlink(),
-        1,
-        "the staged helper must have exactly one link, like an installed file"
-    );
-    assert_eq!(
-        metadata.uid(),
-        euid(),
-        "the staged helper must stay owned by the current user"
-    );
-    assert_eq!(
-        metadata.permissions().mode() & 0o777,
-        0o755,
-        "the staged helper must be executable without group/world writes"
-    );
+    #[cfg(unix)]
+    {
+        let metadata = std::fs::symlink_metadata(staged).unwrap();
+        assert_eq!(
+            metadata.nlink(),
+            1,
+            "the staged helper must have exactly one link, like an installed file"
+        );
+        assert_eq!(
+            metadata.uid(),
+            euid(),
+            "the staged helper must stay owned by the current user"
+        );
+        assert_eq!(
+            metadata.permissions().mode() & 0o777,
+            0o755,
+            "the staged helper must be executable without group/world writes"
+        );
+    }
     let original = std::fs::read(env!("CARGO_BIN_EXE_native-fixture")).unwrap();
     assert_eq!(
         std::fs::read(staged).unwrap(),
@@ -78,6 +82,7 @@ fn staged_native_fixture_is_an_owned_single_link_duplicate() {
     );
 }
 
+#[cfg(unix)]
 fn euid() -> u32 {
     // SAFETY: geteuid takes no arguments and cannot fail.
     unsafe { libc::geteuid() }
@@ -99,6 +104,7 @@ fn staged_native_fixture_passes_the_trusted_executable_gate() {
     assert_eq!(output.stdout, b"hello");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_hardlinked_copy_of_a_trusted_executable_is_still_refused() {
     let directory = tempfile::tempdir().unwrap();

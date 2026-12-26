@@ -1,6 +1,7 @@
 //! A deliberately small, validated single-file component language.
 use crate::{
     ast::{Program, Step},
+    diagnostics::{self, Diagnostic, SourceSpan},
     manifest::Registry,
     parser::{self, Token},
     runtime,
@@ -1263,6 +1264,421 @@ pub fn validate(screen: &Screen, registry: &Registry) -> Result<()> {
     }
     Ok(())
 }
+
+/// Static applet and parameter diagnostics for native actions in a screen file.
+///
+/// Reuses [`diagnostics::analyze_source`] per handler so unknown applets
+/// (`applet.unknown`), unknown/missing parameters (`applet.parameter.unknown`,
+/// `applet.parameter.required`), type mismatches (`applet.parameter.type`), and
+/// static constraints (`applet.parameter.constraint`) carry the same codes,
+/// messages, and suggested fixes as finite programs, with spans mapped back to
+/// the screen source. A screen that does not parse yields no diagnostics here;
+/// [`parse_detailed`] reports its syntax error.
+pub fn parameter_diagnostics(source: &str, registry: &Registry) -> Vec<Diagnostic> {
+    let Ok(screen) = parse_detailed(source) else {
+        return Vec::new();
+    };
+    let raw_lines: Vec<&str> = source.split('\n').collect();
+    let mut found = Vec::new();
+
+    for component in screen.components.values() {
+        let mut declared = component.inputs.clone();
+        for widget in &component.widgets {
+            if widget.kind == Kind::Input {
+                declared.insert(widget.id.clone());
+            }
+        }
+        let header_lines = declared.len();
+        let mut header = String::new();
+        for input_name in &declared {
+            header.push_str("accept ");
+            header.push_str(input_name);
+            header.push_str(" as text\n");
+        }
+
+        for handler in &component.handlers {
+            let native_lines: BTreeSet<usize> = handler
+                .actions
+                .iter()
+                .filter_map(|action| match action {
+                    Action::Native(step) => Some(step.line),
+                    _ => None,
+                })
+                .collect();
+            let (Some(&min_line), Some(&max_line)) = (native_lines.first(), native_lines.last())
+            else {
+                continue;
+            };
+
+            let mut normalized = header.clone();
+            let mut stripped_cols = vec![0usize; raw_lines.len() + 1];
+            for (index, raw) in raw_lines.iter().enumerate() {
+                let line_number = index + 1;
+                let trimmed = parser::strip_comment(raw).trim();
+                let is_clause = line_number >= min_line
+                    && line_number <= max_line
+                    && (trimmed == "otherwise"
+                        || trimmed.starts_with("otherwise if ")
+                        || trimmed == "catch"
+                        || trimmed.starts_with("catch ")
+                        || trimmed == "finally");
+                if native_lines.contains(&line_number) || is_clause {
+                    let stripped = match raw.strip_prefix("    ") {
+                        Some(rest) => {
+                            stripped_cols[line_number] = 4;
+                            rest
+                        }
+                        None => {
+                            let ws = raw.bytes().take_while(|b| *b == b' ').count().min(4);
+                            stripped_cols[line_number] = ws;
+                            &raw[ws..]
+                        }
+                    };
+                    normalized.push_str(stripped);
+                }
+                normalized.push('\n');
+            }
+
+            let mut handler_diagnostics = diagnostics::analyze_source(&normalized, registry);
+            handler_diagnostics.retain(|diagnostic| {
+                diagnostic.code == "applet.unknown"
+                    || diagnostic.code.starts_with("applet.parameter.")
+            });
+            for diagnostic in &mut handler_diagnostics {
+                map_screen_span(source, header_lines, &stripped_cols, &mut diagnostic.span);
+                for fix in &mut diagnostic.fixes {
+                    for edit in &mut fix.edits {
+                        map_screen_span(source, header_lines, &stripped_cols, &mut edit.span);
+                    }
+                }
+                diagnostic.related.clear();
+            }
+            found.extend(handler_diagnostics);
+        }
+    }
+
+    found.sort_by(|left, right| {
+        left.span
+            .line
+            .cmp(&right.span.line)
+            .then_with(|| left.span.column.cmp(&right.span.column))
+            .then_with(|| left.code.cmp(&right.code))
+            .then_with(|| left.message.cmp(&right.message))
+    });
+    found
+}
+
+fn map_screen_span(
+    source: &str,
+    header_lines: usize,
+    stripped_cols: &[usize],
+    span: &mut SourceSpan,
+) {
+    let map_pos = |line: usize, column: usize| -> (usize, usize, usize) {
+        let source_line = line.saturating_sub(header_lines).max(1);
+        let shift = stripped_cols.get(source_line).copied().unwrap_or(0);
+        let source_column = column + shift;
+        let byte = byte_offset_of(source, source_line, source_column);
+        (source_line, source_column, byte)
+    };
+    let (line, column, start_byte) = map_pos(span.line, span.column);
+    let (end_line, end_column, end_byte) = map_pos(span.end_line, span.end_column);
+    span.line = line;
+    span.column = column;
+    span.start_byte = start_byte;
+    span.end_line = end_line;
+    span.end_column = end_column;
+    span.end_byte = end_byte;
+}
+
+fn byte_offset_of(source: &str, line: usize, column: usize) -> usize {
+    let mut line_start = 0;
+    for (index, text) in source.split('\n').enumerate() {
+        if index + 1 == line {
+            let within = text
+                .char_indices()
+                .nth(column.saturating_sub(1))
+                .map_or(text.len(), |(offset, _)| offset);
+            return line_start + within;
+        }
+        line_start += text.len() + 1;
+    }
+    source.len()
+}
+
+/// Build a deterministic `execute.explain/2` JSON plan for a parsed screen program.
+///
+/// Native handler steps reuse [`crate::agent::explain::explain_json`] verbatim so
+/// screens, streams, and finite programs share the same `steps` row shape. Each step
+/// row is annotated with its owning `component` and `event`. Screen structure
+/// (`title`, `placements`, `first_width`, `components`, `widgets`, `bindings`, `links`,
+/// `applets`, `effects`, and `summary`) is included deterministically without launching
+/// any applets or modifying any files.
+pub fn explain_json(
+    screen: &Screen,
+    registry: &Registry,
+    program_path: &str,
+) -> Result<serde_json::Value> {
+    use serde_json::{json, Value as Json};
+
+    let mut steps = Vec::new();
+    let mut applets = BTreeSet::new();
+    let mut effects = BTreeSet::new();
+    let mut executables = BTreeSet::new();
+    let mut write_effects = BTreeSet::new();
+    let mut write_paths = Vec::new();
+    let mut invocations = 0usize;
+    let mut writes = false;
+    let mut network = false;
+    let mut reads = false;
+    let mut cwd_changes = 0usize;
+    let mut modifies_next_invocation = 0usize;
+    let mut environment_tainted_invocations = 0usize;
+    let mut runtime_write_paths = 0usize;
+    let mut escaping_write_paths = 0usize;
+    let mut undeclared_invocations = 0usize;
+    let mut privileged_invocations = 0usize;
+
+    let mut components = Vec::new();
+    let mut widgets = Vec::new();
+    let mut input_bindings = Vec::new();
+    let mut output_bindings = Vec::new();
+    let mut widget_bindings = Vec::new();
+    let mut handler_count = 0usize;
+
+    let links: Vec<Json> = screen
+        .links
+        .iter()
+        .map(|link| {
+            json!({
+                "source": link.source,
+                "output": link.output,
+                "target": link.target,
+                "input": link.input,
+            })
+        })
+        .collect();
+
+    for (component_name, component) in &screen.components {
+        for input in &component.inputs {
+            input_bindings.push(json!({
+                "component": component_name,
+                "name": input,
+                "type": "text",
+            }));
+        }
+        for output in &component.outputs {
+            output_bindings.push(json!({
+                "component": component_name,
+                "name": output,
+                "type": "text",
+            }));
+        }
+
+        let mut component_widgets = Vec::new();
+        for widget in &component.widgets {
+            let kind = widget_kind_name(&widget.kind);
+            if widget.kind == Kind::Input {
+                widget_bindings.push(json!({
+                    "component": component_name,
+                    "name": widget.id,
+                    "kind": kind,
+                }));
+            }
+            let columns: Vec<Json> = widget
+                .columns
+                .iter()
+                .map(|(header, field)| json!({ "header": header, "field": field }))
+                .collect();
+            let widget_json = json!({
+                "component": component_name,
+                "id": widget.id,
+                "kind": kind,
+                "initial": widget.initial,
+                "items": widget.items,
+                "columns": columns,
+                "rows": widget.rows,
+                "key": widget.key,
+                "horizontal_label": widget.horizontal_label,
+                "vertical_label": widget.vertical_label,
+                "bar_label": widget.bar_label,
+                "bar_value": widget.bar_value,
+                "bar_suffix": widget.bar_suffix,
+            });
+            widgets.push(widget_json.clone());
+            component_widgets.push(widget_json);
+        }
+
+        let mut component_handlers = Vec::new();
+        for handler in &component.handlers {
+            handler_count += 1;
+            let event = event_label(&handler.event);
+            let native_steps: Vec<Step> = handler
+                .actions
+                .iter()
+                .filter_map(|action| match action {
+                    Action::Native(step) => Some(step.clone()),
+                    _ => None,
+                })
+                .collect();
+            let native_step_count = native_steps.len();
+            if !native_steps.is_empty() {
+                let program = Program {
+                    definitions: Default::default(),
+                    inputs: Vec::new(),
+                    steps: native_steps,
+                    output: None,
+                    trigger: None,
+                };
+                let plan = crate::agent::explain::explain_json(&program, registry, program_path)?;
+                if let Some(plan_steps) = plan["steps"].as_array() {
+                    for row in plan_steps {
+                        let mut annotated = row.clone();
+                        annotated["component"] = json!(component_name);
+                        annotated["event"] = json!(event);
+                        if let Some(applet) = row["applet"].as_str() {
+                            applets.insert(applet.to_owned());
+                        }
+                        if let Some(effect_list) = row["effects"].as_array() {
+                            for effect in effect_list.iter().filter_map(Json::as_str) {
+                                effects.insert(effect.to_owned());
+                            }
+                        }
+                        steps.push(annotated);
+                    }
+                }
+                let summary = &plan["summary"];
+                invocations += summary["invocations"].as_u64().unwrap_or(0) as usize;
+                if let Some(list) = summary["executables"].as_array() {
+                    for exe in list.iter().filter_map(Json::as_str) {
+                        executables.insert(exe.to_owned());
+                    }
+                }
+                writes |= summary["writes"].as_bool().unwrap_or(false);
+                if let Some(list) = summary["write_effects"].as_array() {
+                    for effect in list.iter().filter_map(Json::as_str) {
+                        write_effects.insert(effect.to_owned());
+                    }
+                }
+                if let Some(list) = summary["write_paths"].as_array() {
+                    for path in list.iter().filter_map(Json::as_str) {
+                        write_paths.push(path.to_owned());
+                    }
+                }
+                runtime_write_paths +=
+                    summary["runtime_write_paths"].as_u64().unwrap_or(0) as usize;
+                escaping_write_paths +=
+                    summary["escaping_write_paths"].as_u64().unwrap_or(0) as usize;
+                network |= summary["network"].as_bool().unwrap_or(false);
+                reads |= summary["reads"].as_bool().unwrap_or(false);
+                cwd_changes += summary["cwd_changes"].as_u64().unwrap_or(0) as usize;
+                modifies_next_invocation +=
+                    summary["modifies_next_invocation"].as_u64().unwrap_or(0) as usize;
+                environment_tainted_invocations += summary["environment_tainted_invocations"]
+                    .as_u64()
+                    .unwrap_or(0) as usize;
+                undeclared_invocations +=
+                    summary["undeclared_invocations"].as_u64().unwrap_or(0) as usize;
+                privileged_invocations +=
+                    summary["privileged_invocations"].as_u64().unwrap_or(0) as usize;
+            }
+            component_handlers.push(json!({
+                "event": event,
+                "action_count": handler.actions.len(),
+                "native_step_count": native_step_count,
+            }));
+        }
+
+        components.push(json!({
+            "name": component_name,
+            "inputs": component.inputs.iter().collect::<Vec<_>>(),
+            "outputs": component.outputs.iter().collect::<Vec<_>>(),
+            "widgets": component_widgets,
+            "handlers": component_handlers,
+        }));
+    }
+
+    steps.sort_by(|left, right| {
+        left["line"]
+            .as_u64()
+            .cmp(&right["line"].as_u64())
+            .then_with(|| left["component"].as_str().cmp(&right["component"].as_str()))
+            .then_with(|| left["event"].as_str().cmp(&right["event"].as_str()))
+            .then_with(|| left["id"].as_str().cmp(&right["id"].as_str()))
+    });
+
+    Ok(json!({
+        "protocol": crate::agent::explain::PROTOCOL,
+        "language_version": crate::parser::LANGUAGE_VERSION,
+        "program": program_path,
+        "kind": "screen",
+        "title": screen.title,
+        "placements": screen.placements,
+        "first_width": screen.first_width,
+        "components": components,
+        "widgets": widgets,
+        "bindings": {
+            "inputs": input_bindings,
+            "outputs": output_bindings,
+            "widgets": widget_bindings,
+            "links": links,
+        },
+        "links": links,
+        "steps": steps,
+        "applets": applets.into_iter().collect::<Vec<_>>(),
+        "effects": effects.into_iter().collect::<Vec<_>>(),
+        "summary": {
+            "invocations": invocations,
+            "executables": executables.into_iter().collect::<Vec<_>>(),
+            "writes": writes,
+            "write_effects": write_effects.into_iter().collect::<Vec<_>>(),
+            "write_paths": write_paths,
+            "runtime_write_paths": runtime_write_paths,
+            "escaping_write_paths": escaping_write_paths,
+            "network": network,
+            "reads": reads,
+            "cwd_changes": cwd_changes,
+            "modifies_next_invocation": modifies_next_invocation,
+            "environment_tainted_invocations": environment_tainted_invocations,
+            "undeclared_invocations": undeclared_invocations,
+            "effects_declared": undeclared_invocations == 0,
+            "privileged": privileged_invocations > 0,
+            "privileged_invocations": privileged_invocations,
+            "components": screen.components.len(),
+            "widgets": widgets.len(),
+            "handlers": handler_count,
+            "links": screen.links.len(),
+        }
+    }))
+}
+
+fn widget_kind_name(kind: &Kind) -> &'static str {
+    match kind {
+        Kind::Heading => "heading",
+        Kind::Input => "text_field",
+        Kind::List => "list",
+        Kind::Table => "table",
+        Kind::Text => "text_panel",
+        Kind::Badge => "badge",
+        Kind::Button => "button",
+        Kind::Chart => "line_chart",
+        Kind::Bars => "bar_chart",
+    }
+}
+
+fn event_label(event: &Event) -> String {
+    match event {
+        Event::Open => "open".to_owned(),
+        Event::Input(name) => format!("input:{name}"),
+        Event::Submit(name) => format!("submit:{name}"),
+        Event::Press(name) => format!("press:{name}"),
+        Event::Key(shortcut) => format!("key:{}", shortcut.label),
+        Event::Choose(name) => format!("choose:{name}"),
+        Event::Every(ms) => format!("every:{ms}ms"),
+        Event::Error => "error".to_owned(),
+    }
+}
+
 fn validate_value<'a>(
     value: &Value,
     widget: &impl Fn(&str) -> Result<&'a Widget>,

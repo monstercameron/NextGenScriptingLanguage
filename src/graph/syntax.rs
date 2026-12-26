@@ -6,10 +6,144 @@ use crate::ast::{Connection, Invocation, StepKind};
 use crate::contracts::{
     Lifecycle, OutputEncoding, OutputType, PortDelivery, Sensitivity, ValueSchema,
 };
+use crate::diagnostics::{self, Diagnostic, SourceSpan};
 use crate::manifest::{Manifest, Registry};
 use crate::parser;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// A graph syntax or validation error with its position and a stable code from
+/// `diagnostics::CODES`.
+///
+/// `message` is the text `parse` returns in `{:#}` form. `line` is 1-based and
+/// `column` is the 1-based character column when the parser knows the failing token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailedError {
+    pub code: &'static str,
+    pub line: usize,
+    pub column: Option<usize>,
+    pub message: String,
+    outer: Option<String>,
+}
+
+impl DetailedError {
+    fn new(code: &'static str, line: usize, column: Option<usize>, message: String) -> Self {
+        Self {
+            code,
+            line,
+            column,
+            message,
+            outer: None,
+        }
+    }
+
+    fn with_layer(mut self, layer: impl Into<String>) -> Self {
+        let layer = layer.into();
+        self.message = format!("{layer}: {}", self.message);
+        self.outer = Some(layer);
+        self
+    }
+
+    fn from_anyhow(
+        code: &'static str,
+        line: usize,
+        column: Option<usize>,
+        error: anyhow::Error,
+    ) -> Self {
+        let message = format!("{error:#}");
+        let detected_line = if line != 0 {
+            line
+        } else {
+            message_line(&message).unwrap_or(0)
+        };
+        let detected_code = if error
+            .downcast_ref::<parser::LocatedParseError>()
+            .and_then(parser::LocatedParseError::source_range)
+            .is_some()
+        {
+            "parse.lexical"
+        } else {
+            code
+        };
+        Self::new(detected_code, detected_line, column, message)
+    }
+
+    fn into_anyhow(self) -> anyhow::Error {
+        match self.outer {
+            Some(layer) => {
+                let cause = self
+                    .message
+                    .strip_prefix(layer.as_str())
+                    .and_then(|rest| rest.strip_prefix(": "))
+                    .unwrap_or(&self.message)
+                    .to_owned();
+                anyhow::Error::msg(cause).context(layer)
+            }
+            None => anyhow::Error::msg(self.message),
+        }
+    }
+}
+
+impl std::fmt::Display for DetailedError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DetailedError {}
+
+fn column_of(text: &str, offset: usize) -> usize {
+    text.get(..offset)
+        .map_or(offset + 1, |prefix| prefix.chars().count() + 1)
+}
+
+fn first_column(source: &str, line_number: usize) -> Option<usize> {
+    if line_number == 0 {
+        return None;
+    }
+    let raw = source.lines().nth(line_number - 1)?;
+    let ws = raw.bytes().take_while(|b| b.is_ascii_whitespace()).count();
+    Some(column_of(raw, ws))
+}
+
+fn message_line(message: &str) -> Option<usize> {
+    message.match_indices("line ").find_map(|(index, _)| {
+        let rest = &message[index + "line ".len()..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        (digits > 0 && rest[digits..].starts_with(':'))
+            .then(|| rest[..digits].parse().ok())
+            .flatten()
+    })
+}
+
+fn classify_code(message: &str, fallback: &'static str) -> &'static str {
+    if message.contains("tabs are not allowed") || message.contains("indentation") {
+        "parse.indentation"
+    } else if message.contains("unterminated") || message.contains("invalid escape") {
+        "parse.lexical"
+    } else if message.contains("duplicate") {
+        "check.duplicate_name"
+    } else if message.contains("unknown applet") {
+        "applet.unknown"
+    } else if message.contains("must be greater than zero")
+        || message.contains("must be positive")
+        || message.contains("too large")
+        || message.contains("exceeds")
+        || message.contains("too many")
+    {
+        "check.range"
+    } else {
+        fallback
+    }
+}
+
+fn located_column(source: &str, line_number: usize, error: &anyhow::Error) -> Option<usize> {
+    let range = error
+        .downcast_ref::<parser::LocatedParseError>()
+        .and_then(parser::LocatedParseError::source_range)?;
+    let raw = source.lines().nth(line_number.checked_sub(1)?)?;
+    Some(column_of(raw, range.start))
+}
 
 /// Return true when the first non-input source statement is a graph declaration.
 pub fn is_graph(source: &str) -> bool {
@@ -32,13 +166,31 @@ pub fn is_graph(source: &str) -> bool {
 /// Parse a readable graph block and resolve applet port contracts without
 /// launching applets or opening external resources.
 pub fn parse(source: &str, registry: &Registry) -> Result<GraphPlan> {
+    parse_detailed(source, registry).map_err(DetailedError::into_anyhow)
+}
+
+/// `parse` with each error's stable code, 1-based line, and optional 1-based column.
+/// The message matches the `{:#}` text returned by [`parse`].
+pub fn parse_detailed(source: &str, registry: &Registry) -> Result<GraphPlan, DetailedError> {
     let mut graph: Option<GraphPlan> = None;
     let mut saw_end = false;
     let mut pending_edges = Vec::new();
     let mut inputs = Vec::new();
     let mut saw_node_or_edge = false;
-    let mut lines = parser::logical_lines(source)?;
-    parser::take_language_version(&mut lines)?;
+    let mut lines = parser::logical_lines(source).map_err(|error| {
+        let message = format!("{error:#}");
+        let line = message_line(&message).unwrap_or(1);
+        let column = located_column(source, line, &error).or_else(|| first_column(source, line));
+        let code = classify_code(&message, "parse.syntax");
+        DetailedError::from_anyhow(code, line, column, error)
+    })?;
+    parser::take_language_version(&mut lines).map_err(|error| {
+        let message = format!("{error:#}");
+        let line = message_line(&message).unwrap_or(1);
+        let column = first_column(source, line);
+        let code = classify_code(&message, "parse.syntax");
+        DetailedError::from_anyhow(code, line, column, error)
+    })?;
     let mut index = 0usize;
 
     while index < lines.len() {
@@ -46,18 +198,41 @@ pub fn parse(source: &str, registry: &Registry) -> Result<GraphPlan> {
         let line_number = statement.number;
         index += 1;
         let line = statement.text.trim();
+        let line_col = first_column(source, line_number);
+        let at = |code: &'static str, message: String| {
+            DetailedError::new(code, line_number, line_col, message)
+        };
         if line.is_empty() {
             continue;
         }
         if line.split_ascii_whitespace().next() == Some("execute") {
-            bail!("line {line_number}: the `execute N` version marker must be the first statement");
+            return Err(at(
+                "parse.syntax",
+                format!("line {line_number}: the `execute N` version marker must be the first statement"),
+            ));
         }
         if graph.is_none() {
             if parser::is_input_header(line) {
-                let mut declaration =
-                    parser::parse(line).map_err(|error| graph_parse_error(error, line_number))?;
+                let mut declaration = parser::parse(line).map_err(|error| {
+                    let is_lexical = error
+                        .downcast_ref::<parser::LocatedParseError>()
+                        .and_then(parser::LocatedParseError::source_range)
+                        .is_some();
+                    let col = located_column(source, line_number, &error).or(line_col);
+                    let wrapped = graph_parse_error(error, line_number);
+                    let message = format!("{wrapped:#}");
+                    let code = if is_lexical {
+                        "parse.lexical"
+                    } else {
+                        classify_code(&message, "parse.syntax")
+                    };
+                    DetailedError::from_anyhow(code, line_number, col, wrapped)
+                })?;
                 if !declaration.steps.is_empty() || declaration.inputs.len() != 1 {
-                    bail!("line {line_number}: expected one top-level input declaration");
+                    return Err(at(
+                        "parse.syntax",
+                        format!("line {line_number}: expected one top-level input declaration"),
+                    ));
                 }
                 let mut input = declaration.inputs.remove(0);
                 input.line = line_number;
@@ -66,23 +241,39 @@ pub fn parse(source: &str, registry: &Registry) -> Result<GraphPlan> {
             }
             let words = line.split_whitespace().collect::<Vec<_>>();
             if words.len() != 2 || words[0] != "graph" || !identifier(words[1]) {
-                bail!("line {line_number}: expected `graph <name>`");
+                return Err(at(
+                    "parse.syntax",
+                    format!("line {line_number}: expected `graph <name>`"),
+                ));
             }
             let mut plan = GraphPlan::new(words[1]);
             plan.set_input_declarations(std::mem::take(&mut inputs))
-                .with_context(|| format!("line {line_number}: invalid graph input interface"))?;
+                .map_err(|error| {
+                    let message = format!("{error:#}");
+                    let code = classify_code(&message, "parse.syntax");
+                    DetailedError::from_anyhow(code, line_number, line_col, error)
+                        .with_layer(format!("line {line_number}: invalid graph input interface"))
+                })?;
             graph = Some(plan);
             continue;
         }
         if saw_end {
-            bail!("line {line_number}: statements cannot follow `end graph`");
+            return Err(at(
+                "parse.syntax",
+                format!("line {line_number}: statements cannot follow `end graph`"),
+            ));
         }
         if line == "end graph" {
             saw_end = true;
             continue;
         }
         if line.starts_with("bind ") {
-            let mut edge = parse_edge(line, line_number)?;
+            let mut edge = parse_edge(line, line_number).map_err(|error| {
+                let message = format!("{error:#}");
+                let code = classify_code(&message, "parse.syntax");
+                let column = edge_error_column(source, line_number, &message).or(line_col);
+                DetailedError::from_anyhow(code, line_number, column, error)
+            })?;
             edge.line = Some(line_number);
             pending_edges.push(edge);
             saw_node_or_edge = true;
@@ -91,22 +282,51 @@ pub fn parse(source: &str, registry: &Registry) -> Result<GraphPlan> {
         if let Some(body) = line.strip_prefix("emit result from ") {
             let words = body.split_whitespace().collect::<Vec<_>>();
             let [node, "to", event_port] = words.as_slice() else {
-                bail!("line {line_number}: expected `emit result from <node> to <event_port>`");
+                return Err(at(
+                    "parse.syntax",
+                    format!(
+                        "line {line_number}: expected `emit result from <node> to <event_port>`"
+                    ),
+                ));
             };
             if !identifier(node) || !identifier(event_port) {
-                bail!("line {line_number}: invalid result projection node or event port");
+                return Err(at(
+                    "parse.syntax",
+                    format!("line {line_number}: invalid result projection node or event port"),
+                ));
             }
             graph
                 .as_mut()
                 .expect("graph header was parsed")
-                .project_result_event(node, event_port, line_number)?;
+                .project_result_event(node, event_port, line_number)
+                .map_err(|error| {
+                    let message = format!("{error:#}");
+                    let code = classify_code(&message, "parse.syntax");
+                    DetailedError::from_anyhow(code, line_number, line_col, error)
+                })?;
             continue;
         }
         if line.starts_with("run ") {
-            let mut program =
-                parser::parse(line).map_err(|error| graph_parse_error(error, line_number))?;
+            let mut program = parser::parse(line).map_err(|error| {
+                let is_lexical = error
+                    .downcast_ref::<parser::LocatedParseError>()
+                    .and_then(parser::LocatedParseError::source_range)
+                    .is_some();
+                let col = located_column(source, line_number, &error).or(line_col);
+                let wrapped = graph_parse_error(error, line_number);
+                let message = format!("{wrapped:#}");
+                let code = if is_lexical {
+                    "parse.lexical"
+                } else {
+                    classify_code(&message, "parse.syntax")
+                };
+                DetailedError::from_anyhow(code, line_number, col, wrapped)
+            })?;
             if program.steps.len() != 1 {
-                bail!("line {line_number}: a graph `run` must declare one applet invocation");
+                return Err(at(
+                    "parse.syntax",
+                    format!("line {line_number}: a graph `run` must declare one applet invocation"),
+                ));
             }
             let step = program.steps.remove(0);
             let StepKind::Invoke {
@@ -114,35 +334,64 @@ pub fn parse(source: &str, registry: &Registry) -> Result<GraphPlan> {
                 connection: Connection::Start,
             } = step.kind
             else {
-                bail!("line {line_number}: graph nodes use `run <applet> ... as <node>`");
+                return Err(at(
+                    "parse.syntax",
+                    format!("line {line_number}: graph nodes use `run <applet> ... as <node>`"),
+                ));
             };
-            let id = call
-                .binding
-                .take()
-                .ok_or_else(|| anyhow!("line {line_number}: graph applet needs `as <node>`"))?;
+            let id = call.binding.take().ok_or_else(|| {
+                at(
+                    "parse.syntax",
+                    format!("line {line_number}: graph applet needs `as <node>`"),
+                )
+            })?;
             if call.retry.is_some() {
-                bail!("line {line_number}: graph nodes do not accept `and retry`");
+                return Err(at(
+                    "parse.syntax",
+                    format!("line {line_number}: graph nodes do not accept `and retry`"),
+                ));
             }
             if call.cache || call.status_binding.is_some() || call.result_binding.is_some() {
-                bail!(
-                    "line {line_number}: graph nodes do not accept finite cache/status/result suffixes"
-                );
+                return Err(at(
+                    "parse.syntax",
+                    format!("line {line_number}: graph nodes do not accept finite cache/status/result suffixes"),
+                ));
             }
-            let manifest = registry
-                .resolve_call(&call)
-                .with_context(|| format!("line {line_number}"))?;
-            let node = node_for_call(id, call, manifest, line_number)?;
+            let manifest = registry.resolve_call(&call).map_err(|error| {
+                let message = format!("{error:#}");
+                let code = classify_code(&message, "applet.unknown");
+                DetailedError::from_anyhow(code, line_number, line_col, error)
+                    .with_layer(format!("line {line_number}"))
+            })?;
+            let node = node_for_call(id, call, manifest, line_number).map_err(|error| {
+                let message = format!("{error:#}");
+                let code = classify_code(&message, "parse.syntax");
+                DetailedError::from_anyhow(code, line_number, line_col, error)
+            })?;
             graph
                 .as_mut()
                 .expect("graph header was parsed")
                 .add_node(node)
-                .map_err(|error| anyhow!("line {line_number}: {error:#}"))?;
+                .map_err(|error| {
+                    let message = format!("{error:#}");
+                    let code = classify_code(&message, "parse.syntax");
+                    DetailedError::new(
+                        code,
+                        line_number,
+                        line_col,
+                        format!("line {line_number}: {message}"),
+                    )
+                })?;
             saw_node_or_edge = true;
             continue;
         }
         if let Some(body) = line.strip_prefix("every ") {
-            let (interval, id) =
-                split_graph_binding(body).with_context(|| format!("line {line_number}"))?;
+            let (interval, id) = split_graph_binding(body).map_err(|error| {
+                let message = format!("{error:#}");
+                let code = classify_code(&message, "parse.syntax");
+                DetailedError::from_anyhow(code, line_number, line_col, error)
+                    .with_layer(format!("line {line_number}"))
+            })?;
             if interval.split_whitespace().next().is_some_and(|value| {
                 graph.as_ref().is_some_and(|plan| {
                     plan.input_declarations()
@@ -150,89 +399,188 @@ pub fn parse(source: &str, registry: &Registry) -> Result<GraphPlan> {
                         .any(|input| input.name == value)
                 })
             }) {
-                bail!(
-                    "line {line_number}: graph inputs can be used only in applet parameters; timer intervals must be literal"
-                );
+                return Err(at(
+                    "parse.syntax",
+                    format!(
+                        "line {line_number}: graph inputs can be used only in applet parameters; timer intervals must be literal"
+                    ),
+                ));
             }
-            let interval_ms = parse_interval_ms(&interval, line_number)?;
+            let interval_ms = parse_interval_ms(&interval, line_number).map_err(|error| {
+                let message = format!("{error:#}");
+                let code = classify_code(&message, "parse.syntax");
+                DetailedError::from_anyhow(code, line_number, line_col, error)
+            })?;
             let node = timer_node(id, interval_ms, line_number);
             graph
                 .as_mut()
                 .expect("graph header was parsed")
                 .add_node(node)
-                .map_err(|error| anyhow!("line {line_number}: {error:#}"))?;
+                .map_err(|error| {
+                    let message = format!("{error:#}");
+                    let code = classify_code(&message, "parse.syntax");
+                    DetailedError::new(
+                        code,
+                        line_number,
+                        line_col,
+                        format!("line {line_number}: {message}"),
+                    )
+                })?;
             saw_node_or_edge = true;
             continue;
         }
         if let Some(body) = line.strip_prefix("listen to ") {
-            let (source_phrase, id) =
-                split_graph_binding(body).with_context(|| format!("line {line_number}"))?;
+            let (source_phrase, id) = split_graph_binding(body).map_err(|error| {
+                let message = format!("{error:#}");
+                let code = classify_code(&message, "parse.syntax");
+                DetailedError::from_anyhow(code, line_number, line_col, error)
+                    .with_layer(format!("line {line_number}"))
+            })?;
             let source = if source_phrase == "stdin" {
                 crate::ast::ListenSource::Stdin
             } else {
                 let mut parsed =
                     parser::parse(&format!("run {source_phrase}")).map_err(|error| {
-                        anyhow!("line {line_number}: invalid listener source: {error:#}")
+                        let col = located_column(source, line_number, &error).or(line_col);
+                        DetailedError::new(
+                            if error
+                                .downcast_ref::<parser::LocatedParseError>()
+                                .and_then(parser::LocatedParseError::source_range)
+                                .is_some()
+                            {
+                                "parse.lexical"
+                            } else {
+                                "parse.syntax"
+                            },
+                            line_number,
+                            col,
+                            format!("line {line_number}: invalid listener source: {error:#}"),
+                        )
                     })?;
                 if parsed.steps.len() != 1 {
-                    bail!("line {line_number}: listener source must be one applet invocation");
+                    return Err(at(
+                        "parse.syntax",
+                        format!(
+                            "line {line_number}: listener source must be one applet invocation"
+                        ),
+                    ));
                 }
                 let crate::ast::StepKind::Invoke {
                     call,
                     connection: crate::ast::Connection::Start,
                 } = parsed.steps.remove(0).kind
                 else {
-                    bail!("line {line_number}: listener source must be one applet invocation");
+                    return Err(at(
+                        "parse.syntax",
+                        format!(
+                            "line {line_number}: listener source must be one applet invocation"
+                        ),
+                    ));
                 };
                 if call.retry.is_some() {
-                    bail!("line {line_number}: listener sources do not accept `and retry`");
+                    return Err(at(
+                        "parse.syntax",
+                        format!("line {line_number}: listener sources do not accept `and retry`"),
+                    ));
                 }
                 if call.binding.is_some()
                     || call.status_binding.is_some()
                     || call.result_binding.is_some()
                     || call.cache
                 {
-                    bail!(
-                        "line {line_number}: listener source cannot bind output/status/result or use cache"
-                    );
+                    return Err(at(
+                        "parse.syntax",
+                        format!("line {line_number}: listener source cannot bind output/status/result or use cache"),
+                    ));
                 }
-                registry
-                    .resolve_call(&call)
-                    .with_context(|| format!("line {line_number}: resolving listener source"))?;
+                registry.resolve_call(&call).map_err(|error| {
+                    let message = format!("{error:#}");
+                    let code = classify_code(&message, "applet.unknown");
+                    DetailedError::from_anyhow(code, line_number, line_col, error)
+                        .with_layer(format!("line {line_number}: resolving listener source"))
+                })?;
                 crate::ast::ListenSource::Applet(call)
             };
-            let node = listener_node(id, source, registry, line_number)?;
+            let node = listener_node(id, source, registry, line_number).map_err(|error| {
+                let message = format!("{error:#}");
+                let code = classify_code(&message, "parse.syntax");
+                DetailedError::from_anyhow(code, line_number, line_col, error)
+            })?;
             graph
                 .as_mut()
                 .expect("graph header was parsed")
                 .add_node(node)
-                .map_err(|error| anyhow!("line {line_number}: {error:#}"))?;
+                .map_err(|error| {
+                    let message = format!("{error:#}");
+                    let code = classify_code(&message, "parse.syntax");
+                    DetailedError::new(
+                        code,
+                        line_number,
+                        line_col,
+                        format!("line {line_number}: {message}"),
+                    )
+                })?;
             saw_node_or_edge = true;
             continue;
         }
         if let Some(body) = line.strip_prefix("render ") {
-            let (render_source, id) =
-                split_graph_binding(body).with_context(|| format!("line {line_number}"))?;
-            let (backend, initial_properties) = parse_renderer_source(&render_source, line_number)?;
-            let node = renderer_node(id.clone(), &backend, line_number)?;
+            let (render_source, id) = split_graph_binding(body).map_err(|error| {
+                let message = format!("{error:#}");
+                let code = classify_code(&message, "parse.syntax");
+                DetailedError::from_anyhow(code, line_number, line_col, error)
+                    .with_layer(format!("line {line_number}"))
+            })?;
+            let (backend, initial_properties) = parse_renderer_source(&render_source, line_number)
+                .map_err(|error| {
+                    let message = format!("{error:#}");
+                    let code = classify_code(&message, "parse.syntax");
+                    DetailedError::from_anyhow(code, line_number, line_col, error)
+                })?;
+            let node = renderer_node(id.clone(), &backend, line_number).map_err(|error| {
+                let message = format!("{error:#}");
+                let code = classify_code(&message, "parse.syntax");
+                DetailedError::from_anyhow(code, line_number, line_col, error)
+            })?;
             graph
                 .as_mut()
                 .expect("graph header was parsed")
                 .add_node(node)
-                .map_err(|error| anyhow!("line {line_number}: {error:#}"))?;
+                .map_err(|error| {
+                    let message = format!("{error:#}");
+                    let code = classify_code(&message, "parse.syntax");
+                    DetailedError::new(
+                        code,
+                        line_number,
+                        line_col,
+                        format!("line {line_number}: {message}"),
+                    )
+                })?;
             if let Some(properties) = initial_properties {
                 graph
                     .as_mut()
                     .expect("graph header was parsed")
                     .add_initial_input(id, "properties", properties)
-                    .map_err(|error| anyhow!("line {line_number}: {error:#}"))?;
+                    .map_err(|error| {
+                        let message = format!("{error:#}");
+                        let code = classify_code(&message, "parse.syntax");
+                        DetailedError::new(
+                            code,
+                            line_number,
+                            line_col,
+                            format!("line {line_number}: {message}"),
+                        )
+                    })?;
             }
             saw_node_or_edge = true;
             continue;
         }
         if let Some(body) = line.strip_prefix("stream from ") {
-            let (source_phrase, id) =
-                split_graph_binding(body).with_context(|| format!("line {line_number}"))?;
+            let (source_phrase, id) = split_graph_binding(body).map_err(|error| {
+                let message = format!("{error:#}");
+                let code = classify_code(&message, "parse.syntax");
+                DetailedError::from_anyhow(code, line_number, line_col, error)
+                    .with_layer(format!("line {line_number}"))
+            })?;
             let mut stream_source = format!("stream from {source_phrase}\n");
             let mut saw_sink = false;
             while index < lines.len() {
@@ -257,22 +605,35 @@ pub fn parse(source: &str, registry: &Registry) -> Result<GraphPlan> {
                 break;
             }
             if !saw_sink {
-                bail!(
-                    "line {line_number}: graph stream requires final `show each line` before the next graph statement"
-                );
+                return Err(at(
+                    "parse.syntax",
+                    format!(
+                        "line {line_number}: graph stream requires final `show each line` before the next graph statement"
+                    ),
+                ));
             }
-            let stream = crate::stream::parse(&stream_source)
-                .with_context(|| format!("line {line_number}: parsing graph stream"))?;
+            let stream = crate::stream::parse_detailed(&stream_source).map_err(|error| {
+                let err_line = line_number + error.line.saturating_sub(1);
+                DetailedError::new(error.code, err_line, error.column, error.message)
+                    .with_layer(format!("line {line_number}: parsing graph stream"))
+            })?;
             if stream.pipeline.steps.iter().any(|step| match &step.kind {
                 StepKind::Invoke { call, .. } => call.parameters.values().any(value_has_reference),
                 _ => false,
             }) {
-                bail!(
-                    "line {line_number}: graph inputs can be used only in `run` applet parameters; native stream parameters must be literal"
-                );
+                return Err(at(
+                    "parse.syntax",
+                    format!(
+                        "line {line_number}: graph inputs can be used only in `run` applet parameters; native stream parameters must be literal"
+                    ),
+                ));
             }
-            crate::stream::validate(&stream, registry)
-                .with_context(|| format!("line {line_number}: validating graph stream"))?;
+            crate::stream::validate(&stream, registry).map_err(|error| {
+                let message = format!("{error:#}");
+                let code = classify_code(&message, "parse.syntax");
+                DetailedError::from_anyhow(code, line_number, line_col, error)
+                    .with_layer(format!("line {line_number}: validating graph stream"))
+            })?;
             let calls = stream
                 .pipeline
                 .steps
@@ -282,38 +643,396 @@ pub fn parse(source: &str, registry: &Registry) -> Result<GraphPlan> {
                     _ => None,
                 })
                 .collect();
-            let node = native_stream_node(id, stream_source, calls, registry, line_number)?;
+            let node = native_stream_node(id, stream_source, calls, registry, line_number)
+                .map_err(|error| {
+                    let message = format!("{error:#}");
+                    let code = classify_code(&message, "parse.syntax");
+                    DetailedError::from_anyhow(code, line_number, line_col, error)
+                })?;
             graph
                 .as_mut()
                 .expect("graph header was parsed")
                 .add_node(node)
-                .map_err(|error| anyhow!("line {line_number}: {error:#}"))?;
+                .map_err(|error| {
+                    let message = format!("{error:#}");
+                    let code = classify_code(&message, "parse.syntax");
+                    DetailedError::new(
+                        code,
+                        line_number,
+                        line_col,
+                        format!("line {line_number}: {message}"),
+                    )
+                })?;
             saw_node_or_edge = true;
             continue;
         }
-        bail!(
-            "line {line_number}: expected `run ... as <node>`, `emit result from <node> to <event_port>`, `stream from ... as <node>`, `listen to ... as <node>`, `every ... as <node>`, `render quickshell|tui:<component> as <node>`, `bind <node.port> to <node.port>`, or `end graph`"
-        );
+        return Err(at(
+            "parse.syntax",
+            format!(
+                "line {line_number}: expected `run ... as <node>`, `emit result from <node> to <event_port>`, `stream from ... as <node>`, `listen to ... as <node>`, `every ... as <node>`, `render quickshell|tui:<component> as <node>`, `bind <node.port> to <node.port>`, or `end graph`"
+            ),
+        ));
     }
 
     if graph.is_none() {
-        bail!("graph source is empty");
+        return Err(DetailedError::new(
+            "parse.syntax",
+            1,
+            None,
+            "graph source is empty".to_owned(),
+        ));
     }
     if !saw_end {
-        bail!(
-            "graph {:?} is missing `end graph`",
-            graph.as_ref().unwrap().name
-        );
+        let last_line = source.lines().count().max(1);
+        return Err(DetailedError::new(
+            "parse.syntax",
+            last_line,
+            None,
+            format!(
+                "graph {:?} is missing `end graph`",
+                graph.as_ref().unwrap().name
+            ),
+        ));
     }
     if !saw_node_or_edge || graph.as_ref().unwrap().nodes().is_empty() {
-        bail!("graph must contain at least one `run` node");
+        return Err(DetailedError::new(
+            "parse.syntax",
+            1,
+            None,
+            "graph must contain at least one `run` node".to_owned(),
+        ));
     }
     let mut graph = graph.expect("header required");
     for edge in pending_edges {
         graph.add_edge(edge);
     }
-    graph.validate_with_registry(registry)?;
+    graph.validate_with_registry(registry).map_err(|error| {
+        let message = format!("{error:#}");
+        let line = message_line(&message).unwrap_or(1);
+        let column = first_column(source, line);
+        let code = classify_code(&message, "parse.syntax");
+        DetailedError::from_anyhow(code, line, column, error)
+    })?;
     Ok(graph)
+}
+
+fn edge_error_column(source: &str, line_number: usize, message: &str) -> Option<usize> {
+    let raw = source.lines().nth(line_number.checked_sub(1)?)?;
+    if message.contains("edge policy") {
+        let offset = raw.find("capacity ")?;
+        let after = raw.get(offset + "capacity ".len()..)?;
+        let num_end = after.find(char::is_whitespace)?;
+        let policy = after.get(num_end..)?.trim_start();
+        let policy_offset = raw.len() - policy.len();
+        return Some(column_of(raw, policy_offset));
+    }
+    if message.contains("queue capacity") {
+        let offset = raw.find("capacity ")?;
+        let after = raw.get(offset + "capacity ".len()..)?;
+        let trimmed = after.trim_start();
+        let num_offset = raw.len() - trimmed.len();
+        return Some(column_of(raw, num_offset));
+    }
+    None
+}
+
+struct GraphSpanRewrite {
+    line: usize,
+    norm_prefix_cols: usize,
+    src_prefix_cols: usize,
+}
+
+/// Static applet and parameter diagnostics for invocations inside a graph file.
+///
+/// Inspects `run`, `listen to <applet>`, `stream from <applet>`, and stream `pipe to`
+/// stages directly from logical lines so unknown applets and parameter errors are
+/// still reported when [`parse`] fails on resolution or contract validation.
+/// Reuses [`diagnostics::analyze_source`] so codes, messages, and suggested fixes
+/// match finite programs, with spans mapped back to the graph source.
+pub fn parameter_diagnostics(source: &str, registry: &Registry) -> Vec<Diagnostic> {
+    let Ok(mut lines) = parser::logical_lines(source) else {
+        return Vec::new();
+    };
+    if parser::take_language_version(&mut lines).is_err() {
+        return Vec::new();
+    }
+
+    let raw_lines: Vec<&str> = source.split('\n').collect();
+    let total_lines = raw_lines.len();
+    let mut header_accept_lines: Vec<(usize, String)> = Vec::new();
+    let mut saw_graph_header = false;
+    let mut saw_end = false;
+    let mut found = Vec::new();
+
+    let run_unit = |unit_lines: Vec<(usize, String)>,
+                    rewrites: Vec<GraphSpanRewrite>,
+                    accepts: &[(usize, String)],
+                    out: &mut Vec<Diagnostic>| {
+        let mut by_line: BTreeMap<usize, String> = BTreeMap::new();
+        for (line_no, text) in accepts {
+            by_line.insert(*line_no, text.clone());
+        }
+        for (line_no, text) in unit_lines {
+            by_line.insert(line_no, text);
+        }
+        let mut normalized = String::new();
+        for line_no in 1..=total_lines {
+            if let Some(text) = by_line.get(&line_no) {
+                normalized.push_str(text);
+            }
+            normalized.push('\n');
+        }
+        let mut unit_diags = diagnostics::analyze_source(&normalized, registry);
+        unit_diags.retain(|diagnostic| {
+            diagnostic.code == "applet.unknown" || diagnostic.code.starts_with("applet.parameter.")
+        });
+        for diagnostic in &mut unit_diags {
+            apply_graph_span(source, &rewrites, &mut diagnostic.span);
+            for fix in &mut diagnostic.fixes {
+                for edit in &mut fix.edits {
+                    apply_graph_span(source, &rewrites, &mut edit.span);
+                }
+            }
+            diagnostic.related.clear();
+        }
+        out.extend(unit_diags);
+    };
+
+    let mut index = 0usize;
+    while index < lines.len() {
+        let statement = &lines[index];
+        let line_number = statement.number;
+        let next_start = lines
+            .get(index + 1)
+            .map_or(total_lines + 1, |next| next.number);
+        let text = statement.text.trim();
+        index += 1;
+        if text.is_empty() {
+            continue;
+        }
+        if !saw_graph_header {
+            if parser::is_input_header(text) {
+                header_accept_lines.push((line_number, text.to_owned()));
+                continue;
+            }
+            let words = text.split_whitespace().collect::<Vec<_>>();
+            if words.len() != 2 || words[0] != "graph" || !identifier(words[1]) {
+                return Vec::new();
+            }
+            saw_graph_header = true;
+            continue;
+        }
+        if saw_end {
+            break;
+        }
+        if text == "end graph" {
+            saw_end = true;
+            continue;
+        }
+        if text.starts_with("run ") {
+            let (unit_lines, rewrite) =
+                build_invocation_lines(&raw_lines, line_number, next_start, "run ", "run ", true);
+            run_unit(unit_lines, vec![rewrite], &header_accept_lines, &mut found);
+            continue;
+        }
+        if let Some(body) = text.strip_prefix("listen to ") {
+            if let Ok((source_phrase, _)) = split_graph_binding(body) {
+                if source_phrase != "stdin" {
+                    let (unit_lines, rewrite) = build_invocation_lines(
+                        &raw_lines,
+                        line_number,
+                        next_start,
+                        "listen to ",
+                        "run ",
+                        true,
+                    );
+                    run_unit(unit_lines, vec![rewrite], &header_accept_lines, &mut found);
+                }
+            }
+            continue;
+        }
+        if text.starts_with("stream from ") {
+            let (mut unit_lines, first_rewrite) = build_invocation_lines(
+                &raw_lines,
+                line_number,
+                next_start,
+                "stream from ",
+                "run ",
+                true,
+            );
+            let mut rewrites = vec![first_rewrite];
+            while index < lines.len() {
+                let directive_stmt = &lines[index];
+                let directive_line = directive_stmt.number;
+                let directive_next = lines
+                    .get(index + 1)
+                    .map_or(total_lines + 1, |next| next.number);
+                let directive = directive_stmt.text.trim();
+                if directive.is_empty() {
+                    index += 1;
+                    continue;
+                }
+                if directive == "show each line" {
+                    index += 1;
+                    break;
+                }
+                if directive.starts_with("pipe to ") {
+                    let (stage_lines, stage_rewrite) = build_invocation_lines(
+                        &raw_lines,
+                        directive_line,
+                        directive_next,
+                        "pipe to ",
+                        "pipe to ",
+                        false,
+                    );
+                    unit_lines.extend(stage_lines);
+                    rewrites.push(stage_rewrite);
+                    index += 1;
+                    continue;
+                }
+                if directive.starts_with("take ") {
+                    index += 1;
+                    continue;
+                }
+                break;
+            }
+            run_unit(unit_lines, rewrites, &[], &mut found);
+        }
+    }
+
+    found.sort_by(|left, right| {
+        left.span
+            .line
+            .cmp(&right.span.line)
+            .then_with(|| left.span.column.cmp(&right.span.column))
+            .then_with(|| left.code.cmp(&right.code))
+            .then_with(|| left.message.cmp(&right.message))
+    });
+    found
+}
+
+fn build_invocation_lines(
+    raw_lines: &[&str],
+    start_line: usize,
+    next_start_line: usize,
+    src_keyword: &str,
+    norm_keyword: &str,
+    strip_binding: bool,
+) -> (Vec<(usize, String)>, GraphSpanRewrite) {
+    let mut lines = Vec::new();
+    let end_line = next_start_line.saturating_sub(1).min(raw_lines.len());
+    let first_raw = raw_lines
+        .get(start_line.saturating_sub(1))
+        .copied()
+        .unwrap_or("");
+    let indent_len = first_raw.len() - first_raw.trim_start().len();
+    let indent_cols = first_raw[..indent_len].chars().count();
+    let src_after_indent = &first_raw[indent_len..];
+    let (src_prefix_cols, norm_prefix_cols, mut first_norm) =
+        if let Some(rest) = src_after_indent.strip_prefix(src_keyword) {
+            (
+                indent_cols + src_keyword.chars().count(),
+                norm_keyword.chars().count(),
+                format!("{norm_keyword}{rest}"),
+            )
+        } else {
+            (indent_cols, 0, src_after_indent.to_owned())
+        };
+
+    // Keep continuation lines verbatim so byte/column offsets inside multi-line
+    // literals match the original graph source 1-to-1.
+    let last_content_line = (start_line..=end_line)
+        .rev()
+        .find(|line_no| {
+            raw_lines
+                .get(line_no.saturating_sub(1))
+                .is_some_and(|raw| !parser::strip_comment(raw).trim().is_empty())
+        })
+        .unwrap_or(start_line);
+
+    if start_line == last_content_line && strip_binding {
+        first_norm = strip_trailing_as_binding(&first_norm);
+    }
+    lines.push((start_line, first_norm));
+
+    for line_no in (start_line + 1)..=end_line {
+        let raw = raw_lines
+            .get(line_no.saturating_sub(1))
+            .copied()
+            .unwrap_or("");
+        let text = if line_no == last_content_line && strip_binding {
+            strip_trailing_as_binding(raw)
+        } else {
+            raw.to_owned()
+        };
+        lines.push((line_no, text));
+    }
+
+    (
+        lines,
+        GraphSpanRewrite {
+            line: start_line,
+            norm_prefix_cols,
+            src_prefix_cols,
+        },
+    )
+}
+
+fn strip_trailing_as_binding(line: &str) -> String {
+    let uncommented = parser::strip_comment(line);
+    let comment = &line[uncommented.len()..];
+    let Ok(tokens) = parser::tokenize(uncommented) else {
+        return line.to_owned();
+    };
+    let [.., parser::Token::Word("as"), parser::Token::Word(binding)] = tokens.as_slice() else {
+        return line.to_owned();
+    };
+    if !identifier(binding) {
+        return line.to_owned();
+    }
+    let as_offset = match &tokens[tokens.len() - 2] {
+        parser::Token::Word(word) => word.as_ptr() as usize - uncommented.as_ptr() as usize,
+        _ => return line.to_owned(),
+    };
+    let prefix = uncommented[..as_offset].trim_end();
+    format!("{prefix}{comment}")
+}
+
+fn apply_graph_span(source: &str, rewrites: &[GraphSpanRewrite], span: &mut SourceSpan) {
+    let map_pos = |line: usize, column: usize| -> (usize, usize) {
+        let col = if let Some(rewrite) = rewrites.iter().find(|r| r.line == line) {
+            if column > rewrite.norm_prefix_cols {
+                column - rewrite.norm_prefix_cols + rewrite.src_prefix_cols
+            } else {
+                rewrite.src_prefix_cols.max(1)
+            }
+        } else {
+            column
+        };
+        let byte = byte_offset_of(source, line, col);
+        (col, byte)
+    };
+    let (col, start_byte) = map_pos(span.line, span.column);
+    let (end_col, end_byte) = map_pos(span.end_line, span.end_column);
+    span.column = col;
+    span.start_byte = start_byte;
+    span.end_column = end_col;
+    span.end_byte = end_byte;
+}
+
+fn byte_offset_of(source: &str, line: usize, column: usize) -> usize {
+    let mut line_start = 0;
+    for (index, text) in source.split('\n').enumerate() {
+        if index + 1 == line {
+            let within = text
+                .char_indices()
+                .nth(column.saturating_sub(1))
+                .map_or(text.len(), |(offset, _)| offset);
+            return line_start + within;
+        }
+        line_start += text.len() + 1;
+    }
+    source.len()
 }
 
 fn graph_parse_error(error: anyhow::Error, line_number: usize) -> anyhow::Error {
@@ -1395,5 +2114,202 @@ mod tests {
                 OutputType::Integer
             );
         }
+    }
+
+    fn diag_registry() -> Registry {
+        let reader = r#"{
+            "name": "fixture.reader",
+            "binary": "cat",
+            "accepts_stdin": true,
+            "parameters": {
+                "text": { "type": "string", "required": true },
+                "count": { "type": "integer", "required": false }
+            },
+            "arguments": [],
+            "contract": {
+                "version": 1,
+                "output": { "type": "text", "encoding": "raw" }
+            }
+        }"#;
+        let filter = r#"{
+            "name": "fixture.filter",
+            "binary": "cat",
+            "accepts_stdin": true,
+            "parameters": {
+                "arguments": { "type": "list", "items": "string" }
+            },
+            "arguments": [
+                { "when_present": "arguments", "append": [ { "spread": "arguments" } ] }
+            ],
+            "contract": {
+                "version": 1,
+                "output": { "type": "text", "encoding": "raw" }
+            }
+        }"#;
+        Registry::from_sources(&[reader.to_owned(), filter.to_owned()]).unwrap()
+    }
+
+    #[test]
+    fn parse_detailed_agrees_with_parse_and_reports_code_line_column() {
+        let cases: [(&str, &str, usize); 6] = [
+            ("graph demo\n  run source as s\n", "parse.syntax", 2),
+            (
+                "graph demo\n  run source as s\n  bind s.stdout to s.stdin with capacity 3 discard\nend graph\n",
+                "parse.syntax",
+                3,
+            ),
+            (
+                "graph demo\n  run source as s\n  bind s.stdout to s.stdin with capacity 0\nend graph\n",
+                "check.range",
+                3,
+            ),
+            (
+                "graph demo\n  every 0 seconds as tick\nend graph\n",
+                "check.range",
+                2,
+            ),
+            (
+                "graph demo\n  run missing.applet as m\nend graph\n",
+                "applet.unknown",
+                2,
+            ),
+            (
+                "graph demo\n  run source as s\n  run source as s\nend graph\n",
+                "check.duplicate_name",
+                3,
+            ),
+        ];
+        for (source, expected_code, expected_line) in cases {
+            let detailed = parse_detailed(source, &registry()).expect_err(source);
+            let plain = parse(source, &registry()).expect_err(source);
+            assert_eq!(detailed.code, expected_code, "source: {source:?}");
+            assert_eq!(detailed.line, expected_line, "source: {source:?}");
+            assert_eq!(
+                format!("{plain:#}"),
+                detailed.message,
+                "parse and parse_detailed disagree for {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_detailed_reports_lexical_error_column() {
+        let source = "graph demo\n  run \"unterminated as s\nend graph\n";
+        let detailed = parse_detailed(source, &registry()).expect_err("unterminated string");
+        assert_eq!(detailed.code, "parse.lexical");
+        assert_eq!(detailed.line, 2);
+        assert!(detailed.column.is_some());
+    }
+
+    #[test]
+    fn parameter_diagnostics_reports_unknown_applet_params_required_and_types() {
+        let registry = diag_registry();
+        let source = "\
+graph demo
+  run fixture.misspelt as a
+  run fixture.reader with txt \"hi\" as b
+  run fixture.reader with count \"not-an-int\" as c
+end graph
+";
+        let diagnostics = parameter_diagnostics(source, &registry);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == "applet.unknown" && d.span.line == 2),
+            "{diagnostics:#?}"
+        );
+        let unknown_param = diagnostics
+            .iter()
+            .find(|d| d.code == "applet.parameter.unknown" && d.span.line == 3)
+            .expect("unknown parameter diagnostic");
+        assert_eq!(
+            &source[unknown_param.span.start_byte..unknown_param.span.end_byte],
+            "txt"
+        );
+        let fix = unknown_param.fixes.first().expect("suggested fix for txt");
+        assert_eq!(fix.edits[0].replacement, "text");
+        assert_eq!(
+            &source[fix.edits[0].span.start_byte..fix.edits[0].span.end_byte],
+            "txt"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == "applet.parameter.required" && d.span.line == 3),
+            "{diagnostics:#?}"
+        );
+        let type_error = diagnostics
+            .iter()
+            .find(|d| d.code == "applet.parameter.type" && d.span.line == 4)
+            .expect("parameter type mismatch diagnostic");
+        assert_eq!(
+            &source[type_error.span.start_byte..type_error.span.end_byte],
+            "\"not-an-int\""
+        );
+    }
+
+    #[test]
+    fn parameter_diagnostics_checks_listen_to_and_graph_stream_stages() {
+        let registry = diag_registry();
+        let source = "\
+graph demo
+  listen to fixture.filter with argumnts [\"a\"] as watcher
+  stream from fixture.filter with argumnts [\"b\"] as lines
+  pipe to fixture.filter with argumnts [\"c\"]
+  show each line
+end graph
+";
+        let diagnostics = parameter_diagnostics(source, &registry);
+        let unknown: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == "applet.parameter.unknown")
+            .collect();
+        assert_eq!(unknown.len(), 3, "{unknown:#?}");
+        for (diag, expected_line) in unknown.iter().zip([2usize, 3, 4]) {
+            assert_eq!(diag.span.line, expected_line);
+            assert_eq!(
+                &source[diag.span.start_byte..diag.span.end_byte],
+                "argumnts"
+            );
+            assert_eq!(diag.fixes[0].edits[0].replacement, "arguments");
+        }
+    }
+
+    #[test]
+    fn parameter_diagnostics_checks_input_reference_types_and_multiline_calls() {
+        let registry = diag_registry();
+        let source = "\
+accept label as text
+graph demo
+  run fixture.reader with text \"ok\" and count label as bad
+  run fixture.filter with argumnts [
+    \"a\"
+  ] as out
+end graph
+";
+        let diagnostics = parameter_diagnostics(source, &registry);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == "applet.parameter.type" && d.span.line == 3),
+            "{diagnostics:#?}"
+        );
+        let multiline = diagnostics
+            .iter()
+            .find(|d| d.code == "applet.parameter.unknown" && d.span.line == 4)
+            .expect("multiline unknown parameter");
+        assert_eq!(
+            &source[multiline.span.start_byte..multiline.span.end_byte],
+            "argumnts"
+        );
+    }
+
+    #[test]
+    fn parameter_diagnostics_returns_empty_for_valid_or_unparsable_header() {
+        let registry = diag_registry();
+        let valid =
+            "graph demo\n  run fixture.reader with text \"ok\" and count 2 as ok\nend graph\n";
+        assert!(parameter_diagnostics(valid, &registry).is_empty());
+        assert!(parameter_diagnostics("not a graph\n", &registry).is_empty());
     }
 }

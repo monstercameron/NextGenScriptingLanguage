@@ -20,7 +20,7 @@ pub use plan::{
     BufferPolicy, EdgeSpec, GraphDiagnostic, GraphNode, GraphNodeKind, GraphPlan, PortDirection,
     PortRef, PortSchema, PortValue,
 };
-pub use syntax::{is_graph, parse};
+pub use syntax::{is_graph, parameter_diagnostics, parse, parse_detailed, DetailedError};
 pub use transport::{
     graph_event_line, graph_event_line_json, graph_event_payload_json, reconfigure_session, run,
     run_checkpointed, start_session, stream_event_byte_limit, ChannelStdinSource, EventEnvelope,

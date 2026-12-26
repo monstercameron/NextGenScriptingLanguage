@@ -373,6 +373,66 @@ pub fn validate(stream: &StreamProgram, registry: &Registry) -> Result<()> {
     validate_with_inputs(stream, registry, Default::default())
 }
 
+/// Build a deterministic `execute.explain/2` JSON plan for a parsed stream program.
+///
+/// The step rows reuse [`crate::agent::explain::explain_json`] verbatim so streams and
+/// finite programs share the same row shape. Stream metadata (`kind`, `line_limit`,
+/// `sink`, `bindings`, `applets`, and `effects`) is attached at the top level.
+/// No applets are launched and no files are written.
+pub fn explain_json(
+    stream: &StreamProgram,
+    registry: &Registry,
+    program_path: &str,
+) -> Result<serde_json::Value> {
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    let mut plan = crate::agent::explain::explain_json(&stream.pipeline, registry, program_path)?;
+    let mut applets = BTreeSet::new();
+    let mut effects = BTreeSet::new();
+    if let Some(steps) = plan["steps"].as_array() {
+        for step in steps {
+            if let Some(applet) = step["applet"].as_str() {
+                applets.insert(applet.to_owned());
+            }
+            if let Some(items) = step["effects"].as_array() {
+                for effect in items.iter().filter_map(serde_json::Value::as_str) {
+                    effects.insert(effect.to_owned());
+                }
+            }
+        }
+    }
+    let mut bindings: Vec<serde_json::Value> = stream
+        .pipeline
+        .inputs
+        .iter()
+        .map(|input| {
+            json!({
+                "name": input.name,
+                "kind": "input",
+                "type": input.kind.to_string(),
+                "has_default": input.default.is_some(),
+                "description": input.description,
+                "line": input.line,
+            })
+        })
+        .collect();
+    bindings.sort_by(|left, right| {
+        left["line"]
+            .as_u64()
+            .cmp(&right["line"].as_u64())
+            .then_with(|| left["name"].as_str().cmp(&right["name"].as_str()))
+    });
+
+    plan["kind"] = json!("stream");
+    plan["line_limit"] = json!(stream.line_limit);
+    plan["sink"] = json!("show each line");
+    plan["bindings"] = json!(bindings);
+    plan["applets"] = json!(applets.into_iter().collect::<Vec<_>>());
+    plan["effects"] = json!(effects.into_iter().collect::<Vec<_>>());
+    Ok(plan)
+}
+
 pub(crate) fn validate_with_inputs(
     stream: &StreamProgram,
     registry: &Registry,

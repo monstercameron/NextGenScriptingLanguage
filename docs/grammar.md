@@ -480,14 +480,49 @@ parser, and none of them is covered by the `program` table or the GBNF above.
 The grammars below were written from the parsers, not from the language
 reference:
 
-- stream: `flow::stream::parse` in `src/stream.rs`, detected by `is_stream`
-- screen: `flow::ui::syntax::parse` in `src/ui/syntax.rs`, detected by `is_screen`
-- graph: `flow::graph::parse` in `src/graph/syntax.rs`, detected by `is_graph`
+- stream: `flow::stream::parse` / `flow::stream::parse_detailed` in `src/stream.rs`, detected by `is_stream`
+- screen: `flow::ui::syntax::parse` / `flow::ui::syntax::parse_detailed` in `src/ui/syntax.rs`, detected by `is_screen`
+- graph: `flow::graph::parse` / `flow::graph::syntax::parse_detailed` in `src/graph/syntax.rs`, detected by `is_graph`
 
 Every stream, screen and graph example below uses its own fence (```` ```stream ````,
 ```` ```screen ````, ```` ```graph ````). `tests/issue_476_grammar_file_kinds.rs` parses each
 one with the parser for its kind and fails with that parser's message. Blocks
 marked `text` are fragments and are not parsed.
+
+### Structured errors, diagnostics, and explain JSON
+
+All four file kinds share the same diagnostic code family (from
+`flow::diagnostics::CODES`), 1-based line and Unicode-scalar column reporting,
+and `execute.explain/2` step row shape:
+
+| File kind | Detailed parser | Parameter diagnostics | Structured explain JSON |
+| --- | --- | --- | --- |
+| `program` | `flow::parser::parse` / `flow::diagnostics::analyze_source` | `flow::diagnostics::analyze_source` | `flow::agent::explain::explain_json` |
+| `stream` | `flow::stream::parse_detailed` | `flow::stream::parameter_diagnostics` | `flow::stream::explain_json` |
+| `screen` | `flow::ui::syntax::parse_detailed` | `flow::ui::syntax::parameter_diagnostics` | `flow::ui::syntax::explain_json` |
+| `graph` | `flow::graph::syntax::parse_detailed` | `flow::graph::syntax::parameter_diagnostics` | `flow::graph::GraphPlan::to_json` |
+
+Shared diagnostic codes emitted across these parsers and static checks:
+
+- Syntax & structure: `parse.syntax`, `parse.indentation`, `parse.lexical`,
+  `check.range`, `check.duplicate_name`.
+- Applet & parameter checks (reusing `flow::diagnostics::analyze_source` with
+  spans and suggested fixes mapped back to the original source):
+  `applet.unknown`, `applet.parameter.unknown`, `applet.parameter.type`,
+  `applet.parameter.required`, `applet.parameter.constraint`.
+- `flow::stream::parameter_diagnostics` checks stream source and `pipe to`
+  stages and currently emits `applet.parameter.unknown` with suggested fixes.
+- `flow::ui::syntax::parameter_diagnostics` checks native actions in every
+  component handler (with component input ports and text-field widgets in scope
+  as `text`).
+- `flow::graph::syntax::parameter_diagnostics` checks `run`, `listen to <applet>`,
+  `stream from <applet>`, and stream `pipe to` stages directly from logical
+  lines so errors are reported even when `parse` fails on resolution or contract
+  validation.
+- `flow::stream::explain_json` and `flow::ui::syntax::explain_json` emit
+  deterministic `execute.explain/2` plans whose `steps` rows come directly from
+  `flow::agent::explain::explain_json`, alongside `bindings`, `applets`,
+  `effects`, `summary`, and (for screens) `components`, `widgets`, and `links`.
 
 ### Stream files
 

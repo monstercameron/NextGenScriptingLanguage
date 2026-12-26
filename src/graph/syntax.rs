@@ -610,6 +610,10 @@ fn node_for_call(
     let mut outputs = BTreeMap::new();
     let mut events = BTreeMap::new();
 
+    let is_program_service = manifest
+        .execution_contract()
+        .is_some_and(|contract| contract.lifecycle == Lifecycle::ProgramService);
+
     // Explicit graph ports take precedence. Legacy manifests remain composable
     // through their existing parameter schema, stdin capability and one stdout
     // result schema; no text or JSON conversion is guessed.
@@ -617,7 +621,19 @@ fn node_for_call(
         let parameters = parameter_schemas(manifest)?;
         for (name, port) in &ports.inputs {
             let required = parameters.get(name).is_some_and(|(_, required)| *required);
-            inputs.insert(name.clone(), PortSchema::from_applet(port, required));
+            let mut port_schema = PortSchema::from_applet(port, required);
+            // Narrow generic JSON input ports to a projected container
+            // parameter schema (list/record) for non-service applets so graph
+            // edges are type-checked against the container and preflight
+            // validation does not bind a null placeholder for the parameter.
+            if !is_program_service && port_schema.schema.kind == OutputType::Json {
+                if let Some((parameter_schema, _)) = parameters.get(name) {
+                    if matches!(parameter_schema.kind, OutputType::List | OutputType::Record) {
+                        port_schema.schema = parameter_schema.clone();
+                    }
+                }
+            }
+            inputs.insert(name.clone(), port_schema);
         }
         for (name, port) in &ports.outputs {
             outputs.insert(name.clone(), PortSchema::from_applet(port, false));
@@ -704,9 +720,6 @@ fn node_for_call(
     } else {
         PortDelivery::Single
     };
-    let is_program_service = manifest
-        .execution_contract()
-        .is_some_and(|contract| contract.lifecycle == Lifecycle::ProgramService);
     let node = GraphNode {
         id,
         kind: if is_program_service {

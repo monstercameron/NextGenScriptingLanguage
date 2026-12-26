@@ -1102,6 +1102,601 @@ fn evict_with_limits(
     Ok(fs::symlink_metadata(current).is_ok())
 }
 
+// ---------------------------------------------------------------------------
+// Per-run bump arena and reusable scratch pool (issue #301).
+// Pure safe Rust, zero external dependencies, bounded memory.
+// ---------------------------------------------------------------------------
+
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+
+/// Default initial chunk size for [`RunArena`] (16 KiB).
+pub const DEFAULT_ARENA_CHUNK_BYTES: usize = 16 * 1024;
+/// Maximum single chunk size grown automatically by [`RunArena`] (1 MiB).
+const MAX_ARENA_CHUNK_BYTES: usize = 1024 * 1024;
+/// Default hard upper bound for [`RunArena`] memory per run (16 MiB).
+pub const DEFAULT_ARENA_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Default number of reset arenas kept warm by [`ScratchPool`].
+const DEFAULT_SCRATCH_POOL_RETAINED: usize = 4;
+const INITIAL_INTERN_SLOTS: usize = 64;
+const EMPTY_CHUNK: usize = usize::MAX;
+const EMPTY_SLOT: u32 = u32::MAX;
+
+/// Errors returned by [`RunArena`] when an allocation cannot be satisfied
+/// safely within its configured budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArenaError {
+    /// Adding `requested` bytes would exceed `max_bytes`.
+    CapacityExceeded {
+        requested: usize,
+        used: usize,
+        max_bytes: usize,
+    },
+    /// Backing chunk capacity cannot accommodate `requested` bytes within
+    /// `max_bytes` without exceeding the hard allocation bound.
+    ChunkBudgetExceeded {
+        requested: usize,
+        allocated: usize,
+        max_bytes: usize,
+    },
+    /// The allocator refused to reserve the requested memory.
+    AllocationFailed { requested: usize },
+}
+
+impl std::fmt::Display for ArenaError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CapacityExceeded {
+                requested,
+                used,
+                max_bytes,
+            } => write!(
+                formatter,
+                "run arena capacity exceeded: requested {requested} bytes with {used} used (limit {max_bytes})"
+            ),
+            Self::ChunkBudgetExceeded {
+                requested,
+                allocated,
+                max_bytes,
+            } => write!(
+                formatter,
+                "run arena chunk budget exceeded: requested {requested} bytes with {allocated} allocated (limit {max_bytes})"
+            ),
+            Self::AllocationFailed { requested } => write!(
+                formatter,
+                "run arena allocator failed to reserve {requested} bytes"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ArenaError {}
+
+/// Copyable handle to a byte slice stored in a [`RunArena`].
+///
+/// The handle tracks the arena generation so reads fail safely after
+/// [`RunArena::reset`] instead of aliasing reused memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ArenaBytes {
+    chunk: usize,
+    offset: usize,
+    len: usize,
+    generation: u64,
+}
+
+impl ArenaBytes {
+    /// Length in bytes of the referenced slice.
+    pub fn len(self) -> usize {
+        self.len
+    }
+
+    /// Whether the referenced slice is empty.
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Copyable handle to a valid UTF-8 string slice stored in a [`RunArena`].
+///
+/// Equal handles returned from [`RunArena::intern_str`] within the same run
+/// refer to the same deduplicated storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ArenaStr(ArenaBytes);
+
+impl ArenaStr {
+    /// Length in bytes of the referenced string.
+    pub fn len(self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the referenced string is empty.
+    pub fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// View this string handle as its underlying byte-slice handle.
+    pub fn as_bytes(self) -> ArenaBytes {
+        self.0
+    }
+}
+
+/// Bounded, zero-`unsafe`, chunked bump arena for transient per-run parse,
+/// validation, and interning buffers.
+///
+/// Calling [`RunArena::reset`] clears logical usage and the intern table while
+/// retaining chunk backing buffers so subsequent runs reuse existing memory
+/// with zero additional chunk allocations.
+pub struct RunArena {
+    chunks: Vec<Vec<u8>>,
+    current_chunk: usize,
+    base_chunk_bytes: usize,
+    max_bytes: usize,
+    bytes_used: usize,
+    bytes_allocated: usize,
+    allocations: usize,
+    generation: u64,
+    hasher: RandomState,
+    intern_slots: Vec<u32>,
+    intern_entries: Vec<(u64, ArenaStr)>,
+    intern_hits: usize,
+}
+
+impl std::fmt::Debug for RunArena {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RunArena")
+            .field("chunk_count", &self.chunks.len())
+            .field("bytes_used", &self.bytes_used)
+            .field("bytes_allocated", &self.bytes_allocated)
+            .field("max_bytes", &self.max_bytes)
+            .field("allocations", &self.allocations)
+            .field("intern_count", &self.intern_entries.len())
+            .field("intern_hits", &self.intern_hits)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl Default for RunArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RunArena {
+    /// Create a new arena with default chunk size (16 KiB) and bound (16 MiB).
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_ARENA_CHUNK_BYTES, DEFAULT_ARENA_MAX_BYTES)
+    }
+
+    /// Create a new arena bounded to at most `max_bytes`.
+    ///
+    /// Budgets up to `2 * DEFAULT_ARENA_CHUNK_BYTES` use a single chunk to
+    /// avoid fragmentation waste on small limits.
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        let chunk_bytes = if max_bytes <= DEFAULT_ARENA_CHUNK_BYTES.saturating_mul(2) {
+            max_bytes
+        } else {
+            DEFAULT_ARENA_CHUNK_BYTES
+        };
+        Self::with_capacity(chunk_bytes, max_bytes)
+    }
+
+    /// Create a new arena with an explicit initial chunk size and hard
+    /// `max_bytes` bound. `chunk_bytes` is clamped to `max_bytes`.
+    pub fn with_capacity(chunk_bytes: usize, max_bytes: usize) -> Self {
+        let base_chunk_bytes = if chunk_bytes == 0 {
+            DEFAULT_ARENA_CHUNK_BYTES.min(max_bytes)
+        } else {
+            chunk_bytes.min(max_bytes)
+        };
+        Self {
+            chunks: Vec::new(),
+            current_chunk: 0,
+            base_chunk_bytes,
+            max_bytes,
+            bytes_used: 0,
+            bytes_allocated: 0,
+            allocations: 0,
+            generation: 0,
+            hasher: RandomState::new(),
+            intern_slots: Vec::new(),
+            intern_entries: Vec::new(),
+            intern_hits: 0,
+        }
+    }
+
+    /// Hard upper bound on bytes retained or used by this arena.
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Total backing capacity currently retained across all arena chunks.
+    pub fn bytes_allocated(&self) -> usize {
+        self.bytes_allocated
+    }
+
+    /// Total logical payload bytes currently stored in this run.
+    pub fn bytes_used(&self) -> usize {
+        self.bytes_used
+    }
+
+    /// Number of backing chunks owned by this arena.
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Number of bump allocations performed in the current run.
+    ///
+    /// Deduplicated hits in [`RunArena::intern_str`] do not increment this
+    /// counter.
+    pub fn allocation_count(&self) -> usize {
+        self.allocations
+    }
+
+    /// Number of unique non-empty strings currently interned in this run.
+    pub fn intern_count(&self) -> usize {
+        self.intern_entries.len()
+    }
+
+    /// Number of deduplicated hits returned by [`RunArena::intern_str`] in the
+    /// current run.
+    pub fn intern_hits(&self) -> usize {
+        self.intern_hits
+    }
+
+    /// Whether no bytes have been allocated in the current run.
+    pub fn is_empty(&self) -> bool {
+        self.bytes_used == 0
+    }
+
+    /// Copy `bytes` into the arena and return a safe copyable handle.
+    pub fn alloc_bytes(&mut self, bytes: &[u8]) -> Result<ArenaBytes, ArenaError> {
+        if bytes.is_empty() {
+            self.allocations = self.allocations.saturating_add(1);
+            return Ok(self.empty_bytes_handle());
+        }
+        self.check_bytes_capacity(bytes.len())?;
+        self.push_bytes(bytes)
+    }
+
+    /// Copy `value` into the arena and return a safe copyable handle.
+    pub fn alloc_str(&mut self, value: &str) -> Result<ArenaStr, ArenaError> {
+        self.alloc_bytes(value.as_bytes()).map(ArenaStr)
+    }
+
+    /// Intern `value` within the current run, returning the existing handle on
+    /// duplicate inputs or bump-allocating once on first sight.
+    pub fn intern_str(&mut self, value: &str) -> Result<ArenaStr, ArenaError> {
+        if value.is_empty() {
+            return Ok(ArenaStr(self.empty_bytes_handle()));
+        }
+        let bytes = value.as_bytes();
+        let hash = self.hash_bytes(bytes);
+        if let Some(existing) = self.find_interned(hash, bytes) {
+            self.intern_hits = self.intern_hits.saturating_add(1);
+            return Ok(existing);
+        }
+        // Fail closed before allocating or growing the intern table.
+        self.check_bytes_capacity(bytes.len())?;
+        let entry_idx =
+            u32::try_from(self.intern_entries.len()).map_err(|_| ArenaError::CapacityExceeded {
+                requested: bytes.len(),
+                used: self.bytes_used,
+                max_bytes: self.max_bytes,
+            })?;
+        if self.intern_slots.is_empty()
+            || self
+                .intern_entries
+                .len()
+                .saturating_add(1)
+                .saturating_mul(10)
+                > self.intern_slots.len().saturating_mul(7)
+        {
+            self.grow_intern_table()?;
+        }
+        let handle = ArenaStr(self.push_bytes(bytes)?);
+        let slot = self.find_empty_slot(hash);
+        self.intern_entries.push((hash, handle));
+        self.intern_slots[slot] = entry_idx;
+        Ok(handle)
+    }
+
+    /// Resolve a byte-slice handle, returning `None` if it belongs to a prior
+    /// generation (before [`RunArena::reset`]) or is invalid.
+    pub fn try_get_bytes(&self, handle: ArenaBytes) -> Option<&[u8]> {
+        if handle.generation != self.generation {
+            return None;
+        }
+        self.raw_bytes(handle)
+    }
+
+    /// Resolve a byte-slice handle belonging to the current run.
+    ///
+    /// Panics if the handle is stale or invalid.
+    pub fn get_bytes(&self, handle: ArenaBytes) -> &[u8] {
+        self.try_get_bytes(handle)
+            .expect("arena byte handle is stale or invalid")
+    }
+
+    /// Resolve a string handle, returning `None` if it belongs to a prior
+    /// generation (before [`RunArena::reset`]) or is invalid.
+    pub fn try_get_str(&self, handle: ArenaStr) -> Option<&str> {
+        std::str::from_utf8(self.try_get_bytes(handle.0)?).ok()
+    }
+
+    /// Resolve a string handle belonging to the current run.
+    ///
+    /// Panics if the handle is stale or invalid.
+    pub fn get_str(&self, handle: ArenaStr) -> &str {
+        self.try_get_str(handle)
+            .expect("arena string handle is stale or invalid")
+    }
+
+    /// Reset logical usage and interning state for the next run while keeping
+    /// all chunk and hash-table backing buffers allocated for reuse.
+    pub fn reset(&mut self) {
+        for chunk in &mut self.chunks {
+            chunk.clear();
+        }
+        self.current_chunk = 0;
+        self.bytes_used = 0;
+        self.allocations = 0;
+        self.intern_slots.fill(EMPTY_SLOT);
+        self.intern_entries.clear();
+        self.intern_hits = 0;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn empty_bytes_handle(&self) -> ArenaBytes {
+        ArenaBytes {
+            chunk: EMPTY_CHUNK,
+            offset: 0,
+            len: 0,
+            generation: self.generation,
+        }
+    }
+
+    fn raw_bytes(&self, handle: ArenaBytes) -> Option<&[u8]> {
+        if handle.len == 0 {
+            return Some(&[]);
+        }
+        let end = handle.offset.checked_add(handle.len)?;
+        self.chunks.get(handle.chunk)?.get(handle.offset..end)
+    }
+
+    fn check_bytes_capacity(&self, len: usize) -> Result<(), ArenaError> {
+        let within_logical = self
+            .bytes_used
+            .checked_add(len)
+            .is_some_and(|next| next <= self.max_bytes);
+        if !within_logical {
+            return Err(ArenaError::CapacityExceeded {
+                requested: len,
+                used: self.bytes_used,
+                max_bytes: self.max_bytes,
+            });
+        }
+        if self.find_reusable_chunk(len).is_some() {
+            return Ok(());
+        }
+        let remaining = self.max_bytes.saturating_sub(self.bytes_allocated);
+        if remaining < len {
+            return Err(ArenaError::ChunkBudgetExceeded {
+                requested: len,
+                allocated: self.bytes_allocated,
+                max_bytes: self.max_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn find_reusable_chunk(&self, len: usize) -> Option<usize> {
+        if let Some(chunk) = self.chunks.get(self.current_chunk) {
+            if chunk.capacity() - chunk.len() >= len {
+                return Some(self.current_chunk);
+            }
+        }
+        for (idx, chunk) in self
+            .chunks
+            .iter()
+            .enumerate()
+            .skip(self.current_chunk.saturating_add(1))
+        {
+            if chunk.capacity() - chunk.len() >= len {
+                return Some(idx);
+            }
+        }
+        for (idx, chunk) in self.chunks.iter().enumerate().take(self.current_chunk) {
+            if chunk.capacity() - chunk.len() >= len {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn allocate_chunk(&mut self, min_len: usize) -> Result<usize, ArenaError> {
+        let remaining = self.max_bytes.saturating_sub(self.bytes_allocated);
+        if remaining < min_len {
+            return Err(ArenaError::ChunkBudgetExceeded {
+                requested: min_len,
+                allocated: self.bytes_allocated,
+                max_bytes: self.max_bytes,
+            });
+        }
+        let prev_cap = self.chunks.last().map_or(0, Vec::capacity);
+        let grown = prev_cap
+            .saturating_mul(2)
+            .max(self.base_chunk_bytes)
+            .min(MAX_ARENA_CHUNK_BYTES);
+        let chunk_cap = min_len.max(grown).min(remaining);
+        let mut chunk = Vec::new();
+        chunk
+            .try_reserve_exact(chunk_cap)
+            .map_err(|_| ArenaError::AllocationFailed {
+                requested: chunk_cap,
+            })?;
+        self.bytes_allocated = self.bytes_allocated.saturating_add(chunk.capacity());
+        let idx = self.chunks.len();
+        self.chunks.push(chunk);
+        Ok(idx)
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) -> Result<ArenaBytes, ArenaError> {
+        let chunk_idx = match self.find_reusable_chunk(bytes.len()) {
+            Some(idx) => idx,
+            None => self.allocate_chunk(bytes.len())?,
+        };
+        let chunk = &mut self.chunks[chunk_idx];
+        let offset = chunk.len();
+        chunk.extend_from_slice(bytes);
+        self.current_chunk = chunk_idx;
+        self.bytes_used = self.bytes_used.saturating_add(bytes.len());
+        self.allocations = self.allocations.saturating_add(1);
+        Ok(ArenaBytes {
+            chunk: chunk_idx,
+            offset,
+            len: bytes.len(),
+            generation: self.generation,
+        })
+    }
+
+    fn hash_bytes(&self, bytes: &[u8]) -> u64 {
+        let mut state = self.hasher.build_hasher();
+        state.write(bytes);
+        state.finish()
+    }
+
+    fn find_interned(&self, hash: u64, bytes: &[u8]) -> Option<ArenaStr> {
+        if self.intern_slots.is_empty() {
+            return None;
+        }
+        let mask = self.intern_slots.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let entry_idx = self.intern_slots[slot];
+            if entry_idx == EMPTY_SLOT {
+                return None;
+            }
+            let (entry_hash, handle) = self.intern_entries[entry_idx as usize];
+            if entry_hash == hash && self.raw_bytes(handle.0) == Some(bytes) {
+                return Some(handle);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn find_empty_slot(&self, hash: u64) -> usize {
+        let mask = self.intern_slots.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        while self.intern_slots[slot] != EMPTY_SLOT {
+            slot = (slot + 1) & mask;
+        }
+        slot
+    }
+
+    fn grow_intern_table(&mut self) -> Result<(), ArenaError> {
+        let current = self.intern_slots.len();
+        let new_len = if current == 0 {
+            INITIAL_INTERN_SLOTS
+        } else {
+            current.checked_mul(2).ok_or(ArenaError::AllocationFailed {
+                requested: usize::MAX,
+            })?
+        };
+        let mut new_slots = Vec::new();
+        new_slots
+            .try_reserve_exact(new_len)
+            .map_err(|_| ArenaError::AllocationFailed {
+                requested: new_len.saturating_mul(std::mem::size_of::<u32>()),
+            })?;
+        new_slots.resize(new_len, EMPTY_SLOT);
+        let mask = new_len - 1;
+        for (entry_idx, &(hash, _)) in self.intern_entries.iter().enumerate() {
+            let mut slot = (hash as usize) & mask;
+            while new_slots[slot] != EMPTY_SLOT {
+                slot = (slot + 1) & mask;
+            }
+            new_slots[slot] = entry_idx as u32;
+        }
+        self.intern_slots = new_slots;
+        Ok(())
+    }
+}
+
+/// Bounded pool of reusable [`RunArena`] instances so repeated executions
+/// amortize chunk allocations across runs.
+#[derive(Debug)]
+pub struct ScratchPool {
+    arenas: Vec<RunArena>,
+    max_retained: usize,
+    chunk_bytes: usize,
+    max_bytes: usize,
+}
+
+impl Default for ScratchPool {
+    fn default() -> Self {
+        Self::new(DEFAULT_SCRATCH_POOL_RETAINED, DEFAULT_ARENA_MAX_BYTES)
+    }
+}
+
+impl ScratchPool {
+    /// Create a pool retaining up to `max_retained` arenas, each bounded to
+    /// `max_bytes`.
+    pub fn new(max_retained: usize, max_bytes: usize) -> Self {
+        let chunk_bytes = if max_bytes <= DEFAULT_ARENA_CHUNK_BYTES.saturating_mul(2) {
+            max_bytes
+        } else {
+            DEFAULT_ARENA_CHUNK_BYTES
+        };
+        Self::with_chunk_bytes(max_retained, chunk_bytes, max_bytes)
+    }
+
+    /// Create a pool with an explicit initial chunk size and per-arena bound.
+    pub fn with_chunk_bytes(max_retained: usize, chunk_bytes: usize, max_bytes: usize) -> Self {
+        Self {
+            arenas: Vec::new(),
+            max_retained,
+            chunk_bytes: chunk_bytes.min(max_bytes),
+            max_bytes,
+        }
+    }
+
+    /// Acquire a clean arena, reusing a previously released one when available.
+    pub fn acquire(&mut self) -> RunArena {
+        self.arenas
+            .pop()
+            .unwrap_or_else(|| RunArena::with_capacity(self.chunk_bytes, self.max_bytes))
+    }
+
+    /// Reset `arena` and return it to the pool if space remains and its memory
+    /// fits within the pool's bound.
+    pub fn release(&mut self, mut arena: RunArena) {
+        arena.reset();
+        if self.arenas.len() < self.max_retained
+            && arena.max_bytes() <= self.max_bytes
+            && arena.bytes_allocated() <= self.max_bytes
+        {
+            self.arenas.push(arena);
+        }
+    }
+
+    /// Number of arenas currently retained in the pool.
+    pub fn retained_count(&self) -> usize {
+        self.arenas.len()
+    }
+
+    /// Maximum number of arenas this pool retains.
+    pub fn max_retained(&self) -> usize {
+        self.max_retained
+    }
+
+    /// Maximum bytes allowed per arena managed by this pool.
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1504,5 +2099,73 @@ mod tests {
         assert!(!entry(&directory, old_key).exists());
         assert!(current.exists());
         assert!(live.exists());
+    }
+
+    #[test]
+    fn run_arena_allocates_interns_resets_and_enforces_limits() {
+        let mut arena = RunArena::with_capacity(32, 96);
+        assert_eq!(arena.chunk_count(), 0);
+        assert_eq!(arena.bytes_allocated(), 0);
+
+        let empty = arena.alloc_str("").unwrap();
+        assert_eq!(arena.get_str(empty), "");
+        assert_eq!(arena.chunk_count(), 0);
+
+        let s1 = arena.alloc_str("hello").unwrap();
+        let b1 = arena.alloc_bytes(b"\0\x01\x02").unwrap();
+        let i1 = arena.intern_str("token").unwrap();
+        let i2 = arena.intern_str("token").unwrap();
+        assert_eq!(i1, i2);
+        assert_eq!(arena.get_str(s1), "hello");
+        assert_eq!(arena.get_bytes(b1), b"\0\x01\x02");
+        assert_eq!(arena.get_str(i1), "token");
+        assert_eq!(arena.intern_count(), 1);
+        assert_eq!(arena.intern_hits(), 1);
+        assert_eq!(arena.bytes_used(), 5 + 3 + 5);
+
+        let chunks_after_run1 = arena.chunk_count();
+        let alloc_after_run1 = arena.bytes_allocated();
+        arena.reset();
+        assert!(arena.try_get_str(s1).is_none());
+        assert!(arena.try_get_bytes(b1).is_none());
+        assert!(arena.try_get_str(i1).is_none());
+        assert_eq!(arena.bytes_used(), 0);
+        assert_eq!(arena.allocation_count(), 0);
+        assert_eq!(arena.intern_count(), 0);
+        assert_eq!(arena.chunk_count(), chunks_after_run1);
+        assert_eq!(arena.bytes_allocated(), alloc_after_run1);
+
+        let r2 = arena.intern_str("token").unwrap();
+        assert_ne!(r2, i1);
+        assert_eq!(arena.get_str(r2), "token");
+        assert_eq!(arena.chunk_count(), chunks_after_run1);
+        assert_eq!(arena.bytes_allocated(), alloc_after_run1);
+
+        let huge = "x".repeat(128);
+        assert!(matches!(
+            arena.alloc_str(&huge),
+            Err(ArenaError::CapacityExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn scratch_pool_reuses_and_bounds_arenas() {
+        let mut pool = ScratchPool::new(1, 256);
+        let mut first = pool.acquire();
+        let h = first.alloc_str("payload").unwrap();
+        assert_eq!(first.get_str(h), "payload");
+        let retained_bytes = first.bytes_allocated();
+        pool.release(first);
+        assert_eq!(pool.retained_count(), 1);
+
+        let second = pool.acquire();
+        assert_eq!(second.bytes_used(), 0);
+        assert_eq!(second.bytes_allocated(), retained_bytes);
+        assert!(second.try_get_str(h).is_none());
+
+        let extra = pool.acquire();
+        pool.release(second);
+        pool.release(extra);
+        assert_eq!(pool.retained_count(), 1);
     }
 }

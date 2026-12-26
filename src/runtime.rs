@@ -27,6 +27,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod cache;
+pub use cache::{
+    ArenaBytes, ArenaError, ArenaStr, RunArena, ScratchPool, DEFAULT_ARENA_CHUNK_BYTES,
+    DEFAULT_ARENA_MAX_BYTES,
+};
 mod calls;
 pub(crate) mod checkpoint;
 mod control;

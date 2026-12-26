@@ -47,12 +47,14 @@ EXECUTE_MODELS_OFFLINE=1 ../../target/release/execute 002-receipt-json.program -
 
 ## Contracts and review
 
-Every Jev decision uses a minimum confidence of 80 percent. Scripts read typed
-`accepted`, integer `confidence_percent`, and label, decision, or numeric score
-fields. They check acceptance separately from the selected label, true/false
-answer, or score direction. The batched `jev.ask` examples check both answers'
-acceptance and the actionable boolean. A confident negative decision is not
-permission. A score equal to the review boundary is withheld.
+Every Jev decision uses a minimum confidence of 80 percent. Single-question
+scripts (`jev.classify`, `jev.judge`, `jev.score`) pass `act_on` so the helper
+combines acceptance and the wanted decision into `/act` (with `/reason` giving
+`"accepted"`, `"low_confidence"`, or `"other_label"`), and branch once with
+`if act is true`. The batched `jev.ask` scripts (013 and 023) check both
+answers' acceptance and decision fields because `jev.ask` does not accept
+`act_on`. A confident negative decision is not permission. A score whose nearest
+level is the review boundary is withheld.
 
 Generation and extraction follow an evidence-sufficiency judgement (001 instead
 classifies error/warn/noise and only summarizes an accepted error). Extraction
@@ -63,8 +65,10 @@ labels the result for review. Its preflight confidence describes evidence
 sufficiency; it does not establish the generated text's correctness.
 
 Low confidence, confident negative answers, malformed provider output, model
-refusal, schema rejection and ordinary I/O errors produce the same deterministic
-`needs-human-review` record with a null result. Cancellation and the interpreter's
+refusal, schema rejection and ordinary I/O errors return the same deterministic
+`needs-human-review` record with a null result. Each program binds that fallback
+record once with `use value ... as fallback` and emits it via
+`run record.make with fields fallback`. Cancellation and the interpreter's
 hard limits still stop the run. Test cases also point withheld LLM calls at a
 nonexistent fixture, proving those branches do not request a draft.
 
@@ -96,8 +100,11 @@ folder; keep source, schema and credential files outside the fixed output paths.
 
 ## Existing contract gaps
 
-- 009 and 012: the grammar has no `take number`. They use `take json` and
-  `number.compare`, whose contract rejects nonnumeric operands. No syntax added.
+- 009 and 012: `act_on` evaluates scores by rounding to the nearest rubric
+  level (`high` for 009, `low` for 012), so the midpoint `medium` level is
+  withheld without manual `number.compare` plumbing.
+- 013 and 023: `jev.ask` does not accept `act_on`, so batched questions still
+  check each answer's `accepted` and decision fields separately.
 - 002 and 016: the supported schema subset has no `format` or `pattern`, and the
   language has no date/time type. Dates and times are bounded text for human
   review, not certified calendar values. No scheduling is performed.

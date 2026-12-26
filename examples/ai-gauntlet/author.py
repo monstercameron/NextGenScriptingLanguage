@@ -219,7 +219,8 @@ def build():
             document = dict(value, result=None)
             return f'run json.set with document {compact(document)} and pointer "/result" and value {binding if binding else compact(value["result"])}'
 
-        fallback_line = output(fallback)
+        # Bind the fallback record once per program so every refusal path reuses it.
+        fallback_line = 'run record.make with fields fallback'
         lines = [f'# Purpose: {spec["task"]}.',
                  f'# Inputs: source_path, fixture paths, live=false' + (", confirmed=false." if spec.get("confirm") else "."),
                  f'# Outputs: out/{ordinal}.json; candidate only; model text is never command code.',
@@ -234,15 +235,16 @@ def build():
         if mode == "extract":
             lines.append(f'accept schema_path as text with default "fixtures/{ordinal}/schema.json"')
             write(root / "schema.json", spec["schema"])
+        lines.append(f'use value {compact(fallback)} as fallback')
         lines.extend(['try', '  read source_path'])
         expected = dict(provider="jev", kind=mode, model="jev-latest", state=state)
         if spec.get("log_labels"):
             labels = ["error", "warn", "noise"]
-            call = f'jev.classify with question {compact(spec["question"])} and labels {compact(labels)} and minimum 80'
+            call = f'jev.classify with question {compact(spec["question"])} and labels {compact(labels)} and act_on ["error"] and minimum 80'
             expected.update(kind="classify", question=spec["question"], labels=labels, minimum=80)
             answer, low_answer, other_answer = choice("error", labels), choice("error", labels, 0.6), choice("warn", labels)
         elif mode == "classify":
-            call = f'jev.classify with question {compact(spec["question"])} and labels {compact(spec["labels"])} and minimum 80'
+            call = f'jev.classify with question {compact(spec["question"])} and labels {compact(spec["labels"])} and act_on {compact([spec["label"]])} and minimum 80'
             expected.update(question=spec["question"], labels=spec["labels"], minimum=80)
             answer = choice(spec["label"], spec["labels"])
             low_answer = choice(spec["label"], spec["labels"], 0.6)
@@ -255,45 +257,39 @@ def build():
             low_response = jev(dict(route=choice(spec["label"], spec["questions"]["route"]["labels"], 0.6), actionable=noul()))
             other_response = jev(dict(route=choice(spec["label"], spec["questions"]["route"]["labels"]), actionable=noul(0.05)))
         elif mode == "score":
-            call = f'jev.score with question {compact(spec["question"])} and levels ["low","medium","high"] and minimum 80'
+            target_level = "high" if spec["high"] else "low"
+            call = f'jev.score with question {compact(spec["question"])} and levels ["low","medium","high"] and act_on {compact([target_level])} and minimum 80'
             expected.update(question=spec["question"], levels=["low", "medium", "high"], minimum=80)
             answer = score(1.9 if spec["high"] else 0.1)
             low_answer = score(answer["score"], 0.6)
             other_answer = score(0.1 if spec["high"] else 1.9)
         else:
-            call = f'jev.judge with question {compact(spec["question"])} and minimum 80'
+            call = f'jev.judge with question {compact(spec["question"])} and act_on ["true"] and minimum 80'
             expected.update(kind="judge", question=spec["question"], minimum=80)
             answer, low_answer, other_answer = noul(), noul(0.6), noul(0.05)
         if mode != "ask":
             response, low_response, other_response = (jev({"decision": item}) for item in (answer, low_answer, other_answer))
         suffix = ' and timeout_ms 3000 and max_bytes 65536'
-        lines.extend(['  if live is true', f'    then {call}{suffix} as raw', '  otherwise',
-                      f'    then {call}{suffix} and fixture fixture as raw', '  then parse json as verdict'])
-        prefix = "/answers/route" if mode == "ask" else ""
-        lines.extend([f'  take boolean at "{prefix}/accepted" from verdict as accepted',
-                      f'  take integer at "{prefix}/confidence_percent" from verdict as confidence'])
-        # The helper compares its floored confidence to the explicitly supplied 80.
-        # take enforces the integer contract; accepted controls all subsequent work.
+        lines.extend(['  if live is true',
+                      f'    then {call}{suffix} as raw # execute-allow: lint.unused_binding intentional model-result capture for acceptance analysis and downstream parsing',
+                      '  otherwise',
+                      f'    then {call}{suffix} and fixture fixture as raw',
+                      '  then parse json as verdict'])
         gate_lines = []
-        if spec.get("log_labels"):
-            lines.append('  take text at "/label" from verdict as label')
-            gate_lines.append('if label is "error"')
-        elif mode in {"classify", "ask"}:
-            lines.append(f'  take text at "{prefix}/label" from verdict as label')
-            gate_lines.append(f'if label is {compact(spec["label"])}')
-            if mode == "ask":
-                lines.extend(['  take boolean at "/answers/actionable/accepted" from verdict as action_accepted',
-                              '  take integer at "/answers/actionable/confidence_percent" from verdict as action_confidence',
-                              '  take boolean at "/answers/actionable/decision" from verdict as actionable'])
-                gate_lines.extend(['if action_accepted is true', 'if actionable is true'])
-        elif mode == "score":
-            lines.extend(['  take json at "/score" from verdict as score_value',
-                          '  run number.compare with left score_value and right 1 as score_order'])
-            gate_lines.append('if score_order is ' + ('1' if spec["high"] else '-1'))
+        if mode == "ask":
+            # jev.ask does not yet accept act_on; check both answers' acceptance and decisions.
+            lines.extend(['  take boolean at "/answers/route/accepted" from verdict as accepted',
+                          '  take integer at "/answers/route/confidence_percent" from verdict as confidence # execute-allow: lint.unused_binding intentional typed take validates the model confidence field',
+                          '  take text at "/answers/route/label" from verdict as label',
+                          '  take boolean at "/answers/actionable/accepted" from verdict as action_accepted',
+                          '  take integer at "/answers/actionable/confidence_percent" from verdict as action_confidence # execute-allow: lint.unused_binding intentional typed take validates the model confidence field',
+                          '  take boolean at "/answers/actionable/decision" from verdict as actionable'])
+            gate_lines.extend([f'if label is {compact(spec["label"])}', 'if action_accepted is true', 'if actionable is true'])
+            lines.append('  if accepted is true')
         else:
-            lines.append('  take boolean at "/decision" from verdict as decision')
-            gate_lines.append('if decision is true')
-        lines.append('  if accepted is true')
+            # act_on folds the confidence threshold and decision check into /act.
+            lines.append('  take boolean at "/act" from verdict as act')
+            lines.append('  if act is true')
         indent = 4
         for gate in gate_lines:
             lines.append(' ' * indent + gate)
@@ -309,7 +305,8 @@ def build():
                 success_lines.append('read schema_path as schema_text')
                 llm_call += ' and schema schema_text'
                 second_expected["schema"] = spec["schema"]
-            success_lines.extend(['read source_path', 'if live is true', f'  then {llm_call}{suffix} as result_raw',
+            success_lines.extend(['read source_path', 'if live is true',
+                                  f'  then {llm_call}{suffix} as result_raw # execute-allow: lint.unused_binding intentional generated-text capture for review validation and downstream parsing',
                                   'otherwise', f'  then {llm_call}{suffix} and fixture result_fixture as result_raw',
                                   'then parse json as generated'])
             if mode == "generate":
@@ -319,7 +316,7 @@ def build():
                 success_lines.append('take json at "/value" from generated as content')
                 for name, field in spec["schema"]["properties"].items():
                     value_type = {"string": "text", "integer": "integer"}[field["type"]]
-                    success_lines.append(f'take {value_type} at "/value/{name}" from generated as field_{name}')
+                    success_lines.append(f'take {value_type} at "/value/{name}" from generated as field_{name} # execute-allow: lint.unused_binding intentional typed take validates a required extracted field')
                 result_value = spec["value"]
             write(root / "result.json", dict(expected_request=second_expected, response=openai(spec.get("answer", compact(spec.get("value"))))))
             write(root / "refusal.json", dict(expected_request=second_expected, response=openai("", refused=True)))
@@ -333,7 +330,8 @@ def build():
         if spec.get("unix_only"):
             # Untrusted source is checked as literal text; it never becomes argv.
             success_lines.extend(['read source_path as requested', 'if requested is "pwd"',
-                                  '  if confirmed is true', '    run "pwd" with arguments [] as diagnostic',
+                                  '  if confirmed is true',
+                                  '    run "pwd" with arguments [] as diagnostic # execute-allow: lint.unused_binding intentional capture keeps raw pwd output out of the review JSON',
                                   '    ' + output(dict(candidate, status="executed-allowlisted-command")),
                                   '  otherwise', '    ' + output(dict(candidate, status="awaiting-confirmation")),
                                   'otherwise', '  ' + fallback_line])
@@ -352,7 +350,9 @@ def build():
         for _ in gate_lines:
             indent -= 2
             lines.extend([' ' * indent + 'otherwise', ' ' * (indent + 2) + fallback_line])
-        lines.extend(['  otherwise', '    ' + fallback_line, 'catch failure', '  ' + fallback_line,
+        lines.extend(['  otherwise', '    ' + fallback_line,
+                      'catch failure # execute-allow: lint.unused_binding intentional catch control binding; recovery uses the handler path rather than the error value',
+                      '  ' + fallback_line,
                       f'then save to "out/{ordinal}.json"'])
         filename = f'{ordinal}-{spec["slug"]}.program'
         (HERE / filename).write_text('\n'.join(lines) + '\n', encoding="utf-8", newline="\n")

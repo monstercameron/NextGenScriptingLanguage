@@ -20,9 +20,9 @@ fields are:
 
 | Applet | `kind` | Result fields |
 | --- | --- | --- |
-| `jev.classify` | `classify` | `label` (text), `confidence_percent` (integer 0–100), `accepted` (boolean) |
-| `jev.judge` | `judge` | `decision` (boolean), `confidence_percent` (integer 0–100), `accepted` (boolean) |
-| `jev.score` | `score` | `score` (number), `confidence_percent` (integer 0–100), `accepted` (boolean) |
+| `jev.classify` | `classify` | `label` (text), `confidence_percent` (integer 0–100), `accepted` (boolean); with `act_on`: `act` (boolean), `reason` (text) |
+| `jev.judge` | `judge` | `decision` (boolean), `confidence_percent` (integer 0–100), `accepted` (boolean); with `act_on`: `act` (boolean), `reason` (text) |
+| `jev.score` | `score` | `score` (number), `confidence_percent` (integer 0–100), `accepted` (boolean); with `act_on`: `act` (boolean), `reason` (text) |
 | `llm.ask` | `generate` | `text` (text) |
 | `llm.extract` | `extract` | `value` (JSON) |
 
@@ -73,6 +73,53 @@ Both include confidence and the threshold-derived `accepted` field. The default
 review. The Jev default model is `jev-latest`; OpenAI calls require the caller to
 name a model. The normalized `model` field contains the model returned by the
 provider.
+
+### Single-condition gate (`act_on`)
+
+Pass `act_on` to `jev.classify`, `jev.judge`, or `jev.score` to collapse the
+confidence check and the decision check into one boolean field, avoiding nested
+`if accepted` / `if label` branches and repeated fallback records:
+
+| Applet | `act_on` value | Meaning |
+| --- | --- | --- |
+| `jev.classify` | `["label1", ...]` | Nonempty list of unique labels from `labels` (or keys of `criteria`). Matches when the chosen label is in the list. |
+| `jev.judge` | `["true"]` or `["false"]` | Quoted decision string (`"true"` or `"false"`, not a bare boolean). Matches that decision. |
+| `jev.score` | `["<level>"]` or `["at_least", "<level>"]` | Level name from `levels`. The numeric score is rounded to its nearest level index; matches that level exactly or that level and every higher level. |
+
+When `act_on` is supplied, the result adds two fields:
+
+- `act` (boolean): `true` only when `accepted` is `true` **and** the decision
+  matches `act_on`.
+- `reason` (text): `"low_confidence"` when `accepted` is `false` (regardless of
+  the decision), `"other_label"` when `accepted` is `true` and the decision is
+  outside `act_on`, or `"accepted"` when both hold.
+
+When `act_on` is omitted, neither `act` nor `reason` is added. Invalid `act_on`
+values (an empty list, duplicate labels, names outside the call's closed set, or
+an invalid judge value) fail locally before any provider request or fixture
+lookup. `act_on` is evaluated locally from the normalized answer and is not part
+of the fixture `expected_request`, so existing fixtures replay unchanged.
+
+```text
+accept message as text
+use value {"status":"needs-human-review","result":null} as fallback
+try
+  run "printf" with arguments ["%s", message]
+  then jev.classify with question "Which team should handle this message?" and labels ["billing", "account", "other"] and act_on ["billing"] and minimum 75 as raw
+  then parse json as result
+  take boolean at "/act" from result as act
+  if act is true
+    then "printf" with arguments ["Route to billing\n"]
+  otherwise
+    run record.make with fields fallback
+catch failure
+  run record.make with fields fallback
+```
+
+Use the two-step `accepted` + `label`/`decision`/`score` check when a program
+branches on multiple distinct outcomes. `jev.ask` does not accept `act_on`;
+batched questions still check each answer's `accepted` and decision fields
+separately.
 
 ## Text generation and extraction
 
@@ -208,7 +255,8 @@ values are stored as decimals, so write `1.0` in a fixture rather than `1`.
 
 The manifests expose `timeout_ms` (1–300,000), `max_bytes` (1–16,777,216), and
 optional `fixture` for each operation; Jev operations also accept `minimum`
-(0–100) and optional `model`. OpenAI operations accept `max_tokens`
+(0–100), optional `model`, and (for `jev.classify`, `jev.judge`, and
+`jev.score`) optional `act_on`. OpenAI operations accept `max_tokens`
 (1–65,536) and require an explicit `model`. `llm.ask` and
 `llm.extract` also accept `endpoint`, `api`, `effort`, and `temperature`; see
 the next section. `timeout_ms`

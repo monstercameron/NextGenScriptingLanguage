@@ -5,6 +5,7 @@
 accept source_path as text with default "fixtures/023/source.txt"
 accept fixture as text with default "fixtures/023/confident.json"
 accept live as boolean with default false
+use value {"action":"Read the original input; no action is authorized.","result":null,"status":"needs-human-review"} as fallback
 try
   read source_path
   if live is true
@@ -24,13 +25,13 @@ try
         if actionable is true
           run json.set with document {"action":"Review against the original input before acting.","result":null,"status":"candidate-for-review"} and pointer "/result" and value "docs"
         otherwise
-          run json.set with document {"action":"Read the original input; no action is authorized.","result":null,"status":"needs-human-review"} and pointer "/result" and value null
+          run record.make with fields fallback
       otherwise
-        run json.set with document {"action":"Read the original input; no action is authorized.","result":null,"status":"needs-human-review"} and pointer "/result" and value null
+        run record.make with fields fallback
     otherwise
-      run json.set with document {"action":"Read the original input; no action is authorized.","result":null,"status":"needs-human-review"} and pointer "/result" and value null
+      run record.make with fields fallback
   otherwise
-    run json.set with document {"action":"Read the original input; no action is authorized.","result":null,"status":"needs-human-review"} and pointer "/result" and value null
+    run record.make with fields fallback
 catch failure # execute-allow: lint.unused_binding intentional catch control binding; recovery uses the handler path rather than the error value
-  run json.set with document {"action":"Read the original input; no action is authorized.","result":null,"status":"needs-human-review"} and pointer "/result" and value null
+  run record.make with fields fallback
 then save to "out/023.json"

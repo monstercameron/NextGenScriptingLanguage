@@ -1,0 +1,6 @@
+Starting: update-system-pkgs
+:: Starting full system upgrade...
+resolving dependencies...
+error: failed to prepare transaction (could not satisfy dependencies)
+:: installing libplacebo (7.349.0-1) breaks dependency 'libplacebo.so=338-64' required by mpv-git
+Failed: update-system-pkgs (exit code: 1)

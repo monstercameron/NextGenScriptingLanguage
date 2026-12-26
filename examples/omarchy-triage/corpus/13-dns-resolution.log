@@ -1,0 +1,5 @@
+Starting: update-system-pkgs
+:: Synchronizing package databases...
+error: failed retrieving file 'core.db' from mirror.example.org : Could not resolve host: mirror.example.org
+error: failed to synchronize all databases (unexpected error)
+Failed: update-system-pkgs (exit code: 1)

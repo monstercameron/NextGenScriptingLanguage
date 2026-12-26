@@ -1,0 +1,505 @@
+{
+  "file-conflict": {
+    "family": "file-conflict",
+    "title": "Pacman file conflict",
+    "category": "pacman",
+    "summary": "pacman refused to write a file that already exists on disk and is untracked or owned by another package.",
+    "read_first": [
+      "pacman -Qo /path/to/conflicting/file",
+      "ls -la /path/to/conflicting/file",
+      "omarchy-snapshot status"
+    ],
+    "guidance": [
+      "Identify which package (if any) owns each conflicting path before modifying or removing files.",
+      "Do not pass --overwrite '*' blindly; only overwrite a specific untracked path after confirming it is safe.",
+      "If the file belongs to a replaced or AUR package, update or remove that package explicitly first."
+    ],
+    "verify": [
+      "pacman -Dk",
+      "pacman -Qkk"
+    ],
+    "existing_commands": [
+      "omarchy-snapshot",
+      "man pacman"
+    ]
+  },
+  "package-conflict": {
+    "family": "package-conflict",
+    "title": "Unresolvable package conflict",
+    "category": "pacman",
+    "summary": "pacman detected packages in the transaction that explicitly conflict and cannot be installed together.",
+    "read_first": [
+      "pacman -Qi <conflicting-package>",
+      "pacman -Si <target-package>",
+      "pacman -Qm"
+    ],
+    "guidance": [
+      "Review which installed package provides or conflicts with the requested package.",
+      "Check AUR or third-party packages that pin older versions or virtual provides.",
+      "Take a snapshot before replacing core desktop or system packages."
+    ],
+    "verify": [
+      "pacman -Dk",
+      "pacman -Qu"
+    ],
+    "existing_commands": [
+      "omarchy-snapshot",
+      "man pacman"
+    ]
+  },
+  "disk-space": {
+    "family": "disk-space",
+    "title": "Insufficient disk space",
+    "category": "pacman",
+    "summary": "The target filesystem ran out of free space while downloading, extracting, or writing files.",
+    "read_first": [
+      "omarchy-update-requires-free-space",
+      "df -h / /boot /var/cache/pacman/pkg",
+      "du -sh /var/cache/pacman/pkg"
+    ],
+    "guidance": [
+      "Inspect package cache size, old kernels in /boot, and user snapshots before deleting anything.",
+      "Prune old pacman cache entries (for example keeping recent versions with paccache -rk2) after verifying disk usage.",
+      "Re-run the update only after enough free space is confirmed on the affected mount."
+    ],
+    "verify": [
+      "df -h / /boot /var/cache/pacman/pkg",
+      "omarchy-update-requires-free-space"
+    ],
+    "existing_commands": [
+      "omarchy-update-requires-free-space",
+      "omarchy-snapshot",
+      "man df"
+    ]
+  },
+  "pacman-lock": {
+    "family": "pacman-lock",
+    "title": "Pacman database locked",
+    "category": "pacman",
+    "summary": "pacman could not acquire /var/lib/pacman/db.lck because another instance is running or a previous run crashed.",
+    "read_first": [
+      "pgrep -a 'pacman|yay|paru'",
+      "ls -l /var/lib/pacman/db.lck",
+      "ps -ef | grep pacman"
+    ],
+    "guidance": [
+      "Wait for any active pacman, yay, or paru process to complete rather than removing the lock file.",
+      "Only remove /var/lib/pacman/db.lck manually if you have verified no package manager process is running.",
+      "Check /var/log/pacman.log to see whether the previous transaction finished cleanly."
+    ],
+    "verify": [
+      "test ! -e /var/lib/pacman/db.lck",
+      "pacman -Dk"
+    ],
+    "existing_commands": [
+      "man pacman"
+    ]
+  },
+  "pacman-mirror": {
+    "family": "pacman-mirror",
+    "title": "Pacman mirror retrieval failed",
+    "category": "pacman",
+    "summary": "pacman could not retrieve a database or package file from the configured mirror list.",
+    "read_first": [
+      "omarchy-network-status",
+      "cat /etc/pacman.d/mirrorlist",
+      "tail -n 40 /var/log/pacman.log"
+    ],
+    "guidance": [
+      "Confirm network connectivity first, then inspect whether the mirror is stale, rate-limiting, or returning 404 for outdated databases.",
+      "Refresh or reorder /etc/pacman.d/mirrorlist before performing a full system sync (-Syu).",
+      "Avoid partial upgrades (-Sy <pkg>); always sync with a full upgrade."
+    ],
+    "verify": [
+      "omarchy-network-status",
+      "pacman -Qu"
+    ],
+    "existing_commands": [
+      "omarchy-network-status",
+      "man pacman.conf"
+    ]
+  },
+  "pacman-keyring": {
+    "family": "pacman-keyring",
+    "title": "Pacman keyring or PGP signature error",
+    "category": "pacman",
+    "summary": "A package signature failed verification due to an expired, missing, or untrusted key, or a corrupted download.",
+    "read_first": [
+      "timedatectl status",
+      "pacman -Q archlinux-keyring",
+      "ls -la /var/cache/pacman/pkg/*.part"
+    ],
+    "guidance": [
+      "Check system clock synchronization first; clock skew frequently causes valid signatures to look expired or invalid.",
+      "Use omarchy-update-keyring to refresh the keyring safely instead of weakening SigLevel in pacman.conf.",
+      "Inspect any partial or corrupted download reported in the log before retrying."
+    ],
+    "verify": [
+      "timedatectl status",
+      "pacman -Q archlinux-keyring"
+    ],
+    "existing_commands": [
+      "omarchy-update-keyring",
+      "man pacman-key"
+    ]
+  },
+  "pacman-dependency": {
+    "family": "pacman-dependency",
+    "title": "Unsatisfied package dependencies",
+    "category": "pacman",
+    "summary": "pacman could not satisfy required versioned dependencies for the requested transaction.",
+    "read_first": [
+      "pacman -Dk",
+      "pacman -Qm",
+      "tail -n 60 /var/log/pacman.log"
+    ],
+    "guidance": [
+      "Identify which installed package holds back the required dependency version (often an AUR or pinned package).",
+      "Rebuild or update foreign packages reported by pacman -Qm after inspecting their PKGBUILDs.",
+      "Avoid skipping dependency checks with -dd; resolve the version mismatch cleanly."
+    ],
+    "verify": [
+      "pacman -Dk",
+      "pacman -Qu"
+    ],
+    "existing_commands": [
+      "omarchy-snapshot",
+      "man pacman"
+    ]
+  },
+  "systemd-failed": {
+    "family": "systemd-failed",
+    "title": "Systemd unit failed",
+    "category": "systemd",
+    "summary": "A systemd service or unit exited abnormally and entered the failed state.",
+    "read_first": [
+      "systemctl --failed",
+      "systemctl --user --failed",
+      "journalctl -b -u <unit-name> -n 100 --no-pager"
+    ],
+    "guidance": [
+      "Read the unit journal and status output to locate the first concrete error before restarting.",
+      "Check unit drop-in overrides and permissions with systemctl cat <unit-name>.",
+      "Restart the unit only after correcting the underlying configuration, missing file, or dependency."
+    ],
+    "verify": [
+      "systemctl status <unit-name> --no-pager",
+      "systemctl --failed"
+    ],
+    "existing_commands": [
+      "man systemctl",
+      "man journalctl"
+    ]
+  },
+  "systemd-masked": {
+    "family": "systemd-masked",
+    "title": "Systemd unit is masked",
+    "category": "systemd",
+    "summary": "systemd refused to start or enable a unit because it is symlinked to /dev/null (masked).",
+    "read_first": [
+      "systemctl status <unit-name> --no-pager",
+      "systemctl list-unit-files <unit-name>",
+      "ls -l /etc/systemd/system/<unit-name>"
+    ],
+    "guidance": [
+      "Confirm why the unit was masked before unmasking it (it may conflict with another active service).",
+      "Inspect /etc/systemd/system and ~/.config/systemd/user for intentional mask symlinks to /dev/null.",
+      "Only unmask after verifying the replacement or conflicting unit is handled."
+    ],
+    "verify": [
+      "systemctl is-enabled <unit-name>",
+      "systemctl status <unit-name> --no-pager"
+    ],
+    "existing_commands": [
+      "man systemctl"
+    ]
+  },
+  "hyprland-config": {
+    "family": "hyprland-config",
+    "title": "Hyprland configuration error",
+    "category": "hyprland",
+    "summary": "Hyprland reported a syntax, key, or option error while parsing its configuration files.",
+    "read_first": [
+      "hyprctl configerrors",
+      "ls -la ~/.config/hypr",
+      "tail -n 50 ~/.cache/hyprland/hyprland.log"
+    ],
+    "guidance": [
+      "Inspect the exact file path and line number printed by hyprctl configerrors.",
+      "Check recent edits or theme/plugin updates for deprecated options or renamed keywords.",
+      "Keep a backup copy of the file before editing so you can revert quickly."
+    ],
+    "verify": [
+      "hyprctl configerrors",
+      "hyprctl version"
+    ],
+    "existing_commands": [
+      "man Hyprland"
+    ]
+  },
+  "hyprland-ipc": {
+    "family": "hyprland-ipc",
+    "title": "Hyprland IPC unavailable",
+    "category": "hyprland",
+    "summary": "hyprctl could not connect to a running Hyprland instance because HYPRLAND_INSTANCE_SIGNATURE is missing or invalid.",
+    "read_first": [
+      "printenv HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR WAYLAND_DISPLAY",
+      "ls -la /run/user/$(id -u)/hypr",
+      "pgrep -a Hyprland"
+    ],
+    "guidance": [
+      "Verify that this command is running inside an active Hyprland Wayland session rather than a TTY or cron job.",
+      "If running from a systemd user service or SSH shell, import the compositor environment or select the active instance socket.",
+      "Do not restart Hyprland blindly while other apps hold unsaved work."
+    ],
+    "verify": [
+      "hyprctl monitors",
+      "hyprctl activewindow"
+    ],
+    "existing_commands": [
+      "man hyprctl"
+    ]
+  },
+  "network-unreachable": {
+    "family": "network-unreachable",
+    "title": "Network unreachable",
+    "category": "network",
+    "summary": "A connection failed because no active interface or route can reach the destination network.",
+    "read_first": [
+      "omarchy-network-status",
+      "ip addr",
+      "ip route"
+    ],
+    "guidance": [
+      "Verify physical link state, Wi-Fi association, rfkill blocks, and default gateway routing.",
+      "Inspect NetworkManager or iwd service status if no IP address or default route is present.",
+      "Re-run the failing step only after connectivity is restored."
+    ],
+    "verify": [
+      "omarchy-network-status",
+      "ip route get 1.1.1.1"
+    ],
+    "existing_commands": [
+      "omarchy-network-status",
+      "man ip"
+    ]
+  },
+  "dns-resolution": {
+    "family": "dns-resolution",
+    "title": "DNS resolution failure",
+    "category": "network",
+    "summary": "A network operation could not resolve the remote hostname to an IP address.",
+    "read_first": [
+      "omarchy-network-status",
+      "resolvectl status",
+      "cat /etc/resolv.conf"
+    ],
+    "guidance": [
+      "Confirm whether IP routing works while hostname lookup fails, indicating a DNS or resolver issue.",
+      "Check systemd-resolved status, VPN DNS overrides, and captive portals.",
+      "Avoid editing /etc/resolv.conf permanently if it is managed as a symlink by systemd-resolved."
+    ],
+    "verify": [
+      "resolvectl query archlinux.org",
+      "omarchy-network-status"
+    ],
+    "existing_commands": [
+      "omarchy-network-status",
+      "man resolvectl"
+    ]
+  },
+  "tls-error": {
+    "family": "tls-error",
+    "title": "TLS certificate verification error",
+    "category": "network",
+    "summary": "A HTTPS connection failed TLS certificate verification.",
+    "read_first": [
+      "timedatectl status",
+      "pacman -Q ca-certificates ca-certificates-mozilla",
+      "omarchy-network-status"
+    ],
+    "guidance": [
+      "Verify the system date, time, and NTP sync state first; an incorrect clock invalidates TLS certificates.",
+      "Check for corporate proxies, captive portals, or stale CA certificate bundles.",
+      "Do not disable TLS verification globally (for example with curl -k)."
+    ],
+    "verify": [
+      "timedatectl status",
+      "curl -fsSI https://archlinux.org"
+    ],
+    "existing_commands": [
+      "omarchy-network-status",
+      "man update-ca-trust"
+    ]
+  },
+  "gpu-driver": {
+    "family": "gpu-driver",
+    "title": "GPU driver initialization failure",
+    "category": "kernel-gpu",
+    "summary": "The kernel or display stack failed to initialize the GPU kernel module (such as NVIDIA).",
+    "read_first": [
+      "lspci -k | grep -A 3 -E 'VGA|3D|Display'",
+      "dkms status",
+      "journalctl -b -k | grep -iE 'nvidia|amdgpu|drm'"
+    ],
+    "guidance": [
+      "Check whether the running kernel matches the installed linux-headers and GPU module package versions.",
+      "If Secure Boot is enabled, confirm out-of-tree kernel modules are signed and enrolled.",
+      "Do not force-reboot before verifying initramfs and driver modules match the installed kernel."
+    ],
+    "verify": [
+      "dkms status",
+      "lsmod | grep -E 'nvidia|amdgpu|i915'"
+    ],
+    "existing_commands": [
+      "omarchy-snapshot",
+      "man dkms"
+    ]
+  },
+  "dkms-build": {
+    "family": "dkms-build",
+    "title": "DKMS kernel module build failed",
+    "category": "kernel-gpu",
+    "summary": "DKMS could not compile an out-of-tree kernel module for the target kernel version.",
+    "read_first": [
+      "dkms status",
+      "pacman -Q linux linux-headers",
+      "ls -la /var/lib/dkms/*/*/build/make.log"
+    ],
+    "guidance": [
+      "Open the module's make.log path printed in the error to inspect the exact compiler or API mismatch.",
+      "Verify matching kernel headers are installed for every kernel targeted by DKMS.",
+      "Avoid rebooting into the newly installed kernel until the required module builds cleanly."
+    ],
+    "verify": [
+      "dkms status",
+      "pacman -Dk"
+    ],
+    "existing_commands": [
+      "omarchy-snapshot",
+      "man dkms"
+    ]
+  },
+  "initramfs-failure": {
+    "family": "initramfs-failure",
+    "title": "Initramfs generation failed",
+    "category": "kernel-gpu",
+    "summary": "mkinitcpio failed to generate a bootable initramfs image. Do not reboot until resolved.",
+    "read_first": [
+      "df -h /boot /",
+      "ls -lh /boot",
+      "cat /etc/mkinitcpio.conf"
+    ],
+    "guidance": [
+      "Do not reboot while the initramfs image is incomplete or missing.",
+      "Check free space on /boot, missing kernel modules, or syntax errors in /etc/mkinitcpio.conf and drop-ins.",
+      "Keep a known-good snapshot or fallback boot entry available while regenerating images."
+    ],
+    "verify": [
+      "ls -lh /boot",
+      "df -h /boot"
+    ],
+    "existing_commands": [
+      "omarchy-update-requires-free-space",
+      "omarchy-snapshot",
+      "man mkinitcpio"
+    ]
+  },
+  "sudoers-error": {
+    "family": "sudoers-error",
+    "title": "Sudo authorization denied",
+    "category": "permissions",
+    "summary": "sudo refused to run a privileged command because the current account is not authorized in sudoers.",
+    "read_first": [
+      "id",
+      "groups",
+      "whoami"
+    ],
+    "guidance": [
+      "Confirm you are running under the expected user account and wheel/sudo group membership.",
+      "Ask an administrator to inspect /etc/sudoers and /etc/sudoers.d/ using visudo rather than editing them directly.",
+      "Do not change permissions on /etc/sudoers or bypass sudo checks."
+    ],
+    "verify": [
+      "groups",
+      "sudo -l"
+    ],
+    "existing_commands": [
+      "man sudoers",
+      "man visudo"
+    ]
+  },
+  "permission-denied": {
+    "family": "permission-denied",
+    "title": "Permission denied",
+    "category": "permissions",
+    "summary": "A file, directory, socket, or device operation failed due to insufficient permissions.",
+    "read_first": [
+      "id",
+      "ls -ld <target-path>",
+      "mount | grep <mountpoint>"
+    ],
+    "guidance": [
+      "Inspect ownership, mode bits, ACLs, and whether the filesystem is mounted read-only.",
+      "Avoid broad chmod 777 or recursive chown commands on system directories.",
+      "Confirm whether the step expects user-level or elevated privileges before retrying."
+    ],
+    "verify": [
+      "ls -la <target-path>",
+      "test -r <target-path> && echo readable"
+    ],
+    "existing_commands": [
+      "man chmod",
+      "man chown"
+    ]
+  },
+  "interrupted": {
+    "family": "interrupted",
+    "title": "Command interrupted",
+    "category": "general",
+    "summary": "The running step was aborted by an interrupt signal (SIGINT) before completing.",
+    "read_first": [
+      "pgrep -a 'pacman|yay|paru'",
+      "ls -l /var/lib/pacman/db.lck",
+      "tail -n 40 /var/log/pacman.log"
+    ],
+    "guidance": [
+      "Verify whether any package manager or post-install hook was interrupted mid-transaction.",
+      "Check /var/lib/pacman/db.lck and recent lines of /var/log/pacman.log before rerunning.",
+      "If the kernel or initramfs hook was interrupted, confirm the boot image completed before rebooting."
+    ],
+    "verify": [
+      "pacman -Dk",
+      "ls -lh /boot"
+    ],
+    "existing_commands": [
+      "omarchy-snapshot",
+      "man pacman"
+    ]
+  },
+  "unclassified": {
+    "family": "unclassified",
+    "title": "Unclassified failure",
+    "category": "general",
+    "summary": "No deterministic detector matched and no high-confidence stage-2 classification was accepted.",
+    "read_first": [
+      "omarchy-network-status",
+      "omarchy-update-requires-free-space",
+      "systemctl --failed"
+    ],
+    "guidance": [
+      "Review the redacted failing-step tail emitted below the TRIAGE header for the first concrete error line.",
+      "Redact any remaining site-specific identifiers before sharing logs publicly.",
+      "If this failure recurs, add a deterministic fixed-phrase detector and corpus fixture."
+    ],
+    "verify": [
+      "systemctl --failed",
+      "pacman -Dk"
+    ],
+    "existing_commands": [
+      "omarchy-network-status",
+      "omarchy-update-requires-free-space",
+      "omarchy-snapshot"
+    ]
+  }
+}

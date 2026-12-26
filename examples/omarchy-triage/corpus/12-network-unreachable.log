@@ -1,0 +1,5 @@
+Starting: network-sync
+Connecting to update mirror...
+curl: (7) Failed to connect to mirror.example.org port 443 after 12 ms: Network is unreachable
+error: failed retrieving file 'extra.db' from mirror.example.org : Network is unreachable
+Failed: network-sync (exit code: 1)

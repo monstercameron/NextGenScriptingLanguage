@@ -19,5 +19,131 @@
     "match": "fixed",
     "source": "deterministic",
     "description": "a write fails because the target filesystem is full"
+  },
+  {
+    "family": "pacman-lock",
+    "phrase": "unable to lock database",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "pacman cannot acquire /var/lib/pacman/db.lck because another instance is running or a stale lock file remains"
+  },
+  {
+    "family": "dns-resolution",
+    "phrase": "Could not resolve host",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "a download or network request failed because DNS could not resolve the remote hostname"
+  },
+  {
+    "family": "tls-error",
+    "phrase": "SSL certificate problem",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "a download or network request failed TLS certificate validation (expired cert, clock skew, or CA trust issue)"
+  },
+  {
+    "family": "network-unreachable",
+    "phrase": "Network is unreachable",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "a network request failed because no route to the destination network is available"
+  },
+  {
+    "family": "pacman-mirror",
+    "phrase": "failed retrieving file",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "pacman could not fetch a package archive or database from the configured mirrors"
+  },
+  {
+    "family": "pacman-keyring",
+    "phrase": "invalid or corrupted package (PGP signature)",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "pacman rejected a package because its PGP signature failed verification"
+  },
+  {
+    "family": "pacman-keyring",
+    "phrase": "is unknown trust",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "pacman rejected a package signature because the signing key is missing or untrusted in the local keyring"
+  },
+  {
+    "family": "pacman-dependency",
+    "phrase": "could not satisfy dependencies",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "pacman could not prepare a transaction because required package dependencies could not be satisfied"
+  },
+  {
+    "family": "systemd-masked",
+    "phrase": "is masked.",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "systemd refused to start or enable a unit because it is masked"
+  },
+  {
+    "family": "systemd-failed",
+    "phrase": "Failed with result",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "a systemd unit terminated abnormally and entered the failed state"
+  },
+  {
+    "family": "hyprland-config",
+    "phrase": "Config error in file",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "Hyprland reported a syntax or option error while loading a configuration file"
+  },
+  {
+    "family": "hyprland-ipc",
+    "phrase": "HYPRLAND_INSTANCE_SIGNATURE not set",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "hyprctl could not talk to Hyprland because HYPRLAND_INSTANCE_SIGNATURE is missing from the environment"
+  },
+  {
+    "family": "dkms-build",
+    "phrase": "Bad return status for module build on kernel",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "DKMS failed while compiling an out-of-tree kernel module for the target kernel"
+  },
+  {
+    "family": "initramfs-failure",
+    "phrase": "Image generation FAILED",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "mkinitcpio failed to build an initramfs image; do not reboot until resolved"
+  },
+  {
+    "family": "gpu-driver",
+    "phrase": "Failed to initialize the NVIDIA kernel module",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "the kernel or display stack failed to initialize the NVIDIA GPU kernel module"
+  },
+  {
+    "family": "sudoers-error",
+    "phrase": "is not in the sudoers file",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "sudo denied privilege escalation because the invoking account lacks a sudoers rule"
+  },
+  {
+    "family": "permission-denied",
+    "phrase": "Permission denied",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "an operation failed due to insufficient file, directory, or device permissions"
+  },
+  {
+    "family": "interrupted",
+    "phrase": "Interrupt signal received",
+    "match": "fixed",
+    "source": "deterministic",
+    "description": "the running command was aborted by an interrupt signal (SIGINT)"
   }
 ]

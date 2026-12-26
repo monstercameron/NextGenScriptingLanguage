@@ -1,0 +1,5 @@
+Starting: update-system-pkgs
+:: Synchronizing package databases...
+error: failed retrieving file 'extra.db' from mirror.example.org : SSL certificate problem: certificate has expired
+error: failed to synchronize all databases (download library error)
+Failed: update-system-pkgs (exit code: 1)

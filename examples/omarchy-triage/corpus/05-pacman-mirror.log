@@ -1,0 +1,6 @@
+Starting: update-system-pkgs
+:: Synchronizing package databases...
+downloading core.db...
+error: failed retrieving file 'core.db' from mirror.example.org : The requested URL returned error: 404
+error: failed to synchronize all databases (failed to retrieve some files)
+Failed: update-system-pkgs (exit code: 1)

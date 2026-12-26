@@ -1,0 +1,4 @@
+Starting: reload-hyprland
+Hyprland config reload requested...
+Config error in file /home/user/.config/hypr/hyprland.conf at line 42: Invalid field type for decoration:rounding_power
+Failed: reload-hyprland (exit code: 1)

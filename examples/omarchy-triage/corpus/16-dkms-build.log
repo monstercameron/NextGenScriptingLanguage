@@ -1,0 +1,7 @@
+Starting: build-dkms-modules
+Building module:
+Cleaning build area...
+make -j16 KERNELRELEASE=6.12.8-arch1-1 -C /usr/lib/modules/6.12.8-arch1-1/build...(bad exit status: 2)
+Error! Bad return status for module build on kernel: 6.12.8-arch1-1 (x86_64)
+Consult /var/lib/dkms/v4l2loopback/0.13.2/build/make.log for more information.
+Failed: build-dkms-modules (exit code: 10)

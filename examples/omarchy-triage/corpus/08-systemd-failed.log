@@ -1,0 +1,6 @@
+Starting: restart-services
+systemctl restart waybar.service
+systemd[1]: Starting Status Bar Service...
+systemd[1]: waybar.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+systemd[1]: waybar.service: Failed with result 'exit-code'.
+Failed: restart-services (exit code: 1)

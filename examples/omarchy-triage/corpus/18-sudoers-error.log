@@ -1,0 +1,4 @@
+Starting: install-system-dropin
+sudo install -m 0644 dropin.conf /etc/systemd/system/foo.service.d/override.conf
+builder is not in the sudoers file. This incident will be reported.
+Failed: install-system-dropin (exit code: 1)

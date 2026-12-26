@@ -1,0 +1,4 @@
+Starting: write-theme-cache
+cp theme.conf /etc/omarchy/current/theme.conf
+cp: cannot create regular file '/etc/omarchy/current/theme.conf': Permission denied
+Failed: write-theme-cache (exit code: 1)

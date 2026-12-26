@@ -1,0 +1,4 @@
+Starting: reload-hyprland
+running hyprctl reload...
+HYPRLAND_INSTANCE_SIGNATURE not set! (is hyprland running?)
+Failed: reload-hyprland (exit code: 1)

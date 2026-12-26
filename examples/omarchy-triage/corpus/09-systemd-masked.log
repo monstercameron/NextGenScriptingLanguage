@@ -1,0 +1,4 @@
+Starting: enable-bluetooth
+systemctl enable --now bluetooth.service
+Failed to enable unit: Unit bluetooth.service is masked.
+Failed: enable-bluetooth (exit code: 1)

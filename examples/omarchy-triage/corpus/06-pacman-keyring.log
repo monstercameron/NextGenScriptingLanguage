@@ -1,0 +1,7 @@
+Starting: update-system-pkgs
+:: Retrieving packages...
+checking package integrity...
+error: curl: signature from "Arch Linux Maintainer <maintainer@example.org>" is invalid
+:: File /var/cache/pacman/pkg/curl-8.11.0-1-x86_64.pkg.tar.zst is corrupted (invalid or corrupted package (PGP signature)).
+error: failed to commit transaction (invalid or corrupted package (PGP signature))
+Failed: update-system-pkgs (exit code: 1)

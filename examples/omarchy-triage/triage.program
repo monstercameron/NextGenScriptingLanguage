@@ -1,19 +1,132 @@
-# Purpose: Stage-1 failure-family triage for one Omarchy update or install log.
-# Input: log, the path to the log file (the failing step window is not extracted yet).
-# Output: one TRIAGE header line with family and source, then the evidence lines that matched.
-# Detectors are fixed phrases in detectors.json; the phrases below must match that table.
-# No model call runs here. A log no detector matches reports family=unclassified.
+# Purpose: Failure-family triage for one Omarchy update, install, or debug log.
+# Inputs:
+#   log: path to the log file to triage.
+#   stage2_fixture: optional jev.classify fixture path for offline stage-2 fallback when stage 1 misses.
+#   redact_literals: optional exact literal strings (e.g. SSID, hostname) to redact via redact.text.
+# Output: one TRIAGE header line with family, confidence, and source, then redacted evidence lines (or redacted window tail).
+# Stage-1 detectors are fixed phrases in detectors.json; the phrases below must match that table in order.
+# Secret redaction (redact.text) always runs before emitting evidence or invoking stage-2 classification.
 accept log as text
-run "grep" with arguments ["-n", "-F", "-e", "exists in filesystem", "--", log] as file_matches and keep status as file_status
-if file_status is 0
-  run "printf" with arguments ["TRIAGE family=file-conflict source=deterministic\n%s", file_matches]
+accept stage2_fixture as text with default ""
+accept redact_literals as list of text with default []
+run "awk" with arguments ["{ all[++all_n] = $0 } /^Starting:/ { in_step = 1; step_n = 0 } in_step { step[++step_n] = $0; if (/^Failed:/) { fail_n = step_n; for (j = 1; j <= step_n; j++) fail[j] = step[j]; in_step = 0 } } END { if (fail_n > 0) { start = (fail_n > 200) ? fail_n - 199 : 1; for (j = start; j <= fail_n; j++) print fail[j] } else if (step_n > 0) { start = (step_n > 200) ? step_n - 199 : 1; for (j = start; j <= step_n; j++) print step[j] } else { start = (all_n > 200) ? all_n - 199 : 1; for (j = start; j <= all_n; j++) print all[j] } }", log] as raw_window
+run redact.text with text raw_window and literals redact_literals as redacted_record
+take text at "/text" from redacted_record as safe_window
+run "printf" with arguments ["%s", safe_window]
+then "grep" with arguments ["-n", "-F", "-e", "exists in filesystem"] as d1_matches and keep status as d1_status
+if d1_status is 0
+  run "printf" with arguments ["TRIAGE family=file-conflict confidence=100 source=deterministic\n%s", d1_matches]
 otherwise
-  run "grep" with arguments ["-n", "-F", "-e", "unresolvable package conflicts detected", "--", log] as package_matches and keep status as package_status
-  if package_status is 0
-    run "printf" with arguments ["TRIAGE family=package-conflict source=deterministic\n%s", package_matches]
+  run "printf" with arguments ["%s", safe_window]
+  then "grep" with arguments ["-n", "-F", "-e", "unresolvable package conflicts detected"] as d2_matches and keep status as d2_status
+  if d2_status is 0
+    run "printf" with arguments ["TRIAGE family=package-conflict confidence=100 source=deterministic\n%s", d2_matches]
   otherwise
-    run "grep" with arguments ["-n", "-F", "-e", "No space left on device", "--", log] as disk_matches and keep status as disk_status
-    if disk_status is 0
-      run "printf" with arguments ["TRIAGE family=disk-space source=deterministic\n%s", disk_matches]
+    run "printf" with arguments ["%s", safe_window]
+    then "grep" with arguments ["-n", "-F", "-e", "No space left on device"] as d3_matches and keep status as d3_status
+    if d3_status is 0
+      run "printf" with arguments ["TRIAGE family=disk-space confidence=100 source=deterministic\n%s", d3_matches]
     otherwise
-      run "printf" with arguments ["TRIAGE family=unclassified source=deterministic\n"]
+      run "printf" with arguments ["%s", safe_window]
+      then "grep" with arguments ["-n", "-F", "-e", "unable to lock database"] as d4_matches and keep status as d4_status
+      if d4_status is 0
+        run "printf" with arguments ["TRIAGE family=pacman-lock confidence=100 source=deterministic\n%s", d4_matches]
+      otherwise
+        run "printf" with arguments ["%s", safe_window]
+        then "grep" with arguments ["-n", "-F", "-e", "Could not resolve host"] as d5_matches and keep status as d5_status
+        if d5_status is 0
+          run "printf" with arguments ["TRIAGE family=dns-resolution confidence=100 source=deterministic\n%s", d5_matches]
+        otherwise
+          run "printf" with arguments ["%s", safe_window]
+          then "grep" with arguments ["-n", "-F", "-e", "SSL certificate problem"] as d6_matches and keep status as d6_status
+          if d6_status is 0
+            run "printf" with arguments ["TRIAGE family=tls-error confidence=100 source=deterministic\n%s", d6_matches]
+          otherwise
+            run "printf" with arguments ["%s", safe_window]
+            then "grep" with arguments ["-n", "-F", "-e", "Network is unreachable"] as d7_matches and keep status as d7_status
+            if d7_status is 0
+              run "printf" with arguments ["TRIAGE family=network-unreachable confidence=100 source=deterministic\n%s", d7_matches]
+            otherwise
+              run "printf" with arguments ["%s", safe_window]
+              then "grep" with arguments ["-n", "-F", "-e", "failed retrieving file"] as d8_matches and keep status as d8_status
+              if d8_status is 0
+                run "printf" with arguments ["TRIAGE family=pacman-mirror confidence=100 source=deterministic\n%s", d8_matches]
+              otherwise
+                run "printf" with arguments ["%s", safe_window]
+                then "grep" with arguments ["-n", "-F", "-e", "invalid or corrupted package (PGP signature)"] as d9_matches and keep status as d9_status
+                if d9_status is 0
+                  run "printf" with arguments ["TRIAGE family=pacman-keyring confidence=100 source=deterministic\n%s", d9_matches]
+                otherwise
+                  run "printf" with arguments ["%s", safe_window]
+                  then "grep" with arguments ["-n", "-F", "-e", "is unknown trust"] as d10_matches and keep status as d10_status
+                  if d10_status is 0
+                    run "printf" with arguments ["TRIAGE family=pacman-keyring confidence=100 source=deterministic\n%s", d10_matches]
+                  otherwise
+                    run "printf" with arguments ["%s", safe_window]
+                    then "grep" with arguments ["-n", "-F", "-e", "could not satisfy dependencies"] as d11_matches and keep status as d11_status
+                    if d11_status is 0
+                      run "printf" with arguments ["TRIAGE family=pacman-dependency confidence=100 source=deterministic\n%s", d11_matches]
+                    otherwise
+                      run "printf" with arguments ["%s", safe_window]
+                      then "grep" with arguments ["-n", "-F", "-e", "is masked."] as d12_matches and keep status as d12_status
+                      if d12_status is 0
+                        run "printf" with arguments ["TRIAGE family=systemd-masked confidence=100 source=deterministic\n%s", d12_matches]
+                      otherwise
+                        run "printf" with arguments ["%s", safe_window]
+                        then "grep" with arguments ["-n", "-F", "-e", "Failed with result"] as d13_matches and keep status as d13_status
+                        if d13_status is 0
+                          run "printf" with arguments ["TRIAGE family=systemd-failed confidence=100 source=deterministic\n%s", d13_matches]
+                        otherwise
+                          run "printf" with arguments ["%s", safe_window]
+                          then "grep" with arguments ["-n", "-F", "-e", "Config error in file"] as d14_matches and keep status as d14_status
+                          if d14_status is 0
+                            run "printf" with arguments ["TRIAGE family=hyprland-config confidence=100 source=deterministic\n%s", d14_matches]
+                          otherwise
+                            run "printf" with arguments ["%s", safe_window]
+                            then "grep" with arguments ["-n", "-F", "-e", "HYPRLAND_INSTANCE_SIGNATURE not set"] as d15_matches and keep status as d15_status
+                            if d15_status is 0
+                              run "printf" with arguments ["TRIAGE family=hyprland-ipc confidence=100 source=deterministic\n%s", d15_matches]
+                            otherwise
+                              run "printf" with arguments ["%s", safe_window]
+                              then "grep" with arguments ["-n", "-F", "-e", "Bad return status for module build on kernel"] as d16_matches and keep status as d16_status
+                              if d16_status is 0
+                                run "printf" with arguments ["TRIAGE family=dkms-build confidence=100 source=deterministic\n%s", d16_matches]
+                              otherwise
+                                run "printf" with arguments ["%s", safe_window]
+                                then "grep" with arguments ["-n", "-F", "-e", "Image generation FAILED"] as d17_matches and keep status as d17_status
+                                if d17_status is 0
+                                  run "printf" with arguments ["TRIAGE family=initramfs-failure confidence=100 source=deterministic\n%s", d17_matches]
+                                otherwise
+                                  run "printf" with arguments ["%s", safe_window]
+                                  then "grep" with arguments ["-n", "-F", "-e", "Failed to initialize the NVIDIA kernel module"] as d18_matches and keep status as d18_status
+                                  if d18_status is 0
+                                    run "printf" with arguments ["TRIAGE family=gpu-driver confidence=100 source=deterministic\n%s", d18_matches]
+                                  otherwise
+                                    run "printf" with arguments ["%s", safe_window]
+                                    then "grep" with arguments ["-n", "-F", "-e", "is not in the sudoers file"] as d19_matches and keep status as d19_status
+                                    if d19_status is 0
+                                      run "printf" with arguments ["TRIAGE family=sudoers-error confidence=100 source=deterministic\n%s", d19_matches]
+                                    otherwise
+                                      run "printf" with arguments ["%s", safe_window]
+                                      then "grep" with arguments ["-n", "-F", "-e", "Permission denied"] as d20_matches and keep status as d20_status
+                                      if d20_status is 0
+                                        run "printf" with arguments ["TRIAGE family=permission-denied confidence=100 source=deterministic\n%s", d20_matches]
+                                      otherwise
+                                        run "printf" with arguments ["%s", safe_window]
+                                        then "grep" with arguments ["-n", "-F", "-e", "Interrupt signal received"] as d21_matches and keep status as d21_status
+                                        if d21_status is 0
+                                          run "printf" with arguments ["TRIAGE family=interrupted confidence=100 source=deterministic\n%s", d21_matches]
+                                        otherwise
+                                          if stage2_fixture is ""
+                                            run "printf" with arguments ["TRIAGE family=unclassified confidence=0 source=deterministic\n%s", safe_window]
+                                          otherwise
+                                            run "printf" with arguments ["%s", safe_window]
+                                            then jev.classify with question "Which failure family best describes this redacted Omarchy log window?" and labels ["file-conflict", "package-conflict", "disk-space", "pacman-lock", "dns-resolution", "tls-error", "network-unreachable", "pacman-mirror", "pacman-keyring", "pacman-dependency", "systemd-masked", "systemd-failed", "hyprland-config", "hyprland-ipc", "dkms-build", "initramfs-failure", "gpu-driver", "sudoers-error", "permission-denied", "interrupted", "other"] and minimum 80 and fixture stage2_fixture as class_raw # execute-allow: lint.unused_binding intentional model-result capture parsed on the next line
+                                            then parse json as classification
+                                            take boolean at "/accepted" from classification as accepted
+                                            take integer at "/confidence_percent" from classification as confidence
+                                            take text at "/label" from classification as label
+                                            if accepted is true
+                                              run "printf" with arguments ["TRIAGE family=%s confidence=%s source=jev\n%s", label, confidence, safe_window]
+                                            otherwise
+                                              run "printf" with arguments ["TRIAGE family=unclassified confidence=%s source=jev\n%s", confidence, safe_window]

@@ -1,0 +1,8 @@
+Starting: rebuild-initramfs
+==> Building image from preset: /etc/mkinitcpio.d/linux.preset: 'default'
+==> Starting build: '6.12.8-arch1-1'
+  -> Running build hook: [autodetect]
+  -> Running build hook: [filesystems]
+==> ERROR: module not found: 'nvidia_drm'
+==> Image generation FAILED
+Failed: rebuild-initramfs (exit code: 1)

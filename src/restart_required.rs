@@ -6,13 +6,18 @@
 //!
 //! 1. Marker files written by distro tooling: `var/run/reboot-required` and, when present,
 //!    `var/run/reboot-required.pkgs` (Debian and Ubuntu, written by update-notifier-common).
-//! 2. The kernel: `proc/sys/kernel/osrelease` compared with the module trees under
-//!    `usr/lib/modules` and `lib/modules`.
+//! 2. The kernel: `proc/sys/kernel/osrelease` (or an explicit override) compared with the
+//!    module trees under `usr/lib/modules` and `lib/modules`, plus distro package databases:
+//!    Arch Linux `var/lib/pacman/local/linux*/desc` (and optional `files`) and Debian/Ubuntu
+//!    `var/lib/dpkg/status` `linux-image-*` entries.
 //! 3. Processes that run a binary or library replaced on disk: `proc/<pid>/exe` and
 //!    `proc/<pid>/maps` entries whose path ends in ` (deleted)`.
 //! 4. Service restart flags: `flags/restart-<service>-required` under the named-state
-//!    directory passed to [`assess_with_state`]. Only the state directory is read for these;
-//!    [`assess`] alone never reads service flags.
+//!    directory passed to [`assess_with_state`] or [`assess_with_options`]. Only the state
+//!    directory is read for these; [`assess`] alone never reads service flags.
+//! 5. Optional `needrestart -b` batch output parsed by [`parse_needrestart_batch`]. Supplied
+//!    output never spawns a process; running `needrestart -b` happens only when explicitly
+//!    enabled via [`AssessOptions::check_needrestart`] on the live root `/`.
 //!
 //! A missing file or directory is an absent reason, never an error.
 
@@ -24,10 +29,24 @@ use std::path::{Path, PathBuf};
 
 const MARKER: &str = "var/run/reboot-required";
 const MARKER_PKGS: &str = "var/run/reboot-required.pkgs";
+const PACMAN_LOCAL: &str = "var/lib/pacman/local";
+const DPKG_STATUS: &str = "var/lib/dpkg/status";
 /// Bytes read from the `.pkgs` file at most.
 const PKGS_MAX_BYTES: u64 = 64 * 1024;
 /// Package names reported at most.
 const PKGS_MAX_NAMES: usize = 256;
+/// Bytes read from one pacman `desc` file at most.
+const PACMAN_DESC_MAX_BYTES: u64 = 64 * 1024;
+/// Bytes read from one pacman `files` file at most.
+const PACMAN_FILES_MAX_BYTES: u64 = 256 * 1024;
+/// `linux*` directories inspected under pacman's local database at most.
+const PACMAN_LINUX_MAX_DIRS: usize = 128;
+/// Bytes read from Debian's `var/lib/dpkg/status` file at most.
+const DPKG_STATUS_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Kernel package reasons reported at most.
+const KERNEL_PKGS_MAX: usize = 64;
+/// Bytes parsed from `needrestart -b` batch output at most.
+const NEEDRESTART_MAX_BYTES: usize = 256 * 1024;
 /// Bytes read from one `/proc/<pid>/maps` file at most.
 const MAPS_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Replaced paths reported per process at most.
@@ -60,6 +79,15 @@ pub enum Reason {
         installed: Vec<String>,
         reboot_required: bool,
     },
+    /// An installed kernel package reported by the distro package database disagrees with
+    /// the running kernel release.
+    KernelPackage {
+        manager: String,
+        package: String,
+        running: String,
+        installed: String,
+        reboot_required: bool,
+    },
     /// A process runs a binary or library that was replaced on disk.
     ReplacedBinary {
         pid: u32,
@@ -68,6 +96,15 @@ pub enum Reason {
     },
     /// A state flag `restart-<service>-required` asks for that service to be restarted.
     ServiceFlag { service: String, flag: String },
+    /// Kernel status reported by `needrestart -b` (`NEEDRESTART-KSTA`).
+    NeedrestartKernel {
+        status: u32,
+        current: Option<String>,
+        expected: Option<String>,
+        reboot_required: bool,
+    },
+    /// Service reported by `needrestart -b` (`NEEDRESTART-SVC`) as needing a restart.
+    NeedrestartService { service: String },
 }
 
 impl Reason {
@@ -77,8 +114,16 @@ impl Reason {
             Reason::RebootFlag { .. } => true,
             Reason::Kernel {
                 reboot_required, ..
+            }
+            | Reason::KernelPackage {
+                reboot_required, ..
+            }
+            | Reason::NeedrestartKernel {
+                reboot_required, ..
             } => *reboot_required,
-            Reason::ReplacedBinary { .. } | Reason::ServiceFlag { .. } => false,
+            Reason::ReplacedBinary { .. }
+            | Reason::ServiceFlag { .. }
+            | Reason::NeedrestartService { .. } => false,
         }
     }
 
@@ -86,9 +131,54 @@ impl Reason {
     pub fn needs_restart(&self) -> bool {
         matches!(
             self,
-            Reason::ReplacedBinary { .. } | Reason::ServiceFlag { .. }
+            Reason::ReplacedBinary { .. }
+                | Reason::ServiceFlag { .. }
+                | Reason::NeedrestartService { .. }
         )
     }
+}
+
+/// Parsed result of `needrestart -b` batch output.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NeedrestartReport {
+    /// Value of `NEEDRESTART-KSTA` when present (0 = unknown, 1 = current, 2 = ABI change, 3 = new version).
+    pub kernel_status: Option<u32>,
+    /// Value of `NEEDRESTART-KCUR` when present.
+    pub current_kernel: Option<String>,
+    /// Value of `NEEDRESTART-KEXP` when present.
+    pub expected_kernel: Option<String>,
+    /// Services listed by `NEEDRESTART-SVC` entries, sorted and deduplicated.
+    pub services: Vec<String>,
+    /// True when `services` was capped at `SERVICE_MAX`.
+    pub services_truncated: bool,
+}
+
+impl NeedrestartReport {
+    /// True when `NEEDRESTART-KSTA` indicates a kernel reboot is required (2 = ABI change, 3 = new version).
+    pub fn kernel_reboot_required(&self) -> bool {
+        matches!(self.kernel_status, Some(2 | 3))
+    }
+
+    /// True when no kernel status, kernel release, or service entry was parsed.
+    pub fn is_empty(&self) -> bool {
+        self.kernel_status.is_none()
+            && self.current_kernel.is_none()
+            && self.expected_kernel.is_none()
+            && self.services.is_empty()
+    }
+}
+
+/// Options controlling [`assess_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct AssessOptions<'a> {
+    /// Named-state directory containing `flags/restart-<service>-required`.
+    pub state_dir: Option<&'a Path>,
+    /// Override for the running kernel release (defaults to `proc/sys/kernel/osrelease` under `root`).
+    pub running_kernel: Option<&'a str>,
+    /// Pre-captured `needrestart -b` output (fixture or caller-supplied). Never spawns a process.
+    pub needrestart_output: Option<&'a str>,
+    /// When `true` and `needrestart_output` is `None` and `root` is `/`, run `needrestart -b`.
+    pub check_needrestart: bool,
 }
 
 /// The single value a program branches on: the strongest action any reason calls for.
@@ -112,6 +202,9 @@ pub struct Assessment {
     pub reasons: Vec<Reason>,
     /// True when the process scan stopped at a bound, so more replaced binaries may exist.
     pub truncated: bool,
+    /// Parsed `needrestart -b` report when `needrestart_output` was supplied or `check_needrestart` succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needrestart: Option<NeedrestartReport>,
 }
 
 /// Reads the target of a `/proc` link. Production uses the filesystem; tests substitute a
@@ -136,18 +229,77 @@ pub fn assess(root: &Path) -> Assessment {
 /// Assesses the system rooted at `root` and also the service restart flags in `state_dir`
 /// (the named-state directory). `None` reads no service flags.
 pub fn assess_with_state(root: &Path, state_dir: Option<&Path>) -> Assessment {
-    assess_with(root, state_dir, &FsLinks)
+    let options = AssessOptions {
+        state_dir,
+        ..AssessOptions::default()
+    };
+    assess_with_options(root, &options)
 }
 
+/// Assesses the system rooted at `root` using explicit [`AssessOptions`].
+pub fn assess_with_options(root: &Path, options: &AssessOptions<'_>) -> Assessment {
+    assess_with_all(root, options, &FsLinks)
+}
+
+#[cfg(test)]
 fn assess_with(root: &Path, state_dir: Option<&Path>, links: &dyn LinkSource) -> Assessment {
+    let options = AssessOptions {
+        state_dir,
+        ..AssessOptions::default()
+    };
+    assess_with_all(root, &options, links)
+}
+
+fn assess_with_all(root: &Path, options: &AssessOptions<'_>, links: &dyn LinkSource) -> Assessment {
     let mut reasons = Vec::new();
+    let mut truncated = false;
     reasons.extend(marker_reason(root));
-    reasons.extend(kernel_reason(root));
-    let (services, services_truncated) = service_flags(state_dir);
+
+    let running = running_kernel_release(root, options.running_kernel);
+    if let Some(ref running) = running {
+        reasons.extend(kernel_reason(root, running));
+        let (pacman_reasons, pacman_truncated) = pacman_kernel_reasons(root, running);
+        reasons.extend(pacman_reasons);
+        truncated |= pacman_truncated;
+        let (dpkg_reasons, dpkg_truncated) = dpkg_kernel_reasons(root, running);
+        reasons.extend(dpkg_reasons);
+        truncated |= dpkg_truncated;
+    }
+
+    let (services, services_truncated) = service_flags(options.state_dir);
     reasons.extend(services);
+    truncated |= services_truncated;
+
+    let needrestart = if let Some(output) = options.needrestart_output {
+        Some(parse_needrestart_batch(output))
+    } else if options.check_needrestart && root == Path::new("/") {
+        run_needrestart().map(|output| parse_needrestart_batch(&output))
+    } else {
+        None
+    };
+    if let Some(ref report) = needrestart {
+        if let Some(status) = report.kernel_status {
+            if status != 1 {
+                reasons.push(Reason::NeedrestartKernel {
+                    status,
+                    current: report.current_kernel.clone(),
+                    expected: report.expected_kernel.clone(),
+                    reboot_required: report.kernel_reboot_required(),
+                });
+            }
+        }
+        for service in &report.services {
+            reasons.push(Reason::NeedrestartService {
+                service: service.clone(),
+            });
+        }
+        truncated |= report.services_truncated;
+    }
+
     let (binaries, binaries_truncated) = replaced_binaries(root, links);
-    let truncated = services_truncated || binaries_truncated;
+    truncated |= binaries_truncated;
     reasons.extend(binaries);
+
     let reboot_required = reasons.iter().any(Reason::needs_reboot);
     let restart_required = reasons.iter().any(Reason::needs_restart);
     let outcome = if reboot_required {
@@ -163,7 +315,87 @@ fn assess_with(root: &Path, state_dir: Option<&Path>, links: &dyn LinkSource) ->
         outcome,
         reasons,
         truncated,
+        needrestart,
     }
+}
+
+/// Parses `needrestart -b` batch output without executing any command.
+pub fn parse_needrestart_batch(output: &str) -> NeedrestartReport {
+    let mut end = output.len().min(NEEDRESTART_MAX_BYTES);
+    while end > 0 && !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &output[..end];
+    let mut report = NeedrestartReport::default();
+    let mut services = BTreeSet::new();
+
+    for raw_line in slice.lines() {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if let Some(value) = line.strip_prefix("NEEDRESTART-KSTA:") {
+            if let Ok(status) = value.trim().parse::<u32>() {
+                report.kernel_status = Some(status);
+            }
+        } else if let Some(value) = line.strip_prefix("NEEDRESTART-KCUR:") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                report.current_kernel = Some(trimmed.to_string());
+            }
+        } else if let Some(value) = line.strip_prefix("NEEDRESTART-KEXP:") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                report.expected_kernel = Some(trimmed.to_string());
+            }
+        } else if let Some(value) = line.strip_prefix("NEEDRESTART-SVC:") {
+            let trimmed = value.trim();
+            if is_valid_unit_name(trimmed) {
+                services.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    if services.len() > SERVICE_MAX {
+        report.services_truncated = true;
+    }
+    report.services = services.into_iter().take(SERVICE_MAX).collect();
+    report
+}
+
+fn is_valid_unit_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':'))
+}
+
+#[cfg(unix)]
+fn run_needrestart() -> Option<String> {
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("needrestart")
+        .arg("-b")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut bytes = Vec::new();
+    let read_ok = stdout
+        .by_ref()
+        .take(NEEDRESTART_MAX_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .is_ok();
+    drop(stdout);
+    let status = child.wait().ok()?;
+    if !read_ok || !status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(not(unix))]
+fn run_needrestart() -> Option<String> {
+    None
 }
 
 fn marker_reason(root: &Path) -> Option<Reason> {
@@ -202,10 +434,13 @@ fn read_package_names(path: &Path) -> (Vec<String>, bool) {
     (names, truncated)
 }
 
-/// Compares the running kernel release with the installed module trees.
-fn kernel_reason(root: &Path) -> Option<Reason> {
-    let running = fs::read_to_string(root.join("proc/sys/kernel/osrelease")).ok()?;
-    let running = running.trim().to_string();
+/// Resolves the running kernel release from an explicit override or `proc/sys/kernel/osrelease`.
+fn running_kernel_release(root: &Path, override_release: Option<&str>) -> Option<String> {
+    let raw = match override_release {
+        Some(value) => value.to_string(),
+        None => fs::read_to_string(root.join("proc/sys/kernel/osrelease")).ok()?,
+    };
+    let running = raw.trim().to_string();
     if running.is_empty()
         || running == "."
         || running == ".."
@@ -213,6 +448,11 @@ fn kernel_reason(root: &Path) -> Option<Reason> {
     {
         return None;
     }
+    Some(running)
+}
+
+/// Compares the running kernel release with the installed module trees.
+fn kernel_reason(root: &Path, running: &str) -> Option<Reason> {
     let mut installed = BTreeSet::new();
     for tree in ["usr/lib/modules", "lib/modules"] {
         let Ok(entries) = fs::read_dir(root.join(tree)) else {
@@ -229,15 +469,373 @@ fn kernel_reason(root: &Path) -> Option<Reason> {
     if installed.is_empty() {
         return None;
     }
-    let running_present = installed.contains(&running);
+    let running_present = installed.contains(running);
     if running_present && installed.len() == 1 {
         return None;
     }
     Some(Reason::Kernel {
-        running,
+        running: running.to_string(),
         installed: installed.into_iter().collect(),
         reboot_required: !running_present,
     })
+}
+
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(max_bytes).read_to_end(&mut bytes))
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Compares the running kernel release with installed Arch Linux kernel packages in
+/// `var/lib/pacman/local/linux*/desc` (and sibling `files` when present).
+fn pacman_kernel_reasons(root: &Path, running: &str) -> (Vec<Reason>, bool) {
+    let Ok(entries) = fs::read_dir(root.join(PACMAN_LOCAL)) else {
+        return (Vec::new(), false);
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let s = name.to_str()?;
+            (s.starts_with("linux") && entry.path().is_dir()).then(|| entry.path())
+        })
+        .collect();
+    dirs.sort();
+    let truncated = dirs.len() > PACMAN_LINUX_MAX_DIRS;
+
+    struct ArchKernel {
+        package: String,
+        version: String,
+        module_releases: BTreeSet<String>,
+    }
+
+    let mut kernels = Vec::new();
+    for dir in dirs.into_iter().take(PACMAN_LINUX_MAX_DIRS) {
+        let Some(desc) = read_bounded_utf8(&dir.join("desc"), PACMAN_DESC_MAX_BYTES) else {
+            continue;
+        };
+        let (Some(name), Some(version)) = parse_pacman_desc(&desc) else {
+            continue;
+        };
+        if !is_arch_kernel_package(&name) {
+            continue;
+        }
+        let module_releases = read_bounded_utf8(&dir.join("files"), PACMAN_FILES_MAX_BYTES)
+            .map(|body| parse_pacman_module_releases(&body))
+            .unwrap_or_default();
+        kernels.push(ArchKernel {
+            package: name,
+            version,
+            module_releases,
+        });
+    }
+
+    if kernels.is_empty() {
+        return (Vec::new(), truncated);
+    }
+
+    let any_matches = kernels.iter().any(|k| {
+        if !k.module_releases.is_empty() {
+            k.module_releases.contains(running)
+        } else {
+            arch_kernel_version_matches(&k.package, &k.version, running)
+        }
+    });
+    if any_matches {
+        return (Vec::new(), truncated);
+    }
+
+    kernels.sort_by(|a, b| a.package.cmp(&b.package).then(a.version.cmp(&b.version)));
+    let reasons_truncated = truncated || kernels.len() > KERNEL_PKGS_MAX;
+    let reasons = kernels
+        .into_iter()
+        .take(KERNEL_PKGS_MAX)
+        .map(|k| {
+            let installed = k
+                .module_releases
+                .iter()
+                .next_back()
+                .cloned()
+                .unwrap_or(k.version);
+            Reason::KernelPackage {
+                manager: "pacman".to_string(),
+                package: k.package,
+                running: running.to_string(),
+                installed,
+                reboot_required: true,
+            }
+        })
+        .collect();
+    (reasons, reasons_truncated)
+}
+
+fn parse_pacman_desc(desc: &str) -> (Option<String>, Option<String>) {
+    let mut name = None;
+    let mut version = None;
+    let mut section: Option<&str> = None;
+    for raw_line in desc.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            section = None;
+            continue;
+        }
+        if line.starts_with('%') && line.ends_with('%') {
+            section = Some(line);
+            continue;
+        }
+        match section {
+            Some("%NAME%") if name.is_none() => name = Some(line.to_string()),
+            Some("%VERSION%") if version.is_none() => version = Some(line.to_string()),
+            _ => {}
+        }
+    }
+    (name, version)
+}
+
+fn is_arch_kernel_package(name: &str) -> bool {
+    if name == "linux" {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix("linux-") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    const EXCLUDED_SUFFIXES: &[&str] = &[
+        "headers",
+        "docs",
+        "api-headers",
+        "firmware",
+        "pam",
+        "atm",
+        "man-pages",
+        "tools",
+        "utils",
+        "meta",
+        "common",
+        "source",
+        "devel",
+    ];
+    if EXCLUDED_SUFFIXES
+        .iter()
+        .any(|suffix| rest == *suffix || rest.ends_with(&format!("-{suffix}")))
+    {
+        return false;
+    }
+    if name.contains("-firmware-") {
+        return false;
+    }
+    true
+}
+
+fn parse_pacman_module_releases(files: &str) -> BTreeSet<String> {
+    let mut releases = BTreeSet::new();
+    let mut in_files = false;
+    for raw_line in files.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "%FILES%" {
+            in_files = true;
+            continue;
+        }
+        if line.starts_with('%') && line.ends_with('%') {
+            in_files = false;
+            continue;
+        }
+        if !in_files {
+            continue;
+        }
+        let tail = line
+            .strip_prefix("usr/lib/modules/")
+            .or_else(|| line.strip_prefix("lib/modules/"));
+        if let Some(tail) = tail {
+            let release = tail.split('/').next().unwrap_or("");
+            if !release.is_empty() && release != "." && release != ".." {
+                releases.insert(release.to_string());
+            }
+        }
+    }
+    releases
+}
+
+fn arch_kernel_version_matches(package: &str, version: &str, running: &str) -> bool {
+    let version = version.split_once(':').map_or(version, |(_, v)| v);
+    let norm_ver = version.replace('.', "-").to_ascii_lowercase();
+    let norm_run = running.replace('.', "-").to_ascii_lowercase();
+    if norm_ver == norm_run {
+        return true;
+    }
+    if package == "linux-aarch64" && norm_run == format!("{norm_ver}-arch") {
+        return true;
+    }
+    if let Some(flavor) = package.strip_prefix("linux-") {
+        let flavor_norm = flavor.replace('.', "-").to_ascii_lowercase();
+        if norm_run == format!("{norm_ver}-{flavor_norm}") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Compares the running kernel release with installed Debian/Ubuntu `linux-image-*`
+/// packages in `var/lib/dpkg/status`.
+fn dpkg_kernel_reasons(root: &Path, running: &str) -> (Vec<Reason>, bool) {
+    let Some(status) = read_bounded_utf8(&root.join(DPKG_STATUS), DPKG_STATUS_MAX_BYTES) else {
+        return (Vec::new(), false);
+    };
+    let mut installed: Vec<(String, String)> = Vec::new();
+    let mut cur_package: Option<String> = None;
+    let mut cur_status: Option<String> = None;
+
+    let flush =
+        |pkg: &mut Option<String>, st: &mut Option<String>, out: &mut Vec<(String, String)>| {
+            if let (Some(package), Some(status)) = (pkg.take(), st.take()) {
+                if status == "install ok installed" {
+                    if let Some(release) = dpkg_kernel_release_of(&package).map(str::to_owned) {
+                        out.push((package, release));
+                    }
+                }
+            } else {
+                *pkg = None;
+                *st = None;
+            }
+        };
+
+    for raw_line in status.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            flush(&mut cur_package, &mut cur_status, &mut installed);
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("Package:") {
+            cur_package = Some(value.trim().to_string());
+        } else if let Some(value) = line.strip_prefix("Status:") {
+            cur_status = Some(value.trim().to_string());
+        }
+    }
+    flush(&mut cur_package, &mut cur_status, &mut installed);
+
+    if installed.is_empty() {
+        return (Vec::new(), false);
+    }
+
+    installed.sort();
+    installed.dedup();
+    let (run_nums, run_flavor) = split_kernel_version(running);
+    let running_installed = installed.iter().any(|(_, rel)| rel == running);
+
+    if running_installed {
+        // Only flag a reboot when a strictly newer installed image of the same flavor exists.
+        let newer = installed
+            .iter()
+            .filter(|(_, rel)| {
+                let (nums, flavor) = split_kernel_version(rel);
+                flavor == run_flavor && nums > run_nums
+            })
+            .max_by(|(pkg_a, rel_a), (pkg_b, rel_b)| {
+                let (nums_a, _) = split_kernel_version(rel_a);
+                let (nums_b, _) = split_kernel_version(rel_b);
+                nums_a.cmp(&nums_b).then(pkg_a.cmp(pkg_b))
+            });
+        return match newer {
+            Some((package, rel)) => (
+                vec![Reason::KernelPackage {
+                    manager: "dpkg".to_string(),
+                    package: package.clone(),
+                    running: running.to_string(),
+                    installed: rel.clone(),
+                    reboot_required: true,
+                }],
+                false,
+            ),
+            None => (Vec::new(), false),
+        };
+    }
+
+    // Running kernel is not among installed linux-image-* packages; prefer newest of same flavor.
+    let same_flavor_best = installed
+        .iter()
+        .filter(|(_, rel)| split_kernel_version(rel).1 == run_flavor)
+        .max_by(|(pkg_a, rel_a), (pkg_b, rel_b)| {
+            split_kernel_version(rel_a)
+                .0
+                .cmp(&split_kernel_version(rel_b).0)
+                .then(pkg_a.cmp(pkg_b))
+        });
+    let best = same_flavor_best.or_else(|| {
+        installed.iter().max_by(|(pkg_a, rel_a), (pkg_b, rel_b)| {
+            split_kernel_version(rel_a)
+                .0
+                .cmp(&split_kernel_version(rel_b).0)
+                .then(pkg_a.cmp(pkg_b))
+        })
+    });
+    match best {
+        Some((package, rel)) => (
+            vec![Reason::KernelPackage {
+                manager: "dpkg".to_string(),
+                package: package.clone(),
+                running: running.to_string(),
+                installed: rel.clone(),
+                reboot_required: true,
+            }],
+            false,
+        ),
+        None => (Vec::new(), false),
+    }
+}
+
+fn dpkg_kernel_release_of(package: &str) -> Option<&str> {
+    let release = package.strip_prefix("linux-image-")?;
+    if !release.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    if release.ends_with("-dbg") || release.ends_with("-dbgsym") {
+        return None;
+    }
+    Some(release)
+}
+
+/// Splits a kernel release like `6.8.0-45-generic` into `([6, 8, 0, 45], "generic")`.
+fn split_kernel_version(release: &str) -> (Vec<u64>, &str) {
+    let mut nums = Vec::new();
+    let mut rest = release;
+    let mut flavor_start = release.len();
+    let mut offset = 0;
+
+    while !rest.is_empty() {
+        let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len == 0 {
+            flavor_start = offset;
+            break;
+        }
+        if let Ok(value) = rest[..digits_len].parse::<u64>() {
+            nums.push(value);
+        }
+        offset += digits_len;
+        rest = &rest[digits_len..];
+        if let Some(after) = rest.strip_prefix('.').or_else(|| rest.strip_prefix('-')) {
+            offset += 1;
+            rest = after;
+            if !rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                flavor_start = offset;
+                break;
+            }
+        } else {
+            flavor_start = offset;
+            break;
+        }
+    }
+
+    (nums, &release[flavor_start..])
 }
 
 /// One `ServiceFlag` per `flags/restart-<service>-required` regular file under `state_dir`,

@@ -1,12 +1,32 @@
 {
   "name": "system.restart_required",
-  "description": "Reports whether a reboot or a service restart is needed after an update. Reads distro reboot marker files, the running kernel against the installed module trees, and processes that run a binary or library replaced on disk. Returns reboot_required, restart_required, the reasons found and whether the process scan was truncated. Reads only files below root and executes nothing.",
+  "description": "Reports whether a reboot or a service restart is needed after an update. Reads distro reboot marker files, the running kernel against installed module trees and pacman/dpkg kernel packages, named-state restart-<service>-required flags, processes running replaced binaries or libraries, and optional needrestart -b batch output. Returns reboot_required, restart_required, outcome (none|restart|reboot), reasons, truncated, and optional parsed needrestart summary.",
   "binary": "@execute-applet",
   "accepts_stdin": false,
   "parameters": {
     "root": {
       "type": "path",
       "description": "Optional absolute directory that stands in for the root of the filesystem, for tests and chroots. Omitted reads the live system under /."
+    },
+    "state_dir": {
+      "type": "string",
+      "description": "Optional absolute named-state directory containing flags/restart-<service>-required entries. Omitted reads the live Execute state directory only when root is / or include_state_flags is true."
+    },
+    "include_state_flags": {
+      "type": "boolean",
+      "description": "When true, reads flags/restart-<service>-required from the default Execute state directory if state_dir is omitted. Defaults to true when root is / and false for custom fixture roots."
+    },
+    "running_kernel": {
+      "type": "string",
+      "description": "Optional override for the running kernel release instead of reading proc/sys/kernel/osrelease under root."
+    },
+    "needrestart_output": {
+      "type": "string",
+      "description": "Optional pre-captured output of needrestart -b to parse without spawning a process."
+    },
+    "check_needrestart": {
+      "type": "boolean",
+      "description": "When true and needrestart_output is omitted on the live root /, runs needrestart -b if installed. Defaults to false."
     }
   },
   "arguments": [
@@ -41,6 +61,36 @@
         "root": {
           "schema": {
             "type": "path"
+          },
+          "delivery": "single"
+        },
+        "state_dir": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "include_state_flags": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "running_kernel": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "needrestart_output": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "check_needrestart": {
+          "schema": {
+            "type": "boolean"
           },
           "delivery": "single"
         }

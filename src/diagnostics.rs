@@ -5156,7 +5156,24 @@ fn collect_program_diagnostics(
         line_starts,
         diagnostics,
     );
-    collect_closed_set_literal_lints(source, &program.steps, registry, line_starts, diagnostics);
+    collect_closed_set_literal_lints(
+        source,
+        &program.inputs,
+        &program.steps,
+        registry,
+        line_starts,
+        diagnostics,
+    );
+    for definition in program.definitions.values() {
+        collect_closed_set_literal_lints(
+            source,
+            &definition.inputs,
+            &definition.steps,
+            registry,
+            line_starts,
+            diagnostics,
+        );
+    }
     let mut step_names = program
         .inputs
         .iter()
@@ -6081,7 +6098,7 @@ fn collect_step_value_references(
 /// `scope`, `task`, `job` or `status`). Callers that only need names use the
 /// same rows as the validator's flat name set.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(feature = "lsp"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) struct BindingIntroduction {
     pub(crate) name: String,
     pub(crate) line: usize,
@@ -6092,7 +6109,7 @@ pub(crate) struct BindingIntroduction {
 /// inputs of the main program and of each reusable program, and every binding
 /// form of each statement. The statements are walked by the same traversal as
 /// the undefined-result check.
-#[cfg_attr(not(feature = "lsp"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn binding_introductions(program: &Program) -> Vec<BindingIntroduction> {
     let inputs = program
         .inputs
@@ -6270,141 +6287,985 @@ fn collect_condition_type_mismatches(
     }
 }
 
-/// A text field that a call declares as `enum_from_parameter` holds only the
-/// literal items of that call's list parameter. When a binding takes such a
-/// field, an equality test against a literal outside those items can never
-/// match, so it is reported with the closest declared value as the fix.
-fn collect_closed_set_literal_lints(
-    source: &str,
-    steps: &[Step],
-    registry: &Registry,
-    line_starts: &LineStarts,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    let mut calls = Vec::new();
-    collect_calls(steps, &mut calls);
-    // Binding name -> (line of the take, declared values).
-    let mut closed_sets = BTreeMap::<String, (usize, Vec<String>)>::new();
-    for (line, call) in &calls {
-        if call.binding.is_none() {
-            continue;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClosedSet {
+    Text(Vec<String>),
+    Bool,
+}
+
+impl ClosedSet {
+    fn value_count(&self) -> usize {
+        match self {
+            Self::Text(values) => values.len(),
+            Self::Bool => 2,
         }
-        let Ok(manifest) = registry.resolve_call(call) else {
-            continue;
-        };
-        let Some(output) = manifest
-            .execution_contract()
-            .and_then(|contract| contract.output.as_ref())
-        else {
-            continue;
-        };
-        if output.enum_from_parameter.is_empty() {
-            continue;
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        match self {
+            Self::Text(values) => values.iter().any(|value| value == key),
+            Self::Bool => matches!(key, "true" | "false"),
         }
-        let parsed = steps.iter().find_map(|step| {
-            (step.line > *line)
-                .then_some(&step.kind)
-                .and_then(|kind| match kind {
-                    StepKind::ParseJson { binding } => Some(binding.clone()),
-                    _ => None,
-                })
-        });
-        let Some(parsed) = parsed else {
-            continue;
-        };
-        for (field, parameter) in &output.enum_from_parameter {
-            let Some(Value::List(items)) = call.parameters.get(parameter.as_str()) else {
-                continue;
-            };
-            let Some(values) = items
+    }
+
+    fn formatted_list(&self) -> String {
+        match self {
+            Self::Text(values) => values
                 .iter()
-                .map(|item| match item {
-                    Value::String(text) => Some(text.clone()),
-                    _ => None,
-                })
-                .collect::<Option<Vec<String>>>()
-            else {
-                continue;
-            };
-            let pointer = format!("/{field}");
-            for step in steps {
-                if let StepKind::TakeJson {
-                    pointer: taken,
-                    source: Value::Reference(source_name),
-                    binding,
-                    ..
-                } = &step.kind
-                {
-                    if step.line > *line && source_name == &parsed && taken == &pointer {
-                        closed_sets.insert(binding.clone(), (step.line, values.clone()));
+                .map(|value| format!("{value:?}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            Self::Bool => "true, false".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ClosedJsonSchema {
+    fields: BTreeMap<String, ClosedSet>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ClosedSetState {
+    bindings: BTreeMap<String, ClosedSet>,
+    parsed_schemas: BTreeMap<String, ClosedJsonSchema>,
+    covered: BTreeMap<String, BTreeSet<String>>,
+    pipeline_schema: Option<ClosedJsonSchema>,
+}
+
+impl ClosedSetState {
+    fn seed_inputs(&mut self, inputs: &[InputDeclaration]) {
+        for input in inputs {
+            if let Some(choices) = &input.choices {
+                let unique = unique_closed_values(choices.iter().cloned());
+                if !unique.is_empty() {
+                    self.bindings
+                        .insert(input.name.clone(), ClosedSet::Text(unique));
+                }
+            }
+        }
+    }
+
+    fn invalidate(&mut self, name: &str) {
+        self.bindings.remove(name);
+        self.parsed_schemas.remove(name);
+        self.covered.remove(name);
+    }
+
+    fn invalidate_step_bindings(&mut self, kind: &StepKind) {
+        for name in step_bound_names(kind) {
+            self.invalidate(name);
+        }
+        match kind {
+            StepKind::TempScope { binding, .. } | StepKind::InspectJob { binding, .. } => {
+                self.invalidate(binding);
+            }
+            StepKind::TaskGroup { binding, .. } => {
+                self.invalidate(binding);
+            }
+            StepKind::AwaitJob {
+                status_binding,
+                result_binding,
+                ..
+            } => {
+                if let Some(name) = status_binding {
+                    self.invalidate(name);
+                }
+                if let Some(name) = result_binding {
+                    self.invalidate(name);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn unique_closed_values(values: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut unique = Vec::new();
+    for value in values {
+        if seen.insert(value.clone()) {
+            unique.push(value);
+        }
+    }
+    unique
+}
+
+fn json_pointer_escape(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
+}
+
+fn canonical_json_pointer(pointer: &str) -> Option<String> {
+    let segments = crate::contracts::json_pointer_segments(pointer).ok()?;
+    if segments.is_empty() {
+        return Some(String::new());
+    }
+    let mut canonical = String::new();
+    for segment in segments {
+        canonical.push('/');
+        canonical.push_str(&json_pointer_escape(&segment));
+    }
+    Some(canonical)
+}
+
+fn collect_schema_closed_sets(
+    pointer: &str,
+    schema: &ValueSchema,
+    fields: &mut BTreeMap<String, ClosedSet>,
+) {
+    match schema.kind {
+        OutputType::Text => {
+            if let Some(values) = &schema.enum_values {
+                let unique = unique_closed_values(values.iter().cloned());
+                if !unique.is_empty() {
+                    fields.insert(pointer.to_owned(), ClosedSet::Text(unique));
+                }
+            }
+        }
+        OutputType::Record => {
+            for (name, field_schema) in &schema.fields {
+                let child_pointer = format!("{pointer}/{}", json_pointer_escape(name));
+                collect_schema_closed_sets(&child_pointer, field_schema, fields);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn literal_closed_values_from_param(value: Option<&Value>) -> Option<Vec<String>> {
+    let raw = match value? {
+        Value::List(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<String>>>()?,
+        Value::Record(entries) => entries.keys().cloned().collect(),
+        _ => return None,
+    };
+    let unique = unique_closed_values(raw);
+    (!unique.is_empty()).then_some(unique)
+}
+
+fn closed_schema_for_call(call: &Invocation, registry: &Registry) -> ClosedJsonSchema {
+    let mut fields = BTreeMap::new();
+    if let Ok(manifest) = registry.resolve_call(call) {
+        if let Some(contract) = manifest.execution_contract() {
+            if let Some(output) = contract.output.as_ref() {
+                if let Some(envelope) = contract.result_envelope_schema() {
+                    collect_schema_closed_sets("", &envelope, &mut fields);
+                } else if output.encoding == crate::contracts::OutputEncoding::Json {
+                    collect_schema_closed_sets("", &output.value_schema(), &mut fields);
+                }
+                for (field, parameter) in &output.enum_from_parameter {
+                    if let Some(values) =
+                        literal_closed_values_from_param(call.parameters.get(parameter.as_str()))
+                    {
+                        fields.insert(
+                            format!("/{}", json_pointer_escape(field)),
+                            ClosedSet::Text(values),
+                        );
                     }
                 }
             }
         }
     }
-    if closed_sets.is_empty() {
+    match call.operation.as_str() {
+        "jev.classify" => {
+            if !fields.contains_key("/label") {
+                if let Some(values) =
+                    literal_closed_values_from_param(call.parameters.get("labels")).or_else(|| {
+                        literal_closed_values_from_param(call.parameters.get("criteria"))
+                    })
+                {
+                    fields.insert("/label".into(), ClosedSet::Text(values));
+                }
+            }
+        }
+        "jev.score" => {
+            if !fields.contains_key("/level") {
+                if let Some(values) =
+                    literal_closed_values_from_param(call.parameters.get("levels"))
+                {
+                    fields.insert("/level".into(), ClosedSet::Text(values));
+                }
+            }
+        }
+        "jev.judge" => {
+            fields.entry("/decision".into()).or_insert(ClosedSet::Bool);
+        }
+        _ => {}
+    }
+    ClosedJsonSchema { fields }
+}
+
+/// Closest unique candidate within a third of `name`'s length (at least one edit).
+/// Returns `None` when two distinct candidates tie for the minimum distance so
+/// machine-applicable typo fixes are only offered when unambiguous.
+fn unambiguous_closest<'a>(
+    name: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let limit = (name.chars().count() / 3).max(1);
+    let mut best: Option<(usize, &'a str)> = None;
+    let mut tied = false;
+    let mut seen = BTreeSet::new();
+    for candidate in candidates {
+        if candidate == name || !seen.insert(candidate) {
+            continue;
+        }
+        let distance = suggest::distance(name, candidate);
+        if distance > limit {
+            continue;
+        }
+        match best {
+            None => {
+                best = Some((distance, candidate));
+                tied = false;
+            }
+            Some((best_distance, _)) if distance < best_distance => {
+                best = Some((distance, candidate));
+                tied = false;
+            }
+            Some((best_distance, _)) if distance == best_distance => {
+                tied = true;
+            }
+            Some(_) => {}
+        }
+    }
+    (!tied)
+        .then(|| best.map(|(_, candidate)| candidate))
+        .flatten()
+}
+
+enum ClosedComparison<'a> {
+    Text {
+        name: &'a str,
+        literal: &'a str,
+        values: &'a [String],
+    },
+    Bool {
+        name: &'a str,
+        literal: bool,
+    },
+}
+
+enum ConditionCheckOutcome {
+    Diagnosed,
+    ElseUnreachable { name: String, value_label: String },
+    Ok,
+}
+
+fn match_closed_comparison<'a>(
+    condition: &'a crate::ast::Condition,
+    bindings: &'a BTreeMap<String, ClosedSet>,
+) -> Option<ClosedComparison<'a>> {
+    if !matches!(condition.operator, crate::ast::ConditionOperator::Equals) {
+        return None;
+    }
+    match (&condition.left, &condition.right) {
+        (Value::Reference(name), Value::String(literal))
+        | (Value::String(literal), Value::Reference(name)) => match bindings.get(name)? {
+            ClosedSet::Text(values) => Some(ClosedComparison::Text {
+                name: name.as_str(),
+                literal: literal.as_str(),
+                values: values.as_slice(),
+            }),
+            ClosedSet::Bool => None,
+        },
+        (Value::Reference(name), Value::Bool(literal))
+        | (Value::Bool(literal), Value::Reference(name)) => match bindings.get(name)? {
+            ClosedSet::Bool => Some(ClosedComparison::Bool {
+                name: name.as_str(),
+                literal: *literal,
+            }),
+            ClosedSet::Text(_) => None,
+        },
+        _ => None,
+    }
+}
+
+fn closed_key_for_condition(
+    condition: &crate::ast::Condition,
+    bindings: &BTreeMap<String, ClosedSet>,
+) -> Option<(String, String)> {
+    match match_closed_comparison(condition, bindings)? {
+        ClosedComparison::Text {
+            name,
+            literal,
+            values,
+        } => values
+            .iter()
+            .any(|value| value == literal)
+            .then(|| (name.to_owned(), literal.to_owned())),
+        ClosedComparison::Bool { name, literal } => Some((
+            name.to_owned(),
+            if literal { "true" } else { "false" }.into(),
+        )),
+    }
+}
+
+fn find_literal_token_span(
+    source: &str,
+    line: usize,
+    literal: &str,
+    line_starts: &LineStarts,
+) -> SourceSpan {
+    let encoded = serde_json::to_string(literal).unwrap_or_default();
+    let line_start = line_starts.start(line);
+    source
+        .get(line_start..)
+        .and_then(|rest| rest.lines().next())
+        .map(parser::strip_comment)
+        .and_then(|text| {
+            text.find(&encoded)
+                .map(|offset| (line_start + offset, encoded.len()))
+        })
+        .map_or_else(
+            || line_starts.span(source, line),
+            |(start, length)| {
+                line_starts.span_at(source, start, start + length, SpanPrecision::Token)
+            },
+        )
+}
+
+fn check_closed_set_condition(
+    source: &str,
+    line: usize,
+    condition: &crate::ast::Condition,
+    state: &ClosedSetState,
+    line_starts: &LineStarts,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> ConditionCheckOutcome {
+    let Some(comparison) = match_closed_comparison(condition, &state.bindings) else {
+        return ConditionCheckOutcome::Ok;
+    };
+    match comparison {
+        ClosedComparison::Text {
+            name,
+            literal,
+            values,
+        } => {
+            if !values.iter().any(|value| value == literal) {
+                let span = find_literal_token_span(source, line, literal, line_starts);
+                let fixes = if span.precision == SpanPrecision::Token {
+                    unambiguous_closest(literal, values.iter().map(String::as_str))
+                        .map(|candidate| {
+                            SuggestedFix::replace(
+                                format!("compare with {candidate:?}"),
+                                span.clone(),
+                                serde_json::to_string(candidate).unwrap_or_default(),
+                            )
+                        })
+                        .into_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let listed = values
+                    .iter()
+                    .map(|value| format!("{value:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let outcome = if condition.negated {
+                    "always matches"
+                } else {
+                    "never matches"
+                };
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: "check.literal_not_in_set".into(),
+                    message: format!(
+                        "{name:?} can only hold [{listed}]; {literal:?} is not one of them, so this comparison {outcome}"
+                    ),
+                    span,
+                    fixes,
+                    related: Vec::new(),
+                });
+                return ConditionCheckOutcome::Diagnosed;
+            }
+            if state
+                .covered
+                .get(name)
+                .is_some_and(|set| set.contains(literal))
+            {
+                if !condition.negated {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "lint.unreachable".into(),
+                        message: format!(
+                            "{name:?} was already matched against {literal:?} in an earlier branch; this branch is unreachable"
+                        ),
+                        span: line_starts.span(source, line),
+                        fixes: Vec::new(),
+                        related: Vec::new(),
+                    });
+                    return ConditionCheckOutcome::Diagnosed;
+                }
+                return ConditionCheckOutcome::ElseUnreachable {
+                    name: name.to_owned(),
+                    value_label: format!("{literal:?}"),
+                };
+            }
+            ConditionCheckOutcome::Ok
+        }
+        ClosedComparison::Bool { name, literal } => {
+            let key = if literal { "true" } else { "false" };
+            if state.covered.get(name).is_some_and(|set| set.contains(key)) {
+                if !condition.negated {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "lint.unreachable".into(),
+                        message: format!(
+                            "{name:?} was already matched against {key} in an earlier branch; this branch is unreachable"
+                        ),
+                        span: line_starts.span(source, line),
+                        fixes: Vec::new(),
+                        related: Vec::new(),
+                    });
+                    return ConditionCheckOutcome::Diagnosed;
+                }
+                return ConditionCheckOutcome::ElseUnreachable {
+                    name: name.to_owned(),
+                    value_label: key.to_owned(),
+                };
+            }
+            ConditionCheckOutcome::Ok
+        }
+    }
+}
+
+fn narrow_for_then(condition: &crate::ast::Condition, state: &mut ClosedSetState) {
+    if !condition.negated {
         return;
     }
-    for step in steps {
-        let StepKind::If { condition, .. } = &step.kind else {
-            continue;
-        };
-        if !matches!(condition.operator, crate::ast::ConditionOperator::Equals) {
-            continue;
-        }
-        let (name, literal) = match (&condition.left, &condition.right) {
-            (Value::Reference(name), Value::String(literal))
-            | (Value::String(literal), Value::Reference(name)) => (name, literal),
-            _ => continue,
-        };
-        let Some((take_line, values)) = closed_sets.get(name) else {
-            continue;
-        };
-        if step.line <= *take_line || values.contains(literal) {
-            continue;
-        }
-        let span = {
-            let encoded = serde_json::to_string(literal).unwrap_or_default();
-            let line_start = line_starts.start(step.line);
-            source
-                .get(line_start..)
-                .and_then(|rest| rest.lines().next())
-                .and_then(|text| {
-                    text.find(&encoded)
-                        .map(|offset| (line_start + offset, encoded.len()))
-                })
-                .map_or_else(
-                    || line_starts.span(source, step.line),
-                    |(start, length)| {
-                        line_starts.span_at(source, start, start + length, SpanPrecision::Token)
-                    },
-                )
-        };
-        let fixes = suggest::closest(literal, values.iter().map(String::as_str))
-            .map(|candidate| {
-                SuggestedFix::replace(
-                    format!("compare with {candidate:?}"),
-                    span.clone(),
-                    serde_json::to_string(candidate).unwrap_or_default(),
-                )
-            })
-            .into_iter()
-            .collect();
-        let listed = values
+    if let Some((name, key)) = closed_key_for_condition(condition, &state.bindings) {
+        state.covered.entry(name).or_default().insert(key);
+    }
+}
+
+fn narrow_for_else(condition: &crate::ast::Condition, state: &mut ClosedSetState) {
+    if condition.negated {
+        return;
+    }
+    if let Some((name, key)) = closed_key_for_condition(condition, &state.bindings) {
+        state.covered.entry(name).or_default().insert(key);
+    }
+}
+
+fn exhausted_binding(state: &ClosedSetState) -> Option<(&str, &ClosedSet)> {
+    state.covered.iter().find_map(|(name, handled)| {
+        let declared = state.bindings.get(name)?;
+        let covered_count = handled
             .iter()
-            .map(|value| format!("{value:?}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        diagnostics.push(Diagnostic {
-            severity: DiagnosticSeverity::Error,
-            code: "check.literal_not_in_set".into(),
-            message: format!(
-                "{name:?} can only hold [{listed}]; {literal:?} is not one of them, so this comparison never matches"
-            ),
-            span,
-            fixes,
-            related: Vec::new(),
-        });
+            .filter(|key| declared.contains_key(key))
+            .count();
+        let total = declared.value_count();
+        (total > 0 && covered_count >= total).then_some((name.as_str(), declared))
+    })
+}
+
+fn step_binds_name(steps: &[Step], target: &str) -> bool {
+    steps.iter().any(|step| {
+        if step_bound_names(&step.kind).contains(&target) {
+            return true;
+        }
+        match &step.kind {
+            StepKind::TempScope { binding, .. }
+            | StepKind::InspectJob { binding, .. }
+            | StepKind::TaskGroup { binding, .. } => binding == target,
+            StepKind::AwaitJob {
+                status_binding,
+                result_binding,
+                ..
+            } => {
+                status_binding.as_deref() == Some(target)
+                    || result_binding.as_deref() == Some(target)
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Propagate closed string/boolean sets from model operations (`jev.classify`,
+/// `jev.score`, `jev.judge`), `accept ... one of [...]` inputs, manifest output
+/// `enum` / `enum_from_parameter` schemas, and `BindValue` aliases, then flag
+/// impossible comparisons (`check.literal_not_in_set`) with unambiguous
+/// closest-match fixes and duplicate/exhausted branches (`lint.unreachable`).
+fn collect_closed_set_literal_lints(
+    source: &str,
+    inputs: &[InputDeclaration],
+    steps: &[Step],
+    registry: &Registry,
+    line_starts: &LineStarts,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut state = ClosedSetState::default();
+    state.seed_inputs(inputs);
+    collect_closed_set_steps(
+        source,
+        steps,
+        registry,
+        &mut state,
+        line_starts,
+        diagnostics,
+    );
+}
+
+fn collect_closed_set_steps(
+    source: &str,
+    steps: &[Step],
+    registry: &Registry,
+    state: &mut ClosedSetState,
+    line_starts: &LineStarts,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut index = 0;
+    while index < steps.len() {
+        let step = &steps[index];
+        match &step.kind {
+            StepKind::If {
+                condition,
+                otherwise,
+                end,
+            } => {
+                let outcome = check_closed_set_condition(
+                    source,
+                    step.line,
+                    condition,
+                    state,
+                    line_starts,
+                    diagnostics,
+                );
+                if *end > 1 && index + *end <= steps.len() {
+                    let has_else = *otherwise >= 2 && *otherwise < *end;
+                    let then_end = if has_else {
+                        index + *otherwise - 1
+                    } else {
+                        index + *end - 1
+                    };
+                    let mut then_state = state.clone();
+                    narrow_for_then(condition, &mut then_state);
+                    if index + 1 < then_end {
+                        collect_closed_set_steps(
+                            source,
+                            &steps[index + 1..then_end],
+                            registry,
+                            &mut then_state,
+                            line_starts,
+                            diagnostics,
+                        );
+                    }
+                    if has_else {
+                        let otherwise_step = &steps[index + *otherwise - 1];
+                        let else_start = index + *otherwise;
+                        let else_end = index + *end - 1;
+                        let mut else_state = state.clone();
+                        narrow_for_else(condition, &mut else_state);
+                        if let ConditionCheckOutcome::ElseUnreachable { name, value_label } =
+                            &outcome
+                        {
+                            diagnostics.push(Diagnostic {
+                                severity: DiagnosticSeverity::Warning,
+                                code: "lint.unreachable".into(),
+                                message: format!(
+                                    "{name:?} was already ruled out for {value_label} in an earlier branch; this otherwise branch is unreachable"
+                                ),
+                                span: line_starts.span(source, otherwise_step.line),
+                                fixes: Vec::new(),
+                                related: Vec::new(),
+                            });
+                        } else if let Some((exhausted_name, declared)) =
+                            exhausted_binding(&else_state)
+                        {
+                            let first_else = steps.get(else_start);
+                            let is_otherwise_if = first_else.is_some_and(|first| {
+                                matches!(first.kind, StepKind::If { .. })
+                                    && first.line == otherwise_step.line
+                            });
+                            let tests_exhausted_var = first_else.is_some_and(|first| {
+                                let StepKind::If {
+                                    condition: nested_condition,
+                                    ..
+                                } = &first.kind
+                                else {
+                                    return false;
+                                };
+                                first.line == otherwise_step.line
+                                    && match_closed_comparison(
+                                        nested_condition,
+                                        &else_state.bindings,
+                                    )
+                                    .is_some_and(|cmp| {
+                                        match cmp {
+                                            ClosedComparison::Text { name, .. }
+                                            | ClosedComparison::Bool { name, .. } => {
+                                                name == exhausted_name
+                                            }
+                                        }
+                                    })
+                            });
+                            if !is_otherwise_if || !tests_exhausted_var {
+                                let branch_kind = if is_otherwise_if {
+                                    "otherwise if"
+                                } else {
+                                    "otherwise"
+                                };
+                                diagnostics.push(Diagnostic {
+                                    severity: DiagnosticSeverity::Warning,
+                                    code: "lint.unreachable".into(),
+                                    message: format!(
+                                        "all declared values of {exhausted_name:?} ({}) were already handled in earlier branches; this {branch_kind} branch is unreachable",
+                                        declared.formatted_list()
+                                    ),
+                                    span: line_starts.span(source, otherwise_step.line),
+                                    fixes: Vec::new(),
+                                    related: Vec::new(),
+                                });
+                            }
+                        }
+                        if else_start < else_end {
+                            collect_closed_set_steps(
+                                source,
+                                &steps[else_start..else_end],
+                                registry,
+                                &mut else_state,
+                                line_starts,
+                                diagnostics,
+                            );
+                        }
+                    }
+                    for body_step in &steps[index + 1..index + *end - 1] {
+                        state.invalidate_step_bindings(&body_step.kind);
+                    }
+                    state.pipeline_schema = None;
+                    index += *end;
+                } else {
+                    index += 1;
+                }
+            }
+            StepKind::IfCommand { otherwise, end, .. } => {
+                if *end > 1 && index + *end <= steps.len() {
+                    let has_else = *otherwise >= 2 && *otherwise < *end;
+                    let then_end = if has_else {
+                        index + *otherwise - 1
+                    } else {
+                        index + *end - 1
+                    };
+                    let mut then_state = state.clone();
+                    if index + 1 < then_end {
+                        collect_closed_set_steps(
+                            source,
+                            &steps[index + 1..then_end],
+                            registry,
+                            &mut then_state,
+                            line_starts,
+                            diagnostics,
+                        );
+                    }
+                    if has_else {
+                        let else_start = index + *otherwise;
+                        let else_end = index + *end - 1;
+                        let mut else_state = state.clone();
+                        if else_start < else_end {
+                            collect_closed_set_steps(
+                                source,
+                                &steps[else_start..else_end],
+                                registry,
+                                &mut else_state,
+                                line_starts,
+                                diagnostics,
+                            );
+                        }
+                    }
+                    for body_step in &steps[index + 1..index + *end - 1] {
+                        state.invalidate_step_bindings(&body_step.kind);
+                    }
+                    state.pipeline_schema = None;
+                    index += *end;
+                } else {
+                    index += 1;
+                }
+            }
+            StepKind::Loop { kind, end } => {
+                if *end > 1 && index + *end <= steps.len() {
+                    let body = &steps[index + 1..index + *end - 1];
+                    if let crate::ast::LoopKind::While { condition } = kind {
+                        let rebound_in_loop = match_closed_comparison(condition, &state.bindings)
+                            .is_some_and(|cmp| {
+                                let name = match cmp {
+                                    ClosedComparison::Text { name, .. }
+                                    | ClosedComparison::Bool { name, .. } => name,
+                                };
+                                step_binds_name(body, name)
+                            });
+                        if !rebound_in_loop {
+                            check_closed_set_condition(
+                                source,
+                                step.line,
+                                condition,
+                                state,
+                                line_starts,
+                                diagnostics,
+                            );
+                        }
+                    }
+                    let mut body_state = state.clone();
+                    if let crate::ast::LoopKind::ForEach { binding, .. } = kind {
+                        body_state.invalidate(binding);
+                    }
+                    for body_step in body {
+                        for name in step_bound_names(&body_step.kind) {
+                            body_state.covered.remove(name);
+                        }
+                    }
+                    collect_closed_set_steps(
+                        source,
+                        body,
+                        registry,
+                        &mut body_state,
+                        line_starts,
+                        diagnostics,
+                    );
+                    for body_step in body {
+                        state.invalidate_step_bindings(&body_step.kind);
+                    }
+                    state.pipeline_schema = None;
+                    index += *end;
+                } else {
+                    index += 1;
+                }
+            }
+            StepKind::CallProgram { inputs, end, .. } => {
+                if *end > 1 && index + *end <= steps.len() {
+                    let mut inner_state = ClosedSetState::default();
+                    inner_state.seed_inputs(inputs);
+                    collect_closed_set_steps(
+                        source,
+                        &steps[index + 1..index + *end - 1],
+                        registry,
+                        &mut inner_state,
+                        line_starts,
+                        diagnostics,
+                    );
+                    state.invalidate_step_bindings(&step.kind);
+                    state.pipeline_schema = None;
+                    index += *end;
+                } else {
+                    state.invalidate_step_bindings(&step.kind);
+                    state.pipeline_schema = None;
+                    index += 1;
+                }
+            }
+            StepKind::Try {
+                catch,
+                finally,
+                end,
+            } => {
+                if *end > 1 && index + *end <= steps.len() {
+                    let finish = index + *end - 1;
+                    let try_end = (*catch)
+                        .into_iter()
+                        .chain(*finally)
+                        .filter(|offset| *offset < *end)
+                        .min()
+                        .map_or(finish, |offset| index + offset);
+                    if index + 1 < try_end {
+                        let mut try_state = state.clone();
+                        collect_closed_set_steps(
+                            source,
+                            &steps[index + 1..try_end],
+                            registry,
+                            &mut try_state,
+                            line_starts,
+                            diagnostics,
+                        );
+                    }
+                    if let Some(catch_offset) = (*catch).filter(|offset| *offset < *end) {
+                        let catch_start = index + catch_offset + 1;
+                        let catch_end = (*finally)
+                            .filter(|offset| *offset > catch_offset && *offset < *end)
+                            .map_or(finish, |offset| index + offset);
+                        let mut catch_state = state.clone();
+                        if let StepKind::Catch { binding, .. } = &steps[index + catch_offset].kind {
+                            catch_state.invalidate(binding);
+                        }
+                        if catch_start < catch_end {
+                            collect_closed_set_steps(
+                                source,
+                                &steps[catch_start..catch_end],
+                                registry,
+                                &mut catch_state,
+                                line_starts,
+                                diagnostics,
+                            );
+                        }
+                    }
+                    if let Some(finally_offset) = (*finally).filter(|offset| *offset < *end) {
+                        let finally_start = index + finally_offset + 1;
+                        if finally_start < finish {
+                            let mut finally_state = state.clone();
+                            collect_closed_set_steps(
+                                source,
+                                &steps[finally_start..finish],
+                                registry,
+                                &mut finally_state,
+                                line_starts,
+                                diagnostics,
+                            );
+                        }
+                    }
+                    for body_step in &steps[index + 1..finish] {
+                        state.invalidate_step_bindings(&body_step.kind);
+                    }
+                    state.pipeline_schema = None;
+                    index += *end;
+                } else {
+                    index += 1;
+                }
+            }
+            StepKind::TempScope { binding, end, .. } => {
+                if *end > 1 && index + *end <= steps.len() {
+                    let body = &steps[index + 1..index + *end - 1];
+                    let mut body_state = state.clone();
+                    body_state.invalidate(binding);
+                    collect_closed_set_steps(
+                        source,
+                        body,
+                        registry,
+                        &mut body_state,
+                        line_starts,
+                        diagnostics,
+                    );
+                    for body_step in body {
+                        state.invalidate_step_bindings(&body_step.kind);
+                    }
+                    state.invalidate(binding);
+                    state.pipeline_schema = None;
+                    index += *end;
+                } else {
+                    index += 1;
+                }
+            }
+            StepKind::Invoke { call, .. } => {
+                let schema = closed_schema_for_call(call, registry);
+                state.invalidate_step_bindings(&step.kind);
+                if !schema.fields.is_empty() {
+                    if let Some(binding) = &call.binding {
+                        state.parsed_schemas.insert(binding.clone(), schema.clone());
+                    }
+                    state.pipeline_schema = Some(schema);
+                } else {
+                    state.pipeline_schema = None;
+                }
+                index += 1;
+            }
+            StepKind::ParseJson { binding } => {
+                let taken = state.pipeline_schema.take();
+                state.invalidate(binding);
+                if let Some(schema) = taken {
+                    state.parsed_schemas.insert(binding.clone(), schema);
+                }
+                index += 1;
+            }
+            StepKind::TakeJson {
+                pointer,
+                source: Value::Reference(source_name),
+                kind: take_kind,
+                binding,
+            } => {
+                let mut derived_set = None;
+                let mut derived_schema = None;
+                if let (Some(schema), Some(canonical)) = (
+                    state.parsed_schemas.get(source_name),
+                    canonical_json_pointer(pointer),
+                ) {
+                    if let Some(set) = schema.fields.get(&canonical) {
+                        derived_set = match (set, take_kind) {
+                            (ClosedSet::Text(values), crate::ast::InputType::Text) => {
+                                Some(ClosedSet::Text(values.clone()))
+                            }
+                            (ClosedSet::Bool, crate::ast::InputType::Text) => {
+                                Some(ClosedSet::Text(vec!["true".into(), "false".into()]))
+                            }
+                            (ClosedSet::Bool, crate::ast::InputType::Boolean) => {
+                                Some(ClosedSet::Bool)
+                            }
+                            _ => None,
+                        };
+                    } else if *take_kind == crate::ast::InputType::Json {
+                        let prefix = if canonical.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{canonical}/")
+                        };
+                        let mut fields = BTreeMap::new();
+                        for (field_pointer, field_set) in &schema.fields {
+                            if let Some(rest) = field_pointer.strip_prefix(&prefix) {
+                                let next_pointer = if canonical.is_empty() {
+                                    rest.to_owned()
+                                } else {
+                                    format!("/{rest}")
+                                };
+                                fields.insert(next_pointer, field_set.clone());
+                            }
+                        }
+                        if !fields.is_empty() {
+                            derived_schema = Some(ClosedJsonSchema { fields });
+                        }
+                    }
+                }
+                state.invalidate(binding);
+                if let Some(set) = derived_set {
+                    state.bindings.insert(binding.clone(), set);
+                }
+                if let Some(schema) = derived_schema {
+                    state.parsed_schemas.insert(binding.clone(), schema);
+                }
+                index += 1;
+            }
+            StepKind::BindValue {
+                source: value_source,
+                binding,
+            } => {
+                let (copied_set, copied_schema) = match value_source {
+                    Value::Reference(source_name) => (
+                        state.bindings.get(source_name).cloned(),
+                        state.parsed_schemas.get(source_name).cloned(),
+                    ),
+                    _ => (None, None),
+                };
+                state.invalidate(binding);
+                if let Some(set) = copied_set {
+                    state.bindings.insert(binding.clone(), set);
+                }
+                if let Some(schema) = copied_schema {
+                    state.parsed_schemas.insert(binding.clone(), schema);
+                }
+                state.pipeline_schema = None;
+                index += 1;
+            }
+            StepKind::TakeJsonDynamic { binding, .. } => {
+                state.invalidate(binding);
+                index += 1;
+            }
+            StepKind::Otherwise { .. }
+            | StepKind::EndIf
+            | StepKind::EndLoop { .. }
+            | StepKind::EndCall
+            | StepKind::Catch { .. }
+            | StepKind::Finally
+            | StepKind::EndTry
+            | StepKind::EndTempScope { .. } => {
+                index += 1;
+            }
+            _ => {
+                state.invalidate_step_bindings(&step.kind);
+                state.pipeline_schema = None;
+                index += 1;
+            }
+        }
     }
 }
 

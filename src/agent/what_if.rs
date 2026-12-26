@@ -13,15 +13,24 @@
 use crate::agent::what_if_key::{self, hmac_sha256};
 use crate::ast::{InputDeclaration, InputSource, Value as ProgramValue};
 use anyhow::{bail, Context, Result};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Protocol identifier of the `--what-if` object.
 pub const PROTOCOL: &str = "execute.what_if/2";
+/// Protocol identifier of the offline `execute plan diff` JSON object.
+pub const DIFF_PROTOCOL: &str = "execute.plan_diff/1";
+/// Maximum size in bytes accepted when writing or reading a saved `--what-if` report.
+pub const MAX_PLAN_REPORT_BYTES: u64 = 64 * 1024 * 1024;
+const LEGACY_PROTOCOL: &str = "execute.what_if/1";
+static TEMP_REPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// What a review covers besides the explain plan: the settings the run would use.
 pub struct RunSettings<'a> {
@@ -355,7 +364,7 @@ fn strip_path_review_tokens(mut plan: Value) -> Value {
 pub fn report(program_path: &str, fingerprint: &str, plan: Value, settings: Value) -> Value {
     let plan = strip_path_review_tokens(plan);
     json!({
-        "protocol": if plan["protocol"] == crate::agent::explain::LEGACY_PROTOCOL { "execute.what_if/1" } else { PROTOCOL },
+        "protocol": if plan["protocol"] == crate::agent::explain::LEGACY_PROTOCOL { LEGACY_PROTOCOL } else { PROTOCOL },
         "program": program_path,
         "fingerprint": fingerprint,
         "plan": plan,
@@ -363,12 +372,377 @@ pub fn report(program_path: &str, fingerprint: &str, plan: Value, settings: Valu
     })
 }
 
+/// The resolved target of `--confirm <FINGERPRINT_OR_REPORT_FILE>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfirmTarget {
+    /// Expected plan fingerprint, either supplied directly or read from the report file.
+    pub fingerprint: String,
+    /// Baseline report to diff against on mismatch when `--confirm` named a report file.
+    pub report: Option<Value>,
+}
+
+fn confirm_error(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(crate::agent::errors::GateFailure::new(
+        crate::agent::errors::CODE_CONFIRM_MISMATCH,
+        "policy",
+        message,
+    ))
+}
+
+fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::windows::is_reparse(metadata)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn is_supported_protocol(protocol: &str) -> bool {
+    protocol == LEGACY_PROTOCOL || protocol == PROTOCOL
+}
+
+fn has_trailing_separator(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    text.ends_with('/') || (cfg!(windows) && text.ends_with('\\'))
+}
+
+fn validate_plan_report(report: &Value, path: &Path) -> Result<()> {
+    if !report.is_object() {
+        return Err(confirm_error(format!(
+            "plan report {} is not a JSON what-if report object",
+            path.display()
+        )));
+    }
+    if !report["protocol"]
+        .as_str()
+        .is_some_and(is_supported_protocol)
+    {
+        return Err(confirm_error(format!(
+            "plan report {} is not a what-if report: unsupported or missing protocol (expected {LEGACY_PROTOCOL} or {PROTOCOL})",
+            path.display()
+        )));
+    }
+    if !report["fingerprint"]
+        .as_str()
+        .is_some_and(|fp| !fp.trim().is_empty())
+    {
+        return Err(confirm_error(format!(
+            "plan report {} is missing a valid fingerprint",
+            path.display()
+        )));
+    }
+    if !report["plan"].is_object() || !report["settings"].is_object() {
+        return Err(confirm_error(format!(
+            "plan report {} is not a what-if report (run FILE --what-if --plan-out FILE writes one)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn temp_report_path(path: &Path) -> PathBuf {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let seq = TEMP_REPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".plan-report.{pid}.{nanos}.{seq}.tmp"))
+}
+
+/// Write a `--what-if --plan-out FILE` report atomically, validating its shape,
+/// enforcing [`MAX_PLAN_REPORT_BYTES`], and refusing symlinks or non-regular files.
+pub fn write_plan_report(path: &Path, report: &Value) -> Result<()> {
+    if path.as_os_str().is_empty() || has_trailing_separator(path) || path.file_name().is_none() {
+        bail!("plan report path must name a file: {}", path.display());
+    }
+    validate_plan_report(report, path)?;
+    let mut bytes = serde_json::to_vec_pretty(report).context("serializing plan report")?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_PLAN_REPORT_BYTES {
+        bail!(
+            "plan report {} exceeds {MAX_PLAN_REPORT_BYTES} bytes",
+            path.display()
+        );
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if is_link_or_reparse(&metadata) {
+                bail!(
+                    "refusing to write plan report through a symbolic link or reparse point: {}",
+                    path.display()
+                );
+            }
+            if !metadata.is_file() {
+                bail!("plan report path is not a regular file: {}", path.display());
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspecting plan report destination {}", path.display()));
+        }
+    }
+    let mut temp_path = None;
+    let mut file = None;
+    for _ in 0..16 {
+        let candidate = temp_report_path(path);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        match options.open(&candidate) {
+            Ok(opened) => {
+                temp_path = Some(candidate);
+                file = Some(opened);
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("creating plan report {}", path.display()));
+            }
+        }
+    }
+    let (Some(temp_path), Some(mut file)) = (temp_path, file) else {
+        bail!(
+            "could not allocate a temporary file for plan report {}",
+            path.display()
+        );
+    };
+    let write_result = (|| -> Result<()> {
+        file.write_all(&bytes)
+            .with_context(|| format!("writing plan report {}", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing plan report {}", path.display()))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if is_link_or_reparse(&metadata) {
+            let _ = fs::remove_file(&temp_path);
+            bail!(
+                "refusing to write plan report through a symbolic link or reparse point: {}",
+                path.display()
+            );
+        }
+        if !metadata.is_file() {
+            let _ = fs::remove_file(&temp_path);
+            bail!("plan report path is not a regular file: {}", path.display());
+        }
+    }
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error).with_context(|| format!("replacing plan report {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Read and validate a saved `--what-if` report, refusing symlinks, reparse points,
+/// non-regular files, oversized files, unsupported protocols, and missing fingerprints.
+pub fn read_plan_report(path: &Path) -> Result<Value> {
+    if has_trailing_separator(path) {
+        return Err(confirm_error(format!(
+            "plan report {} is not a regular file",
+            path.display()
+        )));
+    }
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("could not open plan report {}", path.display()))?;
+    if is_link_or_reparse(&metadata) {
+        return Err(confirm_error(format!(
+            "refusing to read plan report through a symbolic link or reparse point: {}",
+            path.display()
+        )));
+    }
+    if !metadata.is_file() {
+        return Err(confirm_error(format!(
+            "plan report {} is not a regular file",
+            path.display()
+        )));
+    }
+    if metadata.len() > MAX_PLAN_REPORT_BYTES {
+        return Err(confirm_error(format!(
+            "plan report {} is larger than {MAX_PLAN_REPORT_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("could not open plan report {}", path.display()))?;
+    let opened = file
+        .metadata()
+        .with_context(|| format!("could not inspect plan report {}", path.display()))?;
+    if is_link_or_reparse(&opened) {
+        return Err(confirm_error(format!(
+            "refusing to read plan report through a symbolic link or reparse point: {}",
+            path.display()
+        )));
+    }
+    if !opened.is_file() {
+        return Err(confirm_error(format!(
+            "plan report {} is not a regular file",
+            path.display()
+        )));
+    }
+    if opened.len() > MAX_PLAN_REPORT_BYTES {
+        return Err(confirm_error(format!(
+            "plan report {} is larger than {MAX_PLAN_REPORT_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PLAN_REPORT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read plan report {}", path.display()))?;
+    if bytes.len() as u64 > MAX_PLAN_REPORT_BYTES {
+        return Err(confirm_error(format!(
+            "plan report {} is larger than {MAX_PLAN_REPORT_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let report: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        confirm_error(format!(
+            "plan report {} is not a JSON what-if report: {error}",
+            path.display()
+        ))
+    })?;
+    validate_plan_report(&report, path)?;
+    Ok(report)
+}
+
+fn looks_like_report_path(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    lower.ends_with(".json") || target.contains('/') || target.contains('\\')
+}
+
+/// Resolve `--confirm <FINGERPRINT_OR_REPORT_FILE>`.
+///
+/// If `target` names an existing filesystem entry (including a symlink, which
+/// [`read_plan_report`] refuses) or looks like a report file path (contains a path
+/// separator or ends in `.json`), it is loaded as a saved `--what-if` report and
+/// returns both its expected fingerprint and the baseline report for diffing on
+/// mismatch. Otherwise `target` is treated as a bare fingerprint.
+pub fn resolve_confirm_target(target: &str) -> Result<ConfirmTarget> {
+    if target.trim().is_empty() {
+        return Err(confirm_error(
+            "--confirm requires a plan fingerprint or what-if report file",
+        ));
+    }
+    let path = Path::new(target);
+    let entry_exists = match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspecting --confirm target {}", path.display()));
+        }
+    };
+    if entry_exists || looks_like_report_path(target) {
+        let report = read_plan_report(path)?;
+        let fingerprint = report["fingerprint"]
+            .as_str()
+            .ok_or_else(|| {
+                confirm_error(format!(
+                    "plan report {} is missing a valid fingerprint",
+                    path.display()
+                ))
+            })?
+            .to_owned();
+        return Ok(ConfirmTarget {
+            fingerprint,
+            report: Some(report),
+        });
+    }
+    Ok(ConfirmTarget {
+        fingerprint: target.to_owned(),
+        report: None,
+    })
+}
+
+/// Compare two saved `--what-if` reports offline (`execute plan diff A.json B.json`).
+///
+/// Returns pretty-printed JSON with protocol [`DIFF_PROTOCOL`] when `json_output` is
+/// true, or human-readable text otherwise. Sensitive values are always redacted as
+/// `[sensitive]`.
+pub fn plan_diff(path_a: &Path, path_b: &Path, json_output: bool) -> Result<String> {
+    let report_a = read_plan_report(path_a)?;
+    let report_b = read_plan_report(path_b)?;
+    let changes = diff_reports(&report_a, &report_b);
+    let descriptions = describe_changes(&changes);
+    let fingerprint_a = report_a["fingerprint"].as_str().unwrap_or("");
+    let fingerprint_b = report_b["fingerprint"].as_str().unwrap_or("");
+    let identical = changes.is_empty() && fingerprint_a == fingerprint_b;
+    if json_output {
+        let payload = json!({
+            "protocol": DIFF_PROTOCOL,
+            "identical": identical,
+            "fingerprint_a": fingerprint_a,
+            "fingerprint_b": fingerprint_b,
+            "changes": changes,
+            "descriptions": descriptions,
+        });
+        return serde_json::to_string_pretty(&payload).context("serializing plan diff JSON");
+    }
+    if identical {
+        return Ok(format!("plans are identical ({fingerprint_a})"));
+    }
+    let mut out = format!("plans differ ({fingerprint_a} -> {fingerprint_b}):");
+    if descriptions.is_empty() {
+        out.push_str("\n  no difference in the plan or settings recorded");
+    } else {
+        for description in descriptions {
+            out.push_str("\n  ");
+            out.push_str(&description);
+        }
+    }
+    Ok(out)
+}
+
 /// Stable code of the `--confirm` refusal that carries a plan diff.
 pub const CHANGED_CODE: &str = "plan.changed";
 
 /// One difference between the confirmed plan and the current plan. Values are
 /// already redacted: a sensitive value is shown as `[sensitive]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PlanChange {
     StepAdded {
         label: String,
@@ -659,6 +1033,13 @@ fn named_inputs(value: &Value) -> BTreeMap<String, &Value> {
         .collect()
 }
 
+fn is_sensitive_input_entry(input: &Value) -> bool {
+    matches!(
+        input["source"].as_str(),
+        Some("environment" | "secret_prompt")
+    ) || is_withheld(&input["value"])
+}
+
 fn diff_inputs(old: &Value, new: &Value, changes: &mut Vec<PlanChange>) {
     let (old, new) = (named_inputs(old), named_inputs(new));
     let names: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
@@ -673,8 +1054,10 @@ fn diff_inputs(old: &Value, new: &Value, changes: &mut Vec<PlanChange>) {
             });
             continue;
         }
-        let shown_value = |input: Option<&Value>| {
-            input.map_or_else(|| "(absent)".to_owned(), |input| shown(&input["value"]))
+        let shown_value = |input: Option<&Value>| match input {
+            None => "(absent)".to_owned(),
+            Some(input) if is_sensitive_input_entry(input) => "[sensitive]".to_owned(),
+            Some(input) => shown(&input["value"]),
         };
         changes.push(PlanChange::InputChanged {
             name: name.clone(),

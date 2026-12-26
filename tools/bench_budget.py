@@ -274,21 +274,23 @@ def main(argv=None):
                 except RuntimeError as error:
                     print(f"{name}: thread measurement failed: {error}")
                     failures.append(f"{name} thread measurement failed")
-                else:
-                    print(f"  peak live process threads: {result['max_threads']}")
-                    thread_limit = budget.get(f"{name}_max_threads")
-                    if thread_limit is not None and result["max_threads"] > thread_limit:
-                        failures.append(
-                            f"{name} peak threads {result['max_threads']} exceeds {thread_limit}"
-                        )
-                    elif thread_limit is not None:
-                        print(f"  thread count within budget: {result['max_threads']} <= {thread_limit}")
             if name == "parallel_each_10000":
                 parallel_candidate = result
             print(
                 f"{name}: {description}: median {result['median_ms']:.1f} ms, "
                 f"p95 {result['p95_ms']:.1f} ms over {result['runs']} runs"
             )
+            if "max_threads" in result:
+                print(f"  peak live process threads: {result['max_threads']}")
+                thread_limit = budget.get(f"{name}_max_threads")
+                if thread_limit is None:
+                    print(f"  no {name}_max_threads budget recorded; reported, not enforced")
+                elif result["max_threads"] > thread_limit:
+                    failures.append(
+                        f"{name} peak threads {result['max_threads']} exceeds {thread_limit}"
+                    )
+                else:
+                    print(f"  thread count within budget: {result['max_threads']} <= {thread_limit}")
             if result["max_rss_kb"] is None:
                 print("  peak RSS: not measured on this platform")
             else:

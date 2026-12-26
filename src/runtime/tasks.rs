@@ -39,6 +39,34 @@ fn any_cancelled(flags: &[Arc<AtomicBool>]) -> bool {
         .any(|cancelled| cancelled.load(Ordering::Acquire))
 }
 
+/// Clone the execution settings of [`RunOptions`] without copying `inputs`.
+///
+/// Task-group and `parallel for each` workers never read top-level run inputs:
+/// element parameters are already resolved against the enclosing bindings, and
+/// program-module children build their own `inputs` from call parameters.
+/// Clearing `inputs` removes both the admission-time copy and any per-element
+/// clone on the `outer_deadline` snapshot path or inside
+/// `invoke_call_with_context` when `working_directory` is non-canonical.
+///
+/// `working_directory` is deliberately preserved verbatim (non-canonical) so
+/// each worker re-resolves it inside `invoke_call_with_context`, catching any
+/// symlink swap or deletion after admission.
+fn worker_run_options(options: &RunOptions) -> RunOptions {
+    RunOptions {
+        inputs: BTreeMap::new(),
+        working_directory: options.working_directory.clone(),
+        cache_directory: options.cache_directory.clone(),
+        trace: options.trace,
+        max_output_bytes: options.max_output_bytes,
+        max_loop_iterations: options.max_loop_iterations,
+        loop_budget_scope: options.loop_budget_scope,
+        command_timeout: options.command_timeout,
+        fs_timeout: options.fs_timeout,
+        total_timeout: options.total_timeout,
+        kill_grace: options.kill_grace,
+    }
+}
+
 #[derive(Clone)]
 struct PreparedTask {
     id: String,
@@ -361,7 +389,7 @@ pub(super) fn run_group(
     } = request;
     let mut context = context;
     context.outer_cancelled.push(Arc::clone(&cancelled));
-    let outer_cancelled = context.outer_cancelled.clone();
+    let outer_cancelled: Arc<[Arc<AtomicBool>]> = context.outer_cancelled.iter().cloned().collect();
     let TaskGroupConfig {
         mode,
         limit,
@@ -458,6 +486,11 @@ pub(super) fn run_group(
         TaskScope::new_with_cancellation(limit, deadline, Arc::clone(&group_cancelled))?;
     let (sender, receiver) = mpsc::channel();
     let mut handles: Vec<Option<TaskHandle<()>>> = (0..prepared.len()).map(|_| None).collect();
+    let shared_task_options: Arc<RunOptions> = {
+        let mut base = worker_run_options(options);
+        base.max_output_bytes = base.max_output_bytes.min(per_task_output_limit);
+        Arc::new(base)
+    };
     let mut total_output_bytes = 0usize;
     let mut next = 0usize;
     let mut active = 0usize;
@@ -492,20 +525,21 @@ pub(super) fn run_group(
             let task = prepared[index].clone();
             let registry = registry.clone();
             let context = context.clone();
-            let inherited_cancelled = context.outer_cancelled.clone();
+            let inherited_cancelled = Arc::clone(&outer_cancelled);
             let environment = environment.clone();
             let parent_cancelled = Arc::clone(&cancelled);
-            let mut task_options = options.clone();
-            task_options.max_output_bytes =
-                task_options.max_output_bytes.min(per_task_output_limit);
-            if let Some(deadline) = deadline {
+            let task_options: Arc<RunOptions> = if let Some(deadline) = deadline {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                task_options.total_timeout = Some(
-                    task_options
+                let mut owned = (*shared_task_options).clone();
+                owned.total_timeout = Some(
+                    owned
                         .total_timeout
                         .map_or(remaining, |duration| duration.min(remaining)),
                 );
-            }
+                Arc::new(owned)
+            } else {
+                Arc::clone(&shared_task_options)
+            };
             let sender = sender.clone();
             let step_context = WorkerStepContext::capture();
             let task_label = {
@@ -890,7 +924,7 @@ pub(super) fn run_each(
     } = request;
     let mut context = context;
     context.outer_cancelled.push(Arc::clone(&cancelled));
-    let outer_cancelled = context.outer_cancelled.clone();
+    let outer_cancelled: Arc<[Arc<AtomicBool>]> = context.outer_cancelled.iter().cloned().collect();
     let TaskGroupConfig {
         limit,
         outer_deadline,
@@ -974,6 +1008,7 @@ pub(super) fn run_each(
         });
         calls.push(call);
     }
+    drop(scoped);
     crate::capabilities::preflight_invocations(calls.iter(), registry, &options.working_directory)
         .context("preflighting parallel for each capabilities")?;
     for (scope, invocation) in context.module_session.scoped_body_invocations() {
@@ -995,13 +1030,16 @@ pub(super) fn run_each(
 
     let secret_redactor = crate::security::secret_redactor(registry);
     {
-        let applet_names = prepared
-            .iter()
-            .map(|task| task.applet.clone())
-            .collect::<Vec<_>>();
+        // Every element in `parallel for each` invokes the same template
+        // operation, so pass a single slice element instead of cloning up to
+        // 10,000 identical applet names into a temporary `Vec`.
+        let applet_names = match prepared.first() {
+            Some(first) => std::slice::from_ref(&first.applet),
+            None => &[],
+        };
         pre_register_task_group_secrets(
             registry,
-            &applet_names,
+            applet_names,
             &environment,
             &cancelled,
             context.deadline,
@@ -1080,15 +1118,15 @@ pub(super) fn run_each(
     // Native element output is charged against one shared budget as it arrives, so
     // an element that would cross the aggregate limit stops then, not at completion.
     let group_budget = Arc::new(std::sync::atomic::AtomicUsize::new(total_output_bytes));
+    context.group_output_budget = Some((Arc::clone(&group_budget), max_output_bytes));
     // `RunOptions` owns its run-input map, so cloning it per element copies
     // every input once per element. Element workers never read those inputs:
     // a nested invocation resolves its own parameters (moved above) and
     // program-module children derive their inputs from them, while run inputs
-    // are consumed once by top-level run setup. The only per-element
-    // adjustments are the output cap and the deadline-derived timeout, so
-    // share one `Arc` per output variant instead of cloning the inputs per
-    // element. A run with an outer deadline still builds a per-element copy
-    // below so its timeout stays exact.
+    // are consumed once by top-level run setup. Strip `inputs` once via
+    // `worker_run_options` and share one `Arc` per output variant, so neither
+    // the `outer_deadline` snapshot path nor `invoke_call_with_context`'s
+    // non-canonical workdir re-resolution ever copies run inputs.
     //
     // Working directory is deliberately left non-canonical here. Each worker
     // re-resolves it inside `invoke_call_with_context`, so a symlink swap or
@@ -1097,14 +1135,14 @@ pub(super) fn run_each(
     // canonicalization would introduce for this optimization).
     //
     // The capped variant is built only when a non-native element can use it;
-    // an all-native group would otherwise pay one extra input clone for an
-    // `Arc` that is never moved into a worker. This gate changes no value,
+    // an all-native group would otherwise pay one extra `RunOptions` clone for
+    // an `Arc` that is never moved into a worker. This gate changes no value,
     // only whether an unused clone happens.
     let needs_capped = per_task_output_limit < options.max_output_bytes
         && prepared.iter().any(|task| !task.native_command);
-    let shared_options: Arc<RunOptions> = Arc::new(options.clone());
+    let shared_options: Arc<RunOptions> = Arc::new(worker_run_options(options));
     let shared_capped_options: Option<Arc<RunOptions>> = if needs_capped {
-        let mut capped = options.clone();
+        let mut capped = (*shared_options).clone();
         capped.max_output_bytes = per_task_output_limit;
         Some(Arc::new(capped))
     } else {
@@ -1150,15 +1188,14 @@ pub(super) fn run_each(
             let registry = registry.clone();
             let mut context = context.clone();
             let environment = environment.clone();
-            context.group_output_budget = Some((Arc::clone(&group_budget), max_output_bytes));
-            let inherited_cancelled = context.outer_cancelled.clone();
+            let inherited_cancelled = Arc::clone(&outer_cancelled);
             let parent_cancelled = Arc::clone(&cancelled);
-            // Share the run inputs through `Arc`: without an outer deadline
-            // the options are identical for every element of a backend kind,
-            // so move a refcount bump of a prebuilt variant into the worker
-            // instead of copying the input map per element. With an outer
-            // deadline each admission snapshots its own remaining time into a
-            // per-element copy, preserving the exact admission-time timeout
+            // Share the input-free options through `Arc`: without an outer
+            // deadline the options are identical for every element of a backend
+            // kind, so move a refcount bump of a prebuilt variant into the
+            // worker. With an outer deadline each admission snapshots its own
+            // remaining time into a per-element copy without copying `inputs`,
+            // preserving the exact admission-time timeout
             // (`total_timeout = min(T, outer - admission_now)`); sharing the
             // unchanged `T` and relying on the worker-start re-stamp would
             // shift every element deadline later by its spawn delay. Native
@@ -2232,5 +2269,46 @@ mod cancellation_tests {
         );
 
         assert_eq!(records[0].state, TaskState::Cancelled);
+    }
+}
+
+#[cfg(test)]
+mod option_sharing_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn worker_run_options_strips_inputs_and_preserves_other_settings() {
+        let non_canonical = PathBuf::from("./relative/../workdir");
+        let cache = PathBuf::from("/tmp/execute-cache");
+        let options = RunOptions {
+            inputs: BTreeMap::from([("large".into(), Value::String("x".repeat(4096)))]),
+            working_directory: non_canonical.clone(),
+            cache_directory: Some(cache.clone()),
+            trace: true,
+            max_output_bytes: 12_345,
+            max_loop_iterations: 678,
+            loop_budget_scope: crate::runtime::LoopBudgetScope::LegacySharedRun,
+            command_timeout: Some(Duration::from_secs(7)),
+            fs_timeout: Some(Duration::from_secs(3)),
+            total_timeout: Some(Duration::from_secs(11)),
+            kill_grace: Duration::from_millis(250),
+        };
+
+        let worker = worker_run_options(&options);
+        assert!(worker.inputs.is_empty());
+        assert_eq!(worker.working_directory, non_canonical);
+        assert_eq!(worker.cache_directory, Some(cache));
+        assert!(worker.trace);
+        assert_eq!(worker.max_output_bytes, 12_345);
+        assert_eq!(worker.max_loop_iterations, 678);
+        assert_eq!(
+            worker.loop_budget_scope,
+            crate::runtime::LoopBudgetScope::LegacySharedRun
+        );
+        assert_eq!(worker.command_timeout, Some(Duration::from_secs(7)));
+        assert_eq!(worker.fs_timeout, Some(Duration::from_secs(3)));
+        assert_eq!(worker.total_timeout, Some(Duration::from_secs(11)));
+        assert_eq!(worker.kill_grace, Duration::from_millis(250));
     }
 }

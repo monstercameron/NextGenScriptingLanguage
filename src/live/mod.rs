@@ -498,6 +498,17 @@ struct PendingConn {
     accepted_at: Instant,
 }
 
+/// Releases a lane slot counter even when a handler thread panics or spawning
+/// fails. Constructed before `thread::spawn` and moved into the closure so the
+/// slot is dropped strictly after `handle` has dropped the client `UnixStream`.
+struct SlotGuard(Arc<AtomicUsize>);
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Spawn one admitted handler and release its lane slot when it exits.
 #[cfg(unix)]
 fn spawn_slot(
@@ -508,10 +519,11 @@ fn spawn_slot(
     request: Vec<u8>,
 ) {
     slot.fetch_add(1, Ordering::Relaxed);
+    let guard = SlotGuard(slot);
     let control = shared.clone();
     clients.push(thread::spawn(move || {
+        let _slot = guard;
         handle(stream, &control, Gate::Open, request);
-        slot.fetch_sub(1, Ordering::Relaxed);
     }));
 }
 
@@ -1492,9 +1504,10 @@ fn serve(socket: &Path, shared: Arc<Shared>, options: RunOptions, mode: Mode) ->
                 // parsing (before policy/state work): Unix already gated
                 // pre-admission, and Windows has no pre-admission classifier.
                 let constrained = active.fetch_add(1, Ordering::Relaxed) + 1 > MAX_CLIENTS;
-                let count = active.clone();
+                let guard = SlotGuard(active.clone());
                 let control = shared.clone();
                 clients.push(thread::spawn(move || {
+                    let _slot = guard;
                     handle(
                         stream,
                         &control,
@@ -1505,7 +1518,6 @@ fn serve(socket: &Path, shared: Arc<Shared>, options: RunOptions, mode: Mode) ->
                         },
                         Vec::new(),
                     );
-                    count.fetch_sub(1, Ordering::Relaxed);
                 }));
             }
             #[cfg(unix)]
@@ -1686,6 +1698,8 @@ fn serve(socket: &Path, shared: Arc<Shared>, options: RunOptions, mode: Mode) ->
         Ok(())
     })();
     shared.stop.store(true, Ordering::Relaxed);
+    #[cfg(unix)]
+    pending.clear();
     {
         let state = shared.state.lock().unwrap();
         state.active_cancel.store(true, Ordering::Relaxed);
@@ -1847,6 +1861,7 @@ fn handle(mut stream: UnixStream, shared: &Shared, gate: Gate, prefix: Vec<u8>) 
         bytes.push(b'\n');
         let _ = transport::write_message(&mut stream, &bytes, transport::IO_TIMEOUT);
     }
+    drop(stream);
 }
 
 /// The live-control authorization gate, pure apart from the `record` audit

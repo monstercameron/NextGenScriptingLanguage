@@ -78,6 +78,70 @@ def sample(pid):
     return rss_kb, threads, descriptors
 
 
+def sample_with_settle(pid, expected_max_fds=None, retries=5, delay=0.05):
+    """Sample a process, capturing raw peak targets if descriptors spike above
+    ``expected_max_fds``, then re-sampling briefly to distinguish transient
+    child-spawn/handler descriptors from sustained leaks.
+
+    Returns ``(settled_sample, raw_sample, raw_targets)`` where ``raw_targets``
+    is populated whenever the initial reading exceeded ``expected_max_fds``.
+    """
+    raw = sample(pid)
+    if expected_max_fds is None or raw[2] <= expected_max_fds:
+        return raw, raw, None
+    raw_targets = fd_targets(pid)
+    settled = raw
+    for _ in range(retries):
+        time.sleep(delay)
+        try:
+            candidate = sample(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            break
+        if candidate[2] < settled[2]:
+            settled = candidate
+        if settled[2] <= expected_max_fds:
+            break
+    return settled, raw, raw_targets
+
+
+def summarize(samples, warmup_index, interval):
+    """Per-interval summary statistics for steady-state soak diagnostics."""
+    if not samples:
+        return None
+    post = samples[warmup_index:] if len(samples) > warmup_index else []
+    rss_values = [s[0] for s in post] if post else [s[0] for s in samples]
+    thread_values = [s[1] for s in post] if post else [s[1] for s in samples]
+    fd_values = [s[2] for s in post] if post else [s[2] for s in samples]
+    baseline = samples[warmup_index] if len(samples) > warmup_index else None
+    summary = {
+        "warmup_seconds": round(warmup_index * interval, 1),
+        "post_warmup_samples": len(post),
+        "rss_kb": {
+            "min": min(rss_values),
+            "max": max(rss_values),
+            "last": rss_values[-1],
+            "growth_pct": (
+                round((max(rss_values) - baseline[0]) * 100.0 / max(baseline[0], 1), 2)
+                if baseline
+                else None
+            ),
+        },
+        "threads": {
+            "min": min(thread_values),
+            "max": max(thread_values),
+            "last": thread_values[-1],
+            "delta": max(thread_values) - baseline[1] if baseline else None,
+        },
+        "fds": {
+            "min": min(fd_values),
+            "max": max(fd_values),
+            "last": fd_values[-1],
+            "delta": max(fd_values) - baseline[2] if baseline else None,
+        },
+    }
+    return summary
+
+
 def steady_samples(samples, paused):
     """The samples the flatness check reads. A sample taken during a pause is replaced by the
     sample before it, so the pause phase is judged on its own and does not move the check.
@@ -167,6 +231,14 @@ def soak_service(binary, duration, warmup, interval, limits):
                 cwd=root,
             )
             samples = []
+            raw_peak_fds = 0
+            raw_peak_fd_targets = None
+            raw_peak_time_s = None
+            peak_fds = 0
+            peak_fd_targets = None
+            peak_time_s = None
+            baseline_fd_targets = None
+            warmup_index = max(0, int(warmup / interval))
             early = None
             targets = None
             started = time.monotonic()
@@ -175,13 +247,49 @@ def soak_service(binary, duration, warmup, interval, limits):
                     if process.poll() is not None:
                         early = process.returncode
                         break
-                    samples.append(sample(process.pid))
+                    elapsed = round(time.monotonic() - started, 1)
+                    baseline_fds = (
+                        samples[warmup_index][2]
+                        if len(samples) > warmup_index
+                        else None
+                    )
+                    expected = (
+                        baseline_fds + limits["fd_slack"]
+                        if baseline_fds is not None
+                        else None
+                    )
+                    current, raw, spike_targets = sample_with_settle(
+                        process.pid, expected_max_fds=expected
+                    )
+                    samples.append(current)
+                    idx = len(samples) - 1
+                    if idx == warmup_index:
+                        baseline_fd_targets = fd_targets(process.pid)
+                    if raw[2] > raw_peak_fds:
+                        raw_peak_fds = raw[2]
+                        raw_peak_fd_targets = (
+                            spike_targets
+                            if spike_targets is not None
+                            else fd_targets(process.pid)
+                        )
+                        raw_peak_time_s = elapsed
+                    if current[2] > peak_fds:
+                        peak_fds = current[2]
+                        peak_fd_targets = fd_targets(process.pid)
+                        peak_time_s = elapsed
                     time.sleep(interval)
             finally:
                 if process.poll() is None:
                     targets = fd_targets(process.pid)
                 stop(process)
         result = finish("service", samples, early, process.returncode, warmup, interval, limits)
+        result["baseline_fd_targets"] = baseline_fd_targets
+        result["peak_fds"] = peak_fds
+        result["peak_time_s"] = peak_time_s
+        result["peak_fd_targets"] = peak_fd_targets
+        result["raw_peak_fds"] = raw_peak_fds
+        result["raw_peak_time_s"] = raw_peak_time_s
+        result["raw_peak_fd_targets"] = raw_peak_fd_targets
         result["fd_targets"] = targets
         return result
 
@@ -198,6 +306,7 @@ def soak_live(binary, duration, warmup, interval, limits):
                     str(binary),
                     "live",
                     "serve",
+                    "--allow-unauthenticated",
                     str(program),
                     "--socket",
                     str(socket),
@@ -212,10 +321,20 @@ def soak_live(binary, duration, warmup, interval, limits):
                 stop(server)
                 return {"ok": False, "failures": ["the live socket never appeared"]}
             samples = []
+            raw_samples = []
             paused = []
             paused_peak = 0
             paused_targets = None
+            raw_peak_fds = 0
+            raw_peak_fd_targets = None
+            raw_peak_time_s = None
+            peak_fds = 0
+            peak_fd_targets = None
+            peak_time_s = None
+            baseline_fd_targets = None
+            warmup_index = max(0, int(warmup / interval))
             failed_calls = []
+            stop_exit_code = None
             early = None
             targets = None
             started = time.monotonic()
@@ -243,26 +362,59 @@ def soak_live(binary, duration, warmup, interval, limits):
                             f"call {calls} exited {result.returncode}: "
                             f"{result.stderr.decode(errors='replace').strip()}"
                         )
-                    current = sample(server.pid)
-                    samples.append(current)
+                    elapsed = round(time.monotonic() - started, 1)
                     held = arguments[1:3] == ["control", "pause"]
+                    baseline_fds = (
+                        samples[warmup_index][2]
+                        if len(samples) > warmup_index
+                        else None
+                    )
+                    expected = (
+                        baseline_fds + limits["fd_slack"]
+                        if baseline_fds is not None and not held
+                        else None
+                    )
+                    current, raw, spike_targets = sample_with_settle(
+                        server.pid, expected_max_fds=expected
+                    )
+                    samples.append(current)
+                    raw_samples.append((elapsed, raw[0], raw[1], raw[2], held))
                     paused.append(held)
+                    idx = len(samples) - 1
+                    if idx == warmup_index:
+                        baseline_fd_targets = fd_targets(server.pid)
+                    if raw[2] > raw_peak_fds:
+                        raw_peak_fds = raw[2]
+                        raw_peak_fd_targets = (
+                            spike_targets
+                            if spike_targets is not None
+                            else fd_targets(server.pid)
+                        )
+                        raw_peak_time_s = elapsed
                     if held:
                         # A paused producer keeps its run's pipes open until it resumes; record
                         # what they are, once, so the report names them.
                         paused_peak = max(paused_peak, current[2])
                         if paused_targets is None:
                             paused_targets = fd_targets(server.pid)
+                    elif current[2] > peak_fds:
+                        peak_fds = current[2]
+                        peak_fd_targets = fd_targets(server.pid)
+                        peak_time_s = elapsed
                     time.sleep(interval)
             finally:
                 if server.poll() is None:
                     targets = fd_targets(server.pid)
-                subprocess.run(
-                    [str(binary), "live", "control", "stop", "--socket", str(socket)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=60,
-                )
+                try:
+                    stop_result = subprocess.run(
+                        [str(binary), "live", "control", "stop", "--socket", str(socket)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=60,
+                    )
+                    stop_exit_code = stop_result.returncode
+                except subprocess.TimeoutExpired:
+                    stop_exit_code = -1
                 stop(server)
         checked = steady_samples(samples, paused)
         result = finish("live", checked, early, server.returncode, warmup, interval, limits)
@@ -270,14 +422,30 @@ def soak_live(binary, duration, warmup, interval, limits):
             [round(index * interval, 1), rss_kb, threads, fds]
             for index, (rss_kb, threads, fds) in enumerate(samples)
         ]
+        result["raw_timeline"] = [
+            [t, rss_kb, threads, fds, held] for t, rss_kb, threads, fds, held in raw_samples
+        ]
+        result["baseline_fd_targets"] = baseline_fd_targets
+        result["peak_fds"] = peak_fds
+        result["peak_time_s"] = peak_time_s
+        result["peak_fd_targets"] = peak_fd_targets
+        result["raw_peak_fds"] = raw_peak_fds
+        result["raw_peak_time_s"] = raw_peak_time_s
+        result["raw_peak_fd_targets"] = raw_peak_fd_targets
         result["paused_peak_fds"] = paused_peak
         result["paused_fd_targets"] = paused_targets
         result["calls"] = calls
         result["fd_targets"] = targets
         result["failed_calls"] = failed_calls[:10]
+        result["clean_exit"] = early is None and server.returncode == 0 and stop_exit_code == 0
         if failed_calls:
             result["ok"] = False
             result["failures"].append(f"{len(failed_calls)} client calls failed")
+        if early is None and not result["clean_exit"]:
+            result["ok"] = False
+            result["failures"].append(
+                f"live server did not exit cleanly (stop={stop_exit_code}, server={server.returncode})"
+            )
         return result
 
 
@@ -325,6 +493,16 @@ def soak_graph(binary, duration, limits):
         failures = run_peak_violations(peaks, limits)
         if failed_runs:
             failures.append(f"{len(failed_runs)} graph runs failed")
+        third = len(peaks) // 3
+        first_third_peak = (
+            [max(p[i] for p in peaks[:third]) for i in range(3)] if third else None
+        )
+        middle_third_peak = (
+            [max(p[i] for p in peaks[third : 2 * third]) for i in range(3)] if third else None
+        )
+        last_third_peak = (
+            [max(p[i] for p in peaks[2 * third :]) for i in range(3)] if third else None
+        )
         return {
             "scenario": "graph",
             "ok": not failures,
@@ -333,6 +511,9 @@ def soak_graph(binary, duration, limits):
             "failures": failures,
             "first_peak": peaks[0] if peaks else None,
             "last_peak": peaks[-1] if peaks else None,
+            "first_third_peak": first_third_peak,
+            "middle_third_peak": middle_third_peak,
+            "last_third_peak": last_third_peak,
         }
 
 
@@ -365,8 +546,10 @@ def finish(name, samples, early, status, warmup, interval, limits):
         "exit_status": status,
         "failures": failures,
         "samples": len(samples),
+        "warmup_index": warmup_index,
         "baseline": samples[warmup_index] if len(samples) > warmup_index else None,
         "last": samples[-1] if samples else None,
+        "summary": summarize(samples, warmup_index, interval),
         "timeline": [
             [round(index * interval, 1), rss_kb, threads, fds]
             for index, (rss_kb, threads, fds) in enumerate(samples)

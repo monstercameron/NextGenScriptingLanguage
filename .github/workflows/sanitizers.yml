@@ -28,15 +28,20 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Set up the Miri sysroot
         run: cargo +nightly miri setup
-      - name: Run pure-module unit tests under Miri
+      - name: Run pure-module unit tests under Miri (strict isolation)
         env:
-          # Isolation is off so the diagnostics tests that read the working directory
-          # run; these filters only select pure modules.
-          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation
+          MIRIFLAGS: -Zmiri-strict-provenance
         run: |
-          for filter in parser:: diagnostics:: contracts:: applets::env_file::; do
+          for filter in parser:: contracts:: applets::env_file::; do
             cargo +nightly miri test --locked --lib "$filter"
           done
+      - name: Run diagnostics unit tests under Miri (cwd allowed)
+        env:
+          # diagnostics:: calls std::env::current_dir(), which triggers Miri's
+          # getcwd error when isolation is enabled; keep strict isolation on
+          # for the other pure modules above.
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation
+        run: cargo +nightly miri test --locked --lib 'diagnostics::'
   asan:
     name: AddressSanitizer
     runs-on: ubuntu-24.04
@@ -77,3 +82,31 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run library unit tests under ThreadSanitizer
         run: cargo +nightly test -Zbuild-std --locked --target x86_64-unknown-linux-gnu --lib
+  report-failure:
+    name: Report scheduled sanitizer failure
+    if: failure() && github.event_name == 'schedule'
+    needs: [miri, asan, tsan]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE_TITLE: "Nightly sanitizer failure tracking"
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      COMMIT_SHA: ${{ github.sha }}
+      MIRI_RESULT: ${{ needs.miri.result }}
+      ASAN_RESULT: ${{ needs.asan.result }}
+      TSAN_RESULT: ${{ needs.tsan.result }}
+    steps:
+      - name: Open or comment on tracking issue
+        run: |
+          set -euo pipefail
+          body="Scheduled nightly sanitizer run failed at commit \`${COMMIT_SHA}\`.\n\n- miri: \`${MIRI_RESULT}\`\n- asan: \`${ASAN_RESULT}\`\n- tsan: \`${TSAN_RESULT}\`\n\nRun: ${RUN_URL}"
+          body="$(printf '%b' "$body")"
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 50 --json number,title --jq "map(select(.title == \"${ISSUE_TITLE}\")) | .[0].number // empty")"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$body"
+          fi

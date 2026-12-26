@@ -324,6 +324,9 @@ pub(super) fn run(shared: Arc<Shared>, options: RunOptions) {
                     }
                     state.changed("source_exhausted");
                     shared.wake.notify_all();
+                    let finished = producer.take();
+                    drop(state);
+                    join_producer(finished);
                     continue;
                 }
                 if state.status != "waiting" {
@@ -408,6 +411,7 @@ pub(super) fn run(shared: Arc<Shared>, options: RunOptions) {
         let mut state = shared.state.lock().unwrap();
         state.in_flight = false;
         state.active = None;
+        let mut session_to_cancel = None;
         match result {
             Ok((result, context)) => {
                 let mut candidate = state.doc.clone();
@@ -431,6 +435,9 @@ pub(super) fn run(shared: Arc<Shared>, options: RunOptions) {
                         }
                     }
                     if let Some(exit) = exit {
+                        if !final_node {
+                            session_to_cancel = Some(Arc::clone(&state.job_session));
+                        }
                         state.exit = Some(ExitRecord {
                             status: i32::from(exit.status),
                             message: exit.message,
@@ -460,6 +467,10 @@ pub(super) fn run(shared: Arc<Shared>, options: RunOptions) {
             }
         }
         shared.wake.notify_all();
+        drop(state);
+        if let Some(session) = session_to_cancel {
+            session.cancel();
+        }
     }
     join_producer(producer);
     let job_session = Arc::clone(&shared.state.lock().unwrap().job_session);

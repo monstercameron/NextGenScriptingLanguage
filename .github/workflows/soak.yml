@@ -40,3 +40,29 @@ jobs:
           path: target/soak-${{ matrix.scenario }}.json
           if-no-files-found: ignore
           retention-days: 30
+  report-failure:
+    name: Report scheduled soak failure
+    if: failure() && github.event_name == 'schedule'
+    needs: [soak]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE_TITLE: "Nightly soak failure tracking"
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      COMMIT_SHA: ${{ github.sha }}
+      SOAK_RESULT: ${{ needs.soak.result }}
+    steps:
+      - name: Open or comment on tracking issue
+        run: |
+          set -euo pipefail
+          body="Scheduled nightly soak failed (result: ${SOAK_RESULT}) at commit \`${COMMIT_SHA}\`.\n\nRun: ${RUN_URL}"
+          body="$(printf '%b' "$body")"
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 50 --json number,title --jq "map(select(.title == \"${ISSUE_TITLE}\")) | .[0].number // empty")"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$body"
+          fi

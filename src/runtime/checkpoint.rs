@@ -324,6 +324,7 @@ struct ActiveJournalRecorder {
     generation: u64,
     snapshot: Option<JournalDisk>,
     processes: Vec<ProcessRecord>,
+    pending_emission: Option<PendingEmission>,
     failed: bool,
 }
 
@@ -336,6 +337,7 @@ impl ActiveJournalRecorder {
             generation: 0,
             snapshot: None,
             processes: Vec::new(),
+            pending_emission: None,
             failed: false,
         }
     }
@@ -758,7 +760,7 @@ pub(crate) fn kill_recorded_orphans(
     ) {
         return Ok(Vec::new());
     }
-    let mut disk: JournalDisk =
+    let mut disk: JournalDiskWire =
         serde_json::from_str(body).context("checkpoint journal is malformed or corrupt")?;
     if serialized_digest(&disk)? != envelope.checksum {
         bail!("checkpoint journal checksum mismatch");
@@ -1264,6 +1266,72 @@ fn is_zero_offset(value: &u64) -> bool {
     *value == 0
 }
 
+/// Maximum raw payload bytes inlined directly in `journal.json`'s
+/// `pending_emission` entry (matching `MAX_PENDING_LISTENER_BYTES`).
+pub const MAX_PENDING_EMISSION_BYTES: usize = 4 * 1024 * 1024;
+
+/// Delivery lifecycle state for a service handler's durable emission intent (#538).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmissionDeliveryState {
+    /// Output payload and digest were durably recorded before downstream emission.
+    PendingDelivery,
+    /// Output was delivered to the downstream sink and committed with `emitted_sha256`.
+    Delivered,
+}
+
+/// Durable outbox entry persisted before emitting service handler output so a
+/// crash between handler completion and downstream delivery can be inspected,
+/// recovered, and deduplicated on resume (#538).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingEmission {
+    pub sha256: String,
+    pub length: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
+    pub state: EmissionDeliveryState,
+    /// Inline output bytes when `bytes.len() <= MAX_PENDING_EMISSION_BYTES`.
+    /// Omitted for empty payloads and for oversized payloads backed by `blob`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "bytes_base64")]
+    pub bytes: Vec<u8>,
+    /// Content-addressed blob backing payloads larger than `MAX_PENDING_EMISSION_BYTES`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blob: Option<BlobRef>,
+}
+
+fn validate_pending_emission(pending: &PendingEmission, mode: &str) -> Result<()> {
+    if !mode.starts_with("service:") {
+        bail!("checkpoint journal contains a pending emission outside service mode");
+    }
+    let valid_hash = pending.sha256.len() == 64
+        && pending
+            .sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+    if !valid_hash {
+        bail!("checkpoint journal pending emission digest is not a SHA-256 digest");
+    }
+    if pending.length > MAX_PENDING_EMISSION_BYTES as u64 {
+        if pending.blob.is_none() || !pending.bytes.is_empty() {
+            bail!("checkpoint journal pending emission exceeds inline byte limit");
+        }
+    } else if pending.blob.is_none() {
+        if pending.bytes.len() as u64 != pending.length {
+            bail!("checkpoint journal pending emission byte length mismatch");
+        }
+        if hex_digest(&pending.bytes) != pending.sha256 {
+            bail!("checkpoint journal pending emission digest mismatch");
+        }
+    }
+    if let Some(blob) = &pending.blob {
+        if blob.length != pending.length || blob.sha256 != pending.sha256 {
+            bail!("checkpoint journal pending emission blob reference mismatch");
+        }
+    }
+    Ok(())
+}
+
 /// The version 3 journal body. Completed nodes are not inline: `completed_count`
 /// lines of the completed-node log are committed, and `completed_chain` digests them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1285,6 +1353,31 @@ struct JournalDisk {
     failure_exit_code: Option<i32>,
 }
 
+/// Full on-disk v3–v6 body including optional `pending_emission` (#538).
+/// Kept separate from `JournalDisk` so `lane_v3_tests` continues to construct
+/// and verify the baseline v3 struct unchanged while reads and writes preserve
+/// `pending_emission` with identical canonical field ordering.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JournalDiskWire {
+    version: u32,
+    identity: Identity,
+    status: Status,
+    completed_count: usize,
+    completed_chain: String,
+    in_flight: Option<InFlightNode>,
+    snapshot: SnapshotRef,
+    error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    listener_cursor: Option<ListenerEventCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    emitted_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_emission: Option<PendingEmission>,
+}
+
 /// Borrow the large snapshot and identity while retaining the on-disk field order.
 #[derive(Serialize)]
 struct JournalDiskRef<'a> {
@@ -1302,6 +1395,8 @@ struct JournalDiskRef<'a> {
     emitted_sha256: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure_exit_code: &'a Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_emission: &'a Option<PendingEmission>,
 }
 
 /// The envelope around any version's body. The body stays raw, so the checksum is
@@ -1713,9 +1808,11 @@ impl Journal {
         }
         if options.resume {
             #[cfg(unix)]
-            let (mut data, log) = read_journal_parts_at(&directory_handle, &journal_path)?;
+            let (mut data, log, pending_emission) =
+                read_journal_parts_at_with_emission(&directory_handle, &journal_path)?;
             #[cfg(not(unix))]
-            let (mut data, log) = read_journal_parts(&journal_path)?;
+            let (mut data, log, pending_emission) =
+                read_journal_parts_with_emission(&journal_path)?;
             // Only a legacy journal with an unkeyed digest may need a key created to
             // upgrade it; any other resume reads the existing key or fails naming it.
             let legacy_unkeyed =
@@ -1799,9 +1896,9 @@ impl Journal {
                 .with_context(|| format!("syncing directory {}", blobs_directory.display()))?;
             #[cfg(not(unix))]
             sync_directory(&blobs_directory)?;
-            let active_recorder = std::sync::Arc::new(std::sync::Mutex::new(
-                ActiveJournalRecorder::new(directory.clone()),
-            ));
+            let mut initial_recorder = ActiveJournalRecorder::new(directory.clone());
+            initial_recorder.pending_emission = pending_emission;
+            let active_recorder = std::sync::Arc::new(std::sync::Mutex::new(initial_recorder));
             let mut journal = Self {
                 directory,
                 #[cfg(unix)]
@@ -2018,7 +2115,7 @@ impl Journal {
         matches!(
             self.data.status,
             Status::Running | Status::Failed | Status::Interrupted
-        )
+        ) || self.has_pending_emission()
     }
 
     pub fn is_finished(&self) -> bool {
@@ -2486,6 +2583,9 @@ impl Journal {
         if self.data.identity.mode == "finite" {
             bail!("begin_execution is only valid for service checkpoints");
         }
+        if self.has_pending_emission() {
+            bail!("a pending emission must be delivered before beginning a new handler event");
+        }
         self.ensure_retry_allowed()?;
         if self
             .data
@@ -2909,22 +3009,185 @@ impl Journal {
         Ok(())
     }
 
-    /// Record that the service handler's output was delivered. The service calls
-    /// this right after the emit returns and before `finish`, so a restart that
-    /// finds the marker can skip re-emitting the same output.
-    pub fn record_emitted(&mut self, output: &[u8]) -> Result<()> {
+    fn pending_emission_cloned(&self) -> Option<PendingEmission> {
+        self.active_recorder
+            .lock()
+            .ok()
+            .and_then(|recorder| recorder.pending_emission.clone())
+    }
+
+    fn set_pending_emission_mem(
+        &self,
+        next: Option<PendingEmission>,
+    ) -> Result<Option<PendingEmission>> {
+        let mut recorder = self
+            .active_recorder
+            .lock()
+            .map_err(|_| anyhow!("checkpoint active recorder lock is poisoned"))?;
+        Ok(std::mem::replace(&mut recorder.pending_emission, next))
+    }
+
+    fn take_pending_emission_mem(&self) -> Result<Option<PendingEmission>> {
+        self.set_pending_emission_mem(None)
+    }
+
+    /// Return the durable pending emission intent for the current service handler, if any.
+    pub fn pending_emission(&self) -> Option<PendingEmission> {
+        self.pending_emission_cloned()
+    }
+
+    /// True when the journal holds a `pending_emission` entry.
+    pub fn has_pending_emission(&self) -> bool {
+        self.active_recorder
+            .lock()
+            .ok()
+            .is_some_and(|recorder| recorder.pending_emission.is_some())
+    }
+
+    /// True when the journal's `pending_emission` matches the exact length and SHA-256 of `output`.
+    #[allow(dead_code)]
+    pub fn pending_emission_matches(&self, output: &[u8]) -> bool {
+        let digest = hex_digest(output);
+        self.active_recorder
+            .lock()
+            .ok()
+            .and_then(|recorder| {
+                recorder.pending_emission.as_ref().map(|pending| {
+                    pending.length == output.len() as u64 && pending.sha256 == digest
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Read and integrity-check the payload bytes of the durable `pending_emission`.
+    /// Returns `Ok(None)` when no pending emission is recorded.
+    pub fn pending_emission_bytes(&self) -> Result<Option<Vec<u8>>> {
+        let Some(pending) = self.pending_emission_cloned() else {
+            return Ok(None);
+        };
+        let bytes = if let Some(blob) = &pending.blob {
+            #[cfg(unix)]
+            {
+                load_blob_at(
+                    &self.blobs_directory,
+                    &self.blobs_handle,
+                    blob,
+                    self.max_output_bytes,
+                )?
+            }
+            #[cfg(not(unix))]
+            {
+                load_blob(&self.blobs_directory, blob, self.max_output_bytes)?
+            }
+        } else {
+            pending.bytes
+        };
+        if bytes.len() as u64 != pending.length {
+            bail!("checkpoint journal pending emission byte length mismatch");
+        }
+        if hex_digest(&bytes) != pending.sha256 {
+            bail!("checkpoint journal pending emission digest mismatch");
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Durably record service handler output bytes, length, SHA-256 digest, and
+    /// optional listener sequence in `journal.json` with state `pending_delivery`
+    /// BEFORE emitting to stdout or a downstream sink (#538).
+    pub fn record_pending_emission(&mut self, output: &[u8]) -> Result<()> {
+        if self.data.identity.mode == "finite" {
+            bail!("pending emissions are only valid for service checkpoints");
+        }
+        if self.data.in_flight.is_some() {
+            bail!("cannot record pending emission while a checkpoint node is in flight");
+        }
+        if output.len() > self.max_output_bytes {
+            bail!(
+                "pending emission exceeds maximum output size of {} bytes",
+                self.max_output_bytes
+            );
+        }
+        let digest = hex_digest(output);
+        if self.data.emitted_sha256.as_deref() == Some(digest.as_str()) {
+            bail!("output was already delivered for this handler run");
+        }
+        if let Some(existing) = self.pending_emission_cloned() {
+            if existing.state == EmissionDeliveryState::PendingDelivery
+                && existing.sha256 == digest
+                && existing.length == output.len() as u64
+            {
+                return Ok(());
+            }
+            bail!("a different pending emission is already recorded in the checkpoint");
+        }
+        let (bytes, blob) = if output.len() <= MAX_PENDING_EMISSION_BYTES {
+            (output.to_vec(), None)
+        } else {
+            #[cfg(unix)]
+            let reference = store_blob_at(
+                &self.blobs_directory,
+                &self.blobs_handle,
+                output,
+                self.max_output_bytes,
+            )?;
+            #[cfg(not(unix))]
+            let reference = store_blob(&self.blobs_directory, output, self.max_output_bytes)?;
+            (Vec::new(), Some(reference))
+        };
+        let sequence = self
+            .data
+            .listener_cursor
+            .as_ref()
+            .filter(|cursor| cursor.accepted_sequence > 0)
+            .map(|cursor| cursor.accepted_sequence);
+        let entry = PendingEmission {
+            sha256: digest,
+            length: output.len() as u64,
+            sequence,
+            state: EmissionDeliveryState::PendingDelivery,
+            bytes,
+            blob,
+        };
+        let previous = self.set_pending_emission_mem(Some(entry))?;
+        if let Err(error) = self.persist() {
+            let _ = self.set_pending_emission_mem(previous);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Atomically clear `pending_emission` and record `emitted_sha256` in a
+    /// single durable `journal.json` write after downstream delivery succeeds (#538).
+    /// Fails closed if an active `pending_emission` exists for a different payload.
+    pub fn mark_emission_delivered(&mut self, output: &[u8]) -> Result<()> {
         if self.data.identity.mode == "finite" {
             bail!("output markers are only valid for service checkpoints");
         }
         if self.data.in_flight.is_some() {
             bail!("cannot record output while a checkpoint node is in flight");
         }
-        let previous = self.data.emitted_sha256.replace(hex_digest(output));
+        let digest = hex_digest(output);
+        if let Some(pending) = self.pending_emission_cloned() {
+            if pending.sha256 != digest || pending.length != output.len() as u64 {
+                bail!("delivered output does not match pending emission");
+            }
+        }
+        let previous_pending = self.take_pending_emission_mem()?;
+        let previous_emitted = self.data.emitted_sha256.replace(digest);
         if let Err(error) = self.persist() {
-            self.data.emitted_sha256 = previous;
+            let _ = self.set_pending_emission_mem(previous_pending);
+            self.data.emitted_sha256 = previous_emitted;
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Record that the service handler's output was delivered. Delegates to
+    /// [`Self::mark_emission_delivered`] so any staged `pending_emission` is
+    /// atomically cleared in the same journal write.
+    #[allow(dead_code)]
+    pub fn record_emitted(&mut self, output: &[u8]) -> Result<()> {
+        self.mark_emission_delivered(output)
     }
 
     /// True when the durable output marker names exactly this output.
@@ -2932,9 +3195,20 @@ impl Journal {
         self.data.emitted_sha256.as_deref() == Some(hex_digest(output).as_str())
     }
 
+    /// True when the service handler has already durably committed output delivery.
+    pub fn has_emitted_marker(&self) -> bool {
+        self.data.emitted_sha256.is_some()
+    }
+
     pub fn finish(&mut self) -> Result<()> {
         if self.data.in_flight.is_some() {
             bail!("cannot finish with a checkpoint node in flight");
+        }
+        if self
+            .pending_emission_cloned()
+            .is_some_and(|pending| pending.state == EmissionDeliveryState::PendingDelivery)
+        {
+            bail!("cannot finish with an undelivered pending emission");
         }
         let listener_commit = match self.data.listener_cursor.as_ref() {
             Some(cursor) if cursor.pending_sha256.is_some() => {
@@ -2956,6 +3230,7 @@ impl Journal {
         let previous_error = self.data.error.take();
         let previous_listener_cursor = self.data.listener_cursor.clone();
         let previous_emitted = self.data.emitted_sha256.take();
+        let previous_pending = self.take_pending_emission_mem()?;
         if let (Some((sequence, digest)), Some(cursor)) =
             (listener_commit, self.data.listener_cursor.as_mut())
         {
@@ -2973,6 +3248,7 @@ impl Journal {
             self.data.error = previous_error;
             self.data.listener_cursor = previous_listener_cursor;
             self.data.emitted_sha256 = previous_emitted;
+            let _ = self.set_pending_emission_mem(previous_pending);
             return Err(error);
         }
         self.collect_unreferenced_blobs();
@@ -2989,6 +3265,11 @@ impl Journal {
         if let Some(cache) = self.element_state_cache.as_ref() {
             for blob in cache.refs.values() {
                 retained.insert(blob.sha256.clone());
+            }
+        }
+        if let Some(pending) = self.pending_emission_cloned() {
+            if let Some(blob) = pending.blob {
+                retained.insert(blob.sha256);
             }
         }
         // Scan every retained line before deleting anything. If a log cannot be
@@ -3052,6 +3333,11 @@ impl Journal {
         if let Some(cache) = self.element_state_cache.as_ref() {
             for blob in cache.refs.values() {
                 retained.insert(blob.sha256.clone());
+            }
+        }
+        if let Some(pending) = self.pending_emission_cloned() {
+            if let Some(blob) = pending.blob {
+                retained.insert(blob.sha256);
             }
         }
         for name in [COMPLETED_LOG, "elements.jsonl"] {
@@ -3159,6 +3445,7 @@ impl Journal {
             });
             node
         });
+        let pending_emission = self.pending_emission_cloned();
         let body = JournalDiskRef {
             version: JOURNAL_VERSION,
             identity: &self.data.identity,
@@ -3171,6 +3458,7 @@ impl Journal {
             listener_cursor: &self.data.listener_cursor,
             emitted_sha256: &self.data.emitted_sha256,
             failure_exit_code: &self.data.failure_exit_code,
+            pending_emission: &pending_emission,
         };
         if let Err(error) = write_envelope(
             &self.directory,
@@ -3811,35 +4099,44 @@ pub(crate) fn fuzz_read_journal(path: &Path) -> Result<()> {
 }
 
 fn read_journal_parts(path: &Path) -> Result<(JournalData, CompletedLog)> {
+    read_journal_parts_with_emission(path).map(|(data, log, _)| (data, log))
+}
+
+fn read_journal_parts_with_emission(
+    path: &Path,
+) -> Result<(JournalData, CompletedLog, Option<PendingEmission>)> {
     #[cfg(unix)]
     {
         let parent = path
             .parent()
             .context("checkpoint journal has no directory")?;
         let pinned = open_pinned_directory(parent)?;
-        read_journal_parts_at(&pinned, path)
+        read_journal_parts_at_with_emission(&pinned, path)
     }
     #[cfg(not(unix))]
     {
         let file = open_journal_for_read(path)?;
-        read_journal_parts_file(file, path)
+        read_journal_parts_file_with_emission(file, path)
     }
 }
 
 #[cfg(unix)]
-fn read_journal_parts_at(directory: &File, path: &Path) -> Result<(JournalData, CompletedLog)> {
+fn read_journal_parts_at_with_emission(
+    directory: &File,
+    path: &Path,
+) -> Result<(JournalData, CompletedLog, Option<PendingEmission>)> {
     let name = path
         .file_name()
         .context("checkpoint journal has no file name")?;
     let file = open_journal_for_read_at(directory, name)?;
-    read_journal_parts_file(file, path, Some(directory))
+    read_journal_parts_file_with_emission(file, path, Some(directory))
 }
 
-fn read_journal_parts_file(
+fn read_journal_parts_file_with_emission(
     file: File,
     path: &Path,
     #[cfg(unix)] pinned_directory: Option<&File>,
-) -> Result<(JournalData, CompletedLog)> {
+) -> Result<(JournalData, CompletedLog, Option<PendingEmission>)> {
     #[cfg(unix)]
     let _ = path;
     restrict_file(&file)?;
@@ -3859,20 +4156,22 @@ fn read_journal_parts_file(
             "this checkpoint holds a graph run; resume it with `execute resume GRAPH --checkpoint DIR`"
         );
     }
-    let (data, log) = if version == LEGACY_JOURNAL_VERSION || version == INLINE_JOURNAL_VERSION {
+    let (data, log, pending_emission) = if version == LEGACY_JOURNAL_VERSION
+        || version == INLINE_JOURNAL_VERSION
+    {
         let data: JournalData =
             serde_json::from_str(body).context("checkpoint journal is malformed or corrupt")?;
         if serialized_digest(&data)? != envelope.checksum {
             bail!("checkpoint journal checksum mismatch");
         }
         let (_, log) = encode_completed_log(&data.completed)?;
-        (data, log)
+        (data, log, None)
     } else if version == SEGMENTED_JOURNAL_VERSION
         || version == ELEMENTS_JOURNAL_VERSION
         || version == STEP_ID_JOURNAL_VERSION
         || version == JOURNAL_VERSION
     {
-        let disk: JournalDisk =
+        let disk: JournalDiskWire =
             serde_json::from_str(body).context("checkpoint journal is malformed or corrupt")?;
         if serialized_digest(&disk)? != envelope.checksum {
             bail!("checkpoint journal checksum mismatch");
@@ -3902,12 +4201,15 @@ fn read_journal_parts_file(
             emitted_sha256: disk.emitted_sha256,
             failure_exit_code: disk.failure_exit_code,
         };
-        (data, log)
+        (data, log, disk.pending_emission)
     } else {
         bail!(
-            "unsupported checkpoint version {version}; this build reads versions {LEGACY_JOURNAL_VERSION} through {JOURNAL_VERSION}"
-        );
+                "unsupported checkpoint version {version}; this build reads versions {LEGACY_JOURNAL_VERSION} through {JOURNAL_VERSION}"
+            );
     };
+    if let Some(pending) = &pending_emission {
+        validate_pending_emission(pending, &data.identity.mode)?;
+    }
     if let Some(digest) = &data.emitted_sha256 {
         if !data.identity.mode.starts_with("service:") {
             bail!("checkpoint journal contains an output marker outside service mode");
@@ -3961,7 +4263,7 @@ fn read_journal_parts_file(
     {
         bail!("checkpoint journal contains an invalid in-flight node range");
     }
-    Ok((data, log))
+    Ok((data, log, pending_emission))
 }
 
 #[cfg_attr(unix, allow(dead_code))]
@@ -7165,6 +7467,191 @@ mod output_marker_tests {
             Journal::open_with_inputs(&options, &cwd, "service:trigger-hash", 1024, None).unwrap();
         assert!(journal.is_finished());
         assert!(!journal.emitted_matches(b"handled\n"));
+    }
+
+    fn service_options(temp: &tempfile::TempDir) -> (CheckpointOptions, std::path::PathBuf) {
+        let program_path = temp.path().join("flow.txt");
+        fs::write(&program_path, "workflow").unwrap();
+        let cwd = temp.path().join("work");
+        fs::create_dir(&cwd).unwrap();
+        (
+            CheckpointOptions {
+                directory: temp.path().join("checkpoint"),
+                program_path,
+                resume: false,
+                retry_uncertain: false,
+            },
+            cwd,
+        )
+    }
+
+    #[test]
+    fn legacy_journal_without_pending_emission_deserializes_cleanly() {
+        let temp = tempdir().unwrap();
+        let (mut options, cwd) = service_options(&temp);
+        let mut journal =
+            Journal::open_with_inputs(&options, &cwd, "service:trigger-hash", 1024, None).unwrap();
+        journal
+            .begin_execution_parts(
+                &cwd,
+                b"event\n",
+                [("result", &Value::String("event\n".to_owned()))],
+            )
+            .unwrap();
+        drop(journal);
+
+        let raw = fs::read_to_string(options.directory.join("journal.json")).unwrap();
+        assert!(!raw.contains("pending_emission"));
+        let envelope: JournalEnvelope = serde_json::from_str(&raw).unwrap();
+        let wire: JournalDiskWire = serde_json::from_str(envelope.data.get()).unwrap();
+        assert!(wire.pending_emission.is_none());
+
+        options.resume = true;
+        let journal =
+            Journal::open_with_inputs(&options, &cwd, "service:trigger-hash", 1024, None).unwrap();
+        assert!(journal.pending_emission().is_none());
+        assert!(!journal.has_pending_emission());
+    }
+
+    #[test]
+    fn pending_emission_survives_crash_before_delivery_and_recovers_bytes() {
+        let temp = tempdir().unwrap();
+        let (mut options, cwd) = service_options(&temp);
+        let payload = b"delivered-record\n";
+        let mut journal =
+            Journal::open_with_inputs(&options, &cwd, "service:trigger-hash", 1024, None).unwrap();
+        journal.set_listener_stream_offset(12);
+        journal
+            .begin_listener_event_parts(
+                &cwd,
+                b"event\n",
+                [("line", &Value::String("event\n".to_owned()))],
+            )
+            .unwrap();
+        journal.record_pending_emission(payload).unwrap();
+        // Idempotent re-recording of identical payload succeeds.
+        journal.record_pending_emission(payload).unwrap();
+        // Cannot start another handler or finish while output is pending delivery.
+        assert!(journal.finish().is_err());
+        assert!(journal
+            .begin_execution_parts(&cwd, b"next\n", std::iter::empty())
+            .is_err());
+        drop(journal);
+
+        // Inspect on-disk journal JSON directly.
+        let raw = fs::read_to_string(options.directory.join("journal.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            json["data"]["pending_emission"]["state"],
+            "pending_delivery"
+        );
+        assert_eq!(
+            json["data"]["pending_emission"]["sha256"],
+            hex_digest(payload)
+        );
+        assert_eq!(json["data"]["pending_emission"]["length"], payload.len());
+        assert_eq!(json["data"]["pending_emission"]["sequence"], 1);
+        assert!(json["data"]["emitted_sha256"].is_null());
+
+        // Simulate reopen/resume after crash between commit and emit.
+        options.resume = true;
+        let journal =
+            Journal::open_with_inputs(&options, &cwd, "service:trigger-hash", 1024, None).unwrap();
+        assert!(journal.has_pending());
+        assert!(journal.has_pending_emission());
+        assert!(journal.pending_emission_matches(payload));
+        let pending = journal.pending_emission().unwrap();
+        assert_eq!(pending.state, EmissionDeliveryState::PendingDelivery);
+        assert_eq!(pending.sequence, Some(1));
+        assert_eq!(journal.pending_emission_bytes().unwrap().unwrap(), payload);
+    }
+
+    #[test]
+    fn mark_emission_delivered_clears_pending_and_records_sha256_atomically() {
+        let temp = tempdir().unwrap();
+        let (mut options, cwd) = service_options(&temp);
+        let payload = b"atomic-out\n";
+        let mut journal =
+            Journal::open_with_inputs(&options, &cwd, "service:trigger-hash", 1024, None).unwrap();
+        journal
+            .begin_execution_parts(&cwd, b"event\n", std::iter::empty())
+            .unwrap();
+        journal.record_pending_emission(payload).unwrap();
+
+        // Mismatched delivery is rejected without clearing pending_emission.
+        assert!(journal.mark_emission_delivered(b"wrong\n").is_err());
+        assert!(journal.pending_emission_matches(payload));
+        assert!(!journal.emitted_matches(payload));
+
+        // Matching delivery atomically clears pending_emission and records emitted_sha256.
+        journal.mark_emission_delivered(payload).unwrap();
+        assert!(journal.pending_emission().is_none());
+        assert!(!journal.has_pending_emission());
+        assert!(journal.emitted_matches(payload));
+        // Duplicate emission after delivery is prevented.
+        assert!(journal.record_pending_emission(payload).is_err());
+        drop(journal);
+
+        let raw = fs::read_to_string(options.directory.join("journal.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(json["data"]["pending_emission"].is_null());
+        assert_eq!(json["data"]["emitted_sha256"], hex_digest(payload));
+
+        options.resume = true;
+        let mut journal =
+            Journal::open_with_inputs(&options, &cwd, "service:trigger-hash", 1024, None).unwrap();
+        assert!(journal.pending_emission().is_none());
+        assert!(journal.emitted_matches(payload));
+        assert!(journal.record_pending_emission(payload).is_err());
+        journal.finish().unwrap();
+        assert!(journal.is_finished());
+        assert!(!journal.emitted_matches(payload));
+    }
+
+    #[test]
+    fn failed_mark_emission_delivered_rolls_back_both_fields() {
+        let temp = tempdir().unwrap();
+        let (options, cwd) = service_options(&temp);
+        let payload = b"rollback-out\n";
+        let mut journal =
+            Journal::open_with_inputs(&options, &cwd, "service:trigger-hash", 1024, None).unwrap();
+        journal
+            .begin_execution_parts(&cwd, b"event\n", std::iter::empty())
+            .unwrap();
+        journal.record_pending_emission(payload).unwrap();
+
+        let journal_path = options.directory.join("journal.json");
+        let backup_path = temp.path().join("journal.bak");
+        fs::rename(&journal_path, &backup_path).unwrap();
+        fs::create_dir(&journal_path).unwrap();
+
+        let error = journal.mark_emission_delivered(payload).unwrap_err();
+        assert!(error.to_string().contains("checkpoint") || !error.to_string().is_empty());
+        assert!(journal.pending_emission_matches(payload));
+        assert!(!journal.emitted_matches(payload));
+
+        fs::remove_dir(&journal_path).unwrap();
+        fs::rename(&backup_path, &journal_path).unwrap();
+    }
+
+    #[test]
+    fn pending_emission_rejects_finite_mode_and_in_flight_node() {
+        let temp = tempdir().unwrap();
+        let (options, cwd) = service_options(&temp);
+        let mut finite = Journal::open_with_inputs(&options, &cwd, "finite", 1024, None).unwrap();
+        assert!(finite.record_pending_emission(b"x\n").is_err());
+        drop(finite);
+
+        let temp2 = tempdir().unwrap();
+        let (options2, cwd2) = service_options(&temp2);
+        let mut service =
+            Journal::open_with_inputs(&options2, &cwd2, "service:trigger-hash", 1024, None)
+                .unwrap();
+        service
+            .begin_execution_parts(&cwd2, b"e\n", std::iter::empty())
+            .unwrap();
+        service.begin_node("fp", 0, 1, 1, &cwd2, true).unwrap();
+        assert!(service.record_pending_emission(b"x\n").is_err());
     }
 }
 

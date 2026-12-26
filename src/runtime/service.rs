@@ -1,5 +1,5 @@
 //! Reuse a parsed body for interval ticks, calendar ticks, or streamed line events.
-use super::checkpoint::{CheckpointOptions, Journal};
+use super::checkpoint::{CheckpointOptions, EmissionDeliveryState, Journal};
 use super::resume;
 use super::*;
 use crate::schedule::{advance_cron_minute, read_cron_progress, write_cron_progress, CronSchedule};
@@ -386,6 +386,42 @@ fn fire(
         Input::Bytes(bytes) => bytes.len(),
         _ => 0,
     };
+    // Recover any handler output durably staged in `pending_emission` before a
+    // prior crash between handler completion and downstream delivery (#538).
+    if let Some(journal) = journal.as_deref_mut() {
+        if let Some(pending) = journal.pending_emission() {
+            stopped(signals)?;
+            resume::prepare(body, registry, journal)?;
+            stopped(signals)?;
+            let output = journal.pending_emission_bytes()?.unwrap_or_default();
+            if pending.state == EmissionDeliveryState::PendingDelivery
+                && !journal.emitted_matches(&output)
+            {
+                if let Err(error) = emit(&output, &signals.cancelled, signals.deadline) {
+                    if authorize_service_checkpoint(registry, &signals.sensitivity_floor()).is_ok()
+                    {
+                        let _ = journal.fail(
+                            &format!("{error:#}"),
+                            signals.cancelled.load(Ordering::Relaxed),
+                        );
+                    }
+                    return Err(error);
+                }
+                authorize_service_checkpoint(registry, &signals.sensitivity_floor())?;
+                journal.mark_emission_delivered(&output)?;
+            }
+            authorize_service_checkpoint(registry, &signals.sensitivity_floor())?;
+            journal.finish()?;
+            stopped(signals)?;
+            result.runs += 1;
+            trace_event(
+                options.trace,
+                signals,
+                || serde_json::json!({"event":"handler_end","run":result.runs,"elapsed_us":started.elapsed().as_micros(),"bytes":output.len()}),
+            )?;
+            return Ok(());
+        }
+    }
     let state_source = if let Some(journal) = journal.as_deref_mut() {
         if journal.has_pending() {
             stopped(signals)?;
@@ -453,12 +489,18 @@ fn fire(
     } else {
         run_finite(body, registry, options, signals, input, binding)?
     };
-    // A restart that finds the output marker of this handler already written
-    // skips the emit: the write completed before the crash, only finish was lost.
-    let already_emitted = journal
-        .as_deref()
-        .is_some_and(|journal| journal.emitted_matches(&finite.output));
+    // Record the output durably in `pending_emission` before emitting so a
+    // crash before delivery leaves the payload recoverable, and skip emitting
+    // on restart when `emitted_sha256` already confirms delivery (#538).
+    let already_emitted = journal.as_deref().is_some_and(|journal| {
+        journal.emitted_matches(&finite.output)
+            || (state_source == FiniteStateSource::Restore && journal.has_emitted_marker())
+    });
     if !already_emitted {
+        if let Some(journal) = journal.as_deref_mut() {
+            authorize_service_checkpoint(registry, &signals.sensitivity_floor())?;
+            journal.record_pending_emission(&finite.output)?;
+        }
         if let Err(error) = emit(&finite.output, &signals.cancelled, signals.deadline) {
             if let Some(journal) = journal.as_deref_mut() {
                 if authorize_service_checkpoint(registry, &signals.sensitivity_floor()).is_ok() {
@@ -472,7 +514,7 @@ fn fire(
         }
         if let Some(journal) = journal.as_deref_mut() {
             authorize_service_checkpoint(registry, &signals.sensitivity_floor())?;
-            journal.record_emitted(&finite.output)?;
+            journal.mark_emission_delivered(&finite.output)?;
         }
     }
     if let Some(journal) = journal {

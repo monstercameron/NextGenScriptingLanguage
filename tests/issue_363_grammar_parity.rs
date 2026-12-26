@@ -7,7 +7,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use flow::parser::{gbnf_grammar, parse};
+use flow::grammar_export::{
+    export_grammar, gbnf_with_catalog, json_grammar, lark_grammar, GrammarFormat,
+};
+use flow::manifest::Registry;
+use flow::parser::{gbnf_grammar, parse, GRAMMAR_FORMS};
 
 /// Leading keywords used by example statements that the generated grammar does
 /// not encode yet (blocks, options and the other forms in docs/grammar.md).
@@ -166,4 +170,115 @@ fn programs_made_only_of_covered_forms_are_accepted_by_the_parser() {
         rejected.is_empty(),
         "the parser rejects example programs the grammar covers: {rejected:#?}"
     );
+}
+
+#[test]
+fn lark_and_json_cover_the_same_example_keywords_as_gbnf() {
+    let gbnf = gbnf_grammar();
+    let lark = lark_grammar(None);
+    let json = json_grammar(None);
+    let json_rules = json["rules"].as_object().expect("JSON rules object");
+
+    let mut keywords = BTreeSet::new();
+    for (_, text) in example_programs() {
+        for keyword in statement_keywords(&text) {
+            keywords.insert(keyword.to_owned());
+        }
+    }
+
+    for keyword in &keywords {
+        let in_gbnf = is_covered(&gbnf, keyword);
+        let in_lark = is_covered(&lark, keyword);
+        let in_json = json_rules
+            .values()
+            .any(|body| body.as_str().is_some_and(|text| is_covered(text, keyword)));
+        assert_eq!(
+            in_gbnf, in_lark,
+            "GBNF and Lark disagree on coverage of keyword `{keyword}`"
+        );
+        assert_eq!(
+            in_gbnf, in_json,
+            "GBNF and JSON disagree on coverage of keyword `{keyword}`"
+        );
+    }
+
+    let forms = json["forms"].as_array().expect("JSON forms array");
+    assert_eq!(forms.len(), GRAMMAR_FORMS.len());
+    for (entry, form) in forms.iter().zip(GRAMMAR_FORMS.iter()) {
+        assert_eq!(entry["rule"], form.rule);
+        assert_eq!(entry["lark_rule"], form.rule.replace('-', "_"));
+        assert_eq!(entry["gbnf"], form.body);
+        assert_eq!(entry["example"], form.example);
+        assert!(
+            parse(form.example).is_ok(),
+            "example for `{}` failed to parse",
+            form.rule
+        );
+    }
+}
+
+#[test]
+fn catalog_exports_preserve_parity_across_formats() {
+    let registry = Registry::from_sources(&[
+        include_str!("../manifests/core.text_concat.json"),
+        include_str!("../manifests/core.text_trim_final_lf.json"),
+    ])
+    .expect("sample registry");
+
+    let gbnf = gbnf_with_catalog(&registry);
+    let lark = lark_grammar(Some(&registry));
+    let json = json_grammar(Some(&registry));
+    let json_text = export_grammar(GrammarFormat::Json, Some(&registry));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json_text).unwrap(),
+        json
+    );
+
+    for applet in registry.applet_names() {
+        assert!(
+            gbnf.contains(&format!("\"{applet}\"")),
+            "GBNF missing `{applet}`"
+        );
+        assert!(
+            lark.contains(&format!("\"{applet}\"")),
+            "Lark missing `{applet}`"
+        );
+        let in_json = json["catalog"]["applets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == applet);
+        assert!(in_json, "JSON catalog missing `{applet}`");
+    }
+
+    for manifest in registry.manifests().unwrap() {
+        for example in &manifest.examples {
+            assert!(
+                parse(&example.program).is_ok(),
+                "manifest example for `{}` failed to parse: {}",
+                manifest.name,
+                example.program
+            );
+        }
+    }
+
+    for form in GRAMMAR_FORMS {
+        let gbnf_prefix = format!("{} ::= ", form.rule);
+        let lark_prefix = format!("{}: ", form.rule.replace('-', "_"));
+        assert!(
+            gbnf.contains(&gbnf_prefix),
+            "catalog GBNF missing `{}`",
+            form.rule
+        );
+        assert!(
+            lark.contains(&lark_prefix),
+            "catalog Lark missing `{}`",
+            form.rule
+        );
+        assert!(
+            json["rules"].get(form.rule).is_some(),
+            "catalog JSON missing `{}`",
+            form.rule
+        );
+    }
 }

@@ -35,6 +35,7 @@ pub mod event_source;
 pub(crate) mod failpoint;
 pub mod format;
 pub mod github_actions;
+pub mod grammar_export;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "graph")]
 pub mod graph;

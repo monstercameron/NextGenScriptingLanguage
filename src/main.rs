@@ -38,6 +38,118 @@ struct FiniteCheckSnapshot {
     registry: Registry,
 }
 
+#[derive(Debug, Clone, Default)]
+struct CheckFixOptions {
+    allow_effects: bool,
+    dry_run: bool,
+    only_codes: std::collections::BTreeSet<String>,
+}
+
+struct CheckFixReport {
+    final_text: String,
+    applied: Vec<flow::diagnostics::AppliedFixRecord>,
+    diff: String,
+    refused_effects: Vec<serde_json::Value>,
+}
+
+fn parse_only_check_codes(raw: &str, out: &mut std::collections::BTreeSet<String>) -> Result<()> {
+    if raw.is_empty() {
+        bail!("--only requires at least one diagnostic code");
+    }
+    for part in raw.split(',') {
+        let code = part.trim();
+        if code.is_empty() {
+            bail!("--only contains an empty diagnostic code");
+        }
+        if code.starts_with('-') {
+            bail!("--only requires diagnostic codes, got `{code}`");
+        }
+        out.insert(code.to_owned());
+    }
+    Ok(())
+}
+
+/// Extract `check --fix[=effects]`, `--dry-run`, and `--only CODE[,CODE...]`
+/// before `parse_args`, normalizing `--fix=effects` to `--fix` so `Args.fix`
+/// stays unchanged.
+fn extract_check_fix_options(arguments: Vec<String>) -> Result<(Vec<String>, CheckFixOptions)> {
+    if arguments.first().map(String::as_str) != Some("check") {
+        return Ok((arguments, CheckFixOptions::default()));
+    }
+    let boundary = arguments
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap_or(arguments.len());
+    let mut filtered = Vec::with_capacity(arguments.len());
+    let mut saw_fix = false;
+    let mut allow_effects = false;
+    let mut dry_run = false;
+    let mut only_codes = std::collections::BTreeSet::new();
+    let mut index = 0;
+    while index < arguments.len() {
+        if index >= boundary {
+            filtered.extend(arguments[index..].iter().cloned());
+            break;
+        }
+        match arguments[index].as_str() {
+            "--fix" => {
+                if saw_fix {
+                    bail!("--fix may be specified only once");
+                }
+                saw_fix = true;
+                filtered.push(arguments[index].clone());
+            }
+            "--fix=effects" => {
+                if saw_fix {
+                    bail!("--fix may be specified only once");
+                }
+                saw_fix = true;
+                allow_effects = true;
+                filtered.push("--fix".to_owned());
+            }
+            value if value.starts_with("--fix=") => {
+                let mode = &value["--fix=".len()..];
+                bail!("--fix accepts no value or `=effects`, not {mode:?}");
+            }
+            "--dry-run" => {
+                if dry_run {
+                    bail!("--dry-run may be specified only once");
+                }
+                dry_run = true;
+            }
+            "--only" => {
+                index += 1;
+                let value = arguments
+                    .get(index)
+                    .ok_or_else(|| anyhow!("--only requires CODE[,CODE...]"))?;
+                if value.starts_with('-') {
+                    bail!("--only requires CODE[,CODE...], got `{value}`");
+                }
+                parse_only_check_codes(value, &mut only_codes)?;
+            }
+            value if value.starts_with("--only=") => {
+                parse_only_check_codes(&value["--only=".len()..], &mut only_codes)?;
+            }
+            _ => filtered.push(arguments[index].clone()),
+        }
+        index += 1;
+    }
+    if dry_run && !saw_fix {
+        bail!("--dry-run requires --fix or --fix=effects");
+    }
+    if !only_codes.is_empty() && !saw_fix {
+        bail!("--only requires --fix or --fix=effects");
+    }
+    Ok((
+        filtered,
+        CheckFixOptions {
+            allow_effects,
+            dry_run,
+            only_codes,
+        },
+    ))
+}
+
 #[derive(Debug)]
 struct RedactedRuntimeDiagnostic {
     message: String,
@@ -1024,6 +1136,7 @@ fn execute_arguments(arguments: Vec<String>) -> Result<()> {
             warm_forwarded_manifests,
         )?);
     }
+    let (arguments, fix_options) = extract_check_fix_options(arguments)?;
     let mut args = match parse_args(&arguments)? {
         Some(args) => args,
         None => return Ok(()),
@@ -1046,7 +1159,7 @@ fn execute_arguments(arguments: Vec<String>) -> Result<()> {
     }
 
     if args.command == "check" {
-        return check_cli(args);
+        return check_cli(args, fix_options);
     }
     execute_workflow(args, None)
 }
@@ -1055,10 +1168,10 @@ fn execute_arguments(arguments: Vec<String>) -> Result<()> {
 /// what it always printed. With several files, `--json` prints one JSON array of the
 /// per-file documents and `--json=compact` prints one document per line. The status is 1
 /// when any file fails, and each file is checked in its own pass.
-fn check_cli(args: Args) -> Result<()> {
+fn check_cli(args: Args, fix_options: CheckFixOptions) -> Result<()> {
     let (json, json_compact) = (args.json, args.json_compact);
     if args.extra_files.is_empty() {
-        let outcome = check_one(args)?;
+        let outcome = check_one(args, &fix_options)?;
         if let Some(report) = &outcome.report {
             print_check_report(report, json_compact)?;
         }
@@ -1077,7 +1190,7 @@ fn check_cli(args: Args) -> Result<()> {
         let mut one = args.clone();
         one.file = file.clone();
         one.extra_files = Vec::new();
-        match check_one(one) {
+        match check_one(one, &fix_options) {
             Ok(outcome) => {
                 failed |= outcome.failed;
                 reports.extend(outcome.report);
@@ -1140,17 +1253,25 @@ struct CheckOutcome {
 
 /// Checks the one file (or the standard input program) that `args` names. Plain output
 /// is printed here; a JSON report is returned for the caller to print.
-fn check_one(args: Args) -> Result<CheckOutcome> {
-    if args.fix {
-        apply_check_fixes(&args)?;
-    }
+fn check_one(args: Args, fix_options: &CheckFixOptions) -> Result<CheckOutcome> {
+    let fix_report = if args.fix {
+        Some(apply_check_fixes(&args, fix_options)?)
+    } else {
+        None
+    };
     {
         let json = args.json;
+        if let Some(report) = &fix_report {
+            if fix_options.dry_run && !json && !report.diff.is_empty() {
+                io::stdout().write_all(report.diff.as_bytes())?;
+            }
+        }
         let path = args.file.to_string_lossy().into_owned();
         let path_bytes = args.file.as_os_str().as_encoded_bytes().to_vec();
-        let source = match &args.stdin_source {
-            Some(text) => Some(text.clone()),
-            None => fs::read_to_string(&args.file).ok(),
+        let source = match (&fix_report, &args.stdin_source) {
+            (Some(report), _) => Some(report.final_text.clone()),
+            (None, Some(text)) => Some(text.clone()),
+            (None, None) => fs::read_to_string(&args.file).ok(),
         };
         #[cfg(not(feature = "screens"))]
         if source.as_deref().is_some_and(is_screen_source) {
@@ -1276,11 +1397,33 @@ fn check_one(args: Args) -> Result<CheckOutcome> {
         if github {
             github_annotations::write(&path, &diagnostics)?;
         } else {
-            report_value = Some(serde_json::json!({
+            let mut report = serde_json::json!({
                 "protocol": "execute.check/1", "validation": "static",
                 "ok": result.is_ok() && !has_static_error && !has_denied_warning, "path": path, "path_bytes": path_bytes,
                 "diagnostics": diagnostics
-            }));
+            });
+            if let Some(fix_report) = &fix_report {
+                if let Some(object) = report.as_object_mut() {
+                    object.insert(
+                        "applied".to_owned(),
+                        serde_json::to_value(&fix_report.applied)?,
+                    );
+                    object.insert(
+                        "diff".to_owned(),
+                        serde_json::Value::String(fix_report.diff.clone()),
+                    );
+                    if fix_options.dry_run {
+                        object.insert("dry_run".to_owned(), serde_json::Value::Bool(true));
+                    }
+                    if !fix_report.refused_effects.is_empty() {
+                        object.insert(
+                            "refused_effects".to_owned(),
+                            serde_json::Value::Array(fix_report.refused_effects.clone()),
+                        );
+                    }
+                }
+            }
+            report_value = Some(report);
         }
         Ok(CheckOutcome {
             failed: result.is_err() || has_static_error || has_denied_warning,
@@ -1441,37 +1584,101 @@ fn static_check_diagnostics(
     }
 }
 
-/// `check --fix`: applies the machine fixes of the check diagnostics for a few rounds and
-/// writes the file once, only when its text changed. A round is kept only when re-checking
-/// its text does not add diagnostics. The caller then runs the ordinary check on the result.
-fn apply_check_fixes(args: &Args) -> Result<()> {
-    const MAX_ROUNDS: usize = 3;
+/// `check --fix[=effects]`: applies machine fixes for a bounded number of rounds
+/// and writes the file atomically once when text changed (unless `--dry-run`).
+/// A round is kept only when re-checking its text does not add diagnostics.
+fn apply_check_fixes(args: &Args, fix_options: &CheckFixOptions) -> Result<CheckFixReport> {
+    const MAX_ROUNDS: usize = 5;
     let original = fs::read_to_string(&args.file)
         .with_context(|| format!("could not read workflow {}", args.file.display()))?;
     let mut text = original.clone();
-    let mut diagnostics = static_check_diagnostics(args, Some(text.clone())).0;
-    let mut applied_total = 0;
-    for _ in 0..MAX_ROUNDS {
-        let applied = flow::diagnostics::apply_machine_fixes(&text, &diagnostics);
-        if applied.applied.is_empty() {
-            break;
+    let (mut diagnostics, mut snapshot) = static_check_diagnostics(args, Some(text.clone()));
+    let mut applied_records: Vec<flow::diagnostics::AppliedFixRecord> = Vec::new();
+    let mut refused_effects: Vec<serde_json::Value> = Vec::new();
+    let options = flow::diagnostics::FixOptions {
+        allow_effects: fix_options.allow_effects,
+        only_codes: fix_options.only_codes.clone(),
+    };
+    if snapshot.is_some() {
+        for _ in 0..MAX_ROUNDS {
+            let registry = match &snapshot {
+                Some(snapshot) => &snapshot.registry,
+                None => break,
+            };
+            let result = flow::diagnostics::apply_machine_fixes_with_options(
+                &text,
+                &diagnostics,
+                registry,
+                &options,
+            );
+            refused_effects = result
+                .skipped
+                .iter()
+                .filter(|(_, reason)| {
+                    *reason == flow::diagnostics::MachineFixSkipReason::EffectfulStep
+                })
+                .filter_map(|(index, _)| diagnostics.get(*index))
+                .map(|diagnostic| {
+                    serde_json::json!({
+                        "code": diagnostic.code,
+                        "line": diagnostic.span.line,
+                        "message": diagnostic.message,
+                    })
+                })
+                .collect();
+            if result.applied.is_empty() {
+                break;
+            }
+            let (next, next_snapshot) = static_check_diagnostics(args, Some(result.text.clone()));
+            if next.len() > diagnostics.len() {
+                break;
+            }
+            for index in &result.applied {
+                if let Some(diagnostic) = diagnostics.get(*index) {
+                    if let Some(fix) = diagnostic.fixes.first() {
+                        applied_records.push(flow::diagnostics::AppliedFixRecord {
+                            code: diagnostic.code.clone(),
+                            message: fix.message.clone(),
+                            line: diagnostic.span.line,
+                            edits: fix.edits.clone(),
+                        });
+                    }
+                }
+            }
+            text = result.text;
+            diagnostics = next;
+            snapshot = next_snapshot;
         }
-        let next = static_check_diagnostics(args, Some(applied.text.clone())).0;
-        if next.len() > diagnostics.len() {
-            break;
-        }
-        applied_total += applied.applied.len();
-        text = applied.text;
-        diagnostics = next;
     }
-    if text != original {
+    let label = args.file.to_string_lossy();
+    let diff = flow::diagnostics::unified_diff(&label, &original, &text);
+    if !fix_options.dry_run && text != original {
         write_file_atomically(&args.file, text.as_bytes())?;
     }
-    eprintln!(
-        "applied {applied_total} machine fix(es) to {}",
-        args.file.display()
-    );
-    Ok(())
+    let applied_total = applied_records.len();
+    if !refused_effects.is_empty() {
+        eprintln!(
+            "refused {} fix(es) touching effectful step(s); re-run with --fix=effects to apply",
+            refused_effects.len()
+        );
+    }
+    if fix_options.dry_run {
+        eprintln!(
+            "would apply {applied_total} machine fix(es) to {}",
+            args.file.display()
+        );
+    } else {
+        eprintln!(
+            "applied {applied_total} machine fix(es) to {}",
+            args.file.display()
+        );
+    }
+    Ok(CheckFixReport {
+        final_text: text,
+        applied: applied_records,
+        diff,
+        refused_effects,
+    })
 }
 
 /// `execute grammar --format gbnf`: the statement grammar for GBNF-driven decoders.
@@ -4720,7 +4927,9 @@ fn manifest_candidates(executable: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 pub(crate) fn usage() -> &'static str {
-    "Usage: execute FILE_OR_FILE_URI [options] [-- ARG...]\n       execute <check|explain|inspect|run> FILE [options]\n       execute check --explain CODE\n       execute resume FILE (--checkpoint DIR | --from-record DIR) [options]\n       execute env PROGRAM --format bash\n       execute test | run-parts | show-run | replay | repl | repair | compile | checkpoint | help | attach | dap | daemon ...\n       execute applets <list|search|inspect|discover|match> [options]\n       execute modules <inspect|verify|lock> MANIFEST [options]\n       execute service generate <systemd|systemd-timer|launchd> FILE [options]\n       execute lsp [--stdio]\n       execute live <serve|read|create|update|delete|patch|control|send|event|wait|schema> ...\n       execute model <classify|judge|score|generate|extract> [options]\n       execute shim PROGRAM [--name NAME] [--out DIR] [--force]\n       execute grammar --format gbnf\n       execute doctor [--json]\n       execute fmt [--check] FILE\n       execute migrate scan [--home DIR] [--json]\n       execute --help, -h\n\nOptions (values are separate arguments):\n  --clear-env             Pass no ambient environment to native children\n  --env-allow NAMES       Pass only these child variables (comma-separated; repeatable)\n  --json                  Structured result for check or explain\n  --json=compact          One-line check result (check); several files print one line each\n  --stdin, -              Check program text from standard input (check; name it with --path NAME)\n  --path NAME             File name used for the standard input program in messages (check)\n  --fix                   Apply the machine fixes to the checked file, then report what remains (check)\n  --explain CODE          Explain a registered check diagnostic code\n  --resolve               Resolve quoted executables on PATH during check\n  --deny-warnings         Treat check warnings as errors\n  --explain-version 1|2   Select explain protocol (default 2); applies to reviews and confirmations\n  --input NAME=VALUE      Supply a declared program input (repeat for different names)\n  -- ARG...               Literal program arguments for declared positional inputs\n  --manifest-dir DIR      Applet manifest directory or legacy JSON file\n  --manifest-catalog FILE Packed manifest catalog (exclusive with --manifest-dir)\n  --execution-mode MODE   trusted or untrusted (default with policy)\n  --hardening MODE        Service generate hardening: derived, baseline or none\n  --filter NAME           Run only the test named NAME (test)\n  --capability-policy FILE Strict applet capability policy\n  --data-flow-policy FILE Origin and persistence grants\n  --cache-dir DIR         Cache directory (run/resume)\n  --checkpoint DIR        Durable checkpoint directory (run/resume)\n  --schedule-state FILE   Keep a triggered program's cron progress in FILE across restarts (run)\n  --retry-uncertain       Retry an invocation with an uncertain outcome
+    "Usage: execute FILE_OR_FILE_URI [options] [-- ARG...]\n       execute <check|explain|inspect|run> FILE [options]\n       execute check --explain CODE\n       execute resume FILE (--checkpoint DIR | --from-record DIR) [options]\n       execute env PROGRAM --format bash\n       execute test | run-parts | show-run | replay | repl | repair | compile | checkpoint | help | attach | dap | daemon ...\n       execute applets <list|search|inspect|discover|match> [options]\n       execute modules <inspect|verify|lock> MANIFEST [options]\n       execute service generate <systemd|systemd-timer|launchd> FILE [options]\n       execute lsp [--stdio]\n       execute live <serve|read|create|update|delete|patch|control|send|event|wait|schema> ...\n       execute model <classify|judge|score|generate|extract> [options]\n       execute shim PROGRAM [--name NAME] [--out DIR] [--force]\n       execute grammar --format gbnf\n       execute doctor [--json]\n       execute fmt [--check] FILE\n       execute migrate scan [--home DIR] [--json]\n       execute --help, -h\n\nOptions (values are separate arguments):\n  --clear-env             Pass no ambient environment to native children\n  --env-allow NAMES       Pass only these child variables (comma-separated; repeatable)\n  --json                  Structured result for check or explain\n  --json=compact          One-line check result (check); several files print one line each\n  --stdin, -              Check program text from standard input (check; name it with --path NAME)\n  --path NAME             File name used for the standard input program in messages (check)\n  --fix[=effects]         Apply machine fixes to the checked file; =effects allows effectful steps (check)
+  --dry-run               Preview --fix changes without modifying the file (check)
+  --only CODE[,CODE...]   Restrict --fix to the listed diagnostic codes; repeatable (check)\n  --explain CODE          Explain a registered check diagnostic code\n  --resolve               Resolve quoted executables on PATH during check\n  --deny-warnings         Treat check warnings as errors\n  --explain-version 1|2   Select explain protocol (default 2); applies to reviews and confirmations\n  --input NAME=VALUE      Supply a declared program input (repeat for different names)\n  -- ARG...               Literal program arguments for declared positional inputs\n  --manifest-dir DIR      Applet manifest directory or legacy JSON file\n  --manifest-catalog FILE Packed manifest catalog (exclusive with --manifest-dir)\n  --execution-mode MODE   trusted or untrusted (default with policy)\n  --hardening MODE        Service generate hardening: derived, baseline or none\n  --filter NAME           Run only the test named NAME (test)\n  --capability-policy FILE Strict applet capability policy\n  --data-flow-policy FILE Origin and persistence grants\n  --cache-dir DIR         Cache directory (run/resume)\n  --checkpoint DIR        Durable checkpoint directory (run/resume)\n  --schedule-state FILE   Keep a triggered program's cron progress in FILE across restarts (run)\n  --retry-uncertain       Retry an invocation with an uncertain outcome
   --now EPOCH             Pin the injectable clock time.now reads (run/resume; wins over EXECUTE_NOW)\n  --answers FILE          Test answers\n  --record FILE           Record a run\n  --from-record DIR       Replay a record's completed prefix (resume)\n  --what-if               Print plan and fingerprint without running\n  --confirm FINGERPRINT   Run only when the reviewed plan matches\n  --confirm-report FILE  Saved what-if report to diff when --confirm does not match (run)\n  --model-fixtures DIR    Replay model calls from DIR (run/resume/test; wins over EXECUTE_MODEL_FIXTURES / EXECUTE_MODEL_FIXTURE_DIR)\n  --fixture-dir DIR       Alias for --model-fixtures DIR (run/resume/test)\n  --record-fixtures DIR   Run live model calls and record fixtures into DIR (run/resume/test)\n  --model-budget BUDGET   Limit model calls, e.g. calls=50,tokens=200000 (run/resume; wins over EXECUTE_MODEL_BUDGET)\n  --allow CATEGORY        Approve an effect category in explain --json review only; not a runtime capability grant\n  --policy-header         Include the capability policy header in explain output\n  --format FORMAT         Output format: github or json\n  --single-instance FILE  Prevent concurrent runs with a lock\n  --control               Enable the live control socket for a run\n  --break-at LINE         Pause at a source line\n  --agent-policy FILE     Require this agent policy on the --control endpoint\n  --allow-unauthenticated Allow unauthenticated mutating --control operations\n  --daemon                Forward run through daemon\n  --json-errors           Emit structured errors on stderr (before --)\n  --version, -V           Print version\n  --headless              Run a UI once and print JSON state\n  --once                  Run one calendar activation and exit\n  --init                  Supervise worker as PID 1 (Unix)\n  --trace                 Print execution details to stderr\n  --max-output-bytes N    Maximum captured output bytes\n  --max-loop-iterations N  Maximum iterations per loop (default 1000000)\n  --max-runs N            Maximum trigger runs or interactive UI jobs\n  --missed-ticks POLICY   Trigger backlog policy\n  --max-catch-up N        Bound catch-up runs to 1..64\n  --calendar-dedup MODE   Calendar fold policy\n  --command-timeout-ms N  Maximum native pipeline lifetime\n  --fs-timeout-ms N  Maximum filesystem open/read wait (run/resume)\n  --total-timeout-ms N    Maximum workflow lifetime (run/resume)\n  --drain-timeout-ms N    Interrupt drain budget for run (default 10000 ms; expiry cancels)\n  --kill-grace-ms N       Grace between polite signal and SIGKILL (run/resume)\n  --max-record-bytes N    Maximum listener/stream record size\n  --events MODE           Graph terminal events: document or jsonl (run/resume; default jsonl for graphs with persistent nodes, document otherwise)"
 }
 

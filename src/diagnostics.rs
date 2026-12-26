@@ -3809,6 +3809,7 @@ fn is_contextual_header(tokens: &[Token<'_>]) -> bool {
     let word = |index: usize, expected: &str| matches!(tokens.get(index), Some(Token::Word(value)) if *value == expected);
     word(0, "define")
         || word(0, "accept")
+        || word(0, "produce")
         || word(0, "every")
         || (word(0, "on") && word(1, "schedule"))
         || (word(0, "listen") && word(1, "to"))
@@ -9772,6 +9773,7 @@ const SPAN_REQUIRED: &[&str] = &[
 ];
 const FIX_REQUIRED: &[&str] = &["message", "edits"];
 const EDIT_REQUIRED: &[&str] = &["replacement"];
+const RELATED_REQUIRED: &[&str] = &["message", "span"];
 
 /// Renders a check result, the object `check --json` writes, as one line of compact JSON.
 ///
@@ -9841,6 +9843,18 @@ fn compact_diagnostic(diagnostic: &JsonValue) -> JsonValue {
         compact.insert("span".to_owned(), compact_span(span));
     }
     compact_list(object, &mut compact, "fixes", |fix| compact_fix(fix, span));
+    compact_list(object, &mut compact, "related", compact_related);
+    JsonValue::Object(compact)
+}
+
+fn compact_related(related: &JsonValue) -> JsonValue {
+    let Some(object) = related.as_object() else {
+        return related.clone();
+    };
+    let mut compact = compact_object(object, RELATED_REQUIRED);
+    if let Some(span) = object.get("span") {
+        compact.insert("span".to_owned(), compact_span(span));
+    }
     JsonValue::Object(compact)
 }
 
@@ -10028,6 +10042,408 @@ fn crlf_newlines(replacement: &str) -> String {
 
 fn parses(source: &str) -> bool {
     parser::parse(source).is_ok()
+}
+
+/// Options controlling selective and effect-gated machine fix application.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FixOptions {
+    /// Allow fixes that touch effectful or mutating steps (`--fix=effects`).
+    pub allow_effects: bool,
+    /// When non-empty, apply only fixes attached to diagnostics whose code is listed (`--only`).
+    pub only_codes: BTreeSet<String>,
+}
+
+/// Record of one machine fix applied during `check --fix`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedFixRecord {
+    pub code: String,
+    pub message: String,
+    pub line: usize,
+    pub edits: Vec<TextEdit>,
+}
+
+/// Why a candidate fix was not applied by [`apply_machine_fixes_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineFixSkipReason {
+    /// An edit has a span outside the source or not on UTF-8 character boundaries.
+    InvalidSpan,
+    /// An edit overlaps an edit that was already applied (or another edit of the same fix).
+    Overlap,
+    /// Applying the fix would make a text that parses stop parsing.
+    ParseWorse,
+    /// The diagnostic code was excluded by `--only`.
+    Filtered,
+    /// The fix touches an effectful or mutating step and `--fix=effects` was not supplied.
+    EffectfulStep,
+}
+
+/// Result of applying machine-applicable fixes under [`FixOptions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineFixResult {
+    /// The source with every accepted fix applied; equal to the input when none applied.
+    pub text: String,
+    /// Indexes into the diagnostics slice whose first fix was applied, in application order.
+    pub applied: Vec<usize>,
+    /// Indexes of diagnostics whose first fix was skipped or refused, with the reason.
+    pub skipped: Vec<(usize, MachineFixSkipReason)>,
+}
+
+/// Returns `true` when any step on the source lines touched by `fix` is effectful or mutating.
+pub fn fix_touches_effectful_step(source: &str, fix: &SuggestedFix, registry: &Registry) -> bool {
+    let line_starts = LineStarts::new(source);
+    let mut touched_lines = BTreeSet::new();
+    for edit in &fix.edits {
+        let (start, end) = (edit.span.start_byte, edit.span.end_byte);
+        if source.get(start..end).is_none() {
+            continue;
+        }
+        let start_line = line_starts.position(source, start).0;
+        let last_byte = if end > start {
+            source[start..end]
+                .char_indices()
+                .next_back()
+                .map_or(start, |(relative, _)| start + relative)
+        } else {
+            start
+        };
+        let end_line = line_starts.position(source, last_byte).0;
+        for line in start_line..=end_line {
+            touched_lines.insert(line);
+        }
+    }
+    if touched_lines.is_empty() {
+        return false;
+    }
+    if let Ok(program) = parser::parse(source) {
+        let check_steps = |steps: &[Step]| {
+            steps.iter().any(|step| {
+                touched_lines.contains(&step.line) && step_is_effectful(&step.kind, registry)
+            })
+        };
+        if check_steps(&program.steps)
+            || program
+                .definitions
+                .values()
+                .any(|definition| check_steps(&definition.steps))
+        {
+            return true;
+        }
+    }
+    touched_lines.into_iter().any(|line| {
+        let words = line_words_from_start(source, line_starts.start(line));
+        let unquoted: Vec<&str> = words
+            .iter()
+            .filter(|(_, _, _, quoted)| !*quoted)
+            .map(|(text, _, _, _)| text.as_str())
+            .collect();
+        matches!(
+            unquoted.as_slice(),
+            ["then", "save" | "append", ..]
+                | ["launch", "detached", ..]
+                | ["hand", "over", ..]
+                | ["spawn", ..]
+                | ["cancel", ..]
+                | ["use", "environment", ..]
+        ) || unquoted.windows(3).any(|window| {
+            matches!(
+                window,
+                ["and", "stderr", "to"] | ["and", "stderr", "appended"]
+            )
+        })
+    })
+}
+
+fn step_is_effectful(kind: &StepKind, registry: &Registry) -> bool {
+    match kind {
+        StepKind::Save { .. }
+        | StepKind::Append { .. }
+        | StepKind::HandOver
+        | StepKind::LaunchDetached { .. }
+        | StepKind::Environment { .. }
+        | StepKind::SpawnJob { .. }
+        | StepKind::CancelJob { .. } => true,
+        StepKind::Redirect { target, .. } => matches!(
+            target,
+            crate::ast::RedirectTarget::StderrFile | crate::ast::RedirectTarget::StderrAppend
+        ),
+        StepKind::Invoke { call, .. } | StepKind::CallProgram { call, .. } => {
+            invocation_is_effectful(call, registry)
+        }
+        StepKind::IfCommand { call, .. } => invocation_is_effectful(call, registry),
+        StepKind::Loop {
+            kind: crate::ast::LoopKind::WhileCommand { call, .. },
+            ..
+        } => invocation_is_effectful(call, registry),
+        StepKind::TaskGroup { tasks, .. } => tasks
+            .iter()
+            .any(|call| invocation_is_effectful(call, registry)),
+        _ => false,
+    }
+}
+
+fn invocation_is_effectful(call: &Invocation, registry: &Registry) -> bool {
+    if call.direct {
+        return false;
+    }
+    let Ok(manifest) = registry.resolve_call(call) else {
+        return false;
+    };
+    let Some(contract) = manifest.execution_contract() else {
+        return false;
+    };
+    !crate::contracts::effects_are_read_only(&contract.effects)
+}
+
+/// Apply the first (most likely) machine-applicable fix of each diagnostic to `source`,
+/// enforcing optional diagnostic code filtering and effect-safety gating.
+pub fn apply_machine_fixes_with_options(
+    source: &str,
+    diagnostics: &[Diagnostic],
+    registry: &Registry,
+    options: &FixOptions,
+) -> MachineFixResult {
+    let crlf = source.contains("\r\n");
+    let mut candidates: Vec<(usize, &SuggestedFix)> = Vec::new();
+    let mut skipped = Vec::new();
+    for (index, diagnostic) in diagnostics.iter().enumerate() {
+        let Some(fix) = diagnostic.fixes.first() else {
+            continue;
+        };
+        if !options.only_codes.is_empty() && !options.only_codes.contains(&diagnostic.code) {
+            skipped.push((index, MachineFixSkipReason::Filtered));
+            continue;
+        }
+        if !options.allow_effects && fix_touches_effectful_step(source, fix, registry) {
+            skipped.push((index, MachineFixSkipReason::EffectfulStep));
+            continue;
+        }
+        candidates.push((index, fix));
+    }
+    candidates.sort_by_key(|(index, fix)| {
+        let first = fix
+            .edits
+            .iter()
+            .map(|edit| edit.span.start_byte)
+            .min()
+            .unwrap_or(usize::MAX);
+        (first, *index)
+    });
+
+    let mut current = source.to_owned();
+    let mut accepted: Vec<(usize, usize, String)> = Vec::new();
+    let mut applied = Vec::new();
+    for (index, fix) in candidates {
+        let mut edits: Vec<(usize, usize, String)> = Vec::with_capacity(fix.edits.len());
+        let mut reason = None;
+        for edit in &fix.edits {
+            let (start, end) = (edit.span.start_byte, edit.span.end_byte);
+            if source.get(start..end).is_none() {
+                reason = Some(MachineFixSkipReason::InvalidSpan);
+                break;
+            }
+            let replacement = if crlf {
+                crlf_newlines(&edit.replacement)
+            } else {
+                edit.replacement.clone()
+            };
+            edits.push((start, end, replacement));
+        }
+        if reason.is_none() {
+            let overlaps_fix = edits.iter().enumerate().any(|(position, (start, end, _))| {
+                edits[position + 1..]
+                    .iter()
+                    .any(|(other_start, other_end, _)| {
+                        edits_overlap((*start, *end), (*other_start, *other_end))
+                    })
+            });
+            let overlaps_applied = edits.iter().any(|(start, end, _)| {
+                accepted.iter().any(|(other_start, other_end, _)| {
+                    edits_overlap((*start, *end), (*other_start, *other_end))
+                })
+            });
+            if overlaps_fix || overlaps_applied {
+                reason = Some(MachineFixSkipReason::Overlap);
+            }
+        }
+        if reason.is_none() {
+            let mut combined = accepted.clone();
+            combined.extend(edits.iter().cloned());
+            let candidate = splice(source, &combined);
+            if parses(&candidate) || !parses(&current) {
+                accepted = combined;
+                current = candidate;
+                applied.push(index);
+            } else {
+                reason = Some(MachineFixSkipReason::ParseWorse);
+            }
+        }
+        if let Some(reason) = reason {
+            skipped.push((index, reason));
+        }
+    }
+    skipped.sort_by_key(|(index, _)| *index);
+    MachineFixResult {
+        text: current,
+        applied,
+        skipped,
+    }
+}
+
+/// Render a unified diff between `original` and `modified` using `label` for the
+/// `---`/`+++` headers. Returns an empty string when the two texts are identical.
+pub fn unified_diff(label: &str, original: &str, modified: &str) -> String {
+    if original == modified {
+        return String::new();
+    }
+    let old_lines: Vec<&str> = original.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = modified.split_inclusive('\n').collect();
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Op {
+        Equal(usize, usize),
+        Delete(usize),
+        Insert(usize),
+    }
+    let mut ops = Vec::with_capacity(old_lines.len() + new_lines.len());
+    for i in 0..prefix {
+        ops.push(Op::Equal(i, i));
+    }
+    if old_mid.len().saturating_mul(new_mid.len()) <= 250_000 {
+        let m = old_mid.len();
+        let n = new_mid.len();
+        let width = n + 1;
+        let mut lcs = vec![0usize; (m + 1) * width];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                lcs[i * width + j] = if old_mid[i] == new_mid[j] {
+                    lcs[(i + 1) * width + (j + 1)] + 1
+                } else {
+                    lcs[(i + 1) * width + j].max(lcs[i * width + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                ops.push(Op::Equal(prefix + i, prefix + j));
+                i += 1;
+                j += 1;
+            } else if lcs[(i + 1) * width + j] >= lcs[i * width + (j + 1)] {
+                ops.push(Op::Delete(prefix + i));
+                i += 1;
+            } else {
+                ops.push(Op::Insert(prefix + j));
+                j += 1;
+            }
+        }
+        while i < m {
+            ops.push(Op::Delete(prefix + i));
+            i += 1;
+        }
+        while j < n {
+            ops.push(Op::Insert(prefix + j));
+            j += 1;
+        }
+    } else {
+        for i in 0..old_mid.len() {
+            ops.push(Op::Delete(prefix + i));
+        }
+        for j in 0..new_mid.len() {
+            ops.push(Op::Insert(prefix + j));
+        }
+    }
+    let old_tail = old_lines.len() - suffix;
+    let new_tail = new_lines.len() - suffix;
+    for k in 0..suffix {
+        ops.push(Op::Equal(old_tail + k, new_tail + k));
+    }
+    const CONTEXT: usize = 3;
+    let change_indices: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| (!matches!(op, Op::Equal(_, _))).then_some(idx))
+        .collect();
+    if change_indices.is_empty() {
+        return String::new();
+    }
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    let mut start = change_indices[0].saturating_sub(CONTEXT);
+    let mut end = (change_indices[0] + CONTEXT + 1).min(ops.len());
+    for &idx in &change_indices[1..] {
+        let next_start = idx.saturating_sub(CONTEXT);
+        let next_end = (idx + CONTEXT + 1).min(ops.len());
+        if next_start <= end {
+            end = next_end;
+        } else {
+            hunks.push((start, end));
+            start = next_start;
+            end = next_end;
+        }
+    }
+    hunks.push((start, end));
+
+    let mut out = String::new();
+    out.push_str(&format!("--- a/{label}\n+++ b/{label}\n"));
+    let push_line = |out: &mut String, prefix_char: char, line: &str| {
+        out.push(prefix_char);
+        out.push_str(line);
+        if !line.ends_with('\n') {
+            out.push_str("\n\\ No newline at end of file\n");
+        }
+    };
+    let mut old_pos = 0usize;
+    let mut new_pos = 0usize;
+    let mut op_cursor = 0usize;
+    for (hunk_start, hunk_end) in hunks {
+        while op_cursor < hunk_start {
+            match ops[op_cursor] {
+                Op::Equal(_, _) => {
+                    old_pos += 1;
+                    new_pos += 1;
+                }
+                Op::Delete(_) => old_pos += 1,
+                Op::Insert(_) => new_pos += 1,
+            }
+            op_cursor += 1;
+        }
+        let slice = &ops[hunk_start..hunk_end];
+        let old_count = slice
+            .iter()
+            .filter(|op| matches!(op, Op::Equal(_, _) | Op::Delete(_)))
+            .count();
+        let new_count = slice
+            .iter()
+            .filter(|op| matches!(op, Op::Equal(_, _) | Op::Insert(_)))
+            .count();
+        let old_start = if old_count == 0 { old_pos } else { old_pos + 1 };
+        let new_start = if new_count == 0 { new_pos } else { new_pos + 1 };
+        out.push_str(&format!(
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+        ));
+        for op in slice {
+            match *op {
+                Op::Equal(o, _) => push_line(&mut out, ' ', old_lines[o]),
+                Op::Delete(o) => push_line(&mut out, '-', old_lines[o]),
+                Op::Insert(n) => push_line(&mut out, '+', new_lines[n]),
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -11269,6 +11685,12 @@ mod tests {
         let mut spread_value = original_manifest.clone();
         spread_value["parameters"]["models"] =
             json!({"type":"list","items":"string","required":true});
+        if let Some(inputs) = spread_value["contract"]["ports"]["inputs"].as_object_mut() {
+            inputs.insert(
+                "models".into(),
+                json!({"schema":{"type":"list","items":{"type":"text"}},"delivery":"single"}),
+            );
+        }
         spread_value["arguments"] = json!([
             {"literal":"extract"},
             {"literal":"--model"},
@@ -12387,5 +12809,222 @@ mod tests {
                 "{label}: unexpected diagnostic in {diagnostics:#?}"
             );
         }
+    }
+
+    #[test]
+    fn compact_diagnostic_compacts_related_spans() {
+        let utf8_path = "/tmp/caller.program";
+        let utf8_bytes = utf8_path.as_bytes().to_vec();
+        let non_utf8_bytes = vec![b'/', 0xff, b'c'];
+        let report = json!({
+            "protocol": "execute.check/1",
+            "validation": "static",
+            "ok": false,
+            "path": "/tmp/callee.program",
+            "path_bytes": "/tmp/callee.program".as_bytes().to_vec(),
+            "diagnostics": [{
+                "severity": "error",
+                "code": "check.undefined_name",
+                "message": "undefined",
+                "related": [
+                    {
+                        "message": "called from utf8",
+                        "span": {
+                            "start_byte": 0,
+                            "end_byte": 4,
+                            "line": 1,
+                            "column": 1,
+                            "end_line": 1,
+                            "end_column": 5,
+                            "precision": "line",
+                            "path": utf8_path,
+                            "path_bytes": utf8_bytes
+                        }
+                    },
+                    {
+                        "message": "called from raw",
+                        "span": {
+                            "start_byte": 0,
+                            "end_byte": 4,
+                            "line": 2,
+                            "column": 1,
+                            "end_line": 2,
+                            "end_column": 5,
+                            "precision": "line",
+                            "path": "/c",
+                            "path_bytes": non_utf8_bytes
+                        }
+                    }
+                ]
+            }]
+        });
+        let compact: JsonValue = serde_json::from_str(&render_check_compact(&report)).unwrap();
+        let related = compact["diagnostics"][0]["related"].as_array().unwrap();
+        assert_eq!(related[0]["span"]["path"], utf8_path);
+        assert!(related[0]["span"].get("path_bytes").is_none());
+        assert_eq!(related[1]["span"]["path_bytes"], json!(non_utf8_bytes));
+    }
+
+    #[test]
+    fn machine_fix_options_filter_codes_and_gate_effects() {
+        let writer = json!({
+            "name": "fixture.writer",
+            "binary": "fixture-writer",
+            "parameters": { "path": { "type": "string", "required": true } },
+            "arguments": [{ "parameter": "path" }],
+            "contract": {
+                "version": 1,
+                "backend": "command",
+                "lifecycle": { "kind": "oneshot" },
+                "capabilities": ["filesystem.write"],
+                "effects": ["filesystem.write"]
+            }
+        });
+        let reader = json!({
+            "name": "fixture.reader",
+            "binary": "fixture-reader",
+            "parameters": { "path": { "type": "string", "required": true } },
+            "arguments": [{ "parameter": "path" }],
+            "contract": {
+                "version": 1,
+                "backend": "command",
+                "lifecycle": { "kind": "oneshot" },
+                "capabilities": ["filesystem.read"],
+                "effects": ["filesystem.read"]
+            }
+        });
+        let registry = Registry::from_sources(&[writer.to_string(), reader.to_string()]).unwrap();
+        let source = concat!(
+            "accept target as text\n",
+            "run fixture.writer with path targe\n",
+            "run fixture.reader with path targe\n",
+        );
+        let diagnostics = analyze_source(source, &registry);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|d| d.code == "check.undefined_name")
+                .count(),
+            2,
+            "{diagnostics:#?}"
+        );
+
+        // Default options refuse the mutating writer fix and apply the read-only reader fix.
+        let safe = apply_machine_fixes_with_options(
+            source,
+            &diagnostics,
+            &registry,
+            &FixOptions::default(),
+        );
+        assert_eq!(
+            safe.text,
+            concat!(
+                "accept target as text\n",
+                "run fixture.writer with path targe\n",
+                "run fixture.reader with path target\n",
+            )
+        );
+        assert_eq!(safe.applied.len(), 1);
+        assert_eq!(safe.skipped.len(), 1);
+        assert_eq!(safe.skipped[0].1, MachineFixSkipReason::EffectfulStep);
+
+        // --fix=effects applies both fixes.
+        let effects = apply_machine_fixes_with_options(
+            source,
+            &diagnostics,
+            &registry,
+            &FixOptions {
+                allow_effects: true,
+                only_codes: BTreeSet::new(),
+            },
+        );
+        assert_eq!(
+            effects.text,
+            concat!(
+                "accept target as text\n",
+                "run fixture.writer with path target\n",
+                "run fixture.reader with path target\n",
+            )
+        );
+        assert_eq!(effects.applied.len(), 2);
+        assert!(effects.skipped.is_empty());
+
+        // --only with a non-matching code leaves the file unchanged.
+        let filtered = apply_machine_fixes_with_options(
+            source,
+            &diagnostics,
+            &registry,
+            &FixOptions {
+                allow_effects: true,
+                only_codes: BTreeSet::from(["applet.unknown".to_owned()]),
+            },
+        );
+        assert_eq!(filtered.text, source);
+        assert!(filtered.applied.is_empty());
+        assert_eq!(filtered.skipped.len(), 2);
+        assert!(filtered
+            .skipped
+            .iter()
+            .all(|(_, reason)| *reason == MachineFixSkipReason::Filtered));
+    }
+
+    #[test]
+    fn machine_fix_fallback_gates_save_missing_to_until_effects_allowed() {
+        let source = "use value \"hi\"\nthen save \"out.txt\"\n";
+        let registry = Registry::default();
+        let diagnostics = analyze_source(source, &registry);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == "parse.foreign.save_missing_to" && !d.fixes.is_empty()),
+            "{diagnostics:#?}"
+        );
+        let refused = apply_machine_fixes_with_options(
+            source,
+            &diagnostics,
+            &registry,
+            &FixOptions::default(),
+        );
+        assert_eq!(refused.text, source);
+        assert!(refused.applied.is_empty());
+        assert!(refused
+            .skipped
+            .iter()
+            .any(|(_, reason)| *reason == MachineFixSkipReason::EffectfulStep));
+
+        let allowed = apply_machine_fixes_with_options(
+            source,
+            &diagnostics,
+            &registry,
+            &FixOptions {
+                allow_effects: true,
+                only_codes: BTreeSet::new(),
+            },
+        );
+        assert_eq!(allowed.text, "use value \"hi\"\nthen save to \"out.txt\"\n");
+        assert_eq!(allowed.applied.len(), 1);
+    }
+
+    #[test]
+    fn unified_diff_renders_expected_hunks_and_edge_cases() {
+        assert_eq!(unified_diff("a.program", "same\n", "same\n"), "");
+        let diff = unified_diff(
+            "a1.program",
+            "accept greeting as text\nuse value greting\n",
+            "accept greeting as text\nuse value greeting\n",
+        );
+        assert_eq!(
+            diff,
+            "--- a/a1.program\n+++ b/a1.program\n@@ -1,2 +1,2 @@\n accept greeting as text\n-use value greting\n+use value greeting\n"
+        );
+        let no_nl = unified_diff("n.program", "a", "b");
+        assert!(no_nl.contains("-a\n\\ No newline at end of file\n"));
+        assert!(no_nl.contains("+b\n\\ No newline at end of file\n"));
+        let multi_old = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n";
+        let multi_new = "L1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nL12\n";
+        let multi = unified_diff("m.program", multi_old, multi_new);
+        assert_eq!(multi.matches("@@ ").count(), 2, "{multi}");
+        let insert = unified_diff("i.program", "a\nb\n", "a\ninserted\nb\n");
+        assert!(insert.contains("+inserted\n"), "{insert}");
     }
 }

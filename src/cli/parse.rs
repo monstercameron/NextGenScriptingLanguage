@@ -3,7 +3,7 @@
 use super::args::Args;
 use crate::{print_help, usage};
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
@@ -34,6 +34,8 @@ pub(crate) fn parse_args(arguments: &[String]) -> Result<Option<Args>> {
     let mut diagnostic_explain = None;
     let mut deny_warnings = false;
     let mut fix = false;
+    let mut fix_dry_run = false;
+    let mut fix_only: BTreeSet<String> = BTreeSet::new();
     let mut stdin = false;
     let mut stdin_path: Option<PathBuf> = None;
     let mut extra_files: Vec<PathBuf> = Vec::new();
@@ -158,6 +160,30 @@ pub(crate) fn parse_args(arguments: &[String]) -> Result<Option<Args>> {
                     bail!("--fix may be specified only once");
                 }
                 fix = true;
+            }
+            "--fix=effects" if command == "check" => {
+                if fix {
+                    bail!("--fix may be specified only once");
+                }
+                fix = true;
+            }
+            value if command == "check" && value.starts_with("--fix=") => {
+                let mode = &value["--fix=".len()..];
+                bail!("--fix accepts no value or `=effects`, not {mode:?}");
+            }
+            "--dry-run" if command == "check" => {
+                if fix_dry_run {
+                    bail!("--dry-run may be specified only once");
+                }
+                fix_dry_run = true;
+            }
+            "--only" if command == "check" => {
+                let codes = take_option_value(arguments, &mut index, "--only", "CODE[,CODE...]")?;
+                parse_only_codes(&codes, &mut fix_only)?;
+            }
+            value if command == "check" && value.starts_with("--only=") => {
+                let codes = &value["--only=".len()..];
+                parse_only_codes(codes, &mut fix_only)?;
             }
             "--explain-version" if command == "explain" || command == "run" => {
                 if explain_version.is_some() {
@@ -675,6 +701,12 @@ pub(crate) fn parse_args(arguments: &[String]) -> Result<Option<Args>> {
             (None, false) => return Err(anyhow!("missing workflow file\n{}", usage())),
         }
     };
+    if fix_dry_run && !fix {
+        bail!("--dry-run requires --fix or --fix=effects");
+    }
+    if !fix_only.is_empty() && !fix {
+        bail!("--only requires --fix or --fix=effects");
+    }
     if fix && (stdin || file.to_str() == Some("/dev/stdin")) {
         bail!(
             "--fix writes the program file back, so it cannot read the program from standard input"
@@ -871,6 +903,23 @@ fn parse_positive_usize(arguments: &[String], index: &mut usize, option: &str) -
     Ok(parsed)
 }
 
+fn parse_only_codes(raw: &str, out: &mut BTreeSet<String>) -> Result<()> {
+    if raw.is_empty() {
+        bail!("--only requires at least one diagnostic code");
+    }
+    for part in raw.split(',') {
+        let code = part.trim();
+        if code.is_empty() {
+            bail!("--only contains an empty diagnostic code");
+        }
+        if code.starts_with('-') {
+            bail!("--only requires diagnostic codes, got `{code}`");
+        }
+        out.insert(code.to_owned());
+    }
+    Ok(())
+}
+
 pub(crate) fn take_option_value(
     arguments: &[String],
     index: &mut usize,
@@ -1025,5 +1074,38 @@ mod tests {
             "state.json".to_owned(),
         ];
         assert!(parse_args(&check).is_err());
+    }
+
+    #[test]
+    fn check_fix_effects_dry_run_and_only_options_parse_and_validate() {
+        let valid = vec![
+            "check".to_owned(),
+            "workflow.program".to_owned(),
+            "--fix=effects".to_owned(),
+            "--dry-run".to_owned(),
+            "--only".to_owned(),
+            "check.undefined_name,applet.unknown".to_owned(),
+            "--only=parse.syntax".to_owned(),
+        ];
+        let parsed = parse_args(&valid)
+            .expect("fix options parse")
+            .expect("check args");
+        assert!(parsed.fix);
+
+        for invalid in [
+            vec!["check", "w.program", "--dry-run"],
+            vec!["check", "w.program", "--only", "check.undefined_name"],
+            vec!["check", "w.program", "--fix=bogus"],
+            vec!["check", "w.program", "--fix", "--fix=effects"],
+            vec!["check", "w.program", "--fix", "--only", ""],
+            vec!["check", "w.program", "--fix", "--only", "a,,b"],
+            vec!["check", "w.program", "--fix", "--dry-run", "--dry-run"],
+            vec!["check", "--stdin", "--fix=effects"],
+            vec!["run", "w.program", "--fix=effects"],
+            vec!["run", "w.program", "--dry-run"],
+        ] {
+            let args: Vec<String> = invalid.into_iter().map(str::to_owned).collect();
+            assert!(parse_args(&args).is_err(), "expected error for {args:?}");
+        }
     }
 }

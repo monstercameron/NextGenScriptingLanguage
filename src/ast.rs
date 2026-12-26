@@ -15,6 +15,131 @@ pub enum Value {
     Reference(String),
 }
 
+impl Value {
+    /// Estimate the heap bytes owned by this value's payload (excluding the
+    /// stack slot of `self`). Used for telemetry and verifying shared-payload
+    /// behavior without mutating runtime state.
+    pub fn estimated_heap_bytes(&self) -> usize {
+        match self {
+            Self::String(text) | Self::Reference(text) => text.capacity(),
+            Self::List(items) => items
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Value>())
+                .saturating_add(
+                    items
+                        .iter()
+                        .map(Self::estimated_heap_bytes)
+                        .fold(0usize, usize::saturating_add),
+                ),
+            Self::Record(fields) => fields.iter().fold(0usize, |acc, (key, value)| {
+                acc.saturating_add(key.capacity())
+                    .saturating_add(std::mem::size_of::<String>())
+                    .saturating_add(std::mem::size_of::<Value>())
+                    .saturating_add(value.estimated_heap_bytes())
+            }),
+            Self::Integer(_) | Self::Bool(_) | Self::Null | Self::Number(_) => 0,
+        }
+    }
+}
+
+/// An `Arc<Value>`-backed immutable shared payload wrapper with copy-on-write
+/// helpers. Cloning a `SharedValue` only increments the reference count,
+/// preserving `ast::Value` variant signatures for existing callers while
+/// avoiding deep payload clones across bindings, loops, and sub-scopes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SharedValue(Arc<Value>);
+
+impl SharedValue {
+    /// Wrap an existing `Arc<Value>` without cloning its payload.
+    pub fn from_arc(value: Arc<Value>) -> Self {
+        Self(value)
+    }
+
+    /// Borrow the underlying `Arc<Value>`.
+    pub fn as_arc(&self) -> &Arc<Value> {
+        &self.0
+    }
+
+    /// Consume this wrapper and return its underlying `Arc<Value>`.
+    pub fn into_arc(self) -> Arc<Value> {
+        self.0
+    }
+
+    /// Borrow the wrapped [`Value`].
+    pub fn as_value(&self) -> &Value {
+        self.0.as_ref()
+    }
+
+    /// Whether two handles point to the exact same `Arc` allocation.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Current strong reference count for the underlying payload allocation.
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
+    /// Move out the inner [`Value`] when uniquely owned, or clone it when shared.
+    pub fn into_owned_or_clone(self) -> Value {
+        Arc::unwrap_or_clone(self.0)
+    }
+
+    /// Obtain a mutable reference to the inner [`Value`], cloning the payload
+    /// only when shared with another handle (copy-on-write).
+    pub fn make_mut(&mut self) -> &mut Value {
+        Arc::make_mut(&mut self.0)
+    }
+
+    /// Estimate the heap bytes held by the shared payload allocation.
+    pub fn shared_bytes_estimate(&self) -> usize {
+        self.0.estimated_heap_bytes()
+    }
+}
+
+impl From<Value> for SharedValue {
+    fn from(value: Value) -> Self {
+        Self(Arc::new(value))
+    }
+}
+
+impl From<Arc<Value>> for SharedValue {
+    fn from(value: Arc<Value>) -> Self {
+        Self(value)
+    }
+}
+
+impl AsRef<Value> for SharedValue {
+    fn as_ref(&self) -> &Value {
+        self.as_value()
+    }
+}
+
+impl std::borrow::Borrow<Value> for SharedValue {
+    fn borrow(&self) -> &Value {
+        self.as_value()
+    }
+}
+
+impl std::ops::Deref for SharedValue {
+    type Target = Value;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_value()
+    }
+}
+
+impl PartialEq for SharedValue {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+// `Value` variants contain only types that satisfy full equivalence
+// (`serde_json::Number` stores integers or finite floats only).
+impl Eq for SharedValue {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Connection {
     Start,

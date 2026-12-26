@@ -1998,18 +1998,17 @@ fn validate_range(
                 .with_context(|| format!("line {}", step.line))?;
             let known_iterations = match kind {
                 crate::ast::LoopKind::Repeat { count } => {
-                    if let Ok(value) = resolve(count, &flow.known_values) {
-                        loops::repeat_count(&value).ok()
-                    } else {
-                        None
-                    }
+                    resolve_known_arc(count, &flow.known_values)
+                        .and_then(|value| loops::repeat_count(value.as_ref()).ok())
                 }
-                crate::ast::LoopKind::ForEach { values, .. } => resolve(values, &flow.known_values)
-                    .ok()
-                    .and_then(|value| match value {
-                        Value::List(items) => Some(items.len()),
-                        _ => None,
-                    }),
+                crate::ast::LoopKind::ForEach { values, .. } => {
+                    resolve_known_arc(values, &flow.known_values).and_then(|value| {
+                        match value.as_ref() {
+                            Value::List(items) => Some(items.len()),
+                            _ => None,
+                        }
+                    })
+                }
                 crate::ast::LoopKind::While { .. } | crate::ast::LoopKind::WhileCommand { .. } => {
                     None
                 }
@@ -2034,8 +2033,10 @@ fn validate_range(
                 body.known_values.remove(binding);
                 body.invariant.insert(binding.clone(), kind);
                 if known_iterations == Some(1) {
-                    if let Ok(Value::List(items)) = resolve(values, &flow.known_values) {
-                        body.bind_known_value(binding, items[0].clone());
+                    if let Some(value) = resolve_known_arc(values, &flow.known_values) {
+                        if let Value::List(items) = value.as_ref() {
+                            body.bind_known_value(binding, items[0].clone());
+                        }
                     }
                 }
             }
@@ -2563,10 +2564,10 @@ fn validate_range(
                     check_value(source, &flow.names)?;
                     // Resolve what is statically known so a selection that is
                     // already invalid can fail before earlier native effects.
-                    let known_value = resolve(source, &flow.known_values)
-                        .ok()
+                    let known_value = resolve_known_arc(source, &flow.known_values)
                         .map(|source| {
-                            crate::structured::take(pointer, &source, *kind, step.line).cloned()
+                            crate::structured::take(pointer, source.as_ref(), *kind, step.line)
+                                .cloned()
                         })
                         .transpose()?;
                     binding(
@@ -2598,15 +2599,14 @@ fn validate_range(
                         crate::structured::validate_pointer(pointer)?;
                     }
                     check_value(source, &flow.names)?;
-                    let known_value = resolve(pointer, &flow.known_values)
-                        .ok()
-                        .and_then(|pointer| match pointer {
-                            Value::String(pointer) => Some(pointer),
+                    let known_value = resolve_known_arc(pointer, &flow.known_values)
+                        .zip(resolve_known_arc(source, &flow.known_values))
+                        .and_then(|(pointer, source)| match pointer.as_ref() {
+                            Value::String(pointer) => Some(
+                                crate::structured::take(pointer, source.as_ref(), *kind, step.line)
+                                    .cloned(),
+                            ),
                             _ => None,
-                        })
-                        .zip(resolve(source, &flow.known_values).ok())
-                        .map(|(pointer, source)| {
-                            crate::structured::take(&pointer, &source, *kind, step.line).cloned()
                         })
                         .transpose()?;
                     binding(
@@ -3635,6 +3635,181 @@ fn resolve_known_arc(
         return bindings.get(name).cloned();
     }
     resolve(value, bindings).ok().map(std::sync::Arc::new)
+}
+
+/// An `Arc`-backed copy-on-write binding snapshot storing immutable
+/// [`crate::ast::SharedValue`] payloads.
+///
+/// Cloning a `SharedBindings` snapshot is O(1) (one `Arc` reference-count
+/// increment on the map spine). Mutations copy only the outer map spine when
+/// shared via `Arc::make_mut`, while every untouched entry continues to share
+/// its underlying `Arc<Value>` payload in O(1) without deep-cloning large
+/// strings, lists, or records.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct SharedBindings(std::sync::Arc<BTreeMap<String, crate::ast::SharedValue>>);
+
+impl PartialEq for SharedBindings {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Eq for SharedBindings {}
+
+impl From<BTreeMap<String, Value>> for SharedBindings {
+    fn from(bindings: BTreeMap<String, Value>) -> Self {
+        Self::from_values(bindings)
+    }
+}
+
+impl From<BTreeMap<String, crate::ast::SharedValue>> for SharedBindings {
+    fn from(bindings: BTreeMap<String, crate::ast::SharedValue>) -> Self {
+        Self::from_shared(bindings)
+    }
+}
+
+impl SharedBindings {
+    /// Create an empty shared binding environment.
+    pub fn new() -> Self {
+        Self(std::sync::Arc::new(BTreeMap::new()))
+    }
+
+    /// Wrap an owned `Value` binding map into shared immutable payloads.
+    pub fn from_values(bindings: BTreeMap<String, Value>) -> Self {
+        let map = bindings
+            .into_iter()
+            .map(|(name, value)| (name, crate::ast::SharedValue::from(value)))
+            .collect();
+        Self(std::sync::Arc::new(map))
+    }
+
+    /// Wrap an existing map of shared values without cloning any payload.
+    pub fn from_shared(bindings: BTreeMap<String, crate::ast::SharedValue>) -> Self {
+        Self(std::sync::Arc::new(bindings))
+    }
+
+    /// Materialize an owned `Value` map, cloning payloads only on demand.
+    pub fn to_owned_values(&self) -> BTreeMap<String, Value> {
+        self.0
+            .iter()
+            .map(|(name, value)| (name.clone(), value.as_value().clone()))
+            .collect()
+    }
+
+    /// Capture an O(1) immutable snapshot of this binding environment.
+    pub fn snapshot(&self) -> Self {
+        self.clone()
+    }
+
+    /// Number of bindings in this environment.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether this environment contains no bindings.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `name` is currently bound.
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    /// Borrow the shared handle bound to `name`.
+    pub fn get(&self, name: &str) -> Option<&crate::ast::SharedValue> {
+        self.0.get(name)
+    }
+
+    /// Borrow the underlying [`Value`] bound to `name`.
+    pub fn get_value(&self, name: &str) -> Option<&Value> {
+        self.0.get(name).map(crate::ast::SharedValue::as_value)
+    }
+
+    /// Iterate over binding names in lexical order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
+    /// Iterate over `(name, shared_value)` entries in lexical order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &crate::ast::SharedValue)> {
+        self.0.iter().map(|(name, value)| (name.as_str(), value))
+    }
+
+    /// Borrow the underlying map.
+    pub fn as_map(&self) -> &BTreeMap<String, crate::ast::SharedValue> {
+        self.0.as_ref()
+    }
+
+    /// Insert an owned `Value`, wrapping it in a fresh shared payload.
+    /// Copies only the map spine when this snapshot is shared.
+    pub fn insert(
+        &mut self,
+        name: impl Into<String>,
+        value: Value,
+    ) -> Option<crate::ast::SharedValue> {
+        self.insert_shared(name, crate::ast::SharedValue::from(value))
+    }
+
+    /// Insert a pre-wrapped [`crate::ast::SharedValue`] without cloning its payload.
+    /// Copies only the map spine when this snapshot is shared.
+    pub fn insert_shared(
+        &mut self,
+        name: impl Into<String>,
+        value: crate::ast::SharedValue,
+    ) -> Option<crate::ast::SharedValue> {
+        std::sync::Arc::make_mut(&mut self.0).insert(name.into(), value)
+    }
+
+    /// Remove `name` from this environment using copy-on-write on the map spine.
+    pub fn remove(&mut self, name: &str) -> Option<crate::ast::SharedValue> {
+        std::sync::Arc::make_mut(&mut self.0).remove(name)
+    }
+
+    /// Retain only entries matching `predicate`, copying only the map spine
+    /// when shared and keeping retained entry payloads `Arc`-shared.
+    pub fn retain(&mut self, predicate: impl FnMut(&String, &mut crate::ast::SharedValue) -> bool) {
+        std::sync::Arc::make_mut(&mut self.0).retain(predicate);
+    }
+
+    /// Whether two environments share the exact same map spine allocation.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Current reference count of the outer map spine.
+    pub fn map_strong_count(&self) -> usize {
+        std::sync::Arc::strong_count(&self.0)
+    }
+
+    /// Resolve `value` against this environment, returning an owned [`Value`].
+    pub fn resolve(&self, value: &Value) -> Result<Value> {
+        resolve(value, self.0.as_ref())
+    }
+
+    /// Resolve `value` against this environment without deep-cloning a direct
+    /// [`Value::Reference`]: returns an O(1) `Arc` handle clone instead.
+    pub fn resolve_shared(&self, value: &Value) -> Result<crate::ast::SharedValue> {
+        if let Value::Reference(name) = value {
+            return self
+                .0
+                .get(name)
+                .cloned()
+                .ok_or_else(|| anyhow!("undefined result {name:?}"));
+        }
+        resolve(value, self.0.as_ref()).map(crate::ast::SharedValue::from)
+    }
+
+    /// Estimate the total heap bytes referenced by this environment's entries.
+    pub fn estimated_heap_bytes(&self) -> usize {
+        self.0.iter().fold(0usize, |acc, (name, value)| {
+            acc.saturating_add(name.capacity())
+                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(std::mem::size_of::<crate::ast::SharedValue>())
+                .saturating_add(value.shared_bytes_estimate())
+        })
+    }
 }
 fn contains_reference(value: &Value) -> bool {
     match value {

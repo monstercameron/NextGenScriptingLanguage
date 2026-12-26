@@ -171,9 +171,11 @@ pub(super) fn preflight(
     match kind {
         LoopKind::Repeat { count } => {
             let known = if !contains_reference(count) {
-                Some(count.clone())
+                Some(std::borrow::Cow::Borrowed(count))
+            } else if let Value::Reference(name) = count {
+                values.get(name).map(std::borrow::Cow::Borrowed)
             } else {
-                resolve(count, values).ok()
+                resolve(count, values).ok().map(std::borrow::Cow::Owned)
             };
             if let Some(value) = known {
                 if let Some(limit) = limit {
@@ -186,6 +188,10 @@ pub(super) fn preflight(
         LoopKind::ForEach { values: source, .. } => {
             if !contains_reference(source) {
                 list_items(source)?;
+            } else if let Value::Reference(name) = source {
+                if let Some(value) = values.get(name) {
+                    list_items(value)?;
+                }
             } else if let Ok(value) = resolve(source, values) {
                 list_items(&value)?;
             }
@@ -213,11 +219,16 @@ enum Iterations {
     Repeat(usize),
     ForEach {
         binding: String,
-        items: std::vec::IntoIter<Value>,
+        /// Immutable shared snapshot of the loop's items so checkpoints and
+        /// element-record lookups borrow from the same allocation without
+        /// cloning every item twice per iteration.
+        items: std::sync::Arc<Vec<Value>>,
+        /// Offset of the next item to yield from `items`.
+        next_index: usize,
         /// Items yielded so far, including those restored from a checkpoint.
         taken: usize,
-        /// The item the loop body is running for, kept for element records.
-        current: Option<Value>,
+        /// Index into `items` for the item the loop body is running now.
+        current_index: Option<usize>,
     },
     While,
 }
@@ -292,23 +303,44 @@ impl LoopStack {
     ) -> Result<bool> {
         if self.frames.last().is_none_or(|frame| frame.header != index) {
             let iterations = match kind {
-                LoopKind::Repeat { count } => Iterations::Repeat(repeat_count_with_limit(
-                    &resolve(count, bindings)?,
-                    self.limit,
-                )?),
+                LoopKind::Repeat { count } => {
+                    let count_value = if let Value::Reference(name) = count {
+                        std::borrow::Cow::Borrowed(
+                            bindings
+                                .get(name)
+                                .ok_or_else(|| anyhow!("undefined result {name:?}"))?,
+                        )
+                    } else if !contains_reference(count) {
+                        std::borrow::Cow::Borrowed(count)
+                    } else {
+                        std::borrow::Cow::Owned(resolve(count, bindings)?)
+                    };
+                    Iterations::Repeat(repeat_count_with_limit(&count_value, self.limit)?)
+                }
                 LoopKind::ForEach { binding, values } => {
                     if bindings.contains_key(binding) {
                         bail!("iteration binding {binding:?} is already defined");
                     }
-                    let values = resolve(values, bindings)?;
-                    let Value::List(items) = values else {
-                        bail!("for each requires a JSON array or list of text");
+                    let items = match values {
+                        Value::Reference(name) => match bindings.get(name) {
+                            Some(Value::List(items)) => std::sync::Arc::new(items.clone()),
+                            Some(_) => bail!("for each requires a JSON array or list of text"),
+                            None => bail!("undefined result {name:?}"),
+                        },
+                        other => {
+                            let resolved = resolve(other, bindings)?;
+                            let Value::List(items) = resolved else {
+                                bail!("for each requires a JSON array or list of text");
+                            };
+                            std::sync::Arc::new(items)
+                        }
                     };
                     Iterations::ForEach {
                         binding: binding.clone(),
-                        items: items.into_iter(),
+                        items,
+                        next_index: 0,
                         taken: 0,
-                        current: None,
+                        current_index: None,
                     }
                 }
                 LoopKind::While { .. } | LoopKind::WhileCommand { .. } => Iterations::While,
@@ -338,15 +370,19 @@ impl LoopStack {
             Iterations::ForEach {
                 binding,
                 items,
+                next_index,
                 taken,
-                current,
+                current_index,
             } => {
-                if let Some(item) = items.next() {
+                if let Some(item) = items.get(*next_index) {
+                    let index = *next_index;
+                    *next_index += 1;
                     *taken += 1;
-                    *current = Some(item.clone());
-                    bindings.insert(binding.clone(), item);
+                    *current_index = Some(index);
+                    bindings.insert(binding.clone(), item.clone());
                     true
                 } else {
+                    *current_index = None;
                     false
                 }
             }
@@ -381,10 +417,11 @@ impl LoopStack {
             .find(|frame| frame.header == header)?;
         match &frame.iterations {
             Iterations::ForEach {
+                items,
                 taken,
-                current: Some(item),
+                current_index: Some(index),
                 ..
-            } => Some((taken - 1, item)),
+            } => items.get(*index).map(|item| (*taken - 1, item)),
             _ => None,
         }
     }
@@ -397,7 +434,7 @@ impl LoopStack {
         header: usize,
         binding: &str,
         outer: BTreeSet<String>,
-        mut items: Vec<Value>,
+        items: Vec<Value>,
         consumed: usize,
     ) -> Result<()> {
         if consumed > items.len() {
@@ -417,7 +454,6 @@ impl LoopStack {
         if let Some(total) = &mut self.shared_entered {
             *total = restored_total;
         }
-        let remaining = items.split_off(consumed);
         self.frames.push(Frame {
             header,
             outer,
@@ -425,9 +461,10 @@ impl LoopStack {
             entered: consumed,
             iterations: Iterations::ForEach {
                 binding: binding.to_owned(),
-                items: remaining.into_iter(),
+                items: std::sync::Arc::new(items),
+                next_index: consumed,
                 taken: consumed,
-                current: None,
+                current_index: None,
             },
             job_parent: 0,
             job_scope: None,
@@ -920,5 +957,88 @@ mod tests {
             BTreeMap::from([("outer".into(), Value::Integer(3))])
         );
         Ok(())
+    }
+
+    #[test]
+    fn for_each_current_element_tracks_shared_snapshot_without_duplication() -> Result<()> {
+        let large_a = Value::String("a".repeat(64 * 1024));
+        let large_b = Value::String("b".repeat(64 * 1024));
+        let mut bindings = BTreeMap::from([(
+            "items".into(),
+            Value::List(vec![large_a.clone(), large_b.clone()]),
+        )]);
+        let kind = LoopKind::ForEach {
+            binding: "item".into(),
+            values: Value::Reference("items".into()),
+        };
+        let mut stack = LoopStack::default();
+        assert!(stack.header(5, &kind, &mut bindings)?);
+        assert_eq!(stack.current_element(5), Some((0, &large_a)));
+        assert_eq!(bindings["item"], large_a);
+        let first_ptr = match &stack.frames[0].iterations {
+            Iterations::ForEach { items, .. } => std::sync::Arc::as_ptr(items),
+            _ => unreachable!("expected ForEach frame"),
+        };
+        stack.end_iteration(5, &mut bindings)?;
+        assert!(stack.header(5, &kind, &mut bindings)?);
+        assert_eq!(stack.current_element(5), Some((1, &large_b)));
+        assert_eq!(bindings["item"], large_b);
+        let second_ptr = match &stack.frames[0].iterations {
+            Iterations::ForEach { items, .. } => std::sync::Arc::as_ptr(items),
+            _ => unreachable!("expected ForEach frame"),
+        };
+        assert_eq!(first_ptr, second_ptr);
+        stack.end_iteration(5, &mut bindings)?;
+        assert!(!stack.header(5, &kind, &mut bindings)?);
+        assert_eq!(stack.current_element(5), None);
+        Ok(())
+    }
+
+    #[test]
+    fn restored_for_each_current_element_keeps_absolute_indices() -> Result<()> {
+        let items = vec![Value::Integer(10), Value::Integer(20), Value::Integer(30)];
+        let mut bindings = BTreeMap::new();
+        let kind = LoopKind::ForEach {
+            binding: "item".into(),
+            values: Value::List(vec![]),
+        };
+        let mut stack = LoopStack::default();
+        stack.restore_for_each(2, "item", BTreeSet::new(), items, 1)?;
+        assert_eq!(stack.current_element(2), None);
+        assert!(stack.header(2, &kind, &mut bindings)?);
+        assert_eq!(stack.current_element(2), Some((1, &Value::Integer(20))));
+        stack.end_iteration(2, &mut bindings)?;
+        assert!(stack.header(2, &kind, &mut bindings)?);
+        assert_eq!(stack.current_element(2), Some((2, &Value::Integer(30))));
+        stack.end_iteration(2, &mut bindings)?;
+        assert!(!stack.header(2, &kind, &mut bindings)?);
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_checks_borrowed_references_without_cloning_payloads() {
+        let list_kind = LoopKind::ForEach {
+            binding: "item".into(),
+            values: Value::Reference("items".into()),
+        };
+        let bindings = BTreeMap::from([
+            (
+                "items".into(),
+                Value::List(vec![Value::String("x".repeat(64 * 1024))]),
+            ),
+            ("not_list".into(), Value::String("y".repeat(64 * 1024))),
+            ("count".into(), Value::Integer(3)),
+        ]);
+        assert!(preflight(&list_kind, &bindings, Some(10)).is_ok());
+        let bad_list_kind = LoopKind::ForEach {
+            binding: "item".into(),
+            values: Value::Reference("not_list".into()),
+        };
+        assert!(preflight(&bad_list_kind, &bindings, Some(10)).is_err());
+        let repeat_kind = LoopKind::Repeat {
+            count: Value::Reference("count".into()),
+        };
+        assert!(preflight(&repeat_kind, &bindings, Some(10)).is_ok());
+        assert!(preflight(&repeat_kind, &bindings, Some(2)).is_err());
     }
 }

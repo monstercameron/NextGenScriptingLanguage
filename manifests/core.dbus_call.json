@@ -1,0 +1,313 @@
+{
+  "name": "dbus.call",
+  "description": "Performs a typed D-Bus method call via busctl --json=short with strict identifier and signature validation and -- separating options from positional arguments.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "bus": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "session",
+        "system"
+      ],
+      "description": "Target D-Bus bus: session (--user) or system (--system)."
+    },
+    "destination": {
+      "type": "string",
+      "required": true,
+      "description": "Target D-Bus well-known or unique bus name, such as org.freedesktop.Notifications."
+    },
+    "path": {
+      "type": "string",
+      "required": true,
+      "description": "Target D-Bus object path beginning with '/', such as /org/freedesktop/Notifications."
+    },
+    "interface": {
+      "type": "string",
+      "required": true,
+      "description": "D-Bus interface name containing at least two dot-separated elements."
+    },
+    "method": {
+      "type": "string",
+      "required": true,
+      "description": "D-Bus method member name containing only ASCII letters, digits, and underscores."
+    },
+    "signature": {
+      "type": "string",
+      "required": false,
+      "description": "Optional D-Bus argument signature such as susssasa{sv}i; omit or leave empty for zero-argument methods."
+    },
+    "args": {
+      "type": "list",
+      "items": "json",
+      "required": false,
+      "description": "Typed argument values matched one-for-one against the D-Bus signature; variants may use {\"type\": sig, \"value\": val}."
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "required": false,
+      "minimum": 1,
+      "maximum": 300000,
+      "description": "Maximum method call wait time in milliseconds, from 1 through 300000; defaults to 5000."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true, validate inputs and build the busctl argv without spawning busctl."
+    },
+    "raw": {
+      "type": "string",
+      "required": false,
+      "description": "Optional busctl --json=short reply fixture parsed instead of spawning busctl; cannot be combined with dry_run."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "dbus.call"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "dry_run": {
+          "type": "boolean"
+        },
+        "bus": {
+          "type": "text",
+          "enum": [
+            "session",
+            "system"
+          ]
+        },
+        "destination": {
+          "type": "text"
+        },
+        "path": {
+          "type": "text"
+        },
+        "interface": {
+          "type": "text"
+        },
+        "method": {
+          "type": "text"
+        },
+        "signature": {
+          "type": "text"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "type": {
+          "type": "text",
+          "nullable": true
+        },
+        "data": {
+          "type": "json",
+          "nullable": true
+        }
+      },
+      "required": [
+        "dry_run",
+        "bus",
+        "destination",
+        "path",
+        "interface",
+        "method",
+        "signature",
+        "argv",
+        "type",
+        "data"
+      ]
+    },
+    "capabilities": [
+      "dbus.call",
+      "process.spawn"
+    ],
+    "effects": [
+      "process.spawn"
+    ],
+    "ports": {
+      "inputs": {
+        "bus": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "session",
+              "system"
+            ]
+          },
+          "delivery": "single"
+        },
+        "destination": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "interface": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "method": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "signature": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "args": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "json"
+            }
+          },
+          "delivery": "single"
+        },
+        "timeout_ms": {
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "dry_run": {
+                "type": "boolean"
+              },
+              "bus": {
+                "type": "text",
+                "enum": [
+                  "session",
+                  "system"
+                ]
+              },
+              "destination": {
+                "type": "text"
+              },
+              "path": {
+                "type": "text"
+              },
+              "interface": {
+                "type": "text"
+              },
+              "method": {
+                "type": "text"
+              },
+              "signature": {
+                "type": "text"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "type": {
+                "type": "text",
+                "nullable": true
+              },
+              "data": {
+                "type": "json",
+                "nullable": true
+              }
+            },
+            "required": [
+              "dry_run",
+              "bus",
+              "destination",
+              "path",
+              "interface",
+              "method",
+              "signature",
+              "argv",
+              "type",
+              "data"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "dbus call",
+    "call dbus method"
+  ],
+  "examples": [
+    {
+      "program": "run dbus.call with bus \"session\" and destination \"org.freedesktop.Notifications\" and path \"/org/freedesktop/Notifications\" and interface \"org.freedesktop.Notifications\" and method \"GetServerInformation\" and dry_run true as result",
+      "expected_output": {
+        "dry_run": true,
+        "bus": "session",
+        "destination": "org.freedesktop.Notifications",
+        "path": "/org/freedesktop/Notifications",
+        "interface": "org.freedesktop.Notifications",
+        "method": "GetServerInformation",
+        "signature": "",
+        "argv": [
+          "busctl",
+          "--user",
+          "--json=short",
+          "--timeout=5000ms",
+          "call",
+          "--",
+          "org.freedesktop.Notifications",
+          "/org/freedesktop/Notifications",
+          "org.freedesktop.Notifications",
+          "GetServerInformation"
+        ],
+        "type": null,
+        "data": null
+      }
+    }
+  ]
+}

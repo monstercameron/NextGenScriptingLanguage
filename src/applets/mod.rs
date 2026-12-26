@@ -9,6 +9,7 @@ mod arithmetic;
 mod config;
 mod construct;
 mod csv;
+mod dbus;
 mod desktop_entry;
 mod dropin;
 mod ensure;
@@ -455,6 +456,9 @@ pub fn execute_with_context(
         "unix.request" => unix_socket::request(args, cwd, context),
         "hypr.request" => hypr::request(args, cwd, context),
         "hypr.events" => hypr::events(args, cwd, context),
+        "dbus.call" => dbus::call(args, context),
+        "dbus.wait_name" => dbus::wait_name(args, context),
+        "notify.send.payload" => dbus::notify_payload(args, context),
         "lock.try" => lock::try_lock(args, context),
         "lock.acquire" => lock::acquire(args, context),
         "lock.held" => lock::held(args, context),

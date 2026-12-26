@@ -1,0 +1,264 @@
+{
+  "name": "dbus.wait_name",
+  "description": "Waits for a D-Bus well-known or unique bus name to acquire an owner within a bounded timeout and cooperative cancellation checks, returning acquired or timeout.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "bus": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "session",
+        "system"
+      ],
+      "description": "Target D-Bus bus: session (--user) or system (--system)."
+    },
+    "name": {
+      "type": "string",
+      "required": true,
+      "description": "D-Bus well-known or unique bus name to wait for, such as org.freedesktop.Notifications."
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "required": false,
+      "minimum": 0,
+      "maximum": 300000,
+      "description": "Maximum wait duration in milliseconds, from 0 through 300000; defaults to 10000."
+    },
+    "poll_interval_ms": {
+      "type": "integer",
+      "required": false,
+      "minimum": 10,
+      "maximum": 5000,
+      "description": "Maximum sleep slice between owner checks in milliseconds, from 10 through 5000; defaults to 100."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true, validate inputs and return the GetNameOwner busctl argv without waiting or spawning busctl."
+    },
+    "fixture_owners": {
+      "type": "list",
+      "items": "json",
+      "required": false,
+      "description": "Optional sequence of owner strings or nulls used in offline tests instead of querying a live bus."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "dbus.wait_name"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "dry_run": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "text",
+          "enum": [
+            "acquired",
+            "timeout",
+            "dry_run"
+          ]
+        },
+        "acquired": {
+          "type": "boolean"
+        },
+        "bus": {
+          "type": "text",
+          "enum": [
+            "session",
+            "system"
+          ]
+        },
+        "name": {
+          "type": "text"
+        },
+        "owner": {
+          "type": "text",
+          "nullable": true
+        },
+        "elapsed_ms": {
+          "type": "unsigned_integer"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "dry_run",
+        "status",
+        "acquired",
+        "bus",
+        "name",
+        "owner",
+        "elapsed_ms",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "dbus.inspect",
+      "process.spawn"
+    ],
+    "effects": [
+      "process.spawn"
+    ],
+    "ports": {
+      "inputs": {
+        "bus": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "session",
+              "system"
+            ]
+          },
+          "delivery": "single"
+        },
+        "name": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "timeout_ms": {
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "delivery": "single"
+        },
+        "poll_interval_ms": {
+          "schema": {
+            "type": "integer",
+            "minimum": 10
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "fixture_owners": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "json"
+            }
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "dry_run": {
+                "type": "boolean"
+              },
+              "status": {
+                "type": "text",
+                "enum": [
+                  "acquired",
+                  "timeout",
+                  "dry_run"
+                ]
+              },
+              "acquired": {
+                "type": "boolean"
+              },
+              "bus": {
+                "type": "text",
+                "enum": [
+                  "session",
+                  "system"
+                ]
+              },
+              "name": {
+                "type": "text"
+              },
+              "owner": {
+                "type": "text",
+                "nullable": true
+              },
+              "elapsed_ms": {
+                "type": "unsigned_integer"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "dry_run",
+              "status",
+              "acquired",
+              "bus",
+              "name",
+              "owner",
+              "elapsed_ms",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "dbus wait name",
+    "wait for bus name"
+  ],
+  "examples": [
+    {
+      "program": "run dbus.wait_name with bus \"session\" and name \"org.freedesktop.Notifications\" and dry_run true as result",
+      "expected_output": {
+        "dry_run": true,
+        "status": "dry_run",
+        "acquired": false,
+        "bus": "session",
+        "name": "org.freedesktop.Notifications",
+        "owner": null,
+        "elapsed_ms": 0,
+        "argv": [
+          "busctl",
+          "--user",
+          "--json=short",
+          "--timeout=10000ms",
+          "call",
+          "--",
+          "org.freedesktop.DBus",
+          "/org/freedesktop/DBus",
+          "org.freedesktop.DBus",
+          "GetNameOwner",
+          "s",
+          "org.freedesktop.Notifications"
+        ]
+      }
+    }
+  ]
+}

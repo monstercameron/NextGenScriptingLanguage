@@ -1,6 +1,6 @@
 {
   "name": "notify.send",
-  "description": "Sends a desktop notification with optional urgency, icon, expiry, replacement ID, and up to three actions; action mode returns the selected action key.",
+  "description": "Sends a desktop notification with optional urgency, icon, expiry, replacement ID, typed hints, structured actions, and click command metadata; action mode returns the selected action key.",
   "binary": "notify-send",
   "accepts_stdin": false,
   "cacheable": false,
@@ -8,10 +8,12 @@
   "parameters": {
     "summary": {
       "type": "string",
-      "required": true
+      "required": true,
+      "description": "Headline text for the notification; passed after -- so flag-like strings remain literal text."
     },
     "body": {
-      "type": "string"
+      "type": "string",
+      "description": "Optional body text displayed beneath the notification summary."
     },
     "urgency": {
       "type": "string",
@@ -19,32 +21,69 @@
         "low",
         "normal",
         "critical"
-      ]
+      ],
+      "description": "Urgency level mapped to D-Bus byte values 0 (low), 1 (normal), or 2 (critical)."
     },
     "icon": {
-      "type": "string"
+      "type": "string",
+      "description": "Icon name or filesystem path passed to the notification server."
     },
     "expire_ms": {
-      "type": "integer"
+      "type": "integer",
+      "description": "Legacy expiry timeout in milliseconds; use timeout_ms for new callers."
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "minimum": -1,
+      "description": "Notification expiry timeout in milliseconds (-1 for server default, 0 for persistent, or positive duration)."
     },
     "app_name": {
-      "type": "string"
+      "type": "string",
+      "description": "Sending application name reported to the notification server."
     },
     "replace_id": {
-      "type": "integer"
+      "type": "integer",
+      "description": "Legacy numeric ID of an existing notification to update in place; use replaces_id for new callers."
+    },
+    "replaces_id": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Unsigned ID of an existing notification to replace in place (0 creates a new notification)."
+    },
+    "hints": {
+      "type": "json",
+      "description": "Typed D-Bus hints map, e.g. {\"urgency\": {\"type\": \"y\", \"value\": 2}, \"image-path\": {\"type\": \"s\", \"value\": \"/path/to/icon.png\"}}."
+    },
+    "actions": {
+      "type": "list",
+      "items": "string",
+      "description": "List of key=Label action buttons forwarded to notify-send or parsed by notify.send.payload."
+    },
+    "wait_for_action": {
+      "type": "boolean",
+      "description": "When true, wait for ActionInvoked or NotificationClosed and return the action selection outcome."
+    },
+    "click_command": {
+      "type": "list",
+      "items": "string",
+      "description": "Command argv carried as structured data in notification hints without shell interpretation."
     },
     "action_1": {
-      "type": "string"
+      "type": "string",
+      "description": "Legacy first action formatted as key=Label; enables --wait on notify-send."
     },
     "action_2": {
-      "type": "string"
+      "type": "string",
+      "description": "Legacy second action formatted as key=Label."
     },
     "action_3": {
-      "type": "string"
+      "type": "string",
+      "description": "Legacy third action formatted as key=Label."
     },
     "flags": {
       "type": "list",
-      "items": "string"
+      "items": "string",
+      "description": "Legacy extra CLI flags forwarded directly to notify-send."
     }
   },
   "arguments": [
@@ -90,6 +129,17 @@
       ]
     },
     {
+      "when_present": "timeout_ms",
+      "append": [
+        {
+          "literal": "--expire-time"
+        },
+        {
+          "parameter": "timeout_ms"
+        }
+      ]
+    },
+    {
       "when_present": "app_name",
       "append": [
         {
@@ -108,6 +158,17 @@
         },
         {
           "parameter": "replace_id"
+        }
+      ]
+    },
+    {
+      "when_present": "replaces_id",
+      "append": [
+        {
+          "literal": "--replace-id"
+        },
+        {
+          "parameter": "replaces_id"
         }
       ]
     },
@@ -233,6 +294,13 @@
           },
           "delivery": "single"
         },
+        "timeout_ms": {
+          "schema": {
+            "type": "integer",
+            "minimum": -1
+          },
+          "delivery": "single"
+        },
         "app_name": {
           "schema": {
             "type": "text"
@@ -242,6 +310,43 @@
         "replace_id": {
           "schema": {
             "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "replaces_id": {
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "delivery": "single"
+        },
+        "hints": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        },
+        "actions": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "wait_for_action": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "click_command": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
           },
           "delivery": "single"
         },
@@ -274,5 +379,15 @@
         }
       }
     }
-  }
+  },
+  "phrases": [
+    "notify send",
+    "send desktop notification"
+  ],
+  "examples": [
+    {
+      "program": "run notify.send with summary \"Build finished\" and urgency \"normal\" and replaces_id 0 as result",
+      "expected_output": ""
+    }
+  ]
 }

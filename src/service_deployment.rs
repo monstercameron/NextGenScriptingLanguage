@@ -216,15 +216,24 @@ fn render_for_workflow_with_launchd_home_and_catalog(
                     .as_deref()
                     .map(read_policy_for_review)
                     .transpose()?;
-                let undeclared = match registry {
-                    Some(registry) if policy.is_some() => undeclared_step_reasons(
+                let plan_facts = match registry {
+                    Some(registry) => Some(effect_plan_facts(
                         &program,
                         registry,
                         &workflow.display().to_string(),
-                    )?,
-                    _ => Vec::new(),
+                    )?),
+                    None => None,
                 };
-                derived_hardening(policy.as_ref(), &working_directory, &undeclared)?
+                let undeclared = plan_facts
+                    .as_ref()
+                    .map(|facts| facts.undeclared_reasons.as_slice())
+                    .unwrap_or(&[]);
+                derived_hardening_with_plan(
+                    policy.as_ref(),
+                    &working_directory,
+                    undeclared,
+                    plan_facts.as_ref(),
+                )?
             }
         },
         ServiceFormat::Launchd => String::new(),
@@ -545,50 +554,154 @@ fn baseline_directives() -> String {
         .collect()
 }
 
-/// One line per undeclared step of the program's effect plan, naming the step.
-/// The plan is computed from the same registry the run path would use.
-fn undeclared_step_reasons(
+/// Static summary of a program's effect plan, extracted from `explain_json`.
+#[derive(Debug, Default)]
+struct EffectPlanFacts {
+    undeclared_reasons: Vec<String>,
+    writes: bool,
+    write_paths: Vec<String>,
+    has_unresolved_write_paths: bool,
+    read_paths: Vec<String>,
+    has_unresolved_read_paths: bool,
+    network: bool,
+    cwd_changes: bool,
+    privileged: bool,
+}
+
+/// Inspect the program's effect plan using the same registry the run path would
+/// use, collecting undeclared steps and the declared effect facts needed to
+/// derive systemd sandbox directives.
+fn effect_plan_facts(
     program: &crate::ast::Program,
     registry: &crate::manifest::Registry,
     workflow: &str,
-) -> Result<Vec<String>> {
+) -> Result<EffectPlanFacts> {
     let plan = crate::agent::explain::explain_json(program, registry, workflow)?;
-    let mut reasons = Vec::new();
+    let mut facts = EffectPlanFacts::default();
     for row in plan["steps"].as_array().into_iter().flatten() {
-        if row["undeclared"] != true {
-            continue;
+        if row["undeclared"] == true {
+            let line = row["line"]
+                .as_u64()
+                .map_or_else(|| "?".to_owned(), |line| line.to_string());
+            let what = row["binary"]
+                .as_str()
+                .or_else(|| row["kind"].as_str())
+                .unwrap_or("step");
+            facts
+                .undeclared_reasons
+                .push(format!("line {line}: {what} has no declared effects"));
         }
-        let line = row["line"]
-            .as_u64()
-            .map_or_else(|| "?".to_owned(), |line| line.to_string());
-        let what = row["binary"]
-            .as_str()
-            .or_else(|| row["kind"].as_str())
-            .unwrap_or("step");
-        reasons.push(format!("line {line}: {what} has no declared effects"));
+        if row["writes"] == true {
+            facts.writes = true;
+            if matches!(row["kind"].as_str(), Some("save" | "append" | "redirect")) {
+                if row["path_is_runtime"] == true {
+                    facts.has_unresolved_write_paths = true;
+                } else if let Some(path) = row["path"].as_str() {
+                    facts.write_paths.push(path.to_owned());
+                } else {
+                    facts.has_unresolved_write_paths = true;
+                }
+            } else {
+                facts.has_unresolved_write_paths = true;
+            }
+        }
+        let effect_reads = row["effects"].as_array().is_some_and(|effects| {
+            effects.iter().any(|effect| {
+                effect.as_str().is_some_and(|effect| {
+                    effect == "filesystem.read"
+                        || effect.starts_with("fs.read")
+                        || effect.starts_with("file.read")
+                })
+            })
+        });
+        if row["reads"] == true || effect_reads {
+            if row["kind"].as_str() == Some("read") && row["path_is_runtime"] != true {
+                if let Some(path) = row["path"].as_str() {
+                    facts.read_paths.push(path.to_owned());
+                } else {
+                    facts.has_unresolved_read_paths = true;
+                }
+            } else {
+                facts.has_unresolved_read_paths = true;
+            }
+        }
+        if row["network"] == true {
+            facts.network = true;
+        }
+        if row["cwd_change"] == true {
+            facts.cwd_changes = true;
+        }
+        if row["privileged"] == true {
+            facts.privileged = true;
+        }
     }
-    Ok(reasons)
+    if let Some(summary) = plan["summary"].as_object() {
+        facts.writes |= summary
+            .get("writes")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        facts.network |= summary
+            .get("network")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        facts.cwd_changes |= summary
+            .get("cwd_changes")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        facts.privileged |= summary
+            .get("privileged")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if summary
+            .get("runtime_write_paths")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0)
+            > 0
+        {
+            facts.has_unresolved_write_paths = true;
+        }
+    }
+    Ok(facts)
 }
 
-/// Sandbox directives that the capability policy itself states, each preceded
-/// by a comment naming the policy fact that justifies it.
-///
-/// `deny_privileged` gives `NoNewPrivileges=yes`; no applet network grant gives
-/// `PrivateNetwork=yes`; the filesystem write grants give `ProtectSystem=strict`
-/// and one `ReadWritePaths=` per grant. Without a policy nothing is derived, and
-/// a relative write grant is reported rather than derived, because it resolves
-/// against a working directory that the workflow may change.
-///
-/// `undeclared` lists steps whose effects are not declared. When there are any,
-/// the result is the baseline only, and each step is named in a comment.
+/// True when `path` lies inside a standard Linux home directory or `$HOME`.
+fn is_home_path(path: &Path) -> bool {
+    if path.starts_with("/home") || path.starts_with("/root") || path.starts_with("/run/user") {
+        return true;
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        let home = Path::new(&home);
+        if home != Path::new("/") && home.is_absolute() && path.starts_with(home) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Sandbox directives derived from the capability policy (without an effect plan).
+#[cfg(test)]
 fn derived_hardening(
     policy: Option<&crate::capabilities::CapabilityPolicy>,
     working_directory: &Path,
     undeclared: &[String],
 ) -> Result<String> {
-    let Some(policy) = policy else {
+    derived_hardening_with_plan(policy, working_directory, undeclared, None)
+}
+
+/// Sandbox directives that the capability policy and/or effect plan state, each
+/// preceded by a comment naming the fact that justifies it.
+///
+/// `undeclared` lists steps whose effects are not declared. When there are any,
+/// the result is the baseline only, and each step is named in a comment.
+fn derived_hardening_with_plan(
+    policy: Option<&crate::capabilities::CapabilityPolicy>,
+    working_directory: &Path,
+    undeclared: &[String],
+    plan: Option<&EffectPlanFacts>,
+) -> Result<String> {
+    if policy.is_none() && plan.is_none() {
         return Ok(String::new());
-    };
+    }
     if !undeclared.is_empty() {
         let mut lines = String::from(
             "# baseline: the program has steps whose effects are not declared, so no more is claimed\n",
@@ -610,41 +723,216 @@ fn derived_hardening(
         lines.push_str(&baseline_directives());
         return Ok(lines);
     }
+
     let mut lines = String::new();
-    if policy.deny_privileged {
-        lines.push_str("# derived: capability policy sets deny_privileged\n");
+
+    // Privilege boundary.
+    let policy_denies_privileged = policy.is_some_and(|policy| policy.deny_privileged);
+    let plan_non_privileged = plan.is_some_and(|facts| !facts.privileged);
+    if policy_denies_privileged || plan_non_privileged {
+        if policy_denies_privileged {
+            lines.push_str("# derived: capability policy sets deny_privileged\n");
+        } else {
+            lines.push_str("# derived: effect plan has no privileged steps\n");
+        }
         lines.push_str("NoNewPrivileges=yes\n");
+        lines.push_str("# derived: no privilege or root effect required\n");
+        lines.push_str("CapabilityBoundingSet=\n");
+        lines.push_str("# derived: no setuid/setgid transitions required\n");
+        lines.push_str("RestrictSUIDSGID=yes\n");
     }
-    if !policy.applets.values().any(|grant| grant.network) {
-        lines.push_str("# derived: no applet grants network access\n");
+
+    // Network boundary.
+    let has_network = match policy {
+        Some(policy) => policy.applets.values().any(|grant| grant.network),
+        None => plan.is_some_and(|facts| facts.network),
+    };
+    if !has_network {
+        if policy.is_some() {
+            lines.push_str("# derived: no applet grants network access\n");
+        } else {
+            lines.push_str("# derived: effect plan has no network access\n");
+        }
         lines.push_str("PrivateNetwork=yes\n");
-    }
-    let mut writes: Vec<&Path> = policy
-        .applets
-        .values()
-        .flat_map(|grant| grant.filesystem.write.iter().map(PathBuf::as_path))
-        .collect();
-    if let Some(host) = &policy.host {
-        writes.extend(host.filesystem.write.iter().map(PathBuf::as_path));
-    }
-    if writes.iter().all(|path| path.is_absolute()) {
-        lines.push_str("# derived: writes are limited to the filesystem write grants\n");
-        lines.push_str("ProtectSystem=strict\n");
-        let mut roots = BTreeSet::new();
-        for path in writes {
-            let resolved = crate::capabilities::canonicalize_for_grant(path, working_directory)?;
-            roots.insert(utf8_path(&resolved, "filesystem write grant")?);
-        }
-        for root in roots {
-            lines.push_str("# derived: filesystem write grant\n");
-            lines.push_str(&format!("ReadWritePaths={}\n", unit_value(&root)?));
-        }
+        lines.push_str("# derived: no network access; restrict sockets to AF_UNIX\n");
+        lines.push_str("RestrictAddressFamilies=AF_UNIX\n");
     } else {
-        lines.push_str(
-            "# not derived: a filesystem write grant is relative to the working directory\n",
-        );
+        if policy.is_some() {
+            lines.push_str(
+                "# derived: capability policy grants network access; allow UNIX and IP sockets\n",
+            );
+        } else {
+            lines.push_str("# derived: effect plan uses network; allow UNIX and IP sockets\n");
+        }
+        lines.push_str("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n");
     }
+
+    // Filesystem write and home-directory boundary.
+    if let Some(policy) = policy {
+        let mut writes: Vec<&Path> = policy
+            .applets
+            .values()
+            .flat_map(|grant| grant.filesystem.write.iter().map(PathBuf::as_path))
+            .collect();
+        if let Some(host) = &policy.host {
+            writes.extend(host.filesystem.write.iter().map(PathBuf::as_path));
+        }
+        if writes.iter().all(|path| path.is_absolute()) {
+            let mut roots = BTreeSet::new();
+            let mut home_write = false;
+            for path in writes {
+                let resolved =
+                    crate::capabilities::canonicalize_for_grant(path, working_directory)?;
+                home_write |= is_home_path(&resolved);
+                roots.insert(utf8_path(&resolved, "filesystem write grant")?);
+            }
+            let mut reads: Vec<&Path> = policy
+                .applets
+                .values()
+                .flat_map(|grant| grant.filesystem.read.iter().map(PathBuf::as_path))
+                .collect();
+            if let Some(host) = &policy.host {
+                reads.extend(host.filesystem.read.iter().map(PathBuf::as_path));
+            }
+            let mut home_read = false;
+            for path in reads {
+                if path.is_absolute() {
+                    let resolved =
+                        crate::capabilities::canonicalize_for_grant(path, working_directory)?;
+                    home_read |= is_home_path(&resolved);
+                } else {
+                    home_read |= is_home_path(working_directory);
+                }
+            }
+            lines.push_str("# derived: writes are limited to the filesystem write grants\n");
+            lines.push_str("ProtectSystem=strict\n");
+            for root in roots {
+                lines.push_str("# derived: filesystem write grant\n");
+                lines.push_str(&format!("ReadWritePaths={}\n", unit_value(&root)?));
+            }
+            append_protect_home(
+                &mut lines,
+                home_write,
+                home_read || is_home_path(working_directory),
+                false,
+            );
+        } else {
+            lines.push_str(
+                "# not derived: a filesystem write grant is relative to the working directory\n",
+            );
+        }
+    } else if let Some(facts) = plan {
+        let relative_with_cwd_change = facts.cwd_changes
+            && facts
+                .write_paths
+                .iter()
+                .any(|path| !Path::new(path).is_absolute());
+        if facts.writes && facts.has_unresolved_write_paths {
+            lines.push_str(
+                "# not derived: effect plan includes writes with paths not statically known\n",
+            );
+        } else if facts.writes && relative_with_cwd_change {
+            lines.push_str(
+                "# not derived: effect plan changes working directory with relative write paths\n",
+            );
+        } else {
+            let mut roots = BTreeSet::new();
+            let mut home_write = false;
+            for raw_path in &facts.write_paths {
+                let resolved = crate::capabilities::canonicalize_for_grant(
+                    Path::new(raw_path),
+                    working_directory,
+                )?;
+                home_write |= is_home_path(&resolved);
+                roots.insert(utf8_path(&resolved, "effect plan write path")?);
+            }
+            let mut home_read = false;
+            let mut unresolved_reads = facts.has_unresolved_read_paths;
+            for raw_path in &facts.read_paths {
+                let path = Path::new(raw_path);
+                if !path.is_absolute() && facts.cwd_changes {
+                    unresolved_reads = true;
+                } else {
+                    let resolved =
+                        crate::capabilities::canonicalize_for_grant(path, working_directory)?;
+                    home_read |= is_home_path(&resolved);
+                }
+            }
+            if roots.is_empty() {
+                lines.push_str("# derived: effect plan declares no filesystem writes\n");
+            } else {
+                lines.push_str("# derived: writes are limited to static effect-plan write paths\n");
+            }
+            lines.push_str("ProtectSystem=strict\n");
+            for root in roots {
+                lines.push_str("# derived: static effect-plan write path\n");
+                lines.push_str(&format!("ReadWritePaths={}\n", unit_value(&root)?));
+            }
+            append_protect_home(
+                &mut lines,
+                home_write,
+                home_read || is_home_path(working_directory),
+                unresolved_reads,
+            );
+        }
+    }
+
+    // Derived sandbox defaults valid for both --user and --system units.
+    lines.push_str("# derived: isolate temporary directory from the host\n");
+    lines.push_str("PrivateTmp=yes\n");
+    lines.push_str("# derived: program requires no direct hardware device access\n");
+    lines.push_str("PrivateDevices=yes\n");
+    lines.push_str("# derived: program requires no kernel sysctl or procfs writes\n");
+    lines.push_str("ProtectKernelTunables=yes\n");
+    lines.push_str("# derived: program requires no kernel module loading\n");
+    lines.push_str("ProtectKernelModules=yes\n");
+    lines.push_str("# derived: program requires no control group modifications\n");
+    lines.push_str("ProtectControlGroups=yes\n");
+    lines.push_str("# derived: program requires no namespace creation\n");
+    lines.push_str("RestrictNamespaces=yes\n");
+    lines.push_str("# derived: prevent execution domain changes\n");
+    lines.push_str("LockPersonality=yes\n");
+    lines.push_str("# derived: program requires no realtime scheduling\n");
+    lines.push_str("RestrictRealtime=yes\n");
+    lines.push_str("# derived: restrict syscalls to the native architecture\n");
+    lines.push_str("SystemCallArchitectures=native\n");
+    lines.push_str("# derived: create files private to the service owner\n");
+    lines.push_str("UMask=0077\n");
+
     Ok(lines)
+}
+
+fn append_protect_home(
+    lines: &mut String,
+    home_write: bool,
+    home_read: bool,
+    unresolved_reads: bool,
+) {
+    if home_write {
+        lines.push_str(
+            "# derived: write path is under a home directory; restrict other home access to read-only\n",
+        );
+        lines.push_str("ProtectHome=read-only\n");
+    } else if home_read || unresolved_reads {
+        lines.push_str("# derived: reads or working directory may access a home directory\n");
+        lines.push_str("ProtectHome=read-only\n");
+    } else {
+        lines.push_str("# derived: no home-directory reads or writes declared\n");
+        lines.push_str("ProtectHome=yes\n");
+    }
+}
+
+fn working_directory_value(path: &str) -> Result<String> {
+    validate_arguments(&[path.to_owned()])?;
+    let mut escaped = String::with_capacity(path.len());
+    for character in path.chars() {
+        match character {
+            '%' => escaped.push_str("%%"),
+            '\\' => escaped.push_str("\\\\"),
+            _ => escaped.push(character),
+        }
+    }
+    Ok(escaped)
 }
 
 fn render_systemd(
@@ -654,7 +942,8 @@ fn render_systemd(
     hardening: &str,
 ) -> Result<String> {
     let description = unit_value(&format!("Execute workflow {label}"))?;
-    let working_directory = unit_value(&utf8_path(working_directory, "working directory")?)?;
+    let working_directory =
+        working_directory_value(&utf8_path(working_directory, "working directory")?)?;
     let command = argv
         .iter()
         .map(|argument| exec_argument(argument))
@@ -813,7 +1102,8 @@ fn render_systemd_timer(
     hardening: &str,
 ) -> Result<String> {
     let description = unit_value(&format!("Execute workflow {label}"))?;
-    let working_directory = unit_value(&utf8_path(working_directory, "working directory")?)?;
+    let working_directory =
+        working_directory_value(&utf8_path(working_directory, "working directory")?)?;
     let command = argv
         .iter()
         .map(|argument| exec_argument(argument))

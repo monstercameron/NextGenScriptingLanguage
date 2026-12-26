@@ -237,13 +237,18 @@ pub fn list_programs(directory: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(programs)
 }
 
-fn run_program(executable: &Path, path: &Path, options: &Options, name: &str) -> Result<Status> {
+fn build_program_command(executable: &Path, path: &Path, options: &Options) -> Command {
     let mut command = Command::new(executable);
     command.arg(path);
     if let Some(manifest_dir) = &options.manifest_dir {
         command.arg("--manifest-dir").arg(manifest_dir);
     }
     options.policy.forward(&mut command);
+    command
+}
+
+fn run_program(executable: &Path, path: &Path, options: &Options, name: &str) -> Result<Status> {
+    let mut command = build_program_command(executable, path, options);
     // The program's output is copied through as it is written, so a long program shows
     // progress and holds no more than one chunk per stream in memory. In JSON mode it
     // goes to standard error so that standard output carries only the report.
@@ -571,5 +576,70 @@ mod tests {
         let error = forward(&mut reader, &mut Broken).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         assert!(reader.pending.is_empty(), "the program was not drained");
+    }
+
+    #[test]
+    fn policy_and_execution_mode_are_parsed_and_forwarded_to_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = dir.path().join("cap.json");
+        let flow = dir.path().join("flow.json");
+        fs::write(&cap, r#"{"version":1,"applets":{}}"#).unwrap();
+        fs::write(&flow, r#"{"version":1}"#).unwrap();
+        let args = vec![
+            dir.path().to_string_lossy().into_owned(),
+            "--execution-mode".into(),
+            "untrusted".into(),
+            "--capability-policy".into(),
+            cap.to_string_lossy().into_owned(),
+            "--data-flow-policy".into(),
+            flow.to_string_lossy().into_owned(),
+        ];
+        let options = parse(&args).unwrap();
+        assert_eq!(
+            options.policy.mode,
+            Some(flow::capabilities::ExecutionMode::Untrusted)
+        );
+        let program = dir.path().join("01-task.program");
+        let command = build_program_command(Path::new("/usr/bin/execute"), &program, &options);
+        let forwarded: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let canonical_cap = fs::canonicalize(&cap)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let canonical_flow = fs::canonicalize(&flow)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            forwarded,
+            vec![
+                program.to_string_lossy().into_owned(),
+                "--capability-policy".into(),
+                canonical_cap,
+                "--data-flow-policy".into(),
+                canonical_flow,
+                "--execution-mode".into(),
+                "untrusted".into(),
+            ]
+        );
+    }
+
+    #[test]
+    fn untrusted_mode_without_policy_and_invalid_flags_fail_closed() {
+        let options = parse(&[
+            "parts".into(),
+            "--execution-mode".into(),
+            "untrusted".into(),
+        ])
+        .unwrap();
+        let err = options.policy.load().unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("untrusted execution requires a capability policy"));
+        assert!(parse(&["parts".into(), "--execution-mode".into(), "sandbox".into()]).is_err());
+        assert!(parse(&["parts".into(), "--allow".into(), "filesystem.read".into()]).is_err());
     }
 }

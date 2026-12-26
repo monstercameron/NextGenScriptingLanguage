@@ -329,7 +329,8 @@ fn execute_forwarded(
         && args.manifest_dir.is_none()
         && args.manifest_catalog.is_none()
         && args.capability_policy.is_none()
-        && args.data_flow_policy.is_none();
+        && args.data_flow_policy.is_none()
+        && args.execution_mode.is_none();
     if !plain_run {
         return execute_arguments(arguments);
     }
@@ -1628,6 +1629,58 @@ fn remote_resolve(arguments: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Whether a source's leading comment block declares `# execute-authored: agent`
+/// or `# execute-untrusted: true`. Fails closed on duplicate, conflicting, or
+/// malformed headers so a typo cannot silently downgrade execution to trusted.
+fn declares_untrusted_author_header(source: &str) -> Result<bool> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut authored_agent: Option<bool> = None;
+    let mut untrusted_flag: Option<bool> = None;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.starts_with('#') {
+            break;
+        }
+        let body = trimmed.trim_start_matches('#').trim();
+        if let Some(rest) = body.strip_prefix("execute-authored:") {
+            if authored_agent.is_some() {
+                bail!("more than one `# execute-authored:` header in the leading comments");
+            }
+            let value = rest.trim();
+            authored_agent = Some(match value {
+                "agent" => true,
+                "human" => false,
+                _ => bail!(
+                    "malformed `# execute-authored:` header: expected `agent` or `human`, got {value:?}"
+                ),
+            });
+        } else if body == "execute-authored" || body.starts_with("execute-authored ") {
+            bail!("malformed `# execute-authored:` header: {trimmed}");
+        } else if let Some(rest) = body.strip_prefix("execute-untrusted:") {
+            if untrusted_flag.is_some() {
+                bail!("more than one `# execute-untrusted:` header in the leading comments");
+            }
+            let value = rest.trim();
+            untrusted_flag = Some(match value {
+                "true" => true,
+                "false" => false,
+                _ => bail!(
+                    "malformed `# execute-untrusted:` header: expected `true` or `false`, got {value:?}"
+                ),
+            });
+        } else if body == "execute-untrusted" || body.starts_with("execute-untrusted ") {
+            bail!("malformed `# execute-untrusted:` header: {trimmed}");
+        }
+    }
+    if authored_agent == Some(true) && untrusted_flag == Some(false) {
+        bail!("conflicting `# execute-authored: agent` and `# execute-untrusted: false` headers");
+    }
+    Ok(authored_agent == Some(true) || untrusted_flag == Some(true))
+}
+
 /// Whether a source's leading comments mention an `execute-policy` header (after an
 /// optional BOM), well-formed or not. Used by the graph path and by builds without the
 /// policy checker.
@@ -1677,7 +1730,10 @@ fn enforce_policy_header(
     }
 }
 
-fn execute_workflow(args: Args, finite_check_snapshot: Option<FiniteCheckSnapshot>) -> Result<()> {
+fn execute_workflow(
+    mut args: Args,
+    finite_check_snapshot: Option<FiniteCheckSnapshot>,
+) -> Result<()> {
     // Actions hardening for `run`/`resume`: neutralize forged workflow
     // commands in terminal-bound output and mask registered secrets. `check
     // --format github` intentionally emits workflow commands and never
@@ -1721,6 +1777,15 @@ fn execute_workflow(args: Args, finite_check_snapshot: Option<FiniteCheckSnapsho
             None,
         ),
     };
+    let untrusted_by_header = declares_untrusted_author_header(&source)?;
+    if args.execution_mode.is_none() && untrusted_by_header {
+        args.execution_mode = Some(ExecutionMode::Untrusted);
+        if capability_policy.is_none() {
+            bail!(
+                "program is marked agent-authored/untrusted: untrusted execution requires a capability policy (pass --capability-policy FILE, or override explicitly with --execution-mode trusted)"
+            );
+        }
+    }
     // Held until this function returns, so a second instance is refused for the
     // whole run. Graph, screen, and stream runs are covered too.
     let _single_instance = if args.what_if {
@@ -2208,10 +2273,10 @@ fn execute_workflow(args: Args, finite_check_snapshot: Option<FiniteCheckSnapsho
         let cwd = env::current_dir()?;
         apply_model_fixtures(args.command, args.model_fixtures.as_deref(), &registry)?;
         apply_model_budget(args.command, args.model_budget.as_deref(), &registry)?;
+        if args.execution_mode.is_some() {
+            registry.set_host_state(args.execution_mode);
+        }
         if capability_policy.is_some() {
-            if args.execution_mode.is_some() {
-                registry.set_host_state(args.execution_mode);
-            }
             flow::stream::validate(&stream, &registry)?;
             runtime::validate_with_arguments(&stream.pipeline, &registry, &inputs)?;
             if args.command == "explain" {
@@ -4240,9 +4305,20 @@ fn service_cli(arguments: &[String]) -> Result<()> {
             b"warning: --capability-policy grants applet capabilities only; without --data-flow-policy, remote egress and persistence are not protected by data-flow grants\n",
         );
     }
+    let source = fs::read_to_string(&positional[1])
+        .with_context(|| format!("reading workflow {}", positional[1].display()))?;
+    let untrusted_by_header = declares_untrusted_author_header(&source)?;
+    if execution_mode.is_none() && untrusted_by_header {
+        execution_mode = Some(flow::capabilities::ExecutionMode::Untrusted);
+    }
     if execution_mode == Some(flow::capabilities::ExecutionMode::Untrusted)
         && capability_policy.is_none()
     {
+        if untrusted_by_header {
+            bail!(
+                "program is marked agent-authored/untrusted: untrusted execution requires a capability policy (pass --capability-policy FILE, or override explicitly with --execution-mode trusted)"
+            );
+        }
         bail!("untrusted execution requires a capability policy");
     }
     let executable = fs::canonicalize(env::current_exe()?)?;
@@ -4257,8 +4333,6 @@ fn service_cli(arguments: &[String]) -> Result<()> {
     if execution_mode.is_some() {
         registry.set_host_state(execution_mode);
     }
-    let source = fs::read_to_string(&positional[1])
-        .with_context(|| format!("reading workflow {}", positional[1].display()))?;
     let program = flow::program_files::parse_source(
         &positional[1],
         &source,
@@ -4494,6 +4568,11 @@ fn env_cli(arguments: &[String]) -> Result<()> {
     let path = fs::canonicalize(&file).with_context(|| format!("resolving {}", file.display()))?;
     let source =
         fs::read_to_string(&path).with_context(|| format!("reading {}", file.display()))?;
+    if declares_untrusted_author_header(&source)? {
+        bail!(
+            "program is marked agent-authored/untrusted: untrusted execution requires a capability policy, which `execute env` does not accept"
+        );
+    }
     let registry = load_registry(None, None, ManifestCheck::Lazy)?;
     let cwd = env::current_dir()?;
     let program = flow::program_files::parse_source_resolved(
@@ -5008,5 +5087,56 @@ mod graph_stream_tests {
             ),
             "an unloadable custom registry still declines to the client"
         );
+    }
+}
+
+#[cfg(test)]
+mod untrusted_header_tests {
+    use super::declares_untrusted_author_header;
+
+    #[test]
+    fn recognizes_leading_agent_and_untrusted_markers() {
+        assert!(
+            !declares_untrusted_author_header("run \"echo\" with arguments [\"ok\"]\n").unwrap()
+        );
+        assert!(declares_untrusted_author_header(
+            "# execute-authored: agent\nrun \"echo\" with arguments [\"ok\"]\n"
+        )
+        .unwrap());
+        assert!(declares_untrusted_author_header(
+            "\u{feff}\n### execute-authored: agent\n# comment\nrun \"echo\"\n"
+        )
+        .unwrap());
+        assert!(
+            declares_untrusted_author_header("# execute-untrusted: true\nrun \"echo\"\n").unwrap()
+        );
+        assert!(
+            !declares_untrusted_author_header("# execute-authored: human\nrun \"echo\"\n").unwrap()
+        );
+        assert!(
+            !declares_untrusted_author_header("# execute-untrusted: false\nrun \"echo\"\n")
+                .unwrap()
+        );
+        assert!(
+            !declares_untrusted_author_header("run \"echo\"\n# execute-authored: agent\n").unwrap()
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_duplicate_and_conflicting_markers() {
+        for bad in [
+            "# execute-authored: bot\nrun \"echo\"\n",
+            "# execute-authored agent\nrun \"echo\"\n",
+            "# execute-untrusted: maybe\nrun \"echo\"\n",
+            "# execute-untrusted true\nrun \"echo\"\n",
+            "# execute-authored: agent\n# execute-authored: agent\nrun \"echo\"\n",
+            "# execute-untrusted: true\n# execute-untrusted: true\nrun \"echo\"\n",
+            "# execute-authored: agent\n# execute-untrusted: false\nrun \"echo\"\n",
+        ] {
+            assert!(
+                declares_untrusted_author_header(bad).is_err(),
+                "expected failure for header: {bad:?}"
+            );
+        }
     }
 }

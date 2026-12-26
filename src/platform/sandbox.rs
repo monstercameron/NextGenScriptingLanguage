@@ -18,13 +18,10 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 #[cfg(target_os = "linux")]
 use std::ffi::OsString;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::fmt;
 #[cfg(target_os = "macos")]
 use std::io::Read;
-use std::path::Path;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Stdio;
@@ -35,6 +32,179 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 const MAC_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+#[cfg(target_os = "linux")]
+const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+
+/// OS confinement backend reported by diagnostic probes.
+///
+/// Only [`SandboxBackend::Bubblewrap`] (Linux) and [`SandboxBackend::Seatbelt`]
+/// (macOS) currently enforce untrusted-mode child execution.
+/// [`SandboxBackend::LandlockFallback`] reports that the running Linux kernel
+/// exposes the Landlock ABI, though runtime enforcement still requires
+/// trusted root-owned bubblewrap and fails closed without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum SandboxBackend {
+    Bubblewrap,
+    LandlockFallback,
+    Seatbelt,
+    Unsupported,
+}
+
+impl SandboxBackend {
+    #[allow(dead_code)]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SandboxBackend::Bubblewrap => "bubblewrap",
+            SandboxBackend::LandlockFallback => "landlock_fallback",
+            SandboxBackend::Seatbelt => "seatbelt",
+            SandboxBackend::Unsupported => "unsupported",
+        }
+    }
+}
+
+impl fmt::Display for SandboxBackend {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Diagnostic snapshot of the OS confinement backends available on this host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct BackendStatus {
+    pub(crate) active: SandboxBackend,
+    pub(crate) bubblewrap_path: Option<PathBuf>,
+    pub(crate) landlock_abi: Option<u32>,
+    pub(crate) seatbelt_available: bool,
+    pub(crate) enforcing: bool,
+    pub(crate) summary: String,
+}
+
+/// Query the running Linux kernel's Landlock ABI version (`1..=N`), or `None`
+/// when Landlock is disabled, unavailable, or on a non-Linux platform.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(crate) fn linux_landlock_abi_version() -> Option<u32> {
+    // Passing null attr and zero size queries the ABI version without reading memory or opening an fd.
+    // SAFETY: `SYS_landlock_create_ruleset` ignores `attr` when `LANDLOCK_CREATE_RULESET_VERSION` is set and `size == 0`.
+    let version = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if version >= 1 {
+        u32::try_from(version).ok()
+    } else {
+        None
+    }
+}
+
+/// Non-Linux platforms do not expose the Linux Landlock ABI.
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub(crate) fn linux_landlock_abi_version() -> Option<u32> {
+    None
+}
+
+#[allow(dead_code)]
+fn classify_backend(
+    bubblewrap_available: bool,
+    landlock_abi: Option<u32>,
+    seatbelt_available: bool,
+) -> SandboxBackend {
+    if bubblewrap_available {
+        SandboxBackend::Bubblewrap
+    } else if landlock_abi.is_some() {
+        SandboxBackend::LandlockFallback
+    } else if seatbelt_available {
+        SandboxBackend::Seatbelt
+    } else {
+        SandboxBackend::Unsupported
+    }
+}
+
+/// Inspect the OS confinement backends available on this host without launching
+/// any applet binary.
+#[allow(dead_code)]
+pub(crate) fn detect_backend() -> BackendStatus {
+    #[cfg(target_os = "linux")]
+    {
+        let bubblewrap_path = find_bwrap(Path::new("/")).ok();
+        let landlock_abi = linux_landlock_abi_version();
+        let active = classify_backend(bubblewrap_path.is_some(), landlock_abi, false);
+        let enforcing = active == SandboxBackend::Bubblewrap;
+        let summary = match (&bubblewrap_path, landlock_abi) {
+            (Some(path), Some(abi)) => format!(
+                "bubblewrap available at {} (enforcing); Linux Landlock ABI v{abi} detected",
+                path.display()
+            ),
+            (Some(path), None) => format!(
+                "bubblewrap available at {} (enforcing); Linux Landlock unavailable",
+                path.display()
+            ),
+            (None, Some(abi)) => format!(
+                "trusted root-owned bubblewrap unavailable; Linux Landlock ABI v{abi} detected (diagnostic only; untrusted runtime fails closed without bubblewrap)"
+            ),
+            (None, None) => {
+                "no supported Linux confinement backend available (trusted bubblewrap and Landlock unavailable; untrusted runtime fails closed)".to_owned()
+            }
+        };
+        BackendStatus {
+            active,
+            bubblewrap_path,
+            landlock_abi,
+            seatbelt_available: false,
+            enforcing,
+            summary,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let seatbelt_available =
+            std::fs::metadata(MAC_SANDBOX_EXEC).is_ok_and(|metadata| metadata.is_file());
+        let active = classify_backend(false, None, seatbelt_available);
+        let enforcing = active == SandboxBackend::Seatbelt;
+        let summary = if seatbelt_available {
+            format!("macOS sandbox-exec available at {MAC_SANDBOX_EXEC} (enforcing)")
+        } else {
+            format!(
+                "macOS sandbox-exec unavailable at {MAC_SANDBOX_EXEC} (untrusted runtime fails closed)"
+            )
+        };
+        BackendStatus {
+            active,
+            bubblewrap_path: None,
+            landlock_abi: None,
+            seatbelt_available,
+            enforcing,
+            summary,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        BackendStatus {
+            active: SandboxBackend::Unsupported,
+            bubblewrap_path: None,
+            landlock_abi: None,
+            seatbelt_available: false,
+            enforcing: false,
+            summary:
+                "OS confinement backend is unsupported on this platform (untrusted runtime fails closed)"
+                    .to_owned(),
+        }
+    }
+}
+
+/// Return the highest-priority OS confinement backend detected on this host.
+#[allow(dead_code)]
+pub(crate) fn active_backend() -> SandboxBackend {
+    detect_backend().active
+}
 
 /// Classified only when a basic, permissive no-op probe proves that the OS
 /// facility itself cannot be used. Invalid applet profiles remain hard errors.
@@ -335,8 +505,7 @@ fn wait_bounded(mut child: Child, description: &str) -> Result<ExitStatus> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-    // SAFETY: `pid` is the live child ID returned by `Command::spawn`, and
-    // `pidfd_open` does not access caller-owned memory.
+    // SAFETY: `pid` is the live child ID from `Command::spawn`, and `pidfd_open` does not access caller-owned memory.
     let pidfd = unsafe {
         libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0u32) as libc::c_int
     };
@@ -357,8 +526,7 @@ fn wait_bounded(mut child: Child, description: &str) -> Result<ExitStatus> {
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: `descriptor` points to one initialized pollfd that remains
-        // alive for the duration of the blocking call; its fd is owned above.
+        // SAFETY: `descriptor` points to one initialized pollfd alive for the call, and its fd is owned above.
         let result = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
         if result > 0 {
             return child
@@ -396,9 +564,7 @@ fn wait_bounded_fallback(child: &mut Child, description: &str) -> Result<ExitSta
                 Err(error).with_context(|| format!("waiting for {description} probe"))
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                // SAFETY: `pid` came from the child, which remains unreaped
-                // until the scoped waiter finishes; the PID cannot be reused
-                // while that child is still waitable.
+                // SAFETY: `pid` belongs to the unreaped child waiting on the scoped waiter, so it cannot be reused yet.
                 unsafe {
                     libc::kill(pid, libc::SIGKILL);
                 }
@@ -1214,6 +1380,110 @@ pub(crate) fn fuzz_sandbox_profile(grant: &AppletGrant, binary: &Path, cwd: &Pat
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = (grant, binary, cwd);
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+
+    #[test]
+    fn classify_backend_prefers_bubblewrap_then_landlock_then_seatbelt_then_unsupported() {
+        assert_eq!(
+            classify_backend(true, Some(5), true),
+            SandboxBackend::Bubblewrap
+        );
+        assert_eq!(
+            classify_backend(false, Some(5), false),
+            SandboxBackend::LandlockFallback
+        );
+        assert_eq!(
+            classify_backend(false, None, true),
+            SandboxBackend::Seatbelt
+        );
+        assert_eq!(
+            classify_backend(false, None, false),
+            SandboxBackend::Unsupported
+        );
+    }
+
+    #[test]
+    fn sandbox_backend_labels_and_display_are_stable() {
+        for (backend, expected) in [
+            (SandboxBackend::Bubblewrap, "bubblewrap"),
+            (SandboxBackend::LandlockFallback, "landlock_fallback"),
+            (SandboxBackend::Seatbelt, "seatbelt"),
+            (SandboxBackend::Unsupported, "unsupported"),
+        ] {
+            assert_eq!(backend.as_str(), expected);
+            assert_eq!(backend.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn detect_backend_reports_consistent_status_for_current_platform() {
+        let status = detect_backend();
+        assert_eq!(active_backend(), status.active);
+        assert!(!status.summary.is_empty());
+        assert_eq!(
+            status.enforcing,
+            matches!(
+                status.active,
+                SandboxBackend::Bubblewrap | SandboxBackend::Seatbelt
+            )
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!status.seatbelt_available);
+            assert_eq!(status.landlock_abi, linux_landlock_abi_version());
+            if let Some(path) = &status.bubblewrap_path {
+                assert!(path.is_absolute());
+                assert_eq!(status.active, SandboxBackend::Bubblewrap);
+            } else if status.landlock_abi.is_some() {
+                assert_eq!(status.active, SandboxBackend::LandlockFallback);
+                assert!(!status.enforcing);
+            } else {
+                assert_eq!(status.active, SandboxBackend::Unsupported);
+                assert!(!status.enforcing);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(status.bubblewrap_path.is_none());
+            assert!(status.landlock_abi.is_none());
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            assert_eq!(status.active, SandboxBackend::Unsupported);
+            assert!(!status.enforcing);
+            assert!(linux_landlock_abi_version().is_none());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_abi_probe_matches_raw_syscall_contract() {
+        let probed = linux_landlock_abi_version();
+        // SAFETY: passing null `attr` and zero `size` with `LANDLOCK_CREATE_RULESET_VERSION` asks only for the ABI integer.
+        let raw = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<libc::c_void>(),
+                0usize,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        if raw >= 1 {
+            assert_eq!(probed, Some(u32::try_from(raw).unwrap()));
+        } else {
+            assert_eq!(raw, -1);
+            assert!(probed.is_none());
+            let err = std::io::Error::last_os_error().raw_os_error();
+            assert!(
+                matches!(err, Some(libc::ENOSYS | libc::EOPNOTSUPP)),
+                "unexpected Landlock probe errno: {err:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

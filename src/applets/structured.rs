@@ -14,13 +14,17 @@
 //! When reading raw JSON bytes from stdin or `args.text` (without a bound
 //! `args.document`):
 //! - `json.get` (single `pointer` and multi-pointer `pointers`) uses
-//!   [`get_while_parsing`] / `crate::structured::walk_pointer` and
-//!   `crate::structured::walk_pointers` to extract the target value in a single
-//!   streaming pass without constructing unreferenced sibling branches.
-//! - `json.has` uses `crate::structured::walk_pointer_exists` to check pointer
-//!   existence without materializing the target value or sibling branches.
+//!   [`get_while_parsing`] / `crate::structured::walk_pointer` (backed by the
+//!   simdjson stage-1 SIMD/SWAR structural index above the threshold with full
+//!   `serde_json` fallback parity) and `crate::structured::walk_pointers` to
+//!   extract the target value in a single streaming pass without constructing
+//!   unreferenced sibling branches.
+//! - `json.has` uses `crate::structured::walk_pointer_exists` (stage-1 indexed
+//!   above the threshold) to check pointer existence without materializing the
+//!   target value or sibling branches.
 //! - `json.type` helper ([`value_type`]) uses `crate::structured::walk_pointer_type`
-//!   to extract the JSON type tag without materializing arrays, objects, or strings.
+//!   (stage-1 indexed above the threshold) to extract the JSON type tag without
+//!   materializing arrays, objects, or strings.
 //! - `json.map` uses `crate::structured::walk_map_array` to project only the
 //!   selected field of each array element without materializing discarded sibling
 //!   fields or the surrounding document.

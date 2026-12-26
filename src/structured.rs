@@ -1375,14 +1375,25 @@ impl<'de> Visitor<'de> for Node<'_, '_, 'de, '_, '_> {
 /// Every other node is still validated and measured, so the result reports the same
 /// encoded size and depth as the typed tree would. The applet layer applies the limits
 /// and the default, in the same order as `get_typed`.
+///
+/// For inputs at or above [`INDEXED_WALK_THRESHOLD`], a simdjson stage-1 SIMD/SWAR
+/// structural index drives fast indexed navigation and skipping; any syntax, escape,
+/// UTF-8, duplicate-key, or depth-boundary condition falls back seamlessly to the
+/// `serde_json` walk to preserve 100% error parity.
 pub(crate) fn walk_pointer(bytes: &[u8], segments: &[String]) -> Result<PointerWalk> {
+    let trimmed = strip_utf8_bom(bytes);
+    if trimmed.len() >= INDEXED_WALK_THRESHOLD && trimmed.len() <= u32::MAX as usize {
+        if let Ok(result) = indexed_walk_pointer(trimmed, segments) {
+            return Ok(result);
+        }
+    }
     let mut walk = Walk::new(segments, &[], WalkGoal::Pointer, false);
     let mode = if segments.is_empty() {
         WalkMode::Build
     } else {
         WalkMode::Path(0)
     };
-    let mut deserializer = serde_json::Deserializer::from_slice(strip_utf8_bom(bytes));
+    let mut deserializer = serde_json::Deserializer::from_slice(trimmed);
     let root = Node {
         walk: &mut walk,
         mode,
@@ -1457,13 +1468,19 @@ pub(crate) fn walk_pointers(bytes: &[u8], pointers: &[Vec<String>]) -> Result<Po
 /// while checking only whether `segments` identifies a value (including `null`), allocating
 /// no `serde_json::Value` for the target or any sibling branch.
 pub(crate) fn walk_pointer_exists(bytes: &[u8], segments: &[String]) -> Result<PointerWalk> {
+    let trimmed = strip_utf8_bom(bytes);
+    if trimmed.len() >= INDEXED_WALK_THRESHOLD && trimmed.len() <= u32::MAX as usize {
+        if let Ok(result) = indexed_walk_exists(trimmed, segments) {
+            return Ok(result);
+        }
+    }
     let mut walk = Walk::new(segments, &[], WalkGoal::Exists, false);
     let mode = if segments.is_empty() {
         WalkMode::Exists
     } else {
         WalkMode::Path(0)
     };
-    let mut deserializer = serde_json::Deserializer::from_slice(strip_utf8_bom(bytes));
+    let mut deserializer = serde_json::Deserializer::from_slice(trimmed);
     Node {
         walk: &mut walk,
         mode,
@@ -1484,13 +1501,19 @@ pub(crate) fn walk_pointer_exists(bytes: &[u8], segments: &[String]) -> Result<P
 /// `"array"`, or `"object"`) at `segments` without materializing the target or siblings.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn walk_pointer_type(bytes: &[u8], segments: &[String]) -> Result<PointerTypeWalk> {
+    let trimmed = strip_utf8_bom(bytes);
+    if trimmed.len() >= INDEXED_WALK_THRESHOLD && trimmed.len() <= u32::MAX as usize {
+        if let Ok(result) = indexed_walk_type(trimmed, segments) {
+            return Ok(result);
+        }
+    }
     let mut walk = Walk::new(segments, &[], WalkGoal::TypeOf, false);
     let mode = if segments.is_empty() {
         WalkMode::TypeOf
     } else {
         WalkMode::Path(0)
     };
-    let mut deserializer = serde_json::Deserializer::from_slice(strip_utf8_bom(bytes));
+    let mut deserializer = serde_json::Deserializer::from_slice(trimmed);
     Node {
         walk: &mut walk,
         mode,
@@ -1510,8 +1533,14 @@ pub(crate) fn walk_pointer_type(bytes: &[u8], segments: &[String]) -> Result<Poi
 /// Used when a pointer argument is invalid so document errors are still reported first
 /// without allocating the full tree.
 pub(crate) fn walk_pointer_skip(bytes: &[u8]) -> Result<PointerWalk> {
+    let trimmed = strip_utf8_bom(bytes);
+    if trimmed.len() >= INDEXED_WALK_THRESHOLD && trimmed.len() <= u32::MAX as usize {
+        if let Ok(result) = indexed_walk_skip(trimmed) {
+            return Ok(result);
+        }
+    }
     let mut walk = Walk::new(&[], &[], WalkGoal::Skip, false);
-    let mut deserializer = serde_json::Deserializer::from_slice(strip_utf8_bom(bytes));
+    let mut deserializer = serde_json::Deserializer::from_slice(trimmed);
     Node {
         walk: &mut walk,
         mode: WalkMode::Skip,
@@ -1613,6 +1642,793 @@ pub(crate) fn walk_filter_array(
     })
 }
 
+/// Minimum trimmed JSON byte length that invokes the simdjson stage-1 SIMD/SWAR
+/// structural index before stage-2 navigation.
+const INDEXED_WALK_THRESHOLD: usize = 128;
+
+/// Recursion depth below `serde_json`'s default 128-level limit where the
+/// indexed walker delegates to `serde_json` so boundary error text matches
+/// verbatim.
+const MAX_INDEXED_DEPTH: usize = 127;
+
+/// Sentinel returned by the stage-2 indexed walker on any malformed input,
+/// duplicate key, lone surrogate, invalid UTF-8, or depth boundary so the
+/// caller falls back to `serde_json` for 100% error-text parity.
+#[derive(Debug)]
+struct FallbackToSerde;
+
+#[derive(Clone, Copy)]
+enum IndexedGoal {
+    Pointer,
+    Exists,
+    TypeOf,
+    Skip,
+}
+
+#[derive(Clone, Copy)]
+enum IndexedMode {
+    Skip,
+    Path(usize),
+    Build,
+    Exists,
+    TypeOf,
+}
+
+struct IndexedWalk<'a, 'p> {
+    bytes: &'a [u8],
+    structurals: &'a [u32],
+    cursor: usize,
+    segments: &'p [String],
+    goal: IndexedGoal,
+    encoded_bytes: usize,
+    max_depth: usize,
+    selected: Option<PointerSelection>,
+    selected_type: Option<PointerTypeSelection>,
+    key_stack: Vec<Cow<'a, str>>,
+}
+
+#[inline]
+fn is_json_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+#[inline]
+fn is_json_value_terminator(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}')
+}
+
+#[inline]
+fn parse_hex4(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut value = 0u32;
+    for &byte in &bytes[..4] {
+        let digit = match byte {
+            b'0'..=b'9' => u32::from(byte - b'0'),
+            b'a'..=b'f' => u32::from(byte - b'a' + 10),
+            b'A'..=b'F' => u32::from(byte - b'A' + 10),
+            _ => return None,
+        };
+        value = (value << 4) | digit;
+    }
+    Some(value)
+}
+
+/// Validates an escaped JSON string interior (bytes between opening and closing
+/// `"`) and returns its exact compact re-encoded length including the two
+/// surrounding quotes, without allocating. Returns `None` on any invalid
+/// escape, control byte, lone surrogate, or invalid UTF-8 sequence.
+fn scan_escaped_str_encoded_len(slice: &[u8]) -> Option<usize> {
+    let mut encoded = 2usize;
+    let mut pos = 0usize;
+    while pos < slice.len() {
+        let next_esc = crate::bytes::find_json_escape(&slice[pos..]);
+        let end = match next_esc {
+            Some(rel) => pos + rel,
+            None => slice.len(),
+        };
+        let chunk = &slice[pos..end];
+        if !chunk.is_empty() {
+            if !crate::bytes::is_ascii_fast(chunk) && std::str::from_utf8(chunk).is_err() {
+                return None;
+            }
+            encoded = encoded.saturating_add(chunk.len());
+        }
+        if end == slice.len() {
+            break;
+        }
+        let byte = slice[end];
+        if byte != b'\\' {
+            // Either an unescaped control byte (< 0x20) or an unexpected quote.
+            return None;
+        }
+        let escape = *slice.get(end + 1)?;
+        match escape {
+            b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                encoded = encoded.saturating_add(2);
+                pos = end + 2;
+            }
+            b'/' => {
+                encoded = encoded.saturating_add(1);
+                pos = end + 2;
+            }
+            b'u' => {
+                let code = parse_hex4(slice.get(end + 2..end + 6)?)?;
+                if (0xd800..=0xdbff).contains(&code) {
+                    if slice.get(end + 6) != Some(&b'\\') || slice.get(end + 7) != Some(&b'u') {
+                        return None;
+                    }
+                    let low = parse_hex4(slice.get(end + 8..end + 12)?)?;
+                    if !(0xdc00..=0xdfff).contains(&low) {
+                        return None;
+                    }
+                    encoded = encoded.saturating_add(4);
+                    pos = end + 12;
+                } else if (0xdc00..=0xdfff).contains(&code) {
+                    return None;
+                } else {
+                    let ch = char::from_u32(code)?;
+                    encoded = encoded.saturating_add(match ch {
+                        '"' | '\\' | '\x08' | '\t' | '\n' | '\x0c' | '\r' => 2,
+                        '\0'..='\x1f' => 6,
+                        _ => ch.len_utf8(),
+                    });
+                    pos = end + 6;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(encoded)
+}
+
+/// Validates a JSON number slice and returns its compact `serde_json::Number`
+/// display length, optionally materializing a `serde_json::Value`.
+/// Uses a zero-allocation fast path for canonical decimal integers and
+/// delegates floats, exponents, `-0`, and 20-digit boundaries to `serde_json`.
+fn parse_json_number(
+    raw: &[u8],
+    build: bool,
+) -> std::result::Result<(usize, Option<serde_json::Value>), FallbackToSerde> {
+    if raw.is_empty() {
+        return Err(FallbackToSerde);
+    }
+    let (neg, digits) = match raw.first().copied() {
+        Some(b'-') => (true, &raw[1..]),
+        _ => (false, raw),
+    };
+    let fast_canonical_int = !digits.is_empty()
+        && raw.len() <= 19
+        && !(digits[0] == b'0' && (neg || digits.len() > 1))
+        && digits.iter().all(|b| b.is_ascii_digit());
+    if fast_canonical_int {
+        let value = if build {
+            let text = std::str::from_utf8(raw).map_err(|_| FallbackToSerde)?;
+            if neg {
+                let n = text.parse::<i64>().map_err(|_| FallbackToSerde)?;
+                Some(serde_json::Value::from(n))
+            } else {
+                let n = text.parse::<u64>().map_err(|_| FallbackToSerde)?;
+                Some(serde_json::Value::from(n))
+            }
+        } else {
+            None
+        };
+        return Ok((raw.len(), value));
+    }
+    let number: serde_json::Number = serde_json::from_slice(raw).map_err(|_| FallbackToSerde)?;
+    let len = display_len(&number);
+    let value = build.then_some(serde_json::Value::Number(number));
+    Ok((len, value))
+}
+
+impl<'a, 'p> IndexedWalk<'a, 'p> {
+    fn new(
+        bytes: &'a [u8],
+        structurals: &'a [u32],
+        segments: &'p [String],
+        goal: IndexedGoal,
+    ) -> Self {
+        Self {
+            bytes,
+            structurals,
+            cursor: 0,
+            segments,
+            goal,
+            encoded_bytes: 0,
+            max_depth: 0,
+            selected: None,
+            selected_type: None,
+            key_stack: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn enter(&mut self, depth: usize, bytes: usize) {
+        self.max_depth = self.max_depth.max(depth);
+        self.encoded_bytes = self.encoded_bytes.saturating_add(bytes);
+    }
+
+    #[inline]
+    fn select(&mut self, outcome: PointerSelection) {
+        if matches!(self.goal, IndexedGoal::TypeOf) && self.selected_type.is_none() {
+            match &outcome {
+                PointerSelection::Absent => {
+                    self.selected_type = Some(PointerTypeSelection::Absent);
+                }
+                PointerSelection::Failed(message) => {
+                    self.selected_type = Some(PointerTypeSelection::Failed(message.clone()));
+                }
+                PointerSelection::Found(_) => {}
+            }
+        }
+        if self.selected.is_none() {
+            self.selected = Some(outcome);
+        }
+    }
+
+    #[inline]
+    fn descend_from(&self, mode: IndexedMode) -> IndexedMode {
+        match (mode, self.goal) {
+            (IndexedMode::Path(position), IndexedGoal::Pointer) => {
+                if position + 1 == self.segments.len() {
+                    IndexedMode::Build
+                } else {
+                    IndexedMode::Path(position + 1)
+                }
+            }
+            (IndexedMode::Path(position), IndexedGoal::Exists) => {
+                if position + 1 == self.segments.len() {
+                    IndexedMode::Exists
+                } else {
+                    IndexedMode::Path(position + 1)
+                }
+            }
+            (IndexedMode::Path(position), IndexedGoal::TypeOf) => {
+                if position + 1 == self.segments.len() {
+                    IndexedMode::TypeOf
+                } else {
+                    IndexedMode::Path(position + 1)
+                }
+            }
+            _ => IndexedMode::Skip,
+        }
+    }
+
+    #[inline]
+    fn next_pos(&mut self) -> std::result::Result<usize, FallbackToSerde> {
+        let &pos = self.structurals.get(self.cursor).ok_or(FallbackToSerde)?;
+        self.cursor += 1;
+        Ok(pos as usize)
+    }
+
+    #[inline]
+    fn peek_pos(&self) -> std::result::Result<usize, FallbackToSerde> {
+        let &pos = self.structurals.get(self.cursor).ok_or(FallbackToSerde)?;
+        Ok(pos as usize)
+    }
+
+    /// Finds the closing quote byte index for a JSON string starting at
+    /// `start` (`self.bytes[start] == b'"'`). Returns `(close_pos, has_escape)`.
+    fn find_string_close(
+        &self,
+        start: usize,
+    ) -> std::result::Result<(usize, bool), FallbackToSerde> {
+        let mut pos = start + 1;
+        let Some(first_rel) = crate::bytes::find_json_escape(&self.bytes[pos..]) else {
+            return Err(FallbackToSerde);
+        };
+        let first_idx = pos + first_rel;
+        let first_byte = self.bytes[first_idx];
+        if first_byte == b'"' {
+            return Ok((first_idx, false));
+        }
+        if first_byte < 0x20 {
+            return Err(FallbackToSerde);
+        }
+        // String contains at least one backslash escape.
+        pos = first_idx + 2;
+        loop {
+            if pos >= self.bytes.len() {
+                return Err(FallbackToSerde);
+            }
+            let Some(rel) = crate::bytes::find_json_escape(&self.bytes[pos..]) else {
+                return Err(FallbackToSerde);
+            };
+            let idx = pos + rel;
+            let byte = self.bytes[idx];
+            if byte == b'"' {
+                return Ok((idx, true));
+            }
+            if byte < 0x20 {
+                return Err(FallbackToSerde);
+            }
+            pos = idx + 2;
+        }
+    }
+
+    fn read_string_cow(
+        &self,
+        start: usize,
+    ) -> std::result::Result<(Cow<'a, str>, usize, usize), FallbackToSerde> {
+        let (close_pos, has_escape) = self.find_string_close(start)?;
+        if !has_escape {
+            let slice = &self.bytes[start + 1..close_pos];
+            let text = std::str::from_utf8(slice).map_err(|_| FallbackToSerde)?;
+            return Ok((
+                Cow::Borrowed(text),
+                slice.len().saturating_add(2),
+                close_pos + 1,
+            ));
+        }
+        let decoded: String =
+            serde_json::from_slice(&self.bytes[start..=close_pos]).map_err(|_| FallbackToSerde)?;
+        let len = encoded_str_len(&decoded);
+        Ok((Cow::Owned(decoded), len, close_pos + 1))
+    }
+
+    fn skip_string_measure(
+        &self,
+        start: usize,
+    ) -> std::result::Result<(usize, usize), FallbackToSerde> {
+        let (close_pos, has_escape) = self.find_string_close(start)?;
+        let slice = &self.bytes[start + 1..close_pos];
+        if !has_escape {
+            if !crate::bytes::is_ascii_fast(slice) && std::str::from_utf8(slice).is_err() {
+                return Err(FallbackToSerde);
+            }
+            return Ok((slice.len().saturating_add(2), close_pos + 1));
+        }
+        let len = scan_escaped_str_encoded_len(slice).ok_or(FallbackToSerde)?;
+        Ok((len, close_pos + 1))
+    }
+
+    fn walk_value(
+        &mut self,
+        mode: IndexedMode,
+        depth: usize,
+    ) -> std::result::Result<(serde_json::Value, usize), FallbackToSerde> {
+        let pos = self.next_pos()?;
+        let byte = self.bytes[pos];
+        match byte {
+            b'{' => self.walk_object(mode, depth),
+            b'[' => self.walk_array(mode, depth),
+            b'"' => self.walk_string_value(pos, mode, depth),
+            _ => self.walk_scalar(pos, mode, depth),
+        }
+    }
+
+    fn walk_string_value(
+        &mut self,
+        pos: usize,
+        mode: IndexedMode,
+        depth: usize,
+    ) -> std::result::Result<(serde_json::Value, usize), FallbackToSerde> {
+        match mode {
+            IndexedMode::Build => {
+                let (text, len, end) = self.read_string_cow(pos)?;
+                self.enter(depth, len);
+                Ok((serde_json::Value::String(text.into_owned()), end))
+            }
+            IndexedMode::Exists => {
+                let (len, end) = self.skip_string_measure(pos)?;
+                self.enter(depth, len);
+                self.select(PointerSelection::Found(serde_json::Value::Null));
+                Ok((serde_json::Value::Null, end))
+            }
+            IndexedMode::TypeOf => {
+                let (len, end) = self.skip_string_measure(pos)?;
+                self.enter(depth, len);
+                if self.selected_type.is_none() {
+                    self.selected_type = Some(PointerTypeSelection::Found("string"));
+                }
+                Ok((serde_json::Value::Null, end))
+            }
+            IndexedMode::Path(_) => {
+                let (len, end) = self.skip_string_measure(pos)?;
+                self.enter(depth, len);
+                self.select(PointerSelection::Absent);
+                Ok((serde_json::Value::Null, end))
+            }
+            IndexedMode::Skip => {
+                let (len, end) = self.skip_string_measure(pos)?;
+                self.enter(depth, len);
+                Ok((serde_json::Value::Null, end))
+            }
+        }
+    }
+
+    fn walk_scalar(
+        &mut self,
+        pos: usize,
+        mode: IndexedMode,
+        depth: usize,
+    ) -> std::result::Result<(serde_json::Value, usize), FallbackToSerde> {
+        let mut end = pos;
+        while end < self.bytes.len() && !is_json_value_terminator(self.bytes[end]) {
+            end += 1;
+        }
+        let raw = &self.bytes[pos..end];
+        let build = matches!(mode, IndexedMode::Build);
+        let (len, type_tag, built) = match raw {
+            b"null" => (4usize, "null", build.then_some(serde_json::Value::Null)),
+            b"true" => (
+                4usize,
+                "boolean",
+                build.then_some(serde_json::Value::Bool(true)),
+            ),
+            b"false" => (
+                5usize,
+                "boolean",
+                build.then_some(serde_json::Value::Bool(false)),
+            ),
+            _ => {
+                let (num_len, num_value) = parse_json_number(raw, build)?;
+                (num_len, "number", num_value)
+            }
+        };
+        self.enter(depth, len);
+        match mode {
+            IndexedMode::Skip => Ok((serde_json::Value::Null, end)),
+            IndexedMode::Build => Ok((built.unwrap_or(serde_json::Value::Null), end)),
+            IndexedMode::Exists => {
+                self.select(PointerSelection::Found(serde_json::Value::Null));
+                Ok((serde_json::Value::Null, end))
+            }
+            IndexedMode::TypeOf => {
+                if self.selected_type.is_none() {
+                    self.selected_type = Some(PointerTypeSelection::Found(type_tag));
+                }
+                Ok((serde_json::Value::Null, end))
+            }
+            IndexedMode::Path(_) => {
+                self.select(PointerSelection::Absent);
+                Ok((serde_json::Value::Null, end))
+            }
+        }
+    }
+
+    fn walk_array(
+        &mut self,
+        mode: IndexedMode,
+        depth: usize,
+    ) -> std::result::Result<(serde_json::Value, usize), FallbackToSerde> {
+        if depth >= MAX_INDEXED_DEPTH {
+            return Err(FallbackToSerde);
+        }
+        self.enter(depth, 2);
+        match mode {
+            IndexedMode::Exists => {
+                self.select(PointerSelection::Found(serde_json::Value::Null));
+            }
+            IndexedMode::TypeOf => {
+                if self.selected_type.is_none() {
+                    self.selected_type = Some(PointerTypeSelection::Found("array"));
+                }
+            }
+            _ => {}
+        }
+        let target = match mode {
+            IndexedMode::Path(position) => {
+                let segment = self
+                    .segments
+                    .get(position)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                match index_status(segment) {
+                    IndexStatus::At(index) => Some(index),
+                    IndexStatus::Absent => {
+                        self.select(PointerSelection::Absent);
+                        None
+                    }
+                    IndexStatus::Failed(error) => {
+                        self.select(PointerSelection::Failed(error));
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        let next = self.peek_pos()?;
+        if self.bytes[next] == b']' {
+            self.cursor += 1;
+            if target.is_some() {
+                self.select(PointerSelection::Absent);
+            }
+            let out = if matches!(mode, IndexedMode::Build) {
+                serde_json::Value::Array(Vec::new())
+            } else {
+                serde_json::Value::Null
+            };
+            return Ok((out, next + 1));
+        }
+
+        let child_depth = depth + 1;
+        let mut items = Vec::new();
+        let mut index = 0usize;
+        loop {
+            if index > 0 {
+                self.enter(depth, 1);
+            }
+            let child_mode = match mode {
+                IndexedMode::Build => IndexedMode::Build,
+                IndexedMode::Path(_) if target == Some(index) => self.descend_from(mode),
+                _ => IndexedMode::Skip,
+            };
+            let (value, _) = self.walk_value(child_mode, child_depth)?;
+            match mode {
+                IndexedMode::Build => items.push(value),
+                IndexedMode::Path(_) if matches!(child_mode, IndexedMode::Build) => {
+                    self.select(PointerSelection::Found(value));
+                }
+                _ => {}
+            }
+            index += 1;
+            let sep_pos = self.next_pos()?;
+            match self.bytes[sep_pos] {
+                b',' => continue,
+                b']' => {
+                    if let Some(target_idx) = target {
+                        if target_idx >= index {
+                            self.select(PointerSelection::Absent);
+                        }
+                    }
+                    let out = if matches!(mode, IndexedMode::Build) {
+                        serde_json::Value::Array(items)
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    return Ok((out, sep_pos + 1));
+                }
+                _ => return Err(FallbackToSerde),
+            }
+        }
+    }
+
+    fn walk_object(
+        &mut self,
+        mode: IndexedMode,
+        depth: usize,
+    ) -> std::result::Result<(serde_json::Value, usize), FallbackToSerde> {
+        if depth >= MAX_INDEXED_DEPTH {
+            return Err(FallbackToSerde);
+        }
+        self.enter(depth, 2);
+        match mode {
+            IndexedMode::Exists => {
+                self.select(PointerSelection::Found(serde_json::Value::Null));
+            }
+            IndexedMode::TypeOf => {
+                if self.selected_type.is_none() {
+                    self.selected_type = Some(PointerTypeSelection::Found("object"));
+                }
+            }
+            _ => {}
+        }
+        let next = self.peek_pos()?;
+        if self.bytes[next] == b'}' {
+            self.cursor += 1;
+            if matches!(mode, IndexedMode::Path(_)) {
+                self.select(PointerSelection::Absent);
+            }
+            let out = if matches!(mode, IndexedMode::Build) {
+                serde_json::Value::Object(serde_json::Map::new())
+            } else {
+                serde_json::Value::Null
+            };
+            return Ok((out, next + 1));
+        }
+
+        let target_segment = match mode {
+            IndexedMode::Path(position) => self.segments.get(position).map(String::as_str),
+            _ => None,
+        };
+        let child_depth = depth + 1;
+        let mut fields = serde_json::Map::new();
+        let key_base = self.key_stack.len();
+        let mut large_seen: Option<std::collections::HashSet<Cow<'a, str>>> = None;
+        let mut count = 0usize;
+        loop {
+            let key_pos = self.next_pos()?;
+            if self.bytes[key_pos] != b'"' {
+                self.key_stack.truncate(key_base);
+                return Err(FallbackToSerde);
+            }
+            let (key, key_encoded_len, _) = match self.read_string_cow(key_pos) {
+                Ok(parsed) => parsed,
+                Err(fallback) => {
+                    self.key_stack.truncate(key_base);
+                    return Err(fallback);
+                }
+            };
+            let colon_pos = match self.next_pos() {
+                Ok(pos) => pos,
+                Err(fallback) => {
+                    self.key_stack.truncate(key_base);
+                    return Err(fallback);
+                }
+            };
+            if self.bytes[colon_pos] != b':' {
+                self.key_stack.truncate(key_base);
+                return Err(FallbackToSerde);
+            }
+            if count > 0 {
+                self.enter(depth, 1);
+            }
+            count += 1;
+            self.enter(depth, key_encoded_len.saturating_add(1));
+            let child_mode = match mode {
+                IndexedMode::Build => IndexedMode::Build,
+                IndexedMode::Path(_) if target_segment.is_some_and(|seg| seg == key.as_ref()) => {
+                    self.descend_from(mode)
+                }
+                _ => IndexedMode::Skip,
+            };
+            let value = match self.walk_value(child_mode, child_depth) {
+                Ok((val, _)) => val,
+                Err(fallback) => {
+                    self.key_stack.truncate(key_base);
+                    return Err(fallback);
+                }
+            };
+            if matches!(mode, IndexedMode::Build) {
+                match fields.entry(key.into_owned()) {
+                    serde_json::map::Entry::Vacant(entry) => {
+                        entry.insert(value);
+                    }
+                    serde_json::map::Entry::Occupied(_) => {
+                        self.key_stack.truncate(key_base);
+                        return Err(FallbackToSerde);
+                    }
+                }
+            } else {
+                if let Some(seen) = &mut large_seen {
+                    if !seen.insert(key) {
+                        self.key_stack.truncate(key_base);
+                        return Err(FallbackToSerde);
+                    }
+                } else if self.key_stack[key_base..]
+                    .iter()
+                    .any(|existing| existing.as_ref() == key.as_ref())
+                {
+                    self.key_stack.truncate(key_base);
+                    return Err(FallbackToSerde);
+                } else {
+                    self.key_stack.push(key);
+                    if self.key_stack.len() - key_base >= LINEAR_KEY_LIMIT {
+                        let mut seen =
+                            std::collections::HashSet::with_capacity(LINEAR_KEY_LIMIT * 2);
+                        for existing in self.key_stack.drain(key_base..) {
+                            seen.insert(existing);
+                        }
+                        large_seen = Some(seen);
+                    }
+                }
+                if matches!(mode, IndexedMode::Path(_)) && matches!(child_mode, IndexedMode::Build)
+                {
+                    self.select(PointerSelection::Found(value));
+                }
+            }
+            let sep_pos = match self.next_pos() {
+                Ok(pos) => pos,
+                Err(fallback) => {
+                    self.key_stack.truncate(key_base);
+                    return Err(fallback);
+                }
+            };
+            match self.bytes[sep_pos] {
+                b',' => continue,
+                b'}' => {
+                    self.key_stack.truncate(key_base);
+                    if matches!(mode, IndexedMode::Path(_)) {
+                        self.select(PointerSelection::Absent);
+                    }
+                    let out = if matches!(mode, IndexedMode::Build) {
+                        serde_json::Value::Object(fields)
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    return Ok((out, sep_pos + 1));
+                }
+                _ => {
+                    self.key_stack.truncate(key_base);
+                    return Err(FallbackToSerde);
+                }
+            }
+        }
+    }
+}
+
+fn run_indexed_walk(
+    bytes: &[u8],
+    segments: &[String],
+    goal: IndexedGoal,
+) -> std::result::Result<
+    (
+        usize,
+        usize,
+        Option<PointerSelection>,
+        Option<PointerTypeSelection>,
+    ),
+    FallbackToSerde,
+> {
+    let mut structurals = Vec::with_capacity((bytes.len() / 16).clamp(16, 4096));
+    if crate::bytes::json_build_structural_index(bytes, &mut structurals) || structurals.is_empty()
+    {
+        return Err(FallbackToSerde);
+    }
+    let root_mode = match goal {
+        IndexedGoal::Pointer if segments.is_empty() => IndexedMode::Build,
+        IndexedGoal::Exists if segments.is_empty() => IndexedMode::Exists,
+        IndexedGoal::TypeOf if segments.is_empty() => IndexedMode::TypeOf,
+        IndexedGoal::Skip => IndexedMode::Skip,
+        _ => IndexedMode::Path(0),
+    };
+    let mut walk = IndexedWalk::new(bytes, &structurals, segments, goal);
+    let (root, end) = walk.walk_value(root_mode, 0)?;
+    if walk.cursor != structurals.len() || !bytes[end..].iter().all(|&b| is_json_ws(b)) {
+        return Err(FallbackToSerde);
+    }
+    if matches!(goal, IndexedGoal::Pointer) && segments.is_empty() {
+        walk.select(PointerSelection::Found(root));
+    }
+    Ok((
+        walk.encoded_bytes,
+        walk.max_depth,
+        walk.selected,
+        walk.selected_type,
+    ))
+}
+
+fn indexed_walk_pointer(
+    bytes: &[u8],
+    segments: &[String],
+) -> std::result::Result<PointerWalk, FallbackToSerde> {
+    let (encoded_bytes, max_depth, selected, _) =
+        run_indexed_walk(bytes, segments, IndexedGoal::Pointer)?;
+    Ok(PointerWalk {
+        encoded_bytes,
+        max_depth,
+        selected: selected.unwrap_or(PointerSelection::Absent),
+    })
+}
+
+fn indexed_walk_exists(
+    bytes: &[u8],
+    segments: &[String],
+) -> std::result::Result<PointerWalk, FallbackToSerde> {
+    let (encoded_bytes, max_depth, selected, _) =
+        run_indexed_walk(bytes, segments, IndexedGoal::Exists)?;
+    Ok(PointerWalk {
+        encoded_bytes,
+        max_depth,
+        selected: selected.unwrap_or(PointerSelection::Absent),
+    })
+}
+
+fn indexed_walk_type(
+    bytes: &[u8],
+    segments: &[String],
+) -> std::result::Result<PointerTypeWalk, FallbackToSerde> {
+    let (encoded_bytes, max_depth, _, selected_type) =
+        run_indexed_walk(bytes, segments, IndexedGoal::TypeOf)?;
+    Ok(PointerTypeWalk {
+        encoded_bytes,
+        max_depth,
+        selected: selected_type.unwrap_or(PointerTypeSelection::Absent),
+    })
+}
+
+fn indexed_walk_skip(bytes: &[u8]) -> std::result::Result<PointerWalk, FallbackToSerde> {
+    let (encoded_bytes, max_depth, _, _) = run_indexed_walk(bytes, &[], IndexedGoal::Skip)?;
+    Ok(PointerWalk {
+        encoded_bytes,
+        max_depth,
+        selected: PointerSelection::Absent,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1655,5 +2471,111 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains("duplicate key \"a\""), "{message}");
         assert!(message.contains("line 1 column"), "{message}");
+    }
+
+    #[test]
+    fn indexed_walk_matches_serde_walk_across_edge_cases() {
+        let padding = "p".repeat(160);
+        let docs = [
+            format!(
+                r#"{{"pad":"{padding}","keep":{{"nested":[1,null,true,false,-0,1e2,1.0,18446744073709551615,-9223372036854775808,"plain","esc\n\t\"\\\/\u0041\u0007\uD83D\uDE00","utf8雪café😀"]}},"a/b":{{"c~d":42}},"empty_obj":{{}},"empty_arr":[]}}"#
+            ),
+            format!("\u{feff}{{\"pad\":\"{padding}\",\"arr\":[{{\"k\":1}},{{\"k\":2}}]}}"),
+        ];
+        let paths: Vec<Vec<String>> = vec![
+            vec![],
+            vec!["keep".into()],
+            vec!["keep".into(), "nested".into(), "4".into()],
+            vec!["keep".into(), "nested".into(), "5".into()],
+            vec!["keep".into(), "nested".into(), "11".into()],
+            vec!["keep".into(), "nested".into(), "12".into()],
+            vec!["keep".into(), "nested".into(), "01".into()],
+            vec!["keep".into(), "nested".into(), "-".into()],
+            vec!["a/b".into(), "c~d".into()],
+            vec!["missing".into()],
+            vec!["empty_obj".into(), "x".into()],
+            vec!["empty_arr".into(), "0".into()],
+        ];
+        for doc in &docs {
+            let trimmed = strip_utf8_bom(doc.as_bytes());
+            assert!(trimmed.len() >= INDEXED_WALK_THRESHOLD);
+            for path in &paths {
+                let indexed = indexed_walk_pointer(trimmed, path).expect("indexed walk succeeds");
+                let mut walk = Walk::new(path, &[], WalkGoal::Pointer, false);
+                let mode = if path.is_empty() {
+                    WalkMode::Build
+                } else {
+                    WalkMode::Path(0)
+                };
+                let mut de = serde_json::Deserializer::from_slice(trimmed);
+                let root = Node {
+                    walk: &mut walk,
+                    mode,
+                    depth: 0,
+                }
+                .deserialize(&mut de)
+                .expect("serde walk succeeds");
+                de.end().expect("no trailing bytes");
+                if path.is_empty() {
+                    walk.select(PointerSelection::Found(root));
+                }
+                assert_eq!(indexed.encoded_bytes, walk.encoded_bytes, "bytes {path:?}");
+                assert_eq!(indexed.max_depth, walk.max_depth, "depth {path:?}");
+                match (
+                    indexed.selected,
+                    walk.selected.unwrap_or(PointerSelection::Absent),
+                ) {
+                    (PointerSelection::Absent, PointerSelection::Absent) => {}
+                    (PointerSelection::Found(a), PointerSelection::Found(b)) => {
+                        assert_eq!(a, b, "found {path:?}")
+                    }
+                    (PointerSelection::Failed(a), PointerSelection::Failed(b)) => {
+                        assert_eq!(a, b, "failed {path:?}")
+                    }
+                    _ => panic!("mismatched selection for {path:?}"),
+                }
+
+                let idx_exists = indexed_walk_exists(trimmed, path).expect("indexed exists");
+                assert_eq!(idx_exists.encoded_bytes, walk.encoded_bytes);
+                assert_eq!(idx_exists.max_depth, walk.max_depth);
+
+                let idx_type = indexed_walk_type(trimmed, path).expect("indexed type");
+                assert_eq!(idx_type.encoded_bytes, walk.encoded_bytes);
+                assert_eq!(idx_type.max_depth, walk.max_depth);
+            }
+            let idx_skip = indexed_walk_skip(trimmed).expect("indexed skip");
+            let ref_skip = walk_pointer_skip(trimmed).expect("ref skip");
+            assert_eq!(idx_skip.encoded_bytes, ref_skip.encoded_bytes);
+            assert_eq!(idx_skip.max_depth, ref_skip.max_depth);
+        }
+
+        // Duplicate keys, trailing garbage, unclosed strings, invalid escapes,
+        // and invalid UTF-8 must fall back to serde_json with exact errors.
+        let mut bad_docs: Vec<Vec<u8>> = vec![
+            format!(r#"{{"pad":"{padding}","dup":{{"x":1,"x":2}}}}"#).into_bytes(),
+            format!(r#"{{"pad":"{padding}","ok":1}} trailing"#).into_bytes(),
+            format!(r#"{{"pad":"{padding}","bad":"\uD800"}}"#).into_bytes(),
+            format!(r#"{{"pad":"{padding}","bad":"\q"}}"#).into_bytes(),
+            format!(r#"{{"pad":"{padding}","bad":"unclosed"#).into_bytes(),
+            format!(r#"{{"pad":"{padding}","bad":01}}"#).into_bytes(),
+            format!(r#"{{"pad":"{padding}","bad":123"abc"}}"#).into_bytes(),
+        ];
+        let mut bad_utf8 = format!(r#"{{"pad":"{padding}","bad":""#).into_bytes();
+        bad_utf8.extend_from_slice(&[0xff, 0xfe]);
+        bad_utf8.extend_from_slice(br#""}"#);
+        bad_docs.push(bad_utf8);
+
+        for raw in &bad_docs {
+            assert!(
+                indexed_walk_pointer(raw, &["pad".into()]).is_err(),
+                "expected fallback for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+            assert!(
+                walk_pointer(raw, &["pad".into()]).is_err(),
+                "expected parse error for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
     }
 }

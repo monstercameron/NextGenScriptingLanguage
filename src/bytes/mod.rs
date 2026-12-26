@@ -1197,6 +1197,622 @@ pub(crate) fn find_unsupported_control(input: &[u8]) -> Option<usize> {
         .map(|position| base + position)
 }
 
+/// 64-bit classification masks produced by simdjson stage 1 for a block of up
+/// to 64 JSON bytes. Bit `i` corresponds to byte `i` of the block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JsonStructuralMasks {
+    /// Positions of `b'"'`.
+    pub(crate) quote: u64,
+    /// Positions of `b'\\'`.
+    pub(crate) backslash: u64,
+    /// Positions of `{`, `}`, `[`, `]`, `:`, and `,`.
+    pub(crate) op: u64,
+    /// Positions of JSON whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`).
+    pub(crate) whitespace: u64,
+}
+
+/// Carry-less prefix XOR over `bits` (equivalent to `CLMUL(bits, !0)`),
+/// turning paired quote bit positions into an `in_string` bitmask where the
+/// opening quote and interior bytes are `1` and the closing quote and exterior
+/// bytes are `0`.
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn prefix_xor(bits: u64) -> u64 {
+    let mut x = bits;
+    x ^= x << 1;
+    x ^= x << 2;
+    x ^= x << 4;
+    x ^= x << 8;
+    x ^= x << 16;
+    x ^= x << 32;
+    x
+}
+
+/// Branchless simdjson stage-1 escaped-byte mask for a 64-byte block.
+///
+/// Given the backslash bitmask `backslash` and the carry-in `prev_escaped`
+/// (`0` or `1`, indicating whether byte `0` follows an odd run of backslashes
+/// at the end of the preceding block), returns `(escaped, next_prev_escaped)`
+/// where bit `i` of `escaped` is `1` iff byte `i` (including escaped
+/// backslashes) immediately follows an odd run of unescaped backslashes.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn json_escaped_mask(backslash: u64, prev_escaped: u64) -> (u64, u64) {
+    const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
+    const ODD_BITS: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+    let bs_bits = backslash & !prev_escaped;
+    let start_edges = bs_bits & !(bs_bits << 1);
+    let even_starts = start_edges & EVEN_BITS;
+    let odd_starts = start_edges & ODD_BITS;
+    let even_carries = bs_bits.wrapping_add(even_starts);
+    let (odd_carries, odd_overflow) = bs_bits.overflowing_add(odd_starts);
+    let escaped_even = (even_carries ^ bs_bits) & ODD_BITS;
+    let escaped_odd = (odd_carries ^ bs_bits) & EVEN_BITS;
+    let escaped = escaped_even | escaped_odd | prev_escaped;
+    (escaped, u64::from(odd_overflow))
+}
+
+/// Carry-free per-byte zero check: bit `8*i + 7` is `1` iff byte `i` of `x`
+/// is `0x00`. Unlike `x.wrapping_sub(SWAR_LO) & !x & SWAR_HI`, no borrow ever
+/// crosses a byte boundary.
+#[inline]
+fn swar_zero_byte_msbs(x: u64) -> u64 {
+    const LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    !(((x & LO7).wrapping_add(LO7)) | x) & SWAR_HI
+}
+
+/// Pack the MSB of each byte in `msbs` into the low 8 bits without collisions.
+#[inline]
+fn pack_msbs_u64(msbs: u64) -> u64 {
+    if msbs == 0 {
+        return 0;
+    }
+    let mut m = msbs >> 7;
+    m = (m | (m >> 7)) & 0x0003_0003_0003_0003;
+    m = (m | (m >> 14)) & 0x0000_000f_0000_000f;
+    (m | (m >> 28)) & 0xff
+}
+
+/// Classify up to 64 bytes of JSON input into 64-bit structural character masks
+/// using the fastest SIMD/SWAR kernel available at runtime.
+#[allow(dead_code)]
+pub(crate) fn json_classify_block64(bytes: &[u8]) -> JsonStructuralMasks {
+    debug_assert!(bytes.len() <= 64);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if bytes.len() == 64 {
+            let block: &[u8; 64] = bytes.try_into().expect("checked length 64");
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was just detected at runtime; `block` has
+                // exactly 64 bytes so both unaligned 32-byte loads stay in
+                // bounds.
+                return unsafe { json_classify_block64_avx2(block) };
+            }
+            // SAFETY: SSE2 is guaranteed on x86_64; `block` has exactly 64
+            // bytes so all four unaligned 16-byte loads stay in bounds.
+            return unsafe { json_classify_block64_sse2(block) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if bytes.len() == 64 {
+            let block: &[u8; 64] = bytes.try_into().expect("checked length 64");
+            // SAFETY: NEON is guaranteed on aarch64; `block` has exactly 64
+            // bytes so all four 16-byte loads stay in bounds.
+            return unsafe { json_classify_block64_neon(block) };
+        }
+    }
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    {
+        if bytes.len() == 64 && riscv_has_vector_extension() {
+            let block: &[u8; 64] = bytes.try_into().expect("checked length 64");
+            // SAFETY: `riscv_has_vector_extension()` confirmed the RVV
+            // extension at runtime and `target_feature = "v"` is enabled.
+            return unsafe { json_classify_block64_rvv(block) };
+        }
+    }
+    json_classify_block64_swar(bytes)
+}
+
+fn json_classify_block64_swar(bytes: &[u8]) -> JsonStructuralMasks {
+    debug_assert!(bytes.len() <= 64);
+    const QUOTE: u64 = SWAR_LO * b'"' as u64;
+    const BACKSLASH: u64 = SWAR_LO * b'\\' as u64;
+    const COMMA: u64 = SWAR_LO * b',' as u64;
+    const COLON: u64 = SWAR_LO * b':' as u64;
+    const OPEN_PAIR: u64 = SWAR_LO * b'[' as u64;
+    const CLOSE_PAIR: u64 = SWAR_LO * b']' as u64;
+    const SPACE: u64 = SWAR_LO * b' ' as u64;
+    const TAB: u64 = SWAR_LO * b'\t' as u64;
+    const LF: u64 = SWAR_LO * b'\n' as u64;
+    const CR: u64 = SWAR_LO * b'\r' as u64;
+    const CLEAR_BIT5: u64 = SWAR_LO * 0xdf;
+
+    let mut out = JsonStructuralMasks::default();
+    let (blocks, remainder) = bytes.as_chunks::<8>();
+    for (index, block) in blocks.iter().enumerate() {
+        let word = u64::from_le_bytes(*block);
+        let shift = index * 8;
+        let masked_pair = word & CLEAR_BIT5;
+        let quote = swar_zero_byte_msbs(word ^ QUOTE);
+        let backslash = swar_zero_byte_msbs(word ^ BACKSLASH);
+        let op = swar_zero_byte_msbs(word ^ COMMA)
+            | swar_zero_byte_msbs(word ^ COLON)
+            | swar_zero_byte_msbs(masked_pair ^ OPEN_PAIR)
+            | swar_zero_byte_msbs(masked_pair ^ CLOSE_PAIR);
+        let ws = swar_zero_byte_msbs(word ^ SPACE)
+            | swar_zero_byte_msbs(word ^ TAB)
+            | swar_zero_byte_msbs(word ^ LF)
+            | swar_zero_byte_msbs(word ^ CR);
+        out.quote |= pack_msbs_u64(quote) << shift;
+        out.backslash |= pack_msbs_u64(backslash) << shift;
+        out.op |= pack_msbs_u64(op) << shift;
+        out.whitespace |= pack_msbs_u64(ws) << shift;
+    }
+    let base = blocks.len() * 8;
+    for (offset, &byte) in remainder.iter().enumerate() {
+        let bit = 1u64 << (base + offset);
+        match byte {
+            b'"' => out.quote |= bit,
+            b'\\' => out.backslash |= bit,
+            b'{' | b'}' | b'[' | b']' | b':' | b',' => out.op |= bit,
+            b' ' | b'\t' | b'\n' | b'\r' => out.whitespace |= bit,
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn json_classify_block64_sse2(block: &[u8; 64]) -> JsonStructuralMasks {
+    use std::arch::x86_64::*;
+    // SAFETY: the caller guarantees SSE2 is available and `block` holds
+    // exactly 64 bytes, so all four unaligned 16-byte loads stay in bounds.
+    unsafe {
+        let quote_v = _mm_set1_epi8(b'"' as i8);
+        let bs_v = _mm_set1_epi8(b'\\' as i8);
+        let comma_v = _mm_set1_epi8(b',' as i8);
+        let colon_v = _mm_set1_epi8(b':' as i8);
+        let open_v = _mm_set1_epi8(b'[' as i8);
+        let close_v = _mm_set1_epi8(b']' as i8);
+        let clear_bit5 = _mm_set1_epi8(0xdfu8 as i8);
+        let space_v = _mm_set1_epi8(b' ' as i8);
+        let tab_v = _mm_set1_epi8(b'\t' as i8);
+        let lf_v = _mm_set1_epi8(b'\n' as i8);
+        let cr_v = _mm_set1_epi8(b'\r' as i8);
+
+        let mut out = JsonStructuralMasks::default();
+        let ptr = block.as_ptr();
+        for i in 0..4usize {
+            let v = _mm_loadu_si128(ptr.add(i * 16).cast::<__m128i>());
+            let pair = _mm_and_si128(v, clear_bit5);
+            let q = _mm_cmpeq_epi8(v, quote_v);
+            let bs = _mm_cmpeq_epi8(v, bs_v);
+            let op = _mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(v, comma_v), _mm_cmpeq_epi8(v, colon_v)),
+                _mm_or_si128(_mm_cmpeq_epi8(pair, open_v), _mm_cmpeq_epi8(pair, close_v)),
+            );
+            let ws = _mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(v, space_v), _mm_cmpeq_epi8(v, tab_v)),
+                _mm_or_si128(_mm_cmpeq_epi8(v, lf_v), _mm_cmpeq_epi8(v, cr_v)),
+            );
+            let shift = i * 16;
+            out.quote |= (_mm_movemask_epi8(q) as u16 as u64) << shift;
+            out.backslash |= (_mm_movemask_epi8(bs) as u16 as u64) << shift;
+            out.op |= (_mm_movemask_epi8(op) as u16 as u64) << shift;
+            out.whitespace |= (_mm_movemask_epi8(ws) as u16 as u64) << shift;
+        }
+        out
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn json_classify_block64_avx2(block: &[u8; 64]) -> JsonStructuralMasks {
+    use std::arch::x86_64::*;
+    // SAFETY: the caller guarantees AVX2 is available and `block` holds
+    // exactly 64 bytes, so both unaligned 32-byte loads stay in bounds.
+    unsafe {
+        // Split-nibble LUT (simdjson stage 1):
+        //   0x01: ','       (0x2c)
+        //   0x02: ':'       (0x3a)
+        //   0x04: '[' / '{' (0x5b, 0x7b)
+        //   0x08: ']' / '}' (0x5d, 0x7d)
+        //   0x10: ' '       (0x20)
+        //   0x20: \t \n \r  (0x09, 0x0a, 0x0d)
+        let lo_lut = _mm256_setr_epi8(
+            0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x22, 0x04, 0x01, 0x28,
+            0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x22, 0x04,
+            0x01, 0x28, 0x00, 0x00,
+        );
+        let hi_lut = _mm256_setr_epi8(
+            0x20, 0x00, 0x11, 0x02, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x20, 0x00, 0x11, 0x02, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        );
+        let mask_0f = _mm256_set1_epi8(0x0f);
+        let op_mask = _mm256_set1_epi8(0x0f);
+        let ws_mask = _mm256_set1_epi8(0x30);
+        let zero = _mm256_setzero_si256();
+        let quote_v = _mm256_set1_epi8(b'"' as i8);
+        let bs_v = _mm256_set1_epi8(b'\\' as i8);
+
+        let v0 = _mm256_loadu_si256(block.as_ptr().cast::<__m256i>());
+        let v1 = _mm256_loadu_si256(block.as_ptr().add(32).cast::<__m256i>());
+
+        let c0 = _mm256_and_si256(
+            _mm256_shuffle_epi8(lo_lut, _mm256_and_si256(v0, mask_0f)),
+            _mm256_shuffle_epi8(hi_lut, _mm256_and_si256(_mm256_srli_epi16(v0, 4), mask_0f)),
+        );
+        let c1 = _mm256_and_si256(
+            _mm256_shuffle_epi8(lo_lut, _mm256_and_si256(v1, mask_0f)),
+            _mm256_shuffle_epi8(hi_lut, _mm256_and_si256(_mm256_srli_epi16(v1, 4), mask_0f)),
+        );
+
+        let q0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, quote_v)) as u32 as u64;
+        let q1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, quote_v)) as u32 as u64;
+        let bs0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, bs_v)) as u32 as u64;
+        let bs1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, bs_v)) as u32 as u64;
+        let op0 = _mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_and_si256(c0, op_mask), zero))
+            as u32 as u64;
+        let op1 = _mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_and_si256(c1, op_mask), zero))
+            as u32 as u64;
+        let ws0 = _mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_and_si256(c0, ws_mask), zero))
+            as u32 as u64;
+        let ws1 = _mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_and_si256(c1, ws_mask), zero))
+            as u32 as u64;
+
+        JsonStructuralMasks {
+            quote: q0 | (q1 << 32),
+            backslash: bs0 | (bs1 << 32),
+            op: op0 | (op1 << 32),
+            whitespace: ws0 | (ws1 << 32),
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn json_classify_block64_neon(block: &[u8; 64]) -> JsonStructuralMasks {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is guaranteed on aarch64 and `block` holds exactly 64 bytes,
+    // so all four 16-byte loads stay in bounds.
+    unsafe {
+        const LO_LUT: [u8; 16] = [
+            0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x22, 0x04, 0x01, 0x28,
+            0x00, 0x00,
+        ];
+        const HI_LUT: [u8; 16] = [
+            0x20, 0x00, 0x11, 0x02, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+        let lo_lut = vld1q_u8(LO_LUT.as_ptr());
+        let hi_lut = vld1q_u8(HI_LUT.as_ptr());
+        let weights = vld1q_u8(WEIGHTS.as_ptr());
+        let mask_0f = vdupq_n_u8(0x0f);
+        let op_mask = vdupq_n_u8(0x0f);
+        let ws_mask = vdupq_n_u8(0x30);
+        let zero = vdupq_n_u8(0);
+        let quote_v = vdupq_n_u8(b'"');
+        let bs_v = vdupq_n_u8(b'\\');
+
+        let pack = |v: uint8x16_t| -> u64 {
+            let weighted = vandq_u8(v, weights);
+            let lo = vaddv_u8(vget_low_u8(weighted)) as u64;
+            let hi = vaddv_u8(vget_high_u8(weighted)) as u64;
+            lo | (hi << 8)
+        };
+
+        let mut out = JsonStructuralMasks::default();
+        let ptr = block.as_ptr();
+        for i in 0..4usize {
+            let v = vld1q_u8(ptr.add(i * 16));
+            let cls = vandq_u8(
+                vqtbl1q_u8(lo_lut, vandq_u8(v, mask_0f)),
+                vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(v)),
+            );
+            let q = vceqq_u8(v, quote_v);
+            let bs = vceqq_u8(v, bs_v);
+            let op = vcgtq_u8(vandq_u8(cls, op_mask), zero);
+            let ws = vcgtq_u8(vandq_u8(cls, ws_mask), zero);
+            let shift = i * 16;
+            out.quote |= pack(q) << shift;
+            out.backslash |= pack(bs) << shift;
+            out.op |= pack(op) << shift;
+            out.whitespace |= pack(ws) << shift;
+        }
+        out
+    }
+}
+
+/// RVV JSON structural classifier entry point for `riscv64` builds compiled
+/// with `target_feature = "v"`. Currently delegates to the verified SWAR
+/// kernel until inline RVV `asm!` loops are validated on hardware.
+///
+/// # Safety
+/// Callers must ensure the RISC-V `V` extension is available at runtime.
+#[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+unsafe fn json_classify_block64_rvv(block: &[u8; 64]) -> JsonStructuralMasks {
+    json_classify_block64_swar(block)
+}
+
+/// Append the structural byte offsets of one classified 64-byte block into
+/// `out`, updating the cross-block state `(prev_escaped, prev_in_string,
+/// prev_ends_ws_or_op)`.
+///
+/// Emitted offsets include every `{`, `}`, `[`, `]`, `:`, `,` outside strings,
+/// every unescaped opening `"` (string interior and closing quotes are
+/// skipped), and the first byte of every non-string scalar token preceded by
+/// whitespace or a structural operator.
+#[inline]
+fn emit_json_structurals(
+    masks: JsonStructuralMasks,
+    base: usize,
+    valid_len: usize,
+    prev_escaped: &mut u64,
+    prev_in_string: &mut u64,
+    prev_ends_ws_or_op: &mut u64,
+    out: &mut Vec<u32>,
+) {
+    let (escaped, next_escaped) = json_escaped_mask(masks.backslash, *prev_escaped);
+    let unescaped_quotes = masks.quote & !escaped;
+    let in_string = prefix_xor(unescaped_quotes) ^ *prev_in_string;
+    let quote_starts = unescaped_quotes & in_string;
+    let ws_or_op = masks.whitespace | masks.op;
+    let prev_ws_or_op = (ws_or_op << 1) | *prev_ends_ws_or_op;
+    let scalar_starts = !masks.whitespace & !masks.op & !masks.quote & !in_string & prev_ws_or_op;
+    let valid_mask = if valid_len == 64 {
+        u64::MAX
+    } else {
+        (1u64 << valid_len) - 1
+    };
+    let mut bits = ((masks.op & !in_string) | quote_starts | scalar_starts) & valid_mask;
+    while bits != 0 {
+        let tz = bits.trailing_zeros();
+        out.push((base as u32) + tz);
+        bits &= bits - 1;
+    }
+    *prev_escaped = next_escaped;
+    *prev_in_string = ((in_string as i64) >> 63) as u64;
+    *prev_ends_ws_or_op = ws_or_op >> 63;
+}
+
+/// Build the simdjson stage-1 structural byte offset tape for `bytes` into
+/// `out` (appending to whatever `out` holds; callers typically pass an empty
+/// `Vec`).
+///
+/// Returns `true` if `bytes` ended inside an unclosed string literal.
+///
+/// # Panics
+/// Panics if `bytes.len() > u32::MAX as usize`.
+#[allow(dead_code)]
+pub(crate) fn json_build_structural_index(bytes: &[u8], out: &mut Vec<u32>) -> bool {
+    assert!(bytes.len() <= u32::MAX as usize);
+    if bytes.is_empty() {
+        return false;
+    }
+    let (chunks, tail) = bytes.as_chunks::<64>();
+    let mut prev_escaped = 0u64;
+    let mut prev_in_string = 0u64;
+    let mut prev_ends_ws_or_op = 1u64;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !chunks.is_empty() {
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was just detected at runtime; `chunks` holds
+                // contiguous 64-byte arrays.
+                unsafe {
+                    json_index_chunks_avx2(
+                        chunks,
+                        &mut prev_escaped,
+                        &mut prev_in_string,
+                        &mut prev_ends_ws_or_op,
+                        out,
+                    );
+                }
+            } else {
+                // SAFETY: SSE2 is guaranteed on x86_64; `chunks` holds
+                // contiguous 64-byte arrays.
+                unsafe {
+                    json_index_chunks_sse2(
+                        chunks,
+                        &mut prev_escaped,
+                        &mut prev_in_string,
+                        &mut prev_ends_ws_or_op,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !chunks.is_empty() {
+            // SAFETY: NEON is guaranteed on aarch64; `chunks` holds contiguous
+            // 64-byte arrays.
+            unsafe {
+                json_index_chunks_neon(
+                    chunks,
+                    &mut prev_escaped,
+                    &mut prev_in_string,
+                    &mut prev_ends_ws_or_op,
+                    out,
+                );
+            }
+        }
+    }
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    {
+        if !chunks.is_empty() {
+            if riscv_has_vector_extension() {
+                // SAFETY: `riscv_has_vector_extension()` confirmed RVV at
+                // runtime and `target_feature = "v"` is enabled.
+                unsafe {
+                    json_index_chunks_rvv(
+                        chunks,
+                        &mut prev_escaped,
+                        &mut prev_in_string,
+                        &mut prev_ends_ws_or_op,
+                        out,
+                    );
+                }
+            } else {
+                for (index, chunk) in chunks.iter().enumerate() {
+                    let masks = json_classify_block64_swar(chunk);
+                    emit_json_structurals(
+                        masks,
+                        index * 64,
+                        64,
+                        &mut prev_escaped,
+                        &mut prev_in_string,
+                        &mut prev_ends_ws_or_op,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "riscv64", target_feature = "v")
+    )))]
+    {
+        for (index, chunk) in chunks.iter().enumerate() {
+            let masks = json_classify_block64_swar(chunk);
+            emit_json_structurals(
+                masks,
+                index * 64,
+                64,
+                &mut prev_escaped,
+                &mut prev_in_string,
+                &mut prev_ends_ws_or_op,
+                out,
+            );
+        }
+    }
+
+    if !tail.is_empty() {
+        let masks = json_classify_block64_swar(tail);
+        emit_json_structurals(
+            masks,
+            chunks.len() * 64,
+            tail.len(),
+            &mut prev_escaped,
+            &mut prev_in_string,
+            &mut prev_ends_ws_or_op,
+            out,
+        );
+    }
+    prev_in_string != 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn json_index_chunks_avx2(
+    chunks: &[[u8; 64]],
+    prev_escaped: &mut u64,
+    prev_in_string: &mut u64,
+    prev_ends_ws_or_op: &mut u64,
+    out: &mut Vec<u32>,
+) {
+    for (index, chunk) in chunks.iter().enumerate() {
+        // SAFETY: the caller guarantees AVX2 is available and each chunk is
+        // exactly 64 bytes.
+        let masks = unsafe { json_classify_block64_avx2(chunk) };
+        emit_json_structurals(
+            masks,
+            index * 64,
+            64,
+            prev_escaped,
+            prev_in_string,
+            prev_ends_ws_or_op,
+            out,
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn json_index_chunks_sse2(
+    chunks: &[[u8; 64]],
+    prev_escaped: &mut u64,
+    prev_in_string: &mut u64,
+    prev_ends_ws_or_op: &mut u64,
+    out: &mut Vec<u32>,
+) {
+    for (index, chunk) in chunks.iter().enumerate() {
+        // SAFETY: the caller guarantees SSE2 is available and each chunk is
+        // exactly 64 bytes.
+        let masks = unsafe { json_classify_block64_sse2(chunk) };
+        emit_json_structurals(
+            masks,
+            index * 64,
+            64,
+            prev_escaped,
+            prev_in_string,
+            prev_ends_ws_or_op,
+            out,
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn json_index_chunks_neon(
+    chunks: &[[u8; 64]],
+    prev_escaped: &mut u64,
+    prev_in_string: &mut u64,
+    prev_ends_ws_or_op: &mut u64,
+    out: &mut Vec<u32>,
+) {
+    for (index, chunk) in chunks.iter().enumerate() {
+        // SAFETY: NEON is guaranteed on aarch64 and each chunk is exactly 64
+        // bytes.
+        let masks = unsafe { json_classify_block64_neon(chunk) };
+        emit_json_structurals(
+            masks,
+            index * 64,
+            64,
+            prev_escaped,
+            prev_in_string,
+            prev_ends_ws_or_op,
+            out,
+        );
+    }
+}
+
+/// RVV JSON structural chunk indexing entry point for `riscv64` builds
+/// compiled with `target_feature = "v"`. Currently delegates to SWAR.
+///
+/// # Safety
+/// Callers must ensure the RISC-V `V` extension is available at runtime.
+#[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+unsafe fn json_index_chunks_rvv(
+    chunks: &[[u8; 64]],
+    prev_escaped: &mut u64,
+    prev_in_string: &mut u64,
+    prev_ends_ws_or_op: &mut u64,
+    out: &mut Vec<u32>,
+) {
+    for (index, chunk) in chunks.iter().enumerate() {
+        // SAFETY: the caller guarantees RVV is available and each chunk is 64
+        // bytes.
+        let masks = unsafe { json_classify_block64_rvv(chunk) };
+        emit_json_structurals(
+            masks,
+            index * 64,
+            64,
+            prev_escaped,
+            prev_in_string,
+            prev_ends_ws_or_op,
+            out,
+        );
+    }
+}
+
 /// Per-ISA wrappers exposed only in test builds for direct scalar-vs-SIMD
 /// parity checks and microbenchmarks.
 #[cfg(test)]
@@ -1406,6 +2022,78 @@ pub(crate) mod isa_hooks {
         // SAFETY: `target_feature = "v"` is enabled; callers under RVV tests
         // must only invoke this hook on V-capable CPUs or emulators.
         unsafe { super::to_ascii_upper_rvv(bytes) }
+    }
+
+    pub(crate) fn json_classify_block64_swar(bytes: &[u8]) -> super::JsonStructuralMasks {
+        super::json_classify_block64_swar(bytes)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn json_classify_block64_sse2(block: &[u8; 64]) -> super::JsonStructuralMasks {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        unsafe { super::json_classify_block64_sse2(block) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn json_classify_block64_avx2(
+        block: &[u8; 64],
+    ) -> Option<super::JsonStructuralMasks> {
+        if std::is_x86_feature_detected!("avx2") {
+            Some({
+                // SAFETY: AVX2 was just detected at runtime.
+                unsafe { super::json_classify_block64_avx2(block) }
+            })
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn json_classify_block64_neon(block: &[u8; 64]) -> super::JsonStructuralMasks {
+        // SAFETY: NEON is guaranteed on aarch64.
+        unsafe { super::json_classify_block64_neon(block) }
+    }
+
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    pub(crate) fn json_classify_block64_rvv(block: &[u8; 64]) -> super::JsonStructuralMasks {
+        // SAFETY: `target_feature = "v"` is enabled; callers under RVV tests
+        // must only invoke this hook on V-capable CPUs or emulators.
+        unsafe { super::json_classify_block64_rvv(block) }
+    }
+
+    pub(crate) fn json_build_structural_index_swar(bytes: &[u8], out: &mut Vec<u32>) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let (chunks, tail) = bytes.as_chunks::<64>();
+        let mut prev_escaped = 0u64;
+        let mut prev_in_string = 0u64;
+        let mut prev_ends_ws_or_op = 1u64;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let masks = super::json_classify_block64_swar(chunk);
+            super::emit_json_structurals(
+                masks,
+                index * 64,
+                64,
+                &mut prev_escaped,
+                &mut prev_in_string,
+                &mut prev_ends_ws_or_op,
+                out,
+            );
+        }
+        if !tail.is_empty() {
+            let masks = super::json_classify_block64_swar(tail);
+            super::emit_json_structurals(
+                masks,
+                chunks.len() * 64,
+                tail.len(),
+                &mut prev_escaped,
+                &mut prev_in_string,
+                &mut prev_ends_ws_or_op,
+                out,
+            );
+        }
+        prev_in_string != 0
     }
 }
 

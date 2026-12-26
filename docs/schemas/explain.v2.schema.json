@@ -446,6 +446,24 @@
               "type": "string"
             }
           },
+          "reversible_effects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "confirmable_effects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reversibility": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/effect_reversibility"
+            }
+          },
           "reads_bindings": {
             "type": "array",
             "items": {
@@ -552,11 +570,72 @@
           "items": {
             "type": "string"
           }
+        },
+        "reversible_effects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "confirmable_effects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     }
   },
   "$defs": {
+    "effect_reversibility": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "compensate"
+          ],
+          "properties": {
+            "kind": {
+              "const": "reversible"
+            },
+            "compensate": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "confirm_within_ms"
+          ],
+          "properties": {
+            "kind": {
+              "const": "confirmable"
+            },
+            "confirm_within_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "irreversible"
+            }
+          }
+        }
+      ]
+    },
     "tree_node": {
       "type": "object",
       "additionalProperties": false,

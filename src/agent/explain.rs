@@ -106,6 +106,15 @@ struct Row {
     /// Effects the applet contract declares irreversible, in declared order.
     /// Empty unless the contract declares one.
     irreversible_effects: Vec<String>,
+    /// Effects the applet contract declares reversible, in declared order.
+    /// Empty unless the contract declares one.
+    reversible_effects: Vec<String>,
+    /// Effects the applet contract declares confirmable, in declared order.
+    /// Empty unless the contract declares one.
+    confirmable_effects: Vec<String>,
+    /// Per-effect reversibility metadata for declared effects (compensate applet
+    /// or confirm deadline). Empty unless the contract declares one.
+    reversibility: BTreeMap<String, crate::contracts::EffectReversibility>,
     writes: Option<bool>,
     network: Option<bool>,
     reads: Option<bool>,
@@ -234,6 +243,15 @@ impl Row {
         }
         if !self.irreversible_effects.is_empty() {
             row["irreversible_effects"] = json!(self.irreversible_effects);
+        }
+        if !self.reversible_effects.is_empty() {
+            row["reversible_effects"] = json!(self.reversible_effects);
+        }
+        if !self.confirmable_effects.is_empty() {
+            row["confirmable_effects"] = json!(self.confirmable_effects);
+        }
+        if !self.reversibility.is_empty() {
+            row["reversibility"] = json!(self.reversibility);
         }
         if let Some(action) = self.sudo_session {
             row["sudo_session"] = json!(action);
@@ -2190,6 +2208,24 @@ impl Walker<'_> {
                     .into_iter()
                     .map(str::to_owned)
                     .collect();
+                row.reversible_effects = crate::contracts::reversible_effects(contract)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                row.confirmable_effects = crate::contracts::confirmable_effects(contract)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                row.reversibility = contract
+                    .effects
+                    .iter()
+                    .filter_map(|effect| {
+                        contract
+                            .reversibility
+                            .get(effect)
+                            .map(|entry| (effect.clone(), entry.clone()))
+                    })
+                    .collect();
                 row.writes = Some(
                     contract
                         .effects
@@ -3264,6 +3300,8 @@ fn summary_object(program_path: &str, rows: &[Row], legacy: bool) -> Json {
     let mut executables = BTreeSet::new();
     let mut write_effects = BTreeSet::new();
     let mut irreversible_effects = BTreeSet::new();
+    let mut reversible_effects = BTreeSet::new();
+    let mut confirmable_effects = BTreeSet::new();
     let mut elevated_entries = Vec::new();
     let mut sudo_entries = Vec::new();
     let mut inhibit_entries = Vec::new();
@@ -3383,6 +3421,8 @@ fn summary_object(program_path: &str, rows: &[Row], legacy: bool) -> Json {
             }
         }
         irreversible_effects.extend(row.irreversible_effects.iter().cloned());
+        reversible_effects.extend(row.reversible_effects.iter().cloned());
+        confirmable_effects.extend(row.confirmable_effects.iter().cloned());
         if row.writes == Some(true) && matches!(row.kind, "save" | "append" | "redirect") {
             if row.path_is_runtime {
                 runtime_write_paths += 1;
@@ -3419,10 +3459,16 @@ fn summary_object(program_path: &str, rows: &[Row], legacy: bool) -> Json {
             "privileged_invocations": privileged_invocations
         }
     });
-    // Published only when a contract declares an irreversible effect, so plans
-    // without one keep the existing summary shape.
+    // Published only when a contract declares reversibility entries, so plans
+    // without them keep the existing summary shape.
     if !irreversible_effects.is_empty() {
         plan["summary"]["irreversible_effects"] = json!(irreversible_effects);
+    }
+    if !reversible_effects.is_empty() {
+        plan["summary"]["reversible_effects"] = json!(reversible_effects);
+    }
+    if !confirmable_effects.is_empty() {
+        plan["summary"]["confirmable_effects"] = json!(confirmable_effects);
     }
     // Published only when at least one step is an elevated applet call, so plans
     // without elevated steps remain valid under strict explain.v1/explain.v2 schemas.

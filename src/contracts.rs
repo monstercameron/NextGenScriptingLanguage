@@ -2763,6 +2763,36 @@ pub fn irreversible_effects(contract: &AppletContract) -> Vec<&str> {
         .collect()
 }
 
+/// Effects the contract declares reversible with a compensating applet, in declared order.
+pub fn reversible_effects(contract: &AppletContract) -> Vec<&str> {
+    contract
+        .effects
+        .iter()
+        .map(String::as_str)
+        .filter(|effect| {
+            matches!(
+                contract.effect_reversibility(effect),
+                EffectReversibilityStatus::Reversible { .. }
+            )
+        })
+        .collect()
+}
+
+/// Effects the contract declares confirmable with a timed platform auto-revert, in declared order.
+pub fn confirmable_effects(contract: &AppletContract) -> Vec<&str> {
+    contract
+        .effects
+        .iter()
+        .map(String::as_str)
+        .filter(|effect| {
+            matches!(
+                contract.effect_reversibility(effect),
+                EffectReversibilityStatus::Confirmable { .. }
+            )
+        })
+        .collect()
+}
+
 /// One step that has already been applied, with the effect names it performed.
 #[derive(Debug, Clone, Copy)]
 pub struct AppliedStep<'a> {
@@ -2772,7 +2802,7 @@ pub struct AppliedStep<'a> {
 }
 
 /// A compensation the caller should run to undo one performed effect.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedCompensation {
     /// Index of the applied step in the list the plan was built from.
     pub step_index: usize,
@@ -2783,7 +2813,7 @@ pub struct PlannedCompensation {
 }
 
 /// A confirmable effect that the platform reverts unless confirmed in time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedPlatformRevert {
     pub step_index: usize,
     pub applet: String,
@@ -2791,14 +2821,15 @@ pub struct PlannedPlatformRevert {
     pub confirm_within_ms: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RollbackBlockReason {
     Irreversible,
     Undeclared,
 }
 
 /// The step at which rollback must stop, because its effect cannot be undone.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollbackBlock {
     pub step_index: usize,
     pub applet: String,
@@ -2872,6 +2903,1209 @@ pub fn compensation_plan(steps: &[AppliedStep<'_>]) -> CompensationPlan {
         }
     }
     plan
+}
+
+/// Schema version for durable [`CompensationJournal`] files.
+pub const COMPENSATION_JOURNAL_VERSION: u32 = 1;
+
+/// Policy-header / `--allow` category name that gates irreversible effects.
+pub const IRREVERSIBLE_POLICY_CATEGORY: &str = "irreversible";
+
+/// Owned, JSON-serializable classification of one recorded effect in a
+/// [`CompensationJournal`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompensationEntryKind {
+    Reversible { compensate: String },
+    Confirmable { confirm_within_ms: u64 },
+    Irreversible,
+    Undeclared,
+}
+
+impl CompensationEntryKind {
+    fn validate(&self, effect: &str) -> Result<()> {
+        match self {
+            Self::Reversible { compensate } => {
+                if !valid_capability_id(compensate) {
+                    bail!("compensate for effect {effect:?} must be a namespaced applet name");
+                }
+            }
+            Self::Confirmable { confirm_within_ms } => {
+                if *confirm_within_ms == 0 || *confirm_within_ms > MAX_CONFIRM_WITHIN_MS {
+                    bail!(
+                        "confirm_within_ms for effect {effect:?} must be between 1 and {MAX_CONFIRM_WITHIN_MS}"
+                    );
+                }
+            }
+            Self::Irreversible | Self::Undeclared => {}
+        }
+        Ok(())
+    }
+}
+
+/// Durable lifecycle state for one [`CompensationEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CompensationState {
+    /// Forward effect completed; no compensation has been attempted yet.
+    Applied,
+    /// Compensation intent has been persisted durably before invoking the
+    /// compensating operation. A crash leaves the entry here for resume.
+    Compensating,
+    /// Compensation succeeded and must never be re-run on resume.
+    Compensated,
+    /// Confirmable effect was left unconfirmed so the platform can revert it.
+    PlatformRevertPending,
+    /// Confirmable effect passed verification and was confirmed before deadline.
+    Confirmed,
+    /// Confirmable effect reverted (either explicitly or after deadline expiry).
+    Reverted,
+    /// Compensation failed with a typed error outcome.
+    CompensationFailed { message: String, attempts: u32 },
+    /// Target state diverged from the recorded post-effect state; journal is
+    /// retained rather than overwriting a third state.
+    Conflict { message: String },
+}
+
+impl CompensationState {
+    /// Whether this entry has reached a terminal state and needs no further action.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Compensated | Self::Confirmed | Self::Reverted)
+    }
+
+    /// Whether this entry requires rollback recovery or manual conflict resolution,
+    /// blocking forward resume.
+    pub fn needs_attention(&self) -> bool {
+        matches!(
+            self,
+            Self::Compensating | Self::CompensationFailed { .. } | Self::Conflict { .. }
+        )
+    }
+}
+
+/// One applied effect recorded in a durable [`CompensationJournal`].
+///
+/// Ordinary run records must not store secret pre-images here; `post_state_digest`
+/// holds only an opaque digest (e.g. SHA-256) used to detect external drift.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompensationEntry {
+    pub step_index: usize,
+    pub applet: String,
+    pub effect: String,
+    pub reversibility: CompensationEntryKind,
+    pub state: CompensationState,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_state_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_at_ms: Option<u64>,
+}
+
+impl CompensationEntry {
+    pub fn reversible(
+        step_index: usize,
+        applet: impl Into<String>,
+        effect: impl Into<String>,
+        compensate: impl Into<String>,
+    ) -> Self {
+        Self {
+            step_index,
+            applet: applet.into(),
+            effect: effect.into(),
+            reversibility: CompensationEntryKind::Reversible {
+                compensate: compensate.into(),
+            },
+            state: CompensationState::Applied,
+            attempts: 0,
+            post_state_digest: None,
+            last_error: None,
+            confirmed_at_ms: None,
+            reverted_at_ms: None,
+        }
+    }
+
+    pub fn confirmable(
+        step_index: usize,
+        applet: impl Into<String>,
+        effect: impl Into<String>,
+        confirm_within_ms: u64,
+    ) -> Self {
+        Self {
+            step_index,
+            applet: applet.into(),
+            effect: effect.into(),
+            reversibility: CompensationEntryKind::Confirmable { confirm_within_ms },
+            state: CompensationState::Applied,
+            attempts: 0,
+            post_state_digest: None,
+            last_error: None,
+            confirmed_at_ms: None,
+            reverted_at_ms: None,
+        }
+    }
+
+    pub fn irreversible(
+        step_index: usize,
+        applet: impl Into<String>,
+        effect: impl Into<String>,
+    ) -> Self {
+        Self {
+            step_index,
+            applet: applet.into(),
+            effect: effect.into(),
+            reversibility: CompensationEntryKind::Irreversible,
+            state: CompensationState::Applied,
+            attempts: 0,
+            post_state_digest: None,
+            last_error: None,
+            confirmed_at_ms: None,
+            reverted_at_ms: None,
+        }
+    }
+
+    pub fn undeclared(
+        step_index: usize,
+        applet: impl Into<String>,
+        effect: impl Into<String>,
+    ) -> Self {
+        Self {
+            step_index,
+            applet: applet.into(),
+            effect: effect.into(),
+            reversibility: CompensationEntryKind::Undeclared,
+            state: CompensationState::Applied,
+            attempts: 0,
+            post_state_digest: None,
+            last_error: None,
+            confirmed_at_ms: None,
+            reverted_at_ms: None,
+        }
+    }
+
+    pub fn with_post_state_digest(mut self, digest: impl Into<String>) -> Self {
+        self.post_state_digest = Some(digest.into());
+        self
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.applet.trim().is_empty() {
+            bail!("compensation entry applet must be nonempty");
+        }
+        if self.effect.trim().is_empty() {
+            bail!("compensation entry effect must be nonempty");
+        }
+        self.reversibility.validate(&self.effect)?;
+        if let Some(digest) = &self.post_state_digest {
+            if digest.trim().is_empty() {
+                bail!(
+                    "compensation entry post_state_digest for {:?} must be nonempty",
+                    self.effect
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Overall phase of a durable [`CompensationJournal`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompensationPhase {
+    #[default]
+    Recording,
+    RollingBack,
+    Compensated,
+    CompletedWithFailures,
+    Blocked,
+    Confirmed,
+}
+
+/// Result returned by a caller-supplied compensating callback for one entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CompensationStepResult {
+    /// Compensation succeeded and restored the prior state.
+    Compensated,
+    /// Compensation failed; reported as a typed failure outcome.
+    Failed { message: String },
+    /// Current state no longer matches the recorded post-effect state.
+    Conflict { message: String },
+    /// Stop rollback immediately while leaving the entry durably marked
+    /// `compensating` so a subsequent resume continues from this point.
+    Interrupted { message: String },
+}
+
+/// Typed failure or conflict record emitted when a compensation does not complete cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompensationFailure {
+    pub step_index: usize,
+    pub applet: String,
+    pub effect: String,
+    pub compensate: String,
+    pub attempts: u32,
+    pub message: String,
+}
+
+/// Overall outcome of running [`CompensationJournal::compensate_all`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompensationRunOutcome {
+    Completed,
+    AlreadyComplete,
+    CompletedWithFailures,
+    Conflict,
+    Blocked,
+    Interrupted,
+}
+
+/// Structured audit report produced by [`CompensationJournal::compensate_all`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompensationRunReport {
+    pub outcome: CompensationRunOutcome,
+    pub compensated: Vec<PlannedCompensation>,
+    pub skipped_already_compensated: usize,
+    pub platform_reverts: Vec<PlannedPlatformRevert>,
+    pub failed: Vec<CompensationFailure>,
+    pub conflicts: Vec<CompensationFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<RollbackBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_at: Option<PlannedCompensation>,
+}
+
+/// Durable, checkpoint-aware recovery journal for effect compensation.
+///
+/// Entries are recorded in forward execution order. On verification failure,
+/// [`Self::compensate_all`] walks entries in reverse order, durably persists
+/// `Compensating` intent before calling each compensation operation, never
+/// repeats already-`Compensated` entries on resume, and stops when an
+/// irreversible or undeclared effect is encountered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompensationJournal {
+    pub schema_version: u32,
+    pub run_id: String,
+    pub phase: CompensationPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<RollbackBlock>,
+    pub entries: Vec<CompensationEntry>,
+}
+
+static COMPENSATION_TEMP_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+impl CompensationJournal {
+    pub fn new(run_id: impl Into<String>) -> Result<Self> {
+        let run_id = run_id.into();
+        if run_id.trim().is_empty() {
+            bail!("compensation journal run_id must be nonempty");
+        }
+        Ok(Self {
+            schema_version: COMPENSATION_JOURNAL_VERSION,
+            run_id,
+            phase: CompensationPhase::Recording,
+            failure_reason: None,
+            blocked: None,
+            entries: Vec::new(),
+        })
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != COMPENSATION_JOURNAL_VERSION {
+            bail!(
+                "unsupported compensation journal schema_version {}; expected {COMPENSATION_JOURNAL_VERSION}",
+                self.schema_version
+            );
+        }
+        if self.run_id.trim().is_empty() {
+            bail!("compensation journal run_id must be nonempty");
+        }
+        let mut seen = BTreeSet::new();
+        for entry in &self.entries {
+            entry.validate()?;
+            if !seen.insert((entry.step_index, entry.effect.as_str())) {
+                bail!(
+                    "duplicate compensation journal entry for step {} effect {:?}",
+                    entry.step_index,
+                    entry.effect
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Record one applied effect in forward execution order.
+    pub fn record_applied(&mut self, entry: CompensationEntry) -> Result<()> {
+        entry.validate()?;
+        if self.blocks_forward_resume() {
+            bail!("cannot record new forward effect while compensation rollback is pending");
+        }
+        if self.phase != CompensationPhase::Recording {
+            bail!(
+                "cannot record new forward effect while journal phase is {:?}",
+                self.phase
+            );
+        }
+        if self.entries.iter().any(|existing| {
+            existing.step_index == entry.step_index && existing.effect == entry.effect
+        }) {
+            bail!(
+                "duplicate compensation journal entry for step {} effect {:?}",
+                entry.step_index,
+                entry.effect
+            );
+        }
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    /// Record all performed effects of one applied step using its contract's
+    /// declared reversibility.
+    pub fn record_step(
+        &mut self,
+        step_index: usize,
+        applet: &str,
+        contract: &AppletContract,
+        performed_effects: &[String],
+    ) -> Result<()> {
+        for effect in performed_effects {
+            let entry = match contract.effect_reversibility(effect) {
+                EffectReversibilityStatus::Reversible { compensate } => {
+                    CompensationEntry::reversible(step_index, applet, effect, compensate)
+                }
+                EffectReversibilityStatus::Confirmable { confirm_within_ms } => {
+                    CompensationEntry::confirmable(step_index, applet, effect, confirm_within_ms)
+                }
+                EffectReversibilityStatus::Irreversible => {
+                    CompensationEntry::irreversible(step_index, applet, effect)
+                }
+                EffectReversibilityStatus::Undeclared => {
+                    CompensationEntry::undeclared(step_index, applet, effect)
+                }
+            };
+            self.record_applied(entry)?;
+        }
+        Ok(())
+    }
+
+    /// Whether rollback state prevents forward resume from proceeding.
+    pub fn blocks_forward_resume(&self) -> bool {
+        matches!(
+            self.phase,
+            CompensationPhase::RollingBack
+                | CompensationPhase::CompletedWithFailures
+                | CompensationPhase::Blocked
+        ) || self
+            .entries
+            .iter()
+            .any(|entry| entry.state.needs_attention())
+    }
+
+    /// Entries still pending compensation in reverse execution order, stopping
+    /// before any irreversible or undeclared effect.
+    pub fn pending_compensations(&self) -> Vec<&CompensationEntry> {
+        let mut pending = Vec::new();
+        for entry in self.entries.iter().rev() {
+            if entry.state.is_terminal() {
+                continue;
+            }
+            match entry.reversibility {
+                CompensationEntryKind::Irreversible | CompensationEntryKind::Undeclared => break,
+                CompensationEntryKind::Reversible { .. } => pending.push(entry),
+                CompensationEntryKind::Confirmable { .. } => {}
+            }
+        }
+        pending
+    }
+
+    /// Mark the journal confirmed once verification succeeds and no rollback is pending.
+    pub fn mark_journal_confirmed(&mut self) -> Result<()> {
+        if self.blocks_forward_resume() {
+            bail!("cannot confirm journal while rollback is pending");
+        }
+        if self.phase != CompensationPhase::Recording {
+            bail!("cannot confirm journal in phase {:?}", self.phase);
+        }
+        if self
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.state, CompensationState::PlatformRevertPending))
+        {
+            bail!("cannot confirm journal while a platform revert is pending");
+        }
+        self.phase = CompensationPhase::Confirmed;
+        Ok(())
+    }
+
+    /// Record that a confirmable effect was confirmed before its deadline.
+    pub fn mark_confirmable_confirmed(
+        &mut self,
+        step_index: usize,
+        effect: &str,
+        confirmed_at_ms: u64,
+    ) -> Result<()> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.step_index == step_index && entry.effect == effect)
+            .ok_or_else(|| {
+                anyhow!("no compensation journal entry for step {step_index} effect {effect:?}")
+            })?;
+        if !matches!(
+            entry.reversibility,
+            CompensationEntryKind::Confirmable { .. }
+        ) {
+            bail!("effect {effect:?} at step {step_index} is not confirmable");
+        }
+        if matches!(
+            entry.state,
+            CompensationState::Reverted | CompensationState::PlatformRevertPending
+        ) {
+            bail!("cannot confirm effect {effect:?} at step {step_index}: revert already started");
+        }
+        entry.state = CompensationState::Confirmed;
+        entry.confirmed_at_ms = Some(confirmed_at_ms);
+        Ok(())
+    }
+
+    /// Record that a confirmable effect was reverted by the platform.
+    pub fn mark_confirmable_reverted(
+        &mut self,
+        step_index: usize,
+        effect: &str,
+        reverted_at_ms: u64,
+    ) -> Result<()> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.step_index == step_index && entry.effect == effect)
+            .ok_or_else(|| {
+                anyhow!("no compensation journal entry for step {step_index} effect {effect:?}")
+            })?;
+        if !matches!(
+            entry.reversibility,
+            CompensationEntryKind::Confirmable { .. }
+        ) {
+            bail!("effect {effect:?} at step {step_index} is not confirmable");
+        }
+        if matches!(entry.state, CompensationState::Confirmed) {
+            bail!("cannot mark confirmed effect {effect:?} at step {step_index} as reverted");
+        }
+        entry.state = CompensationState::Reverted;
+        entry.reverted_at_ms = Some(reverted_at_ms);
+        Ok(())
+    }
+
+    /// Execute (or resume) reverse-order compensation for all recorded entries.
+    ///
+    /// When `persist_path` is provided, the journal is atomically persisted with
+    /// private permissions (`0o600` on Unix) before each compensating callback
+    /// starts and immediately after every state transition. On resume after a
+    /// crash, entries already marked [`CompensationState::Compensated`] are
+    /// skipped so completed compensations never repeat, while an entry left in
+    /// [`CompensationState::Compensating`] is retried.
+    pub fn compensate_all<F>(
+        &mut self,
+        persist_path: Option<&std::path::Path>,
+        reason: Option<&str>,
+        mut run_compensation: F,
+    ) -> Result<CompensationRunReport>
+    where
+        F: FnMut(&CompensationEntry) -> CompensationStepResult,
+    {
+        if self.phase == CompensationPhase::Confirmed {
+            bail!("cannot compensate a journal that has already been confirmed");
+        }
+        if let Some(reason) = reason {
+            if self.failure_reason.is_none() {
+                self.failure_reason = Some(reason.to_owned());
+            }
+        }
+
+        let mut report = CompensationRunReport {
+            outcome: CompensationRunOutcome::AlreadyComplete,
+            compensated: Vec::new(),
+            skipped_already_compensated: 0,
+            platform_reverts: Vec::new(),
+            failed: Vec::new(),
+            conflicts: Vec::new(),
+            blocked: None,
+            interrupted_at: None,
+        };
+
+        if self.phase == CompensationPhase::Compensated
+            && self.entries.iter().all(|entry| {
+                matches!(
+                    entry.state,
+                    CompensationState::Compensated
+                        | CompensationState::PlatformRevertPending
+                        | CompensationState::Confirmed
+                        | CompensationState::Reverted
+                )
+            })
+        {
+            for entry in self.entries.iter().rev() {
+                match (&entry.reversibility, &entry.state) {
+                    (_, CompensationState::Compensated) => {
+                        report.skipped_already_compensated += 1;
+                    }
+                    (
+                        CompensationEntryKind::Confirmable { confirm_within_ms },
+                        CompensationState::PlatformRevertPending,
+                    ) => {
+                        report.platform_reverts.push(PlannedPlatformRevert {
+                            step_index: entry.step_index,
+                            applet: entry.applet.clone(),
+                            effect: entry.effect.clone(),
+                            confirm_within_ms: *confirm_within_ms,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(report);
+        }
+
+        self.phase = CompensationPhase::RollingBack;
+        self.blocked = None;
+        if let Some(path) = persist_path {
+            self.save_atomic(path)?;
+        }
+
+        let mut had_work = false;
+        for idx in (0..self.entries.len()).rev() {
+            match self.entries[idx].state.clone() {
+                CompensationState::Compensated => {
+                    report.skipped_already_compensated += 1;
+                    continue;
+                }
+                CompensationState::Confirmed | CompensationState::Reverted => {
+                    continue;
+                }
+                CompensationState::PlatformRevertPending => {
+                    if let CompensationEntryKind::Confirmable { confirm_within_ms } =
+                        self.entries[idx].reversibility
+                    {
+                        report.platform_reverts.push(PlannedPlatformRevert {
+                            step_index: self.entries[idx].step_index,
+                            applet: self.entries[idx].applet.clone(),
+                            effect: self.entries[idx].effect.clone(),
+                            confirm_within_ms,
+                        });
+                    }
+                    continue;
+                }
+                CompensationState::Conflict { message } => {
+                    if let CompensationEntryKind::Reversible { compensate } =
+                        &self.entries[idx].reversibility
+                    {
+                        report.conflicts.push(CompensationFailure {
+                            step_index: self.entries[idx].step_index,
+                            applet: self.entries[idx].applet.clone(),
+                            effect: self.entries[idx].effect.clone(),
+                            compensate: compensate.clone(),
+                            attempts: self.entries[idx].attempts,
+                            message,
+                        });
+                    }
+                    continue;
+                }
+                CompensationState::Applied
+                | CompensationState::Compensating
+                | CompensationState::CompensationFailed { .. } => {}
+            }
+
+            let reversibility = self.entries[idx].reversibility.clone();
+            match reversibility {
+                CompensationEntryKind::Irreversible => {
+                    let block = RollbackBlock {
+                        step_index: self.entries[idx].step_index,
+                        applet: self.entries[idx].applet.clone(),
+                        effect: self.entries[idx].effect.clone(),
+                        reason: RollbackBlockReason::Irreversible,
+                    };
+                    self.phase = CompensationPhase::Blocked;
+                    self.blocked = Some(block.clone());
+                    report.blocked = Some(block);
+                    if let Some(path) = persist_path {
+                        self.save_atomic(path)?;
+                    }
+                    report.outcome = CompensationRunOutcome::Blocked;
+                    return Ok(report);
+                }
+                CompensationEntryKind::Undeclared => {
+                    let block = RollbackBlock {
+                        step_index: self.entries[idx].step_index,
+                        applet: self.entries[idx].applet.clone(),
+                        effect: self.entries[idx].effect.clone(),
+                        reason: RollbackBlockReason::Undeclared,
+                    };
+                    self.phase = CompensationPhase::Blocked;
+                    self.blocked = Some(block.clone());
+                    report.blocked = Some(block);
+                    if let Some(path) = persist_path {
+                        self.save_atomic(path)?;
+                    }
+                    report.outcome = CompensationRunOutcome::Blocked;
+                    return Ok(report);
+                }
+                CompensationEntryKind::Confirmable { confirm_within_ms } => {
+                    had_work = true;
+                    self.entries[idx].state = CompensationState::PlatformRevertPending;
+                    report.platform_reverts.push(PlannedPlatformRevert {
+                        step_index: self.entries[idx].step_index,
+                        applet: self.entries[idx].applet.clone(),
+                        effect: self.entries[idx].effect.clone(),
+                        confirm_within_ms,
+                    });
+                    if let Some(path) = persist_path {
+                        self.save_atomic(path)?;
+                    }
+                }
+                CompensationEntryKind::Reversible { compensate } => {
+                    had_work = true;
+                    self.entries[idx].state = CompensationState::Compensating;
+                    self.entries[idx].attempts = self.entries[idx].attempts.saturating_add(1);
+                    if let Some(path) = persist_path {
+                        self.save_atomic(path)?;
+                    }
+                    let snapshot = self.entries[idx].clone();
+                    match run_compensation(&snapshot) {
+                        CompensationStepResult::Compensated => {
+                            self.entries[idx].state = CompensationState::Compensated;
+                            self.entries[idx].last_error = None;
+                            report.compensated.push(PlannedCompensation {
+                                step_index: snapshot.step_index,
+                                applet: snapshot.applet,
+                                effect: snapshot.effect,
+                                compensate,
+                            });
+                            if let Some(path) = persist_path {
+                                self.save_atomic(path)?;
+                            }
+                        }
+                        CompensationStepResult::Failed { message } => {
+                            let attempts = self.entries[idx].attempts;
+                            self.entries[idx].state = CompensationState::CompensationFailed {
+                                message: message.clone(),
+                                attempts,
+                            };
+                            self.entries[idx].last_error = Some(message.clone());
+                            report.failed.push(CompensationFailure {
+                                step_index: snapshot.step_index,
+                                applet: snapshot.applet,
+                                effect: snapshot.effect,
+                                compensate,
+                                attempts,
+                                message,
+                            });
+                            if let Some(path) = persist_path {
+                                self.save_atomic(path)?;
+                            }
+                        }
+                        CompensationStepResult::Conflict { message } => {
+                            let attempts = self.entries[idx].attempts;
+                            self.entries[idx].state = CompensationState::Conflict {
+                                message: message.clone(),
+                            };
+                            self.entries[idx].last_error = Some(message.clone());
+                            report.conflicts.push(CompensationFailure {
+                                step_index: snapshot.step_index,
+                                applet: snapshot.applet,
+                                effect: snapshot.effect,
+                                compensate,
+                                attempts,
+                                message,
+                            });
+                            if let Some(path) = persist_path {
+                                self.save_atomic(path)?;
+                            }
+                        }
+                        CompensationStepResult::Interrupted { message } => {
+                            self.entries[idx].last_error = Some(message);
+                            if let Some(path) = persist_path {
+                                self.save_atomic(path)?;
+                            }
+                            report.interrupted_at = Some(PlannedCompensation {
+                                step_index: snapshot.step_index,
+                                applet: snapshot.applet,
+                                effect: snapshot.effect,
+                                compensate,
+                            });
+                            report.outcome = CompensationRunOutcome::Interrupted;
+                            return Ok(report);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !report.failed.is_empty() {
+            self.phase = CompensationPhase::CompletedWithFailures;
+            report.outcome = CompensationRunOutcome::CompletedWithFailures;
+        } else if !report.conflicts.is_empty() {
+            self.phase = CompensationPhase::CompletedWithFailures;
+            report.outcome = CompensationRunOutcome::Conflict;
+        } else {
+            self.phase = CompensationPhase::Compensated;
+            self.blocked = None;
+            report.outcome = if had_work {
+                CompensationRunOutcome::Completed
+            } else {
+                CompensationRunOutcome::AlreadyComplete
+            };
+        }
+        if let Some(path) = persist_path {
+            self.save_atomic(path)?;
+        }
+        Ok(report)
+    }
+
+    /// Persist this journal atomically as private JSON (`0o600` on Unix).
+    pub fn save_atomic(&self, path: &std::path::Path) -> Result<()> {
+        self.validate()?;
+        let mut content =
+            serde_json::to_string_pretty(self).context("serializing compensation journal")?;
+        content.push('\n');
+        write_private_atomic(path, content.as_bytes())
+    }
+
+    /// Load and validate a durable journal from disk using strict duplicate-key checking.
+    pub fn load(path: &std::path::Path) -> Result<Self> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("reading compensation journal {}", path.display()))?;
+        let value = parse_json_strict(&bytes)
+            .with_context(|| format!("parsing compensation journal {}", path.display()))?;
+        let journal: Self = serde_json::from_value(value)
+            .with_context(|| format!("decoding compensation journal {}", path.display()))?;
+        journal.validate()?;
+        Ok(journal)
+    }
+}
+
+fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating journal directory {}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("compensation-journal");
+    let pid = std::process::id();
+    let seq = COMPENSATION_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_path = parent.join(format!(".{file_name}.comp-{pid}-{seq}.tmp"));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, path)?;
+        #[cfg(unix)]
+        {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err)
+            .with_context(|| format!("persisting compensation journal {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Lifecycle state for a [`ConfirmableHold`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmableHoldState {
+    /// Applied and awaiting verification before the auto-revert deadline.
+    Pending,
+    /// Verification passed and platform confirm succeeded before deadline.
+    Confirmed,
+    /// Verification failed or was cancelled; platform should revert the effect.
+    Reverting,
+    /// Deadline elapsed without confirmation, or platform revert completed.
+    Reverted,
+    /// Verification passed in time, but the platform confirm call failed.
+    ConfirmFailed,
+}
+
+/// Decision produced by evaluating a [`ConfirmableHold`] at a point in time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum ConfirmableDecision {
+    /// Still within deadline and verification has not reported yet.
+    AwaitVerification { remaining_ms: u64 },
+    /// Verification passed before deadline; invoke the platform confirm step now.
+    ConfirmNow { remaining_ms: u64 },
+    /// Effect was already confirmed.
+    AlreadyConfirmed,
+    /// Verification failed before deadline; allow the platform to revert.
+    LetRevert { reason: String },
+    /// Auto-revert deadline elapsed without confirmation.
+    DeadlineExpired { overdue_ms: u64 },
+    /// Effect was already reverted.
+    AlreadyReverted,
+    /// Platform confirm failed previously.
+    ConfirmFailed { message: String },
+}
+
+/// Tracks one `confirmable` effect's timed confirm / auto-revert window.
+///
+/// Uses caller-supplied millisecond timestamps so deadline evaluation is
+/// deterministic and testable without wall-clock sleeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmableHold {
+    pub step_index: usize,
+    pub applet: String,
+    pub effect: String,
+    pub applied_at_ms: u64,
+    pub confirm_within_ms: u64,
+    pub deadline_ms: u64,
+    pub state: ConfirmableHoldState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl ConfirmableHold {
+    pub fn new(
+        step_index: usize,
+        applet: impl Into<String>,
+        effect: impl Into<String>,
+        applied_at_ms: u64,
+        confirm_within_ms: u64,
+    ) -> Result<Self> {
+        let applet = applet.into();
+        let effect = effect.into();
+        if applet.trim().is_empty() {
+            bail!("confirmable hold applet must be nonempty");
+        }
+        if effect.trim().is_empty() {
+            bail!("confirmable hold effect must be nonempty");
+        }
+        if confirm_within_ms == 0 || confirm_within_ms > MAX_CONFIRM_WITHIN_MS {
+            bail!(
+                "confirm_within_ms for effect {effect:?} must be between 1 and {MAX_CONFIRM_WITHIN_MS}"
+            );
+        }
+        let deadline_ms = applied_at_ms
+            .checked_add(confirm_within_ms)
+            .ok_or_else(|| anyhow!("confirm deadline overflow for effect {effect:?}"))?;
+        Ok(Self {
+            step_index,
+            applet,
+            effect,
+            applied_at_ms,
+            confirm_within_ms,
+            deadline_ms,
+            state: ConfirmableHoldState::Pending,
+            resolved_at_ms: None,
+            message: None,
+        })
+    }
+
+    /// Build holds for every confirmable revert recorded in a [`CompensationPlan`].
+    pub fn from_plan(plan: &CompensationPlan, applied_at_ms: u64) -> Result<Vec<Self>> {
+        plan.platform_reverts
+            .iter()
+            .map(|revert| {
+                Self::new(
+                    revert.step_index,
+                    revert.applet.clone(),
+                    revert.effect.clone(),
+                    applied_at_ms,
+                    revert.confirm_within_ms,
+                )
+            })
+            .collect()
+    }
+
+    /// Whether the auto-revert deadline has been reached at `now_ms`.
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        now_ms >= self.deadline_ms
+    }
+
+    /// Milliseconds remaining before the auto-revert deadline (0 once expired).
+    pub fn remaining_ms(&self, now_ms: u64) -> u64 {
+        self.deadline_ms.saturating_sub(now_ms)
+    }
+
+    /// Purely evaluate what the runtime should do at `now_ms` given an optional
+    /// verification outcome (`None` = still verifying, `Some(Ok(()))` = passed,
+    /// `Some(Err(reason))` = failed).
+    pub fn evaluate(
+        &self,
+        now_ms: u64,
+        verification: Option<std::result::Result<(), &str>>,
+    ) -> ConfirmableDecision {
+        match self.state {
+            ConfirmableHoldState::Confirmed => ConfirmableDecision::AlreadyConfirmed,
+            ConfirmableHoldState::Reverted => ConfirmableDecision::AlreadyReverted,
+            ConfirmableHoldState::ConfirmFailed => ConfirmableDecision::ConfirmFailed {
+                message: self.message.clone().unwrap_or_default(),
+            },
+            ConfirmableHoldState::Reverting => {
+                if self.is_expired(now_ms) {
+                    ConfirmableDecision::DeadlineExpired {
+                        overdue_ms: now_ms.saturating_sub(self.deadline_ms),
+                    }
+                } else {
+                    ConfirmableDecision::LetRevert {
+                        reason: self.message.clone().unwrap_or_default(),
+                    }
+                }
+            }
+            ConfirmableHoldState::Pending => {
+                if self.is_expired(now_ms) {
+                    return ConfirmableDecision::DeadlineExpired {
+                        overdue_ms: now_ms.saturating_sub(self.deadline_ms),
+                    };
+                }
+                let remaining_ms = self.remaining_ms(now_ms);
+                match verification {
+                    None => ConfirmableDecision::AwaitVerification { remaining_ms },
+                    Some(Ok(())) => ConfirmableDecision::ConfirmNow { remaining_ms },
+                    Some(Err(reason)) => ConfirmableDecision::LetRevert {
+                        reason: reason.to_owned(),
+                    },
+                }
+            }
+        }
+    }
+
+    /// Confirm this hold after verification passes. Refuses confirmation once
+    /// the deadline has elapsed, transitioning the hold to [`ConfirmableHoldState::Reverted`].
+    pub fn confirm(&mut self, now_ms: u64) -> ConfirmableDecision {
+        let decision = self.evaluate(now_ms, Some(Ok(())));
+        match &decision {
+            ConfirmableDecision::ConfirmNow { .. } => {
+                self.state = ConfirmableHoldState::Confirmed;
+                self.resolved_at_ms = Some(now_ms);
+                self.message = None;
+            }
+            ConfirmableDecision::DeadlineExpired { .. } => {
+                self.state = ConfirmableHoldState::Reverted;
+                self.resolved_at_ms = Some(now_ms);
+                self.message = Some("confirm deadline expired before confirmation".to_owned());
+            }
+            _ => {}
+        }
+        decision
+    }
+
+    /// Transition a pending hold to `Reverting` after verification fails so the
+    /// platform auto-revert executes (or report `DeadlineExpired` if already past deadline).
+    pub fn begin_revert(&mut self, now_ms: u64, reason: impl Into<String>) -> ConfirmableDecision {
+        let reason = reason.into();
+        let decision = self.evaluate(now_ms, Some(Err(reason.as_str())));
+        match &decision {
+            ConfirmableDecision::LetRevert { reason } => {
+                self.state = ConfirmableHoldState::Reverting;
+                self.message = Some(reason.clone());
+            }
+            ConfirmableDecision::DeadlineExpired { .. } => {
+                self.state = ConfirmableHoldState::Reverted;
+                self.resolved_at_ms = Some(now_ms);
+                self.message = Some(reason);
+            }
+            _ => {}
+        }
+        decision
+    }
+
+    /// Mark that the platform revert has been observed/completed.
+    pub fn mark_reverted(&mut self, now_ms: u64, message: Option<String>) {
+        if self.state != ConfirmableHoldState::Confirmed {
+            self.state = ConfirmableHoldState::Reverted;
+            self.resolved_at_ms = Some(now_ms);
+            if message.is_some() {
+                self.message = message;
+            }
+        }
+    }
+
+    /// Record that the platform confirm call failed after verification passed.
+    pub fn mark_confirm_failed(&mut self, now_ms: u64, message: impl Into<String>) {
+        if self.state != ConfirmableHoldState::Confirmed {
+            self.state = ConfirmableHoldState::ConfirmFailed;
+            self.resolved_at_ms = Some(now_ms);
+            self.message = Some(message.into());
+        }
+    }
+}
+
+/// One step whose irreversible effects failed policy-header or approval gating.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrreversibleGateViolation {
+    pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applet: Option<String>,
+    pub effects: Vec<String>,
+    /// `"not_approved"` when `allowed_categories` omits `"irreversible"`, or
+    /// `"not_declared"` when the policy header omits `"irreversible"`.
+    pub reason: String,
+}
+
+/// Verdict produced by [`gate_irreversible_effects`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrreversibleGateVerdict {
+    pub allowed: bool,
+    pub irreversible_effects: Vec<String>,
+    pub violations: Vec<IrreversibleGateViolation>,
+}
+
+/// Check an explain plan's irreversible effects against explicit approvals and
+/// an optional `# execute-policy:` declaration.
+///
+/// The policy header only restricts (never approves): when any step declares
+/// irreversible effects, passing requires `"irreversible"` in
+/// `allowed_categories`, AND (when `declared_categories` is `Some`) in
+/// `declared_categories`. Plans with no irreversible effects always pass.
+pub fn gate_irreversible_effects(
+    explain_plan: &serde_json::Value,
+    allowed_categories: &BTreeSet<String>,
+    declared_categories: Option<&BTreeSet<String>>,
+) -> IrreversibleGateVerdict {
+    let mut all_irreversible = BTreeSet::new();
+    let mut violations = Vec::new();
+    let approved = allowed_categories.contains(IRREVERSIBLE_POLICY_CATEGORY);
+    let declared =
+        declared_categories.map(|categories| categories.contains(IRREVERSIBLE_POLICY_CATEGORY));
+
+    if let Some(steps) = explain_plan
+        .get("steps")
+        .and_then(serde_json::Value::as_array)
+    {
+        for row in steps {
+            let row_effects: Vec<String> = row
+                .get("irreversible_effects")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            if row_effects.is_empty() {
+                continue;
+            }
+            all_irreversible.extend(row_effects.iter().cloned());
+            let reason = if !approved {
+                Some("not_approved")
+            } else if declared == Some(false) {
+                Some("not_declared")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                violations.push(IrreversibleGateViolation {
+                    line: row
+                        .get("line")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0) as usize,
+                    applet: row
+                        .get("applet")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    effects: row_effects,
+                    reason: reason.to_owned(),
+                });
+            }
+        }
+    }
+
+    IrreversibleGateVerdict {
+        allowed: violations.is_empty(),
+        irreversible_effects: all_irreversible.into_iter().collect(),
+        violations,
+    }
+}
+
+/// Inspect a program's leading `# execute-policy:` header for the
+/// `irreversible` category without executing the program.
+///
+/// Returns:
+/// - `Ok(None)` when no leading `# execute-policy:` header is present.
+/// - `Ok(Some(true))` when the leading header declares `irreversible`.
+/// - `Ok(Some(false))` when a leading header exists and omits `irreversible`
+///   (including `allow none`).
+/// - `Err(_)` when the leading header is malformed or duplicated.
+///
+/// As with `src/agent/policy.rs`, the header only restricts and never approves.
+pub fn policy_header_declares_irreversible(source: &str) -> Result<Option<bool>> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut headers = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.starts_with('#') {
+            break;
+        }
+        let rest = trimmed
+            .strip_prefix('#')
+            .map(str::trim_start)
+            .map(|inner| inner.trim_start_matches('#').trim_start())
+            .and_then(|inner| inner.strip_prefix("execute-policy:"));
+        if let Some(rest) = rest {
+            headers.push(rest.trim().to_owned());
+        } else if trimmed.contains("execute-policy") {
+            bail!("malformed `# execute-policy:` header: {trimmed}");
+        }
+    }
+    let rest = match headers.as_slice() {
+        [] => return Ok(None),
+        [single] => single.as_str(),
+        _ => bail!("more than one `# execute-policy:` header in the leading comments"),
+    };
+    let mut words = rest.split_whitespace();
+    if words.next() != Some("allow") {
+        bail!("`# execute-policy:` must be `allow CATEGORY...` or `allow none`");
+    }
+    let names: Vec<&str> = words.collect();
+    if names == ["none"] {
+        return Ok(Some(false));
+    }
+    if names.is_empty() {
+        bail!("`# execute-policy:` must name at least one category, or `allow none`");
+    }
+    if names.contains(&"none") {
+        bail!("`none` cannot be combined with other categories in `# execute-policy:`");
+    }
+    Ok(Some(names.contains(&IRREVERSIBLE_POLICY_CATEGORY)))
 }
 
 /// Desired-state reconciler declaration. The runtime calls `observe`, computes

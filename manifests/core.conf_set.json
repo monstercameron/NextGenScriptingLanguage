@@ -19,6 +19,23 @@
       "required": true,
       "description": "Value to set, on one line without carriage returns, line feeds or NUL. It replaces everything after the separator on the key's line."
     },
+    "dialect": {
+      "type": "string",
+      "enum": [
+        "generic",
+        "ini",
+        "shell_env",
+        "hyprlang",
+        "lua_local",
+        "limine",
+        "pam"
+      ],
+      "description": "Config format preset that selects default separator, comment marker, spacing, quoting, and syntax handling (such as Lua \"local\" bindings). Explicit separator, comment, spaced, and quote parameters override the preset. Omitted means \"generic\"."
+    },
+    "section": {
+      "type": "string",
+      "description": "Optional INI/TOML-style section header (for example \"font\" or \"[font]\") to scope the lookup, replacement, uncomment, or insertion. Creates the section at the end of the file if missing without touching identically named keys in other sections."
+    },
     "separator": {
       "type": "string",
       "enum": [
@@ -26,7 +43,7 @@
         ":",
         " "
       ],
-      "description": "Separator between key and value: \"=\", \":\" or \" \" (one or more blanks). Omitted means \"=\"."
+      "description": "Separator between key and value: \"=\", \":\" or \" \" (one or more blanks). Overrides the dialect default; omitted uses the dialect default (\"=\" for generic)."
     },
     "comment": {
       "type": "string",
@@ -36,15 +53,25 @@
         "//",
         "--"
       ],
-      "description": "Line comment marker: \"#\", \";\", \"//\" or \"--\". A commented key line does not count as setting the key. Omitted means \"#\"."
+      "description": "Line comment marker: \"#\", \";\", \"//\" or \"--\". A commented key line does not count as setting the key. Overrides the dialect default; omitted uses the dialect default (\"#\" for generic, \"--\" for lua_local)."
     },
     "spaced": {
       "type": "boolean",
-      "description": "When a new key line is appended with \"=\" or \":\", write spaces around the separator (key = value). Omitted or false writes key=value. Ignored for a blank separator."
+      "description": "When a new key line is appended with \"=\" or \":\", write spaces around the separator (key = value). Overrides the dialect default; omitted uses the dialect default (false for generic). Ignored for a blank separator."
     },
     "uncomment": {
       "type": "boolean",
       "description": "When no live key line exists, rewrite the first commented key line in place instead of appending a new line. Omitted or false appends."
+    },
+    "quote": {
+      "type": "string",
+      "enum": [
+        "none",
+        "single",
+        "double",
+        "auto"
+      ],
+      "description": "Value quoting mode: \"none\", \"single\", \"double\", or \"auto\" (quotes only when needed for the dialect, leaving already-quoted values and bare literals intact). Overrides the dialect default; omitted uses the dialect default (\"auto\" for shell_env and lua_local, \"none\" for others)."
     }
   },
   "arguments": [
@@ -111,6 +138,28 @@
           },
           "delivery": "single"
         },
+        "dialect": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "generic",
+              "ini",
+              "shell_env",
+              "hyprlang",
+              "lua_local",
+              "limine",
+              "pam"
+            ]
+          },
+          "delivery": "single"
+        },
+        "section": {
+          "schema": {
+            "type": "text",
+            "single_line": true
+          },
+          "delivery": "single"
+        },
         "separator": {
           "schema": {
             "type": "text",
@@ -143,6 +192,18 @@
         "uncomment": {
           "schema": {
             "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "quote": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "none",
+              "single",
+              "double",
+              "auto"
+            ]
           },
           "delivery": "single"
         }

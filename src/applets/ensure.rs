@@ -269,13 +269,15 @@ pub(super) fn conf_set(
     let key = required_string(args, "key")?;
     let value = required_string(args, "value")?;
     let style = conf_style(args)?;
+    let section = optional_section(args)?;
     let current = read_current(&path, context)?;
     let existing = match &current {
         Some(current) => std::str::from_utf8(&current.bytes)
             .map_err(|error| invalid(format!("file is not UTF-8 text: {error}")))?,
         None => "",
     };
-    let updated = set_key_text(existing, key, value, style).map_err(invalid)?;
+    let updated = set_key_in_section_text(existing, key, value, style, section.as_deref())
+        .map_err(invalid)?;
     if let Some(content) = &updated {
         let expected = expected_hash(current.as_ref());
         write_locked(&path, content.as_bytes(), &expected, None, None, context)?;
@@ -417,22 +419,79 @@ fn conf_comment(args: &Map<String, Value>) -> Result<&'static str, AppletError> 
     }
 }
 
-/// Read the optional `conf.set` style fields. The text forms map onto the
-/// static strings that [`ConfStyle`] holds, so any other value is refused here.
+/// Read the optional `conf.set` style fields. An optional `dialect` preset
+/// chooses defaults for `separator`, `comment`, `spaced`, `quote`, and
+/// dialect-specific syntax; explicit fields override the preset.
 fn conf_style(args: &Map<String, Value>) -> Result<ConfStyle, AppletError> {
-    let separator = match optional_string(args, "separator", "=")? {
-        "=" => "=",
-        ":" => ":",
-        " " => " ",
-        _ => return Err(invalid("args.separator must be \"=\", \":\" or \" \"")),
+    let dialect = match optional_string(args, "dialect", "generic")? {
+        "generic" => ConfDialect::Generic,
+        "ini" => ConfDialect::Ini,
+        "shell_env" => ConfDialect::ShellEnv,
+        "hyprlang" => ConfDialect::Hyprlang,
+        "lua_local" => ConfDialect::LuaLocal,
+        "limine" => ConfDialect::Limine,
+        "pam" => ConfDialect::Pam,
+        _ => {
+            return Err(invalid(
+                "args.dialect must be \"generic\", \"ini\", \"shell_env\", \"hyprlang\", \
+                 \"lua_local\", \"limine\" or \"pam\"",
+            ))
+        }
     };
-    let comment = conf_comment(args)?;
+    let defaults = dialect.defaults();
+    let separator = if args.contains_key("separator") {
+        match optional_string(args, "separator", defaults.separator)? {
+            "=" => "=",
+            ":" => ":",
+            " " => " ",
+            _ => return Err(invalid("args.separator must be \"=\", \":\" or \" \"")),
+        }
+    } else {
+        defaults.separator
+    };
+    let comment = if args.contains_key("comment") {
+        conf_comment(args)?
+    } else {
+        defaults.comment
+    };
+    let spaced = if args.contains_key("spaced") {
+        optional_bool(args, "spaced", defaults.spaced)?
+    } else {
+        defaults.spaced
+    };
+    let quote = if args.contains_key("quote") {
+        match optional_string(args, "quote", defaults.quote.as_str())? {
+            "none" => QuoteMode::None,
+            "single" => QuoteMode::Single,
+            "double" => QuoteMode::Double,
+            "auto" => QuoteMode::Auto,
+            _ => {
+                return Err(invalid(
+                    "args.quote must be \"none\", \"single\", \"double\" or \"auto\"",
+                ))
+            }
+        }
+    } else {
+        defaults.quote
+    };
     Ok(ConfStyle {
+        dialect,
         separator,
         comment,
-        spaced: optional_bool(args, "spaced", false)?,
+        spaced,
         uncomment: optional_bool(args, "uncomment", false)?,
+        quote,
     })
+}
+
+fn optional_section(args: &Map<String, Value>) -> Result<Option<String>, AppletError> {
+    let Some(value) = args.get("section") else {
+        return Ok(None);
+    };
+    let text = value
+        .as_str()
+        .ok_or_else(|| invalid("args.section must be a string"))?;
+    normalize_section(text).map(Some).map_err(invalid)
 }
 
 pub(super) fn ensure_symlink(
@@ -1058,9 +1117,106 @@ fn create_symlink(_target: &str, _at: &Path, _link: &Path) -> std::io::Result<()
     ))
 }
 
+/// Preset dialect for `conf.set`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfDialect {
+    Generic,
+    Ini,
+    ShellEnv,
+    Hyprlang,
+    LuaLocal,
+    Limine,
+    Pam,
+}
+
+impl ConfDialect {
+    const fn defaults(self) -> ConfStyle {
+        match self {
+            ConfDialect::Generic => ConfStyle {
+                dialect: self,
+                separator: "=",
+                comment: "#",
+                spaced: false,
+                uncomment: false,
+                quote: QuoteMode::None,
+            },
+            ConfDialect::Ini => ConfStyle {
+                dialect: self,
+                separator: "=",
+                comment: "#",
+                spaced: true,
+                uncomment: false,
+                quote: QuoteMode::None,
+            },
+            ConfDialect::ShellEnv => ConfStyle {
+                dialect: self,
+                separator: "=",
+                comment: "#",
+                spaced: false,
+                uncomment: false,
+                quote: QuoteMode::Auto,
+            },
+            ConfDialect::Hyprlang => ConfStyle {
+                dialect: self,
+                separator: "=",
+                comment: "#",
+                spaced: true,
+                uncomment: false,
+                quote: QuoteMode::None,
+            },
+            ConfDialect::LuaLocal => ConfStyle {
+                dialect: self,
+                separator: "=",
+                comment: "--",
+                spaced: true,
+                uncomment: false,
+                quote: QuoteMode::Auto,
+            },
+            ConfDialect::Limine => ConfStyle {
+                dialect: self,
+                separator: ":",
+                comment: "#",
+                spaced: true,
+                uncomment: false,
+                quote: QuoteMode::None,
+            },
+            ConfDialect::Pam => ConfStyle {
+                dialect: self,
+                separator: " ",
+                comment: "#",
+                spaced: false,
+                uncomment: false,
+                quote: QuoteMode::None,
+            },
+        }
+    }
+}
+
+/// Value quoting policy for `conf.set`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuoteMode {
+    None,
+    Single,
+    Double,
+    Auto,
+}
+
+impl QuoteMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            QuoteMode::None => "none",
+            QuoteMode::Single => "single",
+            QuoteMode::Double => "double",
+            QuoteMode::Auto => "auto",
+        }
+    }
+}
+
 /// Dialect of a line-oriented config file for [`set_key_text`].
 #[derive(Clone, Copy)]
 struct ConfStyle {
+    /// Named dialect preset (controls `local ` prefix for `lua_local` and auto-quoting rules).
+    dialect: ConfDialect,
     /// `"="`, `":"` or `" "` (one or more blanks).
     separator: &'static str,
     /// Line comment marker: `"#"`, `";"`, `"//"` or `"--"`.
@@ -1070,6 +1226,8 @@ struct ConfStyle {
     /// When no live `key` line exists, rewrite the first commented `key` line in
     /// place instead of appending a new line.
     uncomment: bool,
+    /// Value quoting mode.
+    quote: QuoteMode,
 }
 
 /// Set `key` to `value` in `text`, touching only the line that must change.
@@ -1082,47 +1240,130 @@ struct ConfStyle {
 /// comment after the value on that same line is replaced with it.
 ///
 /// Only a live line counts as setting `key`: a commented `# key = ...` line never
-/// matches unless `uncomment` asks for it. Appends go to the end of the text, so
-/// the function does not know about sections.
+/// matches unless `uncomment` asks for it. Appends go to the end of the text.
+#[cfg(test)]
 fn set_key_text(
     text: &str,
     key: &str,
     value: &str,
     style: ConfStyle,
 ) -> Result<Option<String>, String> {
+    set_key_in_section_text(text, key, value, style, None)
+}
+
+/// Set `key` to `value` in `text`, optionally scoped to an INI/TOML-style
+/// `[section]` header. When `section` is `Some(name)` and that section does not
+/// exist yet, it is appended at the end of the file after at most one blank line.
+fn set_key_in_section_text(
+    text: &str,
+    key: &str,
+    value: &str,
+    style: ConfStyle,
+    section: Option<&str>,
+) -> Result<Option<String>, String> {
     check_style(style)?;
     check_key_and_value(key, value, style)?;
+    let normalized_section = match section {
+        Some(raw) => Some(normalize_section(raw)?),
+        None => None,
+    };
+    let formatted_value = format_value(value, style);
     let pieces: Vec<&str> = text.split_inclusive('\n').collect();
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
 
-    for (index, piece) in pieces.iter().enumerate() {
-        let (bom, body, eol) = split_piece(piece);
+    let (range_start, range_end, section_header_index) = match normalized_section.as_deref() {
+        Some(target) => {
+            if let Some((header_idx, start, end)) = find_section(&pieces, target, style.comment) {
+                (start, end, Some(header_idx))
+            } else {
+                let mut out = String::with_capacity(
+                    text.len() + target.len() + key.len() + formatted_value.len() + 16,
+                );
+                let ends_blank = pieces
+                    .last()
+                    .is_some_and(|piece| block_body(pieces.len() - 1, piece).trim().is_empty());
+                out.push_str(text);
+                if !text.is_empty() {
+                    if !text.ends_with('\n') {
+                        out.push_str(eol);
+                    }
+                    if !ends_blank {
+                        out.push_str(eol);
+                    }
+                }
+                out.push('[');
+                out.push_str(target);
+                out.push(']');
+                out.push_str(eol);
+                out.push_str(&format_assignment_line(key, &formatted_value, style));
+                out.push_str(eol);
+                return Ok(Some(out));
+            }
+        }
+        None => (0, pieces.len(), None),
+    };
+
+    for index in range_start..range_end {
+        let (bom, body, line_eol) = split_piece(pieces[index]);
         if let Some(found) = assignment(body, key, style) {
-            if found.value == value {
+            if found.value == formatted_value {
                 return Ok(None);
             }
-            let line = format!("{bom}{}{value}{eol}", found.head);
+            let line = format!("{bom}{}{formatted_value}{line_eol}", found.head);
             return Ok(Some(replace_piece(&pieces, index, &line)));
         }
     }
 
     if style.uncomment {
-        for (index, piece) in pieces.iter().enumerate() {
-            let (bom, body, eol) = split_piece(piece);
+        for index in range_start..range_end {
+            let (bom, body, line_eol) = split_piece(pieces[index]);
             let Some((indent, rest)) = commented(body, style) else {
                 continue;
             };
             if let Some(found) = assignment(rest, key, style) {
-                let line = format!("{bom}{indent}{}{value}{eol}", found.head.trim_start());
+                let line = format!(
+                    "{bom}{indent}{}{formatted_value}{line_eol}",
+                    found.head.trim_start()
+                );
                 return Ok(Some(replace_piece(&pieces, index, &line)));
             }
         }
     }
 
-    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut out = String::with_capacity(text.len() + key.len() + value.len() + 8);
+    let new_line = format_assignment_line(key, &formatted_value, style);
+    if let Some(header_idx) = section_header_index {
+        let insert_after = (range_start..range_end)
+            .rev()
+            .find(|&idx| !line_body(pieces[idx]).trim().is_empty())
+            .unwrap_or(header_idx);
+        let mut out = String::with_capacity(text.len() + new_line.len() + 8);
+        for (pos, piece) in pieces.iter().enumerate() {
+            out.push_str(piece);
+            if pos == insert_after {
+                if !piece.ends_with('\n') {
+                    out.push_str(eol);
+                }
+                out.push_str(&new_line);
+                out.push_str(eol);
+            }
+        }
+        return Ok(Some(out));
+    }
+
+    let mut out = String::with_capacity(text.len() + new_line.len() + 8);
     out.push_str(text);
     if !out.is_empty() && !out.ends_with('\n') {
         out.push_str(eol);
+    }
+    out.push_str(&new_line);
+    out.push_str(eol);
+    Ok(Some(out))
+}
+
+fn format_assignment_line(key: &str, value: &str, style: ConfStyle) -> String {
+    let mut out = String::with_capacity(key.len() + value.len() + 12);
+    if style.dialect == ConfDialect::LuaLocal {
+        out.push_str("local ");
     }
     out.push_str(key);
     if style.separator == " " {
@@ -1136,8 +1377,209 @@ fn set_key_text(
         }
     }
     out.push_str(value);
-    out.push_str(eol);
-    Ok(Some(out))
+    out
+}
+
+fn normalize_section(raw: &str) -> Result<String, String> {
+    if raw.contains(['\r', '\n', '\0']) {
+        return Err("section must be a single line without CR, LF or NUL".to_owned());
+    }
+    let trimmed = raw.trim_matches([' ', '\t']);
+    let inner = if trimmed.starts_with('[') || trimmed.ends_with(']') {
+        if trimmed.starts_with("[[") || trimmed.ends_with("]]") {
+            return Err(format!(
+                "section {raw:?} must be a single section name or [section] header"
+            ));
+        }
+        let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return Err(format!("section {raw:?} has unbalanced brackets"));
+        };
+        inner.trim_matches([' ', '\t'])
+    } else {
+        trimmed
+    };
+    if inner.is_empty() || inner.contains(['[', ']']) {
+        return Err(format!(
+            "section {raw:?} must be nonempty and contain no inner brackets"
+        ));
+    }
+    Ok(inner.to_owned())
+}
+
+fn parse_section_header<'a>(body: &'a str, comment: &str) -> Option<&'a str> {
+    let after_indent = body.trim_start_matches([' ', '\t']);
+    let rest = after_indent.strip_prefix('[')?;
+    if rest.starts_with('[') {
+        return None;
+    }
+    let close = rest.find(']')?;
+    let name = rest[..close].trim_matches([' ', '\t']);
+    if name.is_empty() {
+        return None;
+    }
+    let trailing = rest[close + 1..].trim_start_matches([' ', '\t']);
+    if trailing.is_empty() || trailing.starts_with(comment) {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn is_any_section_header(body: &str, comment: &str) -> bool {
+    let after_indent = body.trim_start_matches([' ', '\t']);
+    if let Some(rest) = after_indent.strip_prefix("[[") {
+        if let Some(close) = rest.find("]]") {
+            let name = rest[..close].trim_matches([' ', '\t']);
+            let trailing = rest[close + 2..].trim_start_matches([' ', '\t']);
+            return !name.is_empty() && (trailing.is_empty() || trailing.starts_with(comment));
+        }
+        return false;
+    }
+    parse_section_header(body, comment).is_some()
+}
+
+fn find_section(pieces: &[&str], target: &str, comment: &str) -> Option<(usize, usize, usize)> {
+    let header_idx = pieces.iter().position(|piece| {
+        let (_, body, _) = split_piece(piece);
+        parse_section_header(body, comment) == Some(target)
+    })?;
+    let start = header_idx + 1;
+    let end = (start..pieces.len())
+        .find(|&idx| {
+            let (_, body, _) = split_piece(pieces[idx]);
+            is_any_section_header(body, comment)
+        })
+        .unwrap_or(pieces.len());
+    Some((header_idx, start, end))
+}
+
+fn format_value(value: &str, style: ConfStyle) -> String {
+    match style.quote {
+        QuoteMode::None => value.to_owned(),
+        QuoteMode::Single => quote_single(value, style.dialect),
+        QuoteMode::Double => quote_double(value, style.dialect),
+        QuoteMode::Auto => {
+            if is_already_quoted(value) {
+                return value.to_owned();
+            }
+            match style.dialect {
+                ConfDialect::LuaLocal => {
+                    if is_lua_bare_literal(value) {
+                        value.to_owned()
+                    } else {
+                        quote_double(value, style.dialect)
+                    }
+                }
+                ConfDialect::ShellEnv => {
+                    if value.is_empty() {
+                        "\"\"".to_owned()
+                    } else if value.bytes().all(is_shell_safe_bare) {
+                        value.to_owned()
+                    } else if value.contains(['$', '`', '"', '\\']) && !value.contains('\'') {
+                        format!("'{value}'")
+                    } else {
+                        quote_double(value, style.dialect)
+                    }
+                }
+                _ => {
+                    if value.contains(|c: char| {
+                        c.is_whitespace() || matches!(c, '#' | ';' | '"' | '\'')
+                    }) {
+                        quote_double(value, style.dialect)
+                    } else {
+                        value.to_owned()
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn quote_single(value: &str, dialect: ConfDialect) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    if dialect == ConfDialect::LuaLocal {
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                _ => out.push(ch),
+            }
+        }
+    } else {
+        for ch in value.chars() {
+            if ch == '\'' {
+                out.push_str("'\\''");
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn quote_double(value: &str, dialect: ConfDialect) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' | '`' if dialect == ConfDialect::ShellEnv => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn is_already_quoted(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    if bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'' {
+        return !bytes[1..bytes.len() - 1].contains(&b'\'');
+    }
+    if bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+        let mut i = 1;
+        while i < bytes.len() - 1 {
+            if bytes[i] == b'\\' {
+                i += 2;
+                if i > bytes.len() - 1 {
+                    return false;
+                }
+                continue;
+            }
+            if bytes[i] == b'"' {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    false
+}
+
+fn is_shell_safe_bare(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"_-./:,+@%".contains(&byte)
+}
+
+fn is_lua_bare_literal(value: &str) -> bool {
+    if matches!(value, "true" | "false" | "nil") {
+        return true;
+    }
+    if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    !value.is_empty() && !value.starts_with('+') && value.parse::<f64>().is_ok_and(f64::is_finite)
 }
 
 fn check_style(style: ConfStyle) -> Result<(), String> {
@@ -1198,7 +1640,17 @@ struct Assignment<'a> {
 fn assignment<'a>(body: &'a str, key: &str, style: ConfStyle) -> Option<Assignment<'a>> {
     let blank = [' ', '\t'];
     let after_indent = body.trim_start_matches(blank);
-    let after_key = after_indent.strip_prefix(key)?;
+    let after_prefix = if style.dialect == ConfDialect::LuaLocal {
+        let after_local = after_indent.strip_prefix("local")?;
+        let after_local_gap = after_local.trim_start_matches(blank);
+        if after_local_gap.len() == after_local.len() {
+            return None;
+        }
+        after_local_gap
+    } else {
+        after_indent
+    };
+    let after_key = after_prefix.strip_prefix(key)?;
     let after_gap = after_key.trim_start_matches(blank);
     let after_sep = if style.separator == " " {
         // A whitespace separator must be present, or `font-size` would match `font`.
@@ -1671,18 +2123,20 @@ fn remove_matching_text(
 mod set_key_tests {
     use super::{
         conf_ensure_block, conf_ensure_line_near, conf_remove_block, conf_remove_matching,
-        ensure_block_text, ensure_line, ensure_line_near_text, remove_block_text,
-        remove_matching_text, set_key_text, unified_diff, ConfStyle, ExecutionContext, MatchMode,
-        Placement, BLOCK_ID_MAX_BYTES,
+        conf_set, ensure_block_text, ensure_line, ensure_line_near_text, remove_block_text,
+        remove_matching_text, set_key_in_section_text, set_key_text, unified_diff, ConfDialect,
+        ConfStyle, ExecutionContext, MatchMode, Placement, QuoteMode, BLOCK_ID_MAX_BYTES,
     };
     use serde_json::{json, Map, Value};
     use std::fs;
 
     const EQ: ConfStyle = ConfStyle {
+        dialect: ConfDialect::Generic,
         separator: "=",
         comment: "#",
         spaced: true,
         uncomment: false,
+        quote: QuoteMode::None,
     };
     const EQ_UNCOMMENT: ConfStyle = ConfStyle {
         uncomment: true,
@@ -1693,16 +2147,20 @@ mod set_key_tests {
         ..EQ
     };
     const COLON: ConfStyle = ConfStyle {
+        dialect: ConfDialect::Generic,
         separator: ":",
         comment: "#",
         spaced: true,
         uncomment: false,
+        quote: QuoteMode::None,
     };
     const SPACE: ConfStyle = ConfStyle {
+        dialect: ConfDialect::Generic,
         separator: " ",
         comment: "#",
         spaced: false,
         uncomment: false,
+        quote: QuoteMode::None,
     };
 
     fn set(text: &str, key: &str, value: &str, style: ConfStyle) -> Option<String> {
@@ -3011,5 +3469,271 @@ mod set_key_tests {
         .unwrap();
         assert_eq!(preview["changed"], false);
         assert_eq!(preview["diff"], "");
+    }
+
+    #[test]
+    fn section_scoped_updates_only_matching_section_and_creates_when_missing() {
+        let ini = ConfDialect::Ini.defaults();
+        let text = "# top\n[colors]\nsize = 10\n\n[font]\nfamily = mono\n\n[window]\nsize = 80\n";
+        let updated = set_key_in_section_text(text, "size", "12", ini, Some("font"))
+            .expect("valid")
+            .expect("changed");
+        assert_eq!(
+            updated,
+            "# top\n[colors]\nsize = 10\n\n[font]\nfamily = mono\nsize = 12\n\n[window]\nsize = 80\n"
+        );
+        assert_eq!(
+            set_key_in_section_text(&updated, "size", "12", ini, Some("[font]")).expect("valid"),
+            None
+        );
+        let replaced = set_key_in_section_text(&updated, "size", "14", ini, Some("[font]"))
+            .expect("valid")
+            .expect("changed");
+        assert!(replaced.contains("[colors]\nsize = 10\n"));
+        assert!(replaced.contains("[font]\nfamily = mono\nsize = 14\n"));
+        assert!(replaced.contains("[window]\nsize = 80\n"));
+
+        let created = set_key_in_section_text(&replaced, "enabled", "true", ini, Some("cursor"))
+            .expect("valid")
+            .expect("changed");
+        assert!(created.ends_with("[window]\nsize = 80\n\n[cursor]\nenabled = true\n"));
+        assert_eq!(
+            set_key_in_section_text(&created, "enabled", "true", ini, Some("cursor"))
+                .expect("valid"),
+            None
+        );
+    }
+
+    #[test]
+    fn section_uncomment_and_validation() {
+        let ini = ConfStyle {
+            uncomment: true,
+            ..ConfDialect::Ini.defaults()
+        };
+        let text = "[other]\n# size = 9\n\n[font]\n# size = 10\n";
+        let updated = set_key_in_section_text(text, "size", "12", ini, Some("font"))
+            .expect("valid")
+            .expect("changed");
+        assert_eq!(updated, "[other]\n# size = 9\n\n[font]\nsize = 12\n");
+
+        for bad in [
+            "",
+            "   ",
+            "a[b",
+            "a]b",
+            "[a",
+            "a]",
+            "[[items]]",
+            "a\nb",
+            "a\0b",
+        ] {
+            assert!(
+                set_key_in_section_text(text, "size", "12", ini, Some(bad)).is_err(),
+                "section {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dialect_lua_local_matches_uncomments_quotes_and_appends() {
+        let lua = ConfStyle {
+            uncomment: true,
+            ..ConfDialect::LuaLocal.defaults()
+        };
+        let text = "-- monitor config\nlocal omarchy_monitor_scale = 1.0\n-- local theme = \"old\"\nlocal locality = 9\n";
+        let s1 = set_key_in_section_text(text, "omarchy_monitor_scale", "1.5", lua, None)
+            .expect("valid")
+            .expect("changed");
+        assert!(s1.contains("local omarchy_monitor_scale = 1.5\n"));
+        assert!(s1.contains("local locality = 9\n"));
+        assert_eq!(
+            set_key_in_section_text(&s1, "omarchy_monitor_scale", "1.5", lua, None).expect("valid"),
+            None
+        );
+
+        let s2 = set_key_in_section_text(&s1, "theme", "tokyo night", lua, None)
+            .expect("valid")
+            .expect("changed");
+        assert!(s2.contains("\nlocal theme = \"tokyo night\"\n"));
+        assert_eq!(
+            set_key_in_section_text(&s2, "theme", "tokyo night", lua, None).expect("valid"),
+            None
+        );
+
+        let s3 = set_key_in_section_text(&s2, "flag", "true", lua, None)
+            .expect("valid")
+            .expect("changed");
+        assert!(s3.ends_with("\nlocal flag = true\n"));
+        let s4 = set_key_in_section_text(&s3, "local_key", "2", lua, None)
+            .expect("valid")
+            .expect("changed");
+        assert!(s4.ends_with("\nlocal local_key = 2\n"));
+    }
+
+    #[test]
+    fn quoting_modes_for_shell_env_and_generic() {
+        let shell = ConfDialect::ShellEnv.defaults();
+        assert_eq!(
+            set_key_text("", "ENABLED", "yes", shell)
+                .expect("valid")
+                .as_deref(),
+            Some("ENABLED=yes\n")
+        );
+        assert_eq!(
+            set_key_text("", "LANG", "en_US.UTF-8", shell)
+                .expect("valid")
+                .as_deref(),
+            Some("LANG=en_US.UTF-8\n")
+        );
+        assert_eq!(
+            set_key_text("", "GRUB_CMDLINE_LINUX_DEFAULT", "quiet splash", shell)
+                .expect("valid")
+                .as_deref(),
+            Some("GRUB_CMDLINE_LINUX_DEFAULT=\"quiet splash\"\n")
+        );
+        assert_eq!(
+            set_key_text(
+                "GRUB_CMDLINE_LINUX_DEFAULT=\"quiet splash\"\n",
+                "GRUB_CMDLINE_LINUX_DEFAULT",
+                "\"quiet splash\"",
+                shell
+            )
+            .expect("valid"),
+            None
+        );
+        assert_eq!(
+            set_key_text("", "NOTE", "hello $USER", shell)
+                .expect("valid")
+                .as_deref(),
+            Some("NOTE='hello $USER'\n")
+        );
+        assert_eq!(
+            set_key_text("", "EMPTY", "", shell)
+                .expect("valid")
+                .as_deref(),
+            Some("EMPTY=\"\"\n")
+        );
+
+        let single = ConfStyle {
+            quote: QuoteMode::Single,
+            ..shell
+        };
+        assert_eq!(
+            set_key_text("", "MSG", "it's ok", single)
+                .expect("valid")
+                .as_deref(),
+            Some("MSG='it'\\''s ok'\n")
+        );
+
+        let double = ConfStyle {
+            quote: QuoteMode::Double,
+            ..EQ
+        };
+        assert_eq!(
+            set_key_text("", "family", "JetBrains \"Mono\"", double)
+                .expect("valid")
+                .as_deref(),
+            Some("family = \"JetBrains \\\"Mono\\\"\"\n")
+        );
+
+        let auto_ini = ConfStyle {
+            quote: QuoteMode::Auto,
+            ..ConfDialect::Ini.defaults()
+        };
+        assert_eq!(
+            set_key_text("", "size", "12", auto_ini)
+                .expect("valid")
+                .as_deref(),
+            Some("size = 12\n")
+        );
+        assert_eq!(
+            set_key_text("", "family", "JetBrains Mono", auto_ini)
+                .expect("valid")
+                .as_deref(),
+            Some("family = \"JetBrains Mono\"\n")
+        );
+    }
+
+    #[test]
+    fn applet_conf_set_rejects_bad_dialect_and_quote() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::unrestricted();
+        assert!(conf_set(
+            &args(json!({"path": "a.conf", "key": "k", "value": "v", "dialect": "yaml"})),
+            dir.path(),
+            &context,
+        )
+        .is_err());
+        assert!(conf_set(
+            &args(json!({"path": "a.conf", "key": "k", "value": "v", "quote": "backtick"})),
+            dir.path(),
+            &context,
+        )
+        .is_err());
+        assert!(conf_set(
+            &args(json!({"path": "a.conf", "key": "k", "value": "v", "section": 123})),
+            dir.path(),
+            &context,
+        )
+        .is_err());
+        assert!(!dir.path().join("a.conf").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn applet_conf_set_preserves_symlink_target_and_mode_and_refuses_dangling_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::unrestricted();
+        let target = dir.path().join("real.conf");
+        let link = dir.path().join("link.conf");
+        fs::write(&target, "[font]\nsize = 10\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink("real.conf", &link).unwrap();
+
+        let first = conf_set(
+            &args(json!({
+                "path": "link.conf",
+                "dialect": "ini",
+                "section": "font",
+                "key": "size",
+                "value": "12"
+            })),
+            dir.path(),
+            &context,
+        )
+        .unwrap();
+        assert_eq!(first["changed"], true);
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            std::path::Path::new("real.conf")
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "[font]\nsize = 12\n");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let dangling = dir.path().join("dangling.conf");
+        std::os::unix::fs::symlink("missing-target.conf", &dangling).unwrap();
+        assert!(conf_set(
+            &args(json!({
+                "path": "dangling.conf",
+                "key": "k",
+                "value": "v"
+            })),
+            dir.path(),
+            &context,
+        )
+        .is_err());
+        assert!(fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!dir.path().join("missing-target.conf").exists());
     }
 }

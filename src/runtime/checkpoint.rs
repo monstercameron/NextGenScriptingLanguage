@@ -2872,6 +2872,13 @@ impl Journal {
             .as_ref()
             .ok_or_else(|| anyhow!("no checkpoint node is in flight"))?;
         let completed = completed.completed();
+        // Flush any deferred element records before committing the node snapshot
+        // and completed-node log line (#543). `persist()` also calls this, which
+        // is a no-op once clean.
+        if let Err(error) = self.sync_elements() {
+            self.persistence_failed = true;
+            return Err(error);
+        }
         let snapshot = match store_snapshot_parts(
             &self.blobs_directory,
             #[cfg(unix)]

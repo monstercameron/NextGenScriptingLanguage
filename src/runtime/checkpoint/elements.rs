@@ -1187,9 +1187,48 @@ pub(in crate::runtime) fn group_resume_gate(
     Ok(())
 }
 
-/// Commits are group-synced: at most one sync per interval while elements run, and
-/// always before the journal is written and when the journal is dropped.
+/// Commits and pure/retry-safe begins are group-synced: at most one sync per
+/// interval while elements run, before any uncertain begin, before the journal
+/// is written, on node commit, and when the journal is dropped (#543).
 const ELEMENT_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether writing `entry` requires flushing prior deferred records first and
+/// syncing the element log immediately before returning.
+///
+/// Only uncertain `begin` records (`uncertain: true`) require an immediate
+/// durable sync so the intent is on disk before a non-retry-safe external side
+/// effect can start. Pure/retry-safe `begin` records (`uncertain: false`) and
+/// `commit` records are batched and group-synced (#543): a lost record only
+/// causes safe re-execution.
+fn element_line_requires_durable_sync(entry: &ElementLine) -> bool {
+    matches!(
+        entry,
+        ElementLine::Begin {
+            uncertain: true,
+            ..
+        }
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static ELEMENT_SYNC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_element_sync_for_test() {
+    ELEMENT_SYNC_COUNT.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn reset_element_sync_count_for_test() {
+    ELEMENT_SYNC_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn element_sync_count_for_test() -> usize {
+    ELEMENT_SYNC_COUNT.with(std::cell::Cell::get)
+}
 
 /// Encode bytes compactly: omit when empty, plain UTF-8 string when valid UTF-8
 /// without JSON-escaped control bytes (other than `\n`, `\r`, `\t`), else base64.
@@ -1581,15 +1620,31 @@ impl Journal {
         })
     }
 
-    /// Write one element line and sync it before returning. Used for begin records,
-    /// which must be durable before their element starts.
+    /// Write one element line. Uncertain `begin` records flush any pending
+    /// buffered lines first and sync immediately so the record is durable
+    /// before a non-retry-safe external side effect starts. Pure/retry-safe
+    /// `begin` records (`uncertain: false`) and `commit` records are batched
+    /// and group-synced (#543): flushed before any uncertain `begin`, on
+    /// interval expiry, on node commit or journal persist, and on journal drop.
     fn append_element(&mut self, entry: &ElementLine) -> Result<()> {
-        self.write_element_line(entry, true)
+        let durable = element_line_requires_durable_sync(entry);
+        if durable {
+            if let Err(error) = self.sync_elements() {
+                self.persistence_failed = true;
+                return Err(error);
+            }
+        }
+        self.write_element_line(entry, durable)
     }
 
-    /// Write one element line without an immediate sync. Commits use this: they are
-    /// group-synced, and a lost commit only makes its element run again.
+    /// Write one element line without an immediate sync. Commits and pure/retry-safe
+    /// begins use this: they are group-synced, and a lost record only makes its
+    /// element run again. An uncertain `begin` is never buffered and always routes
+    /// through [`Self::append_element`].
     fn append_element_buffered(&mut self, entry: &ElementLine) -> Result<()> {
+        if element_line_requires_durable_sync(entry) {
+            return self.append_element(entry);
+        }
         self.write_element_line(entry, false)
     }
 
@@ -1703,6 +1758,8 @@ impl Journal {
     fn sync_open_element_file(&mut self) -> Result<()> {
         if let Some(file) = self.elements_file.as_ref() {
             super::sync_file_data(file).context("syncing checkpoint element log")?;
+            #[cfg(test)]
+            record_element_sync_for_test();
         }
         self.elements_dirty = false;
         self.elements_synced_at = std::time::Instant::now();
@@ -3292,5 +3349,268 @@ mod delta_compact_tests {
             Journal::open_with_inputs(&resuming(&options), &cwd, "finite", 64 * 1024, None)
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod fsync_batch_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn setup() -> (tempfile::TempDir, CheckpointOptions, PathBuf) {
+        let temp = tempdir().unwrap();
+        let program_path = temp.path().join("flow.txt");
+        fs::write(&program_path, "workflow").unwrap();
+        let options = CheckpointOptions {
+            directory: temp.path().join("checkpoint"),
+            program_path,
+            resume: false,
+            retry_uncertain: false,
+        };
+        let cwd = temp.path().join("work");
+        fs::create_dir(&cwd).unwrap();
+        (temp, options, cwd)
+    }
+
+    fn open(options: &CheckpointOptions, cwd: &Path) -> Journal {
+        Journal::open_with_inputs(options, cwd, "finite", 64 * 1024, None).unwrap()
+    }
+
+    fn resuming(options: &CheckpointOptions) -> CheckpointOptions {
+        CheckpointOptions {
+            resume: true,
+            ..options.clone()
+        }
+    }
+
+    #[test]
+    fn pure_begin_records_batch_without_per_element_fsync_and_flush_on_sync() {
+        let (_temp, options, cwd) = setup();
+        let mut journal = open(&options, &cwd);
+        journal
+            .begin_node("loop-node", 0, 2, 1, &cwd, true)
+            .unwrap();
+        reset_element_sync_count_for_test();
+        journal.elements_synced_at = std::time::Instant::now();
+        for index in 0..50 {
+            journal
+                .append_element(&ElementLine::Begin {
+                    index,
+                    fingerprint: format!("fp-{index}"),
+                    uncertain: false,
+                })
+                .unwrap();
+        }
+        assert!(journal.elements_dirty);
+        assert_eq!(
+            element_sync_count_for_test(),
+            0,
+            "pure/retry-safe begin records must not fsync per element"
+        );
+        journal.sync_elements().unwrap();
+        assert!(!journal.elements_dirty);
+        assert_eq!(element_sync_count_for_test(), 1);
+        let text = fs::read_to_string(options.directory.join(ELEMENT_LOG)).unwrap();
+        assert_eq!(text.lines().count(), 50);
+    }
+
+    #[test]
+    fn uncertain_begin_flushes_dirty_pure_batch_then_syncs_immediately() {
+        let (_temp, options, cwd) = setup();
+        let mut journal = open(&options, &cwd);
+        journal
+            .begin_node("loop-node", 0, 2, 1, &cwd, true)
+            .unwrap();
+        reset_element_sync_count_for_test();
+        journal.elements_synced_at = std::time::Instant::now();
+        let empty = BTreeMap::new();
+        for index in 0..5 {
+            journal
+                .append_element(&ElementLine::Begin {
+                    index,
+                    fingerprint: format!("fp-{index}"),
+                    uncertain: false,
+                })
+                .unwrap();
+            journal
+                .commit_state(index, format!("fp-{index}"), &cwd, b"ok", &empty)
+                .unwrap();
+        }
+        assert!(journal.elements_dirty);
+        assert_eq!(element_sync_count_for_test(), 0);
+
+        // Transition to an uncertain element: flush the dirty pure batch first,
+        // then write and immediately sync the uncertain begin record.
+        journal
+            .append_element(&ElementLine::Begin {
+                index: 5,
+                fingerprint: "fp-5".into(),
+                uncertain: true,
+            })
+            .unwrap();
+        assert!(!journal.elements_dirty);
+        assert_eq!(
+            element_sync_count_for_test(),
+            2,
+            "expected flush-before-uncertain plus immediate durable sync for uncertain begin"
+        );
+
+        // A consecutive uncertain begin still syncs immediately once (nothing dirty beforehand).
+        journal
+            .append_element(&ElementLine::Begin {
+                index: 6,
+                fingerprint: "fp-6".into(),
+                uncertain: true,
+            })
+            .unwrap();
+        assert!(!journal.elements_dirty);
+        assert_eq!(element_sync_count_for_test(), 3);
+
+        // Calling the buffered path with an uncertain begin must fail closed and sync immediately.
+        journal
+            .append_element_buffered(&ElementLine::Begin {
+                index: 7,
+                fingerprint: "fp-7".into(),
+                uncertain: true,
+            })
+            .unwrap();
+        assert!(!journal.elements_dirty);
+        assert_eq!(element_sync_count_for_test(), 4);
+    }
+
+    #[test]
+    fn pure_begin_batch_flushes_on_interval_expiry() {
+        let (_temp, options, cwd) = setup();
+        let mut journal = open(&options, &cwd);
+        journal
+            .begin_node("loop-node", 0, 2, 1, &cwd, true)
+            .unwrap();
+        reset_element_sync_count_for_test();
+        journal.elements_synced_at = std::time::Instant::now();
+        journal
+            .append_element(&ElementLine::Begin {
+                index: 0,
+                fingerprint: "fp-0".into(),
+                uncertain: false,
+            })
+            .unwrap();
+        assert!(journal.elements_dirty);
+        assert_eq!(element_sync_count_for_test(), 0);
+
+        journal.elements_synced_at = std::time::Instant::now()
+            - ELEMENT_SYNC_INTERVAL
+            - std::time::Duration::from_millis(10);
+        journal
+            .append_element(&ElementLine::Begin {
+                index: 1,
+                fingerprint: "fp-1".into(),
+                uncertain: false,
+            })
+            .unwrap();
+        assert!(!journal.elements_dirty);
+        assert_eq!(element_sync_count_for_test(), 1);
+    }
+
+    #[test]
+    fn pure_begin_batch_flushes_on_node_commit() {
+        let (_temp, options, cwd) = setup();
+        let mut journal = open(&options, &cwd);
+        journal
+            .begin_node("loop-node", 0, 2, 1, &cwd, true)
+            .unwrap();
+        reset_element_sync_count_for_test();
+        journal.elements_synced_at = std::time::Instant::now();
+        for index in 0..10 {
+            journal
+                .append_element(&ElementLine::Begin {
+                    index,
+                    fingerprint: format!("fp-{index}"),
+                    uncertain: false,
+                })
+                .unwrap();
+        }
+        assert!(journal.elements_dirty);
+        assert_eq!(element_sync_count_for_test(), 0);
+
+        journal
+            .complete_node_parts(&cwd, b"done", std::iter::empty::<(&str, &Value)>())
+            .unwrap();
+        assert!(!journal.elements_dirty);
+        assert_eq!(element_sync_count_for_test(), 1);
+    }
+
+    #[test]
+    fn pure_begin_batch_flushes_on_drop() {
+        let (_temp, options, cwd) = setup();
+        let mut journal = open(&options, &cwd);
+        journal
+            .begin_node("loop-node", 0, 2, 1, &cwd, true)
+            .unwrap();
+        reset_element_sync_count_for_test();
+        journal.elements_synced_at = std::time::Instant::now();
+        for index in 0..10 {
+            journal
+                .append_element(&ElementLine::Begin {
+                    index,
+                    fingerprint: format!("fp-{index}"),
+                    uncertain: false,
+                })
+                .unwrap();
+        }
+        assert!(journal.elements_dirty);
+        assert_eq!(element_sync_count_for_test(), 0);
+        drop(journal);
+        assert_eq!(element_sync_count_for_test(), 1);
+
+        let mut reopened = open(&resuming(&options), &cwd);
+        let replay = reopened.take_element_replay().unwrap();
+        assert_eq!(replay.pending.len(), 10);
+        assert!(replay.pending.iter().all(|element| !element.uncertain));
+    }
+
+    #[test]
+    fn uncertain_begin_after_pure_elements_blocks_resume_without_retry_flag() {
+        let (_temp, options, cwd) = setup();
+        let mut journal = open(&options, &cwd);
+        journal
+            .begin_node("loop-node", 0, 2, 1, &cwd, true)
+            .unwrap();
+        let empty = BTreeMap::new();
+        journal
+            .append_element(&ElementLine::Begin {
+                index: 0,
+                fingerprint: "fp-0".into(),
+                uncertain: false,
+            })
+            .unwrap();
+        journal
+            .commit_state(0, "fp-0".into(), &cwd, b"done", &empty)
+            .unwrap();
+        journal
+            .append_element(&ElementLine::Begin {
+                index: 1,
+                fingerprint: "fp-1".into(),
+                uncertain: true,
+            })
+            .unwrap();
+        drop(journal);
+
+        let mut reopened = open(&resuming(&options), &cwd);
+        let replay = reopened.take_element_replay().unwrap();
+        assert_eq!(replay.commits.len(), 1);
+        assert_eq!(replay.pending.len(), 1);
+        assert_eq!(replay.pending[0].index, 1);
+        assert!(replay.pending[0].uncertain);
+        let error = check_pending(&reopened, &replay.pending).unwrap_err();
+        assert!(
+            error.to_string().contains("for each element 1"),
+            "unexpected error: {error}"
+        );
+        drop(reopened);
+
+        let mut retry = resuming(&options);
+        retry.retry_uncertain = true;
+        let allowed = Journal::open_with_inputs(&retry, &cwd, "finite", 64 * 1024, None).unwrap();
+        assert!(check_pending(&allowed, &replay.pending).is_ok());
     }
 }

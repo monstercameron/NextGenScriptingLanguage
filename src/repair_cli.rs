@@ -133,7 +133,19 @@ pub fn repair(arguments: &[String]) -> Result<()> {
     } else {
         Some(repair::acquire_repair_lock(&directory)?)
     };
-    let (program_path, completed_steps) = repair::repairable_program(&directory)?;
+    let initial_state = flow::runtime::read_repair_state(&directory)?;
+    let (program_path, completed_steps) = match initial_state.status {
+        "failed" | "interrupted" => (
+            initial_state.program_path.clone(),
+            initial_state.completed_steps,
+        ),
+        "completed" => {
+            bail!("the checkpoint completed; there is no failed or unexecuted suffix to repair")
+        }
+        other => bail!(
+            "the checkpoint is {other}; repairs apply only to a failed or interrupted checkpoint"
+        ),
+    };
     let source = fs::read_to_string(&program_path)
         .with_context(|| format!("reading {}", program_path.display()))?;
     let plan = plan_repair(
@@ -145,9 +157,10 @@ pub fn repair(arguments: &[String]) -> Result<()> {
     )?;
     if !dry_run {
         // Still under the lock: refuse a plan whose checkpoint state has moved
-        // since it was read, rather than applying a stale plan.
-        let (current_path, current_steps) = repair::repairable_program(&directory)?;
-        if current_path != program_path || current_steps != completed_steps {
+        // since it was read (including status or failed step), rather than
+        // applying a stale plan.
+        let current_state = flow::runtime::read_repair_state(&directory)?;
+        if current_state != initial_state {
             bail!(
                 "the checkpoint {} changed while this repair was planned; nothing was written, run repair again",
                 directory.display()
@@ -189,6 +202,11 @@ fn repair_from_record(
     } else {
         Some(repair::acquire_repair_lock(record_directory)?)
     };
+    let initial_record_digest = if dry_run {
+        None
+    } else {
+        Some(record_state_digest(record_directory)?)
+    };
     let record = flow::record::StoredRecord::open(record_directory)?;
     if record.run["result"]["ok"].as_bool() == Some(true) {
         bail!("the record completed successfully; there is no failed suffix to repair");
@@ -217,6 +235,17 @@ fn repair_from_record(
             "repair: the record failed at line {line}; lines before {boundary} are completed and unchanged"
         );
     }
+    if let Some(expected) = &initial_record_digest {
+        // Still under the lock: refuse a plan whose record files changed while
+        // planning, rather than applying a stale plan or mismatching the audit.
+        let current = record_state_digest(record_directory)?;
+        if &current != expected {
+            bail!(
+                "the record {} changed while this repair was planned; nothing was written, run repair again",
+                record_directory.display()
+            );
+        }
+    }
     finish_repair(
         record_directory,
         program_path,
@@ -229,6 +258,24 @@ fn repair_from_record(
             record_directory.display()
         ),
     )
+}
+
+/// Content hashes of the record files that determine the repair boundary.
+fn record_state_digest(record_directory: &Path) -> Result<[Option<String>; 3]> {
+    let mut digests = [None, None, None];
+    for (slot, name) in digests.iter_mut().zip([
+        flow::record::RUN_FILE,
+        flow::record::TRACE_FILE,
+        flow::record::PROGRAM_FILE,
+    ]) {
+        let path = record_directory.join(name);
+        match fs::read(&path) {
+            Ok(bytes) => *slot = Some(flow::record::sha256_hex(&bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => *slot = None,
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+    Ok(digests)
 }
 
 fn finish_repair(

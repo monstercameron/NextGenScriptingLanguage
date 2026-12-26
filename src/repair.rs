@@ -852,8 +852,7 @@ pub fn commit(
     file.sync_all()?;
     drop(file);
 
-    let temporary = program_path.with_extension("repair-tmp");
-    replace_with_temporary(program_path, &temporary, plan.after.as_bytes()).with_context(|| {
+    replace_with_unique_temporary(program_path, plan.after.as_bytes()).with_context(|| {
         format!(
             "repair record {sequence} is already durable in {}; replacing {} failed",
             log.display(),
@@ -861,6 +860,58 @@ pub fn commit(
         )
     })?;
     Ok(sequence)
+}
+
+static REPAIR_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const MAX_TEMP_ATTEMPTS: usize = 16;
+
+/// Build a sibling temporary file path unique to this process and attempt,
+/// combining the program stem (when short), process ID, an atomic counter, and
+/// random entropy so concurrent or adversarial callers cannot predict or
+/// collide on the path.
+fn unique_temporary_path(program_path: &Path) -> Result<PathBuf> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|error| anyhow!("generating repair temporary suffix: {error}"))?;
+    let suffix = random
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let counter = REPAIR_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let parent = program_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = program_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty() && stem.len() <= 128)
+        .unwrap_or("program");
+    Ok(parent.join(format!(".{stem}.{pid}.{counter}.{suffix}.repair-tmp")))
+}
+
+/// Publish repaired bytes over `program_path` through a freshly generated
+/// unique sibling temporary file, retrying on `AlreadyExists` collisions.
+fn replace_with_unique_temporary(program_path: &Path, bytes: &[u8]) -> Result<()> {
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let temporary = unique_temporary_path(program_path)?;
+        match replace_with_temporary(program_path, &temporary, bytes) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    bail!(
+        "could not allocate a unique repair temporary file for {}",
+        program_path.display()
+    )
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -903,10 +954,11 @@ fn remove_temporary_if_regular(path: &Path) {
 }
 
 /// Publish repaired bytes over `program_path` through its sibling temporary.
-/// The temporary name is predictable, so it is created exclusively with
-/// no-follow semantics: a pre-existing entry there, planted as a symbolic
-/// link/reparse point or otherwise, is refused rather than written through,
-/// and its target is never modified.
+/// Callers pass a unique sibling path from [`unique_temporary_path`]; this
+/// function still enforces exclusive creation with no-follow semantics as
+/// defense in depth, so any pre-existing entry at `temporary`, planted as a
+/// symbolic link/reparse point or otherwise, is refused rather than written
+/// through, and its target is never modified.
 fn replace_with_temporary(program_path: &Path, temporary: &Path, bytes: &[u8]) -> Result<()> {
     let permissions = match fs::symlink_metadata(program_path) {
         Ok(metadata) if is_link_or_reparse(&metadata) => {
@@ -2268,28 +2320,77 @@ mod tests {
         (directory, checkpoint, program, plan)
     }
 
+    fn repair_temps(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".repair-tmp"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unique_temporary_paths_differ_and_are_not_predictable() {
+        let (_directory, _checkpoint, program, _plan) = commit_fixture();
+        let first = unique_temporary_path(&program).unwrap();
+        let second = unique_temporary_path(&program).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, program.with_extension("repair-tmp"));
+        assert_ne!(second, program.with_extension("repair-tmp"));
+        assert_eq!(first.parent(), program.parent());
+        assert_eq!(second.parent(), program.parent());
+        let pid = std::process::id().to_string();
+        for path in [&first, &second] {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(name.contains(&pid), "{name}");
+            assert!(name.ends_with(".repair-tmp"), "{name}");
+        }
+    }
+
     #[test]
     fn commit_replaces_the_program_and_removes_the_temporary() {
         let (_directory, checkpoint, program, plan) = commit_fixture();
         commit(&checkpoint, &program, &plan, "set-parameter 1 count 2").unwrap();
         assert_eq!(std::fs::read_to_string(&program).unwrap(), plan.after);
-        assert!(std::fs::symlink_metadata(program.with_extension("repair-tmp")).is_err());
+        assert!(repair_temps(program.parent().unwrap()).is_empty());
         assert!(checkpoint.join(REPAIRS_FILE).is_file());
     }
 
     #[test]
     fn commit_records_the_repair_before_replacing_the_program() {
-        let (_directory, checkpoint, program, plan) = commit_fixture();
-        // Force the replace step to fail: its temporary already exists.
-        let temporary = program.with_extension("repair-tmp");
-        std::fs::write(&temporary, "planted").unwrap();
+        let (directory, checkpoint, program, plan) = commit_fixture();
         let before = std::fs::read_to_string(&program).unwrap();
+        // Force the replace step to fail by making the target non-regular or a
+        // symlink, so the unique temporary cannot replace it.
+        #[cfg(unix)]
+        let real_program = {
+            let target = directory.path().join("real.program");
+            std::fs::rename(&program, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &program).unwrap();
+            target
+        };
+        #[cfg(not(unix))]
+        {
+            std::fs::remove_file(&program).unwrap();
+            std::fs::create_dir(&program).unwrap();
+            let _ = &directory;
+        }
 
         assert!(commit(&checkpoint, &program, &plan, "set-parameter 1 count 2").is_err());
 
-        // The program is untouched, but its audit record is already durable:
-        // the record is written and synced before the replace is attempted.
-        assert_eq!(std::fs::read_to_string(&program).unwrap(), before);
+        // The program is untouched, no temporary file was left behind, and its
+        // audit record is already durable: written and synced before replace.
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_to_string(&real_program).unwrap(), before);
+        #[cfg(not(unix))]
+        {
+            assert!(program.is_dir());
+            let _ = &before;
+        }
+        assert!(repair_temps(program.parent().unwrap()).is_empty());
         let log = std::fs::read_to_string(checkpoint.join(REPAIRS_FILE)).unwrap();
         assert_eq!(log.lines().count(), 1, "{log}");
         assert!(log.contains("\"sequence\":1"), "{log}");
@@ -2298,12 +2399,12 @@ mod tests {
 
     #[test]
     fn commit_refuses_a_pre_existing_repair_temporary_file() {
-        let (_directory, checkpoint, program, plan) = commit_fixture();
-        let temporary = program.with_extension("repair-tmp");
+        let (_directory, _checkpoint, program, plan) = commit_fixture();
+        let temporary = unique_temporary_path(&program).unwrap();
         std::fs::write(&temporary, "planted").unwrap();
         let before = std::fs::read_to_string(&program).unwrap();
 
-        assert!(commit(&checkpoint, &program, &plan, "set-parameter 1 count 2").is_err());
+        assert!(replace_with_temporary(&program, &temporary, plan.after.as_bytes()).is_err());
 
         assert_eq!(std::fs::read_to_string(&program).unwrap(), before);
         assert_eq!(std::fs::read_to_string(&temporary).unwrap(), "planted");
@@ -2312,10 +2413,10 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn commit_refuses_a_planted_symlink_at_the_repair_temporary_path() {
-        let (directory, checkpoint, program, plan) = commit_fixture();
+        let (directory, _checkpoint, program, plan) = commit_fixture();
         let external = directory.path().join("external.txt");
         std::fs::write(&external, "old").unwrap();
-        let temporary = program.with_extension("repair-tmp");
+        let temporary = unique_temporary_path(&program).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&external, &temporary).unwrap();
         #[cfg(windows)]
@@ -2325,7 +2426,8 @@ mod tests {
         }
         let before = std::fs::read_to_string(&program).unwrap();
 
-        let error = commit(&checkpoint, &program, &plan, "set-parameter 1 count 2").unwrap_err();
+        let error =
+            replace_with_temporary(&program, &temporary, plan.after.as_bytes()).unwrap_err();
 
         assert!(format!("{error:#}").contains("symbolic link"), "{error:#}");
         assert_eq!(std::fs::read_to_string(&external).unwrap(), "old");

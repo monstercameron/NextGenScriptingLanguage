@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "helper": "restart-required",
+  "omarchy_command": "omarchy-restart-required",
+  "applets": [
+    "system.restart_required"
+  ],
+  "zero_bash": true,
+  "cases": [
+    {
+      "name": "clean fixture root reports no restart required",
+      "inputs": {
+        "root": "$FIXTURE_ROOT",
+        "mode": "any",
+        "running_kernel": "",
+        "needrestart_output": ""
+      },
+      "files": {},
+      "expect": {
+        "exit_status": 1
+      }
+    },
+    {
+      "name": "reboot-required marker triggers reboot and any modes",
+      "inputs": {
+        "root": "$FIXTURE_ROOT",
+        "mode": "reboot",
+        "running_kernel": "",
+        "needrestart_output": ""
+      },
+      "files": {
+        "var/run/reboot-required": "*** System restart required ***\n"
+      },
+      "expect": {
+        "exit_status": 0
+      }
+    },
+    {
+      "name": "needrestart service output triggers restart mode without spawning needrestart",
+      "inputs": {
+        "root": "$FIXTURE_ROOT",
+        "mode": "restart",
+        "running_kernel": "",
+        "needrestart_output": "NEEDRESTART-SVC: dbus.service\n"
+      },
+      "files": {},
+      "expect": {
+        "exit_status": 0
+      }
+    },
+    {
+      "name": "invalid mode exits 1",
+      "inputs": {
+        "root": "$FIXTURE_ROOT",
+        "mode": "bogus",
+        "running_kernel": "",
+        "needrestart_output": ""
+      },
+      "files": {},
+      "expect": {
+        "exit_status": 1
+      }
+    }
+  ]
+}

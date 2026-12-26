@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "helper": "hw-platform",
+  "omarchy_command": "omarchy-hw-platform",
+  "applets": [
+    "sys.match",
+    "json.get"
+  ],
+  "zero_bash": true,
+  "cases": [
+    {
+      "name": "x86_64 cpuinfo reports x86_64 platform",
+      "inputs": {
+        "root": "$FIXTURE_ROOT",
+        "expected_platform": ""
+      },
+      "files": {
+        "proc/cpuinfo": "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Core Ultra\n"
+      },
+      "expect": {
+        "exit_status": 0,
+        "output": "x86_64"
+      }
+    },
+    {
+      "name": "empty sysfs root reports unknown",
+      "inputs": {
+        "root": "$FIXTURE_ROOT",
+        "expected_platform": ""
+      },
+      "files": {},
+      "expect": {
+        "exit_status": 0,
+        "output": "unknown"
+      }
+    },
+    {
+      "name": "laptop predicate matches chassis type 10",
+      "inputs": {
+        "root": "$FIXTURE_ROOT",
+        "expected_platform": "laptop"
+      },
+      "files": {
+        "sys/class/dmi/id/chassis_type": "10\n"
+      },
+      "expect": {
+        "exit_status": 0
+      }
+    },
+    {
+      "name": "vm predicate fails on desktop chassis without hypervisor evidence",
+      "inputs": {
+        "root": "$FIXTURE_ROOT",
+        "expected_platform": "vm"
+      },
+      "files": {
+        "sys/class/dmi/id/sys_vendor": "Lenovo\n",
+        "sys/class/dmi/id/chassis_type": "3\n"
+      },
+      "expect": {
+        "exit_status": 1
+      }
+    }
+  ]
+}

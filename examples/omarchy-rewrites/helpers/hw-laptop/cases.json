@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "helper": "hw-laptop",
+  "omarchy_command": "omarchy-hw-laptop",
+  "applets": [
+    "sys.match"
+  ],
+  "zero_bash": true,
+  "cases": [
+    {
+      "name": "laptop chassis type 10 matches",
+      "inputs": {
+        "root": "$FIXTURE_ROOT"
+      },
+      "files": {
+        "sys/class/dmi/id/chassis_type": "10\n"
+      },
+      "expect": {
+        "exit_status": 0
+      }
+    },
+    {
+      "name": "battery and lid state identify a laptop",
+      "inputs": {
+        "root": "$FIXTURE_ROOT"
+      },
+      "files": {
+        "sys/class/power_supply/BAT0/type": "Battery\n",
+        "proc/acpi/button/lid/LID0/state": "state:      open\n"
+      },
+      "expect": {
+        "exit_status": 0
+      }
+    },
+    {
+      "name": "desktop chassis type 3 does not match",
+      "inputs": {
+        "root": "$FIXTURE_ROOT"
+      },
+      "files": {
+        "sys/class/dmi/id/chassis_type": "3\n"
+      },
+      "expect": {
+        "exit_status": 1
+      }
+    },
+    {
+      "name": "empty sysfs root does not match",
+      "inputs": {
+        "root": "$FIXTURE_ROOT"
+      },
+      "files": {},
+      "expect": {
+        "exit_status": 1
+      }
+    }
+  ]
+}

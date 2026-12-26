@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "helper": "cmd-present",
+  "omarchy_command": "omarchy-cmd-present",
+  "aliases": [
+    "omarchy-cmd-missing"
+  ],
+  "applets": [
+    "exec.require"
+  ],
+  "zero_bash": true,
+  "cases": [
+    {
+      "name": "all executables present on search_path exits 0",
+      "inputs": {
+        "commands": [
+          "alpha",
+          "beta"
+        ],
+        "search_path": "$FIXTURE_ROOT/bin"
+      },
+      "executables": [
+        "bin/alpha",
+        "bin/beta"
+      ],
+      "expect": {
+        "exit_status": 0
+      }
+    },
+    {
+      "name": "one missing executable exits 1",
+      "inputs": {
+        "commands": [
+          "alpha",
+          "missing"
+        ],
+        "search_path": "$FIXTURE_ROOT/bin"
+      },
+      "executables": [
+        "bin/alpha"
+      ],
+      "expect": {
+        "exit_status": 1
+      }
+    },
+    {
+      "name": "non-executable file is treated as missing",
+      "inputs": {
+        "commands": [
+          "plain"
+        ],
+        "search_path": "$FIXTURE_ROOT/bin"
+      },
+      "files": {
+        "bin/plain": "not executable\n"
+      },
+      "expect": {
+        "exit_status": 1
+      }
+    }
+  ]
+}

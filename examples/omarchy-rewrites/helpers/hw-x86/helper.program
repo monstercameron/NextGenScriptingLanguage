@@ -1,0 +1,11 @@
+# Reusable typed helper module for x86/x86_64 architecture checks (omarchy-hw-x86).
+# Uses Execute's in-process sys.match applet directly; spawns zero bash or uname processes.
+execute 1
+accept root as text with default "/"
+
+run sys.match with root root and arch "x86" as result
+take boolean at "/matched" from result as matched
+if matched is true
+  exit with status 0
+otherwise
+  exit with status 1

@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "helper": "state-flag",
+  "omarchy_command": "omarchy-state",
+  "applets": [
+    "text.default_if_empty",
+    "state.flag_set",
+    "state.flag_clear",
+    "state.flag_is_set",
+    "state.flag_list"
+  ],
+  "zero_bash": true,
+  "cases": [
+    {
+      "name": "set creates a named flag",
+      "inputs": {
+        "action": "set",
+        "target": "restart-pipewire-required",
+        "namespace": "omarchy",
+        "scope": "user"
+      },
+      "expect": {
+        "exit_status": 0,
+        "output": true
+      }
+    },
+    {
+      "name": "is_set returns true for existing flag",
+      "inputs": {
+        "action": "is_set",
+        "target": "restart-pipewire-required",
+        "namespace": "omarchy",
+        "scope": "user"
+      },
+      "expect": {
+        "exit_status": 0,
+        "output": true
+      }
+    },
+    {
+      "name": "list filters flags with glob pattern",
+      "inputs": {
+        "action": "list",
+        "target": "restart-*",
+        "namespace": "omarchy",
+        "scope": "user"
+      },
+      "expect": {
+        "exit_status": 0,
+        "output": {
+          "flags": [
+            "restart-pipewire-required"
+          ],
+          "cleared": false
+        }
+      }
+    },
+    {
+      "name": "clear_matching removes matching flags",
+      "inputs": {
+        "action": "clear_matching",
+        "target": "restart-*",
+        "namespace": "omarchy",
+        "scope": "user"
+      },
+      "expect": {
+        "exit_status": 0,
+        "output": {
+          "flags": [
+            "restart-pipewire-required"
+          ],
+          "cleared": true
+        }
+      }
+    },
+    {
+      "name": "invalid action exits 1",
+      "inputs": {
+        "action": "unknown",
+        "target": "x",
+        "namespace": "omarchy",
+        "scope": "user"
+      },
+      "expect": {
+        "exit_status": 1
+      }
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+# Reusable typed helper module for Omarchy AC/USB power detection (omarchy-power-present).
+# Replaces external find/jq/test/printf spawns in 04-power-present.program with Execute's
+# in-process fs.test, fs.list, fs.read, path.join, json.map, and text.* applets.
+execute 1
+accept power_supply_path as text from public environment "OMARCHY_POWER_SUPPLY_PATH" with default "/sys/class/power_supply"
+accept arguments as list of text from arguments # execute-allow: lint.unused_input intentional compatibility input; this wrapper accepts but ignores extra arguments
+
+run text.default_if_empty with text power_supply_path and default "/sys/class/power_supply" as supply_root
+run fs.test with path supply_root and kind "directory" as is_dir
+if is_dir is false
+  exit with status 1
+run fs.test with path supply_root and kind "readable" as is_readable
+if is_readable is false
+  exit with status 1
+
+run fs.list with path supply_root as listing
+run json.map with document listing and pointer "/entries" and select "/path" as supply_paths_json
+take list of text at "" from supply_paths_json as supplies
+
+use value false as found
+for each supply_dir in supplies
+  if found is false
+    run path.join with parts [supply_dir, "type"] as type_path
+    run path.join with parts [supply_dir, "online"] as online_path
+    run fs.test with path type_path and kind "readable" as type_readable
+    run fs.test with path online_path and kind "readable" as online_readable
+    if type_readable is true
+      if online_readable is true
+        run fs.read with path type_path as type_reply and keep status as type_status
+        if type_status is 0
+          take text at "/value/content" from type_reply as raw_type
+          run text.trim with text raw_type and mode "end" and chars "\n" as supply_type
+          use value false as supported
+          if supply_type is "Mains"
+            use value true as supported
+          otherwise if supply_type is "USB"
+            use value true as supported
+          if supported is true
+            run fs.read with path online_path as online_reply and keep status as online_status
+            if online_status is 0
+              take text at "/value/content" from online_reply as raw_online
+              run text.trim with text raw_online and mode "end" and chars "\n" as online_state
+              if online_state is "1"
+                use value true as found
+
+if found is true
+  exit with status 0
+otherwise
+  exit with status 1

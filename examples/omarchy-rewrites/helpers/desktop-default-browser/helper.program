@@ -1,0 +1,70 @@
+# Reusable typed helper module for Omarchy default browser lookup and update (omarchy-default-browser).
+# Replaces external env/xdg-settings/jq/printf calls in 06-default-browser.program with Execute's
+# in-process desktop.default_for, desktop.set_default, and json.get applets.
+execute 1
+accept selection as text from argument 1 with default ""
+accept mimeapps_path as text with default ""
+
+define a program named set_default_mime
+  accept mime_type as text
+  accept desktop_id as text
+  accept mimeapps_path as text
+  if mimeapps_path is ""
+    run desktop.set_default with mime_type mime_type and desktop_id desktop_id as write_reply # execute-allow: lint.unused_binding intentional write-result capture keeps output off stdout
+  otherwise
+    run desktop.set_default with mime_type mime_type and desktop_id desktop_id and path mimeapps_path as write_reply # execute-allow: lint.unused_binding intentional write-result capture keeps output off stdout
+
+define a program named apply_browser
+  accept desktop_id as text
+  accept mimeapps_path as text
+  run program set_default_mime with mime_type "text/html" and desktop_id desktop_id and mimeapps_path mimeapps_path
+  run program set_default_mime with mime_type "x-scheme-handler/http" and desktop_id desktop_id and mimeapps_path mimeapps_path
+  run program set_default_mime with mime_type "x-scheme-handler/https" and desktop_id desktop_id and mimeapps_path mimeapps_path
+  use value desktop_id
+
+if selection is ""
+  if mimeapps_path is ""
+    run desktop.default_for with mime_type "x-scheme-handler/http" as lookup
+  otherwise
+    run desktop.default_for with mime_type "x-scheme-handler/http" and mimeapps_paths [mimeapps_path] as lookup
+  run json.get with document lookup and pointer "/default" and default "" as desktop_id
+  if desktop_id is "chromium.desktop"
+    use value "chromium"
+  otherwise if desktop_id is "google-chrome.desktop"
+    use value "chrome"
+  otherwise if desktop_id is "brave-browser.desktop"
+    use value "brave"
+  otherwise if desktop_id is "brave-origin.desktop"
+    use value "brave-origin"
+  otherwise if desktop_id is "microsoft-edge.desktop"
+    use value "edge"
+  otherwise if desktop_id is "firefox.desktop"
+    use value "firefox"
+  otherwise if desktop_id is "zen.desktop"
+    use value "zen"
+  otherwise
+    use value desktop_id
+  exit with status 0
+otherwise if selection is "chromium"
+  run program apply_browser with desktop_id "chromium.desktop" and mimeapps_path mimeapps_path
+  exit with status 0
+otherwise if selection is "chrome"
+  run program apply_browser with desktop_id "google-chrome.desktop" and mimeapps_path mimeapps_path
+  exit with status 0
+otherwise if selection is "brave"
+  run program apply_browser with desktop_id "brave-browser.desktop" and mimeapps_path mimeapps_path
+  exit with status 0
+otherwise if selection is "brave-origin"
+  run program apply_browser with desktop_id "brave-origin.desktop" and mimeapps_path mimeapps_path
+  exit with status 0
+otherwise if selection is "edge"
+  run program apply_browser with desktop_id "microsoft-edge.desktop" and mimeapps_path mimeapps_path
+  exit with status 0
+otherwise if selection is "firefox"
+  run program apply_browser with desktop_id "firefox.desktop" and mimeapps_path mimeapps_path
+  exit with status 0
+otherwise if selection is "zen"
+  run program apply_browser with desktop_id "zen.desktop" and mimeapps_path mimeapps_path
+  exit with status 0
+otherwise
+  fail with message "Usage: desktop-default-browser <chromium|chrome|brave|brave-origin|edge|firefox|zen>" and status 1

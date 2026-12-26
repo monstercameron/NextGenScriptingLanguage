@@ -1,0 +1,11 @@
+# Reusable typed helper module for Omarchy Intel GPU detection (omarchy-hw-intel).
+# Uses Execute's in-process sys.gpus applet directly; spawns zero bash or lspci processes.
+execute 1
+accept root as text with default "/"
+
+run sys.gpus with root root as gpu_info
+take boolean at "/intel" from gpu_info as has_intel
+if has_intel is true
+  exit with status 0
+otherwise
+  exit with status 1

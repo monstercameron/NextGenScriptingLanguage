@@ -263,5 +263,194 @@ class InternalHelperRankingTests(unittest.TestCase):
         self.assertIn("curl", [item["name"] for item in data["external_command_ranking"]])
 
 
+class NativeAppletsAndHelperModulesTests(unittest.TestCase):
+    def test_all_newly_shipped_applets_are_recognized_and_in_manifests(self):
+        expected_applets = {
+            "unix.request",
+            "hypr.request",
+            "hypr.events",
+            "sys.facts",
+            "sys.pci",
+            "sys.gpus",
+            "sys.input_devices",
+            "sys.match",
+            "system.restart_required",
+            "lock.try",
+            "lock.acquire",
+            "lock.held",
+            "lock.release",
+            "desktop.entry_get",
+            "desktop.entry_set",
+            "desktop.exec_argv",
+            "desktop.entry_read",
+            "desktop.entry_write",
+            "desktop.default_for",
+            "desktop.set_default",
+            "pkg.ensure",
+            "pkg.list",
+            "pkg.owner",
+            "pkg.info",
+            "pkg.upgrade_plan",
+            "pkg.set_load",
+            "pkg.sync_set",
+            "proc.find",
+            "proc.identity",
+            "proc.signal",
+            "proc.wait_exit",
+            "state.flag_set",
+            "state.flag_clear",
+            "state.flag_is_set",
+            "state.flag_list",
+            "state.toggle",
+            "state.value_load",
+            "state.value_store",
+            "state.delete",
+            "state.debounce",
+            "fs.list",
+            "fs.find",
+            "fs.free_space",
+            "fs.remove",
+            "fs.chmod",
+            "fs.chown",
+            "fs.swap",
+            "fs.touch",
+            "fs.mkdir",
+            "exec.which",
+            "exec.require",
+            "hash.sha256",
+            "hash.sha512",
+            "hash.hmac_sha256",
+            "wait.until",
+            "conf.set",
+            "conf.ensure_block",
+            "conf.remove_block",
+            "conf.ensure_line_near",
+            "conf.remove_matching",
+        }
+        missing_catalog = expected_applets - set(report.NATIVE_APPLETS.keys())
+        self.assertEqual(missing_catalog, set())
+
+        available = report.manifest_applets(report.DEFAULT_MANIFESTS)
+        missing_manifests = expected_applets - available
+        self.assertEqual(missing_manifests, set())
+
+        self.assertEqual(
+            set(report.CONF_DIALECTS),
+            {"generic", "ini", "shell_env", "hyprlang", "lua_local", "limine", "pam"},
+        )
+        self.assertEqual(
+            set(report.WAIT_UNTIL_PROBES),
+            {"file_exists", "file_readable", "file_changed", "socket_exists", "tcp_port_open", "process_exited"},
+        )
+
+    def test_helper_modules_are_zero_bash_with_valid_cases_and_applets(self):
+        modules = report.discover_helper_modules(report.DEFAULT_HELPERS)
+        by_name = {mod["name"]: mod for mod in modules}
+        expected_helpers = {
+            "hw-laptop",
+            "hw-nvidia",
+            "hw-intel",
+            "hw-x86",
+            "hw-platform",
+            "hw-match",
+            "state-toggle",
+            "state-flag",
+            "power-present",
+            "cmd-present",
+            "restart-required",
+            "desktop-default-browser",
+        }
+        self.assertTrue(expected_helpers.issubset(set(by_name.keys())))
+
+        available_applets = report.manifest_applets(report.DEFAULT_MANIFESTS)
+        for name in sorted(expected_helpers):
+            mod = by_name[name]
+            self.assertTrue(mod["zero_bash"], f"{name} spawned external commands: {mod['external_spawns']}")
+            self.assertEqual(mod["external_spawns"], [])
+            self.assertTrue(mod["applets"], f"{name} should call at least one native applet")
+            self.assertIsNotNone(mod["cases"], f"{name} is missing cases.json")
+            self.assertGreaterEqual(mod["case_count"], 1, f"{name} cases.json has no cases")
+            for applet in mod["applets"]:
+                self.assertIn(applet, available_applets, f"{name} references unknown applet {applet}")
+            cases_full = os.path.join(report.ROOT, mod["cases"])
+            with open(cases_full, encoding="utf-8") as handle:
+                spec = json.load(handle)
+            self.assertEqual(spec["version"], 1)
+            self.assertEqual(spec["helper"], name)
+            self.assertTrue(spec["zero_bash"])
+            self.assertEqual(set(spec["applets"]), set(mod["applets"]))
+
+    def test_report_includes_native_applets_and_helper_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bin_dir = os.path.join(directory, "bin")
+            os.mkdir(bin_dir)
+            with open(os.path.join(bin_dir, "omarchy-caller"), "wb") as handle:
+                handle.write(
+                    b"#!/bin/bash\n"
+                    b"omarchy-hw-laptop\n"
+                    b"omarchy-toggle-enabled screensaver-off\n"
+                    b"omarchy-cmd-present jq\n"
+                    b"omarchy-unported\n"
+                    b"lspci\n"
+                    b"hyprctl activeworkspace\n"
+                )
+            inventory = {
+                "release_tag": "test",
+                "commit": "0" * 40,
+                "command_count": 5,
+                "commands": [
+                    {"path": "bin/omarchy-caller"},
+                    {"path": "bin/omarchy-hw-laptop"},
+                    {"path": "bin/omarchy-toggle-enabled"},
+                    {"path": "bin/omarchy-cmd-present"},
+                    {"path": "bin/omarchy-unported"},
+                ],
+            }
+            inventory_file = os.path.join(directory, "inventory.json")
+            with open(inventory_file, "w", encoding="utf-8") as handle:
+                json.dump(inventory, handle)
+            out = os.path.join(directory, "report.json")
+            code = report.main([
+                "--inventory", inventory_file,
+                "--fixtures", bin_dir,
+                "--manifests", report.DEFAULT_MANIFESTS,
+                "--helpers", report.DEFAULT_HELPERS,
+                "--json", out,
+            ])
+            self.assertEqual(code, 0)
+            with open(out, encoding="utf-8") as handle:
+                data = json.load(handle)
+
+            self.assertEqual(data["native_applets"]["count"], len(report.NATIVE_APPLETS))
+            self.assertEqual(data["native_applets"]["manifest_count"], len(report.NATIVE_APPLETS))
+            self.assertEqual(data["native_applets"]["conf_dialects"], list(report.CONF_DIALECTS))
+            self.assertEqual(data["native_applets"]["wait_until_probes"], list(report.WAIT_UNTIL_PROBES))
+
+            ext_by_name = {item["name"]: item for item in data["external_command_ranking"]}
+            self.assertTrue(ext_by_name["lspci"]["applet_available"])
+            self.assertIn("sys.gpus", ext_by_name["lspci"]["native_applets"])
+            self.assertIn("sys.pci", ext_by_name["lspci"]["native_applets"])
+            self.assertIn("hypr.request", ext_by_name["hyprctl"]["native_applets"])
+
+            hm_cov = data["helper_module_coverage"]
+            self.assertGreaterEqual(hm_cov["helpers_available"], 12)
+            self.assertEqual(hm_cov["helpers_zero_bash"], hm_cov["helpers_available"])
+            self.assertEqual(hm_cov["ranking_helpers_total"], 4)
+            self.assertEqual(hm_cov["ranking_helpers_ported"], 3)
+            self.assertAlmostEqual(hm_cov["ranking_helpers_ratio"], 0.75)
+
+            helper_by_name = {item["name"]: item for item in data["internal_helper_ranking"]}
+            self.assertTrue(helper_by_name["omarchy-hw-laptop"]["helper_module"])
+            self.assertTrue(helper_by_name["omarchy-toggle-enabled"]["helper_module"])
+            self.assertTrue(helper_by_name["omarchy-cmd-present"]["helper_module"])
+            self.assertFalse(helper_by_name["omarchy-unported"]["helper_module"])
+
+            summary = report.summary_table(data)
+            self.assertIn("native applets:", summary)
+            self.assertIn("helper modules:", summary)
+            self.assertIn("ranking ported: 3/4", summary)
+            self.assertIn("[module]", summary)
+
+
 if __name__ == "__main__":
     unittest.main()

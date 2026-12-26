@@ -37,8 +37,106 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_INVENTORY = os.path.join(ROOT, "docs", "omarchy-inventory.json")
 DEFAULT_FIXTURES = os.path.join(ROOT, "tests", "fixtures", "omarchy-v4.0.4", "bin")
 DEFAULT_MANIFESTS = os.path.join(ROOT, "manifests")
+DEFAULT_HELPERS = os.path.join(ROOT, "examples", "omarchy-rewrites", "helpers")
 TOP_HELPERS = 12  # helpers shown in the summary table; the JSON report ranks them all
 TOP_COMMANDS = 50  # external commands in the Markdown table published in the readiness page
+
+# Config dialects accepted by conf.set (and comment presets shared by conf.*).
+CONF_DIALECTS = ("generic", "ini", "shell_env", "hyprlang", "lua_local", "limine", "pam")
+
+# Probe kinds supported by the in-process wait.until applet.
+WAIT_UNTIL_PROBES = (
+    "file_exists",
+    "file_readable",
+    "file_changed",
+    "socket_exists",
+    "tcp_port_open",
+    "process_exited",
+)
+
+# Native in-process Execute applets recognized for port planning. Each entry names its
+# category and the external shell/system commands it can replace.
+NATIVE_APPLETS: dict[str, dict] = {
+    "unix.request": {"category": "ipc", "replaces": ["nc", "socat"]},
+    "hypr.request": {"category": "hyprland", "replaces": ["hyprctl"]},
+    "hypr.events": {"category": "hyprland", "replaces": ["hyprctl", "socat"]},
+    "sys.facts": {"category": "system", "replaces": ["dmidecode", "lscpu", "uname"]},
+    "sys.pci": {"category": "system", "replaces": ["lspci"]},
+    "sys.gpus": {"category": "system", "replaces": ["lspci"]},
+    "sys.input_devices": {"category": "system", "replaces": ["libinput"]},
+    "sys.match": {"category": "system", "replaces": ["dmidecode", "lscpu", "lspci", "uname"]},
+    "system.restart_required": {"category": "system", "replaces": ["needrestart"]},
+    "lock.try": {"category": "locking", "replaces": ["flock"]},
+    "lock.acquire": {"category": "locking", "replaces": ["flock"]},
+    "lock.held": {"category": "locking", "replaces": ["flock"]},
+    "lock.release": {"category": "locking", "replaces": ["flock"]},
+    "desktop.entry_get": {"category": "desktop", "replaces": []},
+    "desktop.entry_set": {"category": "desktop", "replaces": []},
+    "desktop.exec_argv": {"category": "desktop", "replaces": []},
+    "desktop.entry_read": {"category": "desktop", "replaces": []},
+    "desktop.entry_write": {"category": "desktop", "replaces": []},
+    "desktop.default_for": {"category": "desktop", "replaces": ["xdg-mime", "xdg-settings"]},
+    "desktop.set_default": {"category": "desktop", "replaces": ["xdg-mime", "xdg-settings"]},
+    "pkg.ensure": {"category": "packages", "replaces": ["pacman", "paru", "yay"]},
+    "pkg.list": {"category": "packages", "replaces": ["pacman"]},
+    "pkg.owner": {"category": "packages", "replaces": ["pacman"]},
+    "pkg.info": {"category": "packages", "replaces": ["pacman"]},
+    "pkg.upgrade_plan": {"category": "packages", "replaces": ["checkupdates", "pacman"]},
+    "pkg.set_load": {"category": "packages", "replaces": []},
+    "pkg.sync_set": {"category": "packages", "replaces": ["pacman"]},
+    "proc.find": {"category": "process", "replaces": ["pgrep", "pidof", "ps"]},
+    "proc.identity": {"category": "process", "replaces": ["ps"]},
+    "proc.signal": {"category": "process", "replaces": ["killall", "pkill"]},
+    "proc.wait_exit": {"category": "process", "replaces": ["sleep"]},
+    "state.flag_set": {"category": "state", "replaces": ["touch"]},
+    "state.flag_clear": {"category": "state", "replaces": ["rm"]},
+    "state.flag_is_set": {"category": "state", "replaces": []},
+    "state.flag_list": {"category": "state", "replaces": ["find", "ls"]},
+    "state.toggle": {"category": "state", "replaces": []},
+    "state.value_load": {"category": "state", "replaces": ["cat"]},
+    "state.value_store": {"category": "state", "replaces": []},
+    "state.delete": {"category": "state", "replaces": ["rm"]},
+    "state.debounce": {"category": "state", "replaces": []},
+    "fs.list": {"category": "filesystem", "replaces": ["ls"]},
+    "fs.find": {"category": "filesystem", "replaces": ["find"]},
+    "fs.free_space": {"category": "filesystem", "replaces": ["df"]},
+    "fs.remove": {"category": "filesystem", "replaces": ["rm"]},
+    "fs.chmod": {"category": "filesystem", "replaces": ["chmod"]},
+    "fs.chown": {"category": "filesystem", "replaces": ["chown"]},
+    "fs.swap": {"category": "filesystem", "replaces": ["mv"]},
+    "fs.touch": {"category": "filesystem", "replaces": ["touch"]},
+    "fs.mkdir": {"category": "filesystem", "replaces": ["mkdir"]},
+    "fs.read": {"category": "filesystem", "replaces": ["cat"]},
+    "fs.stat": {"category": "filesystem", "replaces": ["stat"]},
+    "fs.copy": {"category": "filesystem", "replaces": ["cp"]},
+    "fs.move": {"category": "filesystem", "replaces": ["mv"]},
+    "fs.realpath": {"category": "filesystem", "replaces": ["readlink", "realpath"]},
+    "fs.test": {"category": "filesystem", "replaces": []},
+    "fs.glob": {"category": "filesystem", "replaces": ["find"]},
+    "fs.snapshot": {"category": "filesystem", "replaces": ["cat", "stat"]},
+    "fs.write_atomic": {"category": "filesystem", "replaces": ["tee"]},
+    "fs.unlink_checked": {"category": "filesystem", "replaces": ["rm"]},
+    "fs.ensure_file": {"category": "filesystem", "replaces": ["tee"]},
+    "fs.ensure_line": {"category": "filesystem", "replaces": ["grep", "sed"]},
+    "fs.ensure_symlink": {"category": "filesystem", "replaces": ["ln"]},
+    "fs.ensure_dir": {"category": "filesystem", "replaces": ["mkdir"]},
+    "fs.transaction": {"category": "filesystem", "replaces": []},
+    "fs.transaction.recover": {"category": "filesystem", "replaces": []},
+    "exec.which": {"category": "exec", "replaces": ["which"]},
+    "exec.require": {"category": "exec", "replaces": ["which"]},
+    "hash.sha256": {"category": "crypto", "replaces": ["sha256sum"]},
+    "hash.sha512": {"category": "crypto", "replaces": ["sha512sum"]},
+    "hash.hmac_sha256": {"category": "crypto", "replaces": ["openssl"]},
+    "wait.until": {"category": "wait", "replaces": ["sleep"], "probes": list(WAIT_UNTIL_PROBES)},
+    "conf.set": {"category": "config", "replaces": ["awk", "sed"], "dialects": list(CONF_DIALECTS)},
+    "conf.ensure_block": {"category": "config", "replaces": ["awk", "sed"], "dialects": list(CONF_DIALECTS)},
+    "conf.remove_block": {"category": "config", "replaces": ["awk", "sed"], "dialects": list(CONF_DIALECTS)},
+    "conf.ensure_line_near": {"category": "config", "replaces": ["awk", "sed"], "dialects": list(CONF_DIALECTS)},
+    "conf.remove_matching": {"category": "config", "replaces": ["awk", "sed"], "dialects": list(CONF_DIALECTS)},
+}
+
+_RUN_APPLET_RE = re.compile(r"^\s*(?:if\s+)?run\s+([a-z][a-z0-9_]*\.[a-z][a-z0-9_.]*)\b")
+_RUN_EXTERNAL_RE = re.compile(r'^\s*(?:if\s+)?run\s+"([^"]+)"')
 
 # Feature -> (category, what Execute offers instead). "unsupported" blocks a direct
 # port, "partial" needs an applet or a rewrite, "supported" maps onto language forms.
@@ -610,6 +708,112 @@ def manifest_binaries(manifest_dir: str) -> set[str]:
     return binaries
 
 
+def manifest_applets(manifest_dir: str) -> set[str]:
+    """Return in-process applet names declared by `@execute-applet` manifests."""
+    applets: set[str] = set()
+    if not os.path.isdir(manifest_dir):
+        return applets
+    for name in os.listdir(manifest_dir):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(manifest_dir, name), encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("binary") == "@execute-applet" and isinstance(data.get("name"), str):
+            applets.add(data["name"])
+    return applets
+
+
+def command_to_applets(available_applets: set[str] | None = None) -> dict[str, list[str]]:
+    """Map external shell commands to native Execute applets that replace them."""
+    mapping: dict[str, set[str]] = {}
+    for applet, meta in NATIVE_APPLETS.items():
+        if available_applets is not None and applet not in available_applets:
+            continue
+        for command in meta.get("replaces", []):
+            mapping.setdefault(command, set()).add(applet)
+    return {cmd: sorted(applets) for cmd, applets in mapping.items()}
+
+
+def _scan_program_calls(program_path: str) -> tuple[list[str], list[str]]:
+    """Extract native applet names and external command spawns from a `.program` file."""
+    applets: set[str] = set()
+    externals: set[str] = set()
+    with open(program_path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            code = stripped.split("#", 1)[0]
+            applet_match = _RUN_APPLET_RE.match(code)
+            if applet_match:
+                applets.add(applet_match.group(1))
+                continue
+            ext_match = _RUN_EXTERNAL_RE.match(code)
+            if ext_match:
+                externals.add(ext_match.group(1))
+    return sorted(applets), sorted(externals)
+
+
+def discover_helper_modules(helpers_dir: str) -> list[dict]:
+    """Discover reusable typed `.program` helper modules under `helpers_dir`."""
+    if not helpers_dir or not os.path.isdir(helpers_dir):
+        return []
+    modules: list[dict] = []
+    for entry in sorted(os.listdir(helpers_dir)):
+        subdir = os.path.join(helpers_dir, entry)
+        if not os.path.isdir(subdir):
+            continue
+        program_path = os.path.join(subdir, "helper.program")
+        if not os.path.isfile(program_path):
+            candidates = sorted(name for name in os.listdir(subdir) if name.endswith(".program"))
+            if not candidates:
+                continue
+            program_path = os.path.join(subdir, candidates[0])
+        cases_path = os.path.join(subdir, "cases.json")
+        cases_data: dict = {}
+        has_cases = os.path.isfile(cases_path)
+        if has_cases:
+            try:
+                with open(cases_path, encoding="utf-8") as handle:
+                    parsed = json.load(handle)
+                if isinstance(parsed, dict):
+                    cases_data = parsed
+            except (OSError, ValueError):
+                cases_data = {}
+        omarchy_command = cases_data.get("omarchy_command")
+        if not isinstance(omarchy_command, str) or not omarchy_command:
+            omarchy_command = f"omarchy-{entry}"
+        raw_aliases = cases_data.get("aliases", [])
+        aliases = [item for item in raw_aliases if isinstance(item, str) and item] if isinstance(raw_aliases, list) else []
+        raw_cases = cases_data.get("cases", [])
+        case_count = len(raw_cases) if isinstance(raw_cases, list) else 0
+        applets, external_spawns = _scan_program_calls(program_path)
+        rel_program = os.path.relpath(program_path, ROOT).replace(os.sep, "/")
+        rel_cases = os.path.relpath(cases_path, ROOT).replace(os.sep, "/") if has_cases else None
+        if rel_program.startswith(".."):
+            rel_program = program_path
+        if rel_cases and rel_cases.startswith(".."):
+            rel_cases = cases_path
+        modules.append({
+            "name": entry,
+            "omarchy_command": omarchy_command,
+            "aliases": aliases,
+            "program": rel_program,
+            "cases": rel_cases,
+            "case_count": case_count,
+            "applets": applets,
+            "external_spawns": external_spawns,
+            "uses_shell": bool(external_spawns),
+            "zero_bash": not external_spawns,
+        })
+    return modules
+
+
 def analyze_file(path: str, expected_sha: str | None, manifests: set[str]) -> dict:
     with open(path, "rb") as handle:
         raw = handle.read()
@@ -665,6 +869,15 @@ def build_report(args: argparse.Namespace) -> dict:
     with open(args.inventory, encoding="utf-8") as handle:
         inventory = json.load(handle)
     manifests = manifest_binaries(args.manifests)
+    available_applets = manifest_applets(args.manifests)
+    cmd_applets = command_to_applets(available_applets if available_applets else None)
+    helpers_dir = getattr(args, "helpers", DEFAULT_HELPERS)
+    helper_modules = discover_helper_modules(helpers_dir)
+    helper_by_cmd: dict[str, dict] = {}
+    for mod in helper_modules:
+        helper_by_cmd[mod["omarchy_command"]] = mod
+        for alias in mod.get("aliases", []):
+            helper_by_cmd[alias] = mod
     inventory_paths = {entry["path"]: entry for entry in inventory["commands"]}
     scripts: dict[str, dict] = {}
 
@@ -713,6 +926,8 @@ def build_report(args: argparse.Namespace) -> dict:
             "scripts": count,
             "call_lines": command_lines[name],
             "manifest": name in manifests,
+            "native_applets": cmd_applets.get(name, []),
+            "applet_available": bool(cmd_applets.get(name)),
         }
         for name, count in sorted(command_scripts.items(), key=lambda item: (-item[1], item[0]))
     ]
@@ -733,9 +948,35 @@ def build_report(args: argparse.Namespace) -> dict:
             "scripts": len(callers),
             "callers": sorted(callers),
             "manifest": name in manifests,
+            "helper_module": name in helper_by_cmd,
+            "helper_module_path": helper_by_cmd[name]["program"] if name in helper_by_cmd else None,
         }
         for name, callers in sorted(helper_callers.items(), key=lambda item: (-len(item[1]), item[0]))
     ]
+
+    native_catalog = {}
+    for applet, meta in sorted(NATIVE_APPLETS.items()):
+        entry = {
+            "category": meta["category"],
+            "in_manifest": applet in available_applets,
+            "replaces": list(meta.get("replaces", [])),
+        }
+        if "dialects" in meta:
+            entry["dialects"] = list(meta["dialects"])
+        if "probes" in meta:
+            entry["probes"] = list(meta["probes"])
+        native_catalog[applet] = entry
+
+    ranking_total = len(internal_helper_ranking)
+    ranking_ported = sum(1 for item in internal_helper_ranking if item["helper_module"])
+    edges_total = sum(item["scripts"] for item in internal_helper_ranking)
+    edges_ported = sum(item["scripts"] for item in internal_helper_ranking if item["helper_module"])
+    inventory_cmd_names = {path[len("bin/"):] for path in inventory_paths}
+    ported_inventory_names = sorted(name for name in helper_by_cmd if name in inventory_cmd_names)
+
+    rel_helpers_dir = os.path.relpath(helpers_dir, ROOT).replace(os.sep, "/") if helpers_dir else None
+    if rel_helpers_dir and rel_helpers_dir.startswith(".."):
+        rel_helpers_dir = helpers_dir
 
     analyzed_inventory = sum(1 for row in rows if row["status"] == "analyzed")
     return {
@@ -753,6 +994,32 @@ def build_report(args: argparse.Namespace) -> dict:
             "extra_sources": sum(1 for item in scripts.values() if not item["in_inventory"]),
         },
         "verdicts": verdicts,
+        "native_applets": {
+            "count": len(native_catalog),
+            "manifest_count": sum(1 for meta in native_catalog.values() if meta["in_manifest"]),
+            "conf_dialects": list(CONF_DIALECTS),
+            "wait_until_probes": list(WAIT_UNTIL_PROBES),
+            "catalog": native_catalog,
+        },
+        "helper_modules": {
+            "directory": rel_helpers_dir,
+            "count": len(helper_modules),
+            "zero_bash_count": sum(1 for mod in helper_modules if mod["zero_bash"]),
+            "modules": helper_modules,
+        },
+        "helper_module_coverage": {
+            "helpers_available": len(helper_modules),
+            "helpers_zero_bash": sum(1 for mod in helper_modules if mod["zero_bash"]),
+            "helpers_with_cases": sum(1 for mod in helper_modules if mod["cases"] is not None),
+            "total_cases": sum(mod["case_count"] for mod in helper_modules),
+            "ranking_helpers_total": ranking_total,
+            "ranking_helpers_ported": ranking_ported,
+            "ranking_helpers_ratio": (ranking_ported / ranking_total) if ranking_total else 0.0,
+            "ranking_caller_edges_total": edges_total,
+            "ranking_caller_edges_ported": edges_ported,
+            "inventory_helpers_ported": len(ported_inventory_names),
+            "ported_names": sorted(helper_by_cmd.keys()),
+        },
         "external_command_ranking": command_ranking,
         "internal_helper_ranking": internal_helper_ranking,
         "feature_scripts": dict(sorted(feature_scripts.items())),
@@ -780,10 +1047,27 @@ def summary_table(report: dict) -> str:
         )
     lines.append("-" * 100)
     lines.append("verdicts: " + ", ".join(f"{k}={v}" for k, v in report["verdicts"].items()))
+    native = report.get("native_applets")
+    if native:
+        lines.append(
+            f"native applets: {native['count']} recognized ({native['manifest_count']} in manifests), "
+            f"{len(native.get('conf_dialects', []))} conf dialects, "
+            f"{len(native.get('wait_until_probes', []))} wait.until probes"
+        )
+    hm_cov = report.get("helper_module_coverage")
+    if hm_cov:
+        lines.append(
+            f"helper modules: {hm_cov['helpers_available']} available "
+            f"({hm_cov['helpers_zero_bash']} zero-bash, {hm_cov['helpers_with_cases']} with cases, "
+            f"{hm_cov['total_cases']} cases), "
+            f"ranking ported: {hm_cov['ranking_helpers_ported']}/{hm_cov['ranking_helpers_total']}, "
+            f"inventory helpers ported: {hm_cov['inventory_helpers_ported']}"
+        )
     if report["internal_helper_ranking"]:
         lines.append(f"most-called internal helpers (calling scripts, top {TOP_HELPERS}):")
         for item in report["internal_helper_ranking"][:TOP_HELPERS]:
-            lines.append(f"  {item['name']:<56} {item['scripts']:>4}")
+            tag = " [module]" if item.get("helper_module") else ""
+            lines.append(f"  {item['name']:<56} {item['scripts']:>4}{tag}")
     if report["feature_scripts"]:
         lines.append("features (scripts): " + ", ".join(f"{k}={v}" for k, v in report["feature_scripts"].items()))
     return "\n".join(lines)
@@ -816,6 +1100,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fixtures", default=DEFAULT_FIXTURES)
     parser.add_argument("--checkout", default=None)
     parser.add_argument("--manifests", default=DEFAULT_MANIFESTS)
+    parser.add_argument("--helpers", default=DEFAULT_HELPERS)
     parser.add_argument("--json", default=None, help="write the full JSON report to this path")
     parser.add_argument(
         "--top-markdown",

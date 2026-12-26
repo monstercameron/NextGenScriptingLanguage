@@ -1,0 +1,11 @@
+# Reusable typed helper module for Omarchy hardware laptop detection (omarchy-hw-laptop).
+# Uses Execute's in-process sys.match applet directly; spawns zero bash or external commands.
+execute 1
+accept root as text with default "/"
+
+run sys.match with root root and is_laptop true as result
+take boolean at "/matched" from result as matched
+if matched is true
+  exit with status 0
+otherwise
+  exit with status 1

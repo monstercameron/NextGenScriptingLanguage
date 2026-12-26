@@ -1,0 +1,43 @@
+# Reusable typed helper module for Omarchy named state flags (omarchy-state).
+# Supports set, clear, is_set, list, and clear_matching via Execute's in-process state.* applets.
+# Spawns zero bash, touch, rm, or find processes.
+execute 1
+accept action as text from argument 1 with default ""
+accept target as text from argument 2 with default ""
+accept namespace as text with default "omarchy"
+accept scope as text with default "user"
+
+if action is "set"
+  if target is ""
+    fail with message "Usage: state-flag set <name>" and status 1
+  run state.flag_set with name target and namespace namespace and scope scope as set_reply # execute-allow: lint.unused_binding intentional applet-result capture keeps output off stdout
+  use value true
+  exit with status 0
+otherwise if action is "clear"
+  if target is ""
+    fail with message "Usage: state-flag clear <name>" and status 1
+  run state.flag_clear with name target and namespace namespace and scope scope as clear_reply # execute-allow: lint.unused_binding intentional applet-result capture keeps output off stdout
+  use value false
+  exit with status 0
+otherwise if action is "is_set"
+  if target is ""
+    fail with message "Usage: state-flag is_set <name>" and status 1
+  run state.flag_is_set with name target and namespace namespace and scope scope as is_set
+  if is_set is true
+    use value true
+    exit with status 0
+  otherwise
+    use value false
+    exit with status 1
+otherwise if action is "list"
+  run text.default_if_empty with text target and default "*" as pattern
+  run state.flag_list with pattern pattern and clear false and namespace namespace and scope scope as listing
+  use value listing
+  exit with status 0
+otherwise if action is "clear_matching"
+  run text.default_if_empty with text target and default "*" as pattern
+  run state.flag_list with pattern pattern and clear true and namespace namespace and scope scope as cleared
+  use value cleared
+  exit with status 0
+otherwise
+  fail with message "Usage: state-flag <set|clear|is_set|list|clear_matching> [name|pattern]" and status 1

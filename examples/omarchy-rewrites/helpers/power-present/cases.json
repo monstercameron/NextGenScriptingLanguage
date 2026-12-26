@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "helper": "power-present",
+  "omarchy_command": "omarchy-power-present",
+  "applets": [
+    "text.default_if_empty",
+    "fs.test",
+    "fs.list",
+    "json.map",
+    "path.join",
+    "fs.read",
+    "text.trim"
+  ],
+  "zero_bash": true,
+  "cases": [
+    {
+      "name": "online Mains supply exits 0",
+      "inputs": {
+        "power_supply_path": "$FIXTURE_ROOT/power_supply"
+      },
+      "files": {
+        "power_supply/AC/type": "Mains\n",
+        "power_supply/AC/online": "1\n"
+      },
+      "expect": {
+        "exit_status": 0
+      }
+    },
+    {
+      "name": "online USB supply exits 0",
+      "inputs": {
+        "power_supply_path": "$FIXTURE_ROOT/power_supply"
+      },
+      "files": {
+        "power_supply/USB0/type": "USB\n",
+        "power_supply/USB0/online": "1\n"
+      },
+      "expect": {
+        "exit_status": 0
+      }
+    },
+    {
+      "name": "offline Mains supply exits 1",
+      "inputs": {
+        "power_supply_path": "$FIXTURE_ROOT/power_supply"
+      },
+      "files": {
+        "power_supply/AC/type": "Mains\n",
+        "power_supply/AC/online": "0\n"
+      },
+      "expect": {
+        "exit_status": 1
+      }
+    },
+    {
+      "name": "online Battery supply does not count as external power",
+      "inputs": {
+        "power_supply_path": "$FIXTURE_ROOT/power_supply"
+      },
+      "files": {
+        "power_supply/BAT0/type": "Battery\n",
+        "power_supply/BAT0/online": "1\n"
+      },
+      "expect": {
+        "exit_status": 1
+      }
+    },
+    {
+      "name": "missing power_supply directory exits 1",
+      "inputs": {
+        "power_supply_path": "$FIXTURE_ROOT/missing"
+      },
+      "files": {},
+      "expect": {
+        "exit_status": 1
+      }
+    }
+  ]
+}

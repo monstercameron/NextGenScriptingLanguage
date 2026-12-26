@@ -1,0 +1,45 @@
+# Reusable typed helper module for reboot/restart detection (omarchy-restart-required).
+# Uses Execute's in-process system.restart_required applet; spawns zero bash or needrestart processes.
+execute 1
+accept root as text with default "/"
+accept mode as text from argument 1 with default "any"
+accept running_kernel as text with default ""
+accept needrestart_output as text with default ""
+
+if running_kernel is ""
+  if needrestart_output is ""
+    run system.restart_required with root root as report
+  otherwise
+    run system.restart_required with root root and needrestart_output needrestart_output as report
+otherwise
+  if needrestart_output is ""
+    run system.restart_required with root root and running_kernel running_kernel as report
+  otherwise
+    run system.restart_required with root root and running_kernel running_kernel and needrestart_output needrestart_output as report
+
+if mode is "json"
+  use value report
+  exit with status 0
+otherwise if mode is "reboot"
+  take boolean at "/reboot_required" from report as reboot_needed
+  if reboot_needed is true
+    exit with status 0
+  otherwise
+    exit with status 1
+otherwise if mode is "restart"
+  take boolean at "/restart_required" from report as restart_needed
+  if restart_needed is true
+    exit with status 0
+  otherwise
+    exit with status 1
+otherwise if mode is "any"
+  take boolean at "/reboot_required" from report as reboot_needed
+  take boolean at "/restart_required" from report as restart_needed
+  if reboot_needed is true
+    exit with status 0
+  otherwise if restart_needed is true
+    exit with status 0
+  otherwise
+    exit with status 1
+otherwise
+  fail with message "Usage: restart-required [any|reboot|restart|json]" and status 1

@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "helper": "state-toggle",
+  "omarchy_command": "omarchy-toggle",
+  "aliases": [
+    "omarchy-toggle-enabled"
+  ],
+  "applets": [
+    "text.default_if_empty",
+    "state.toggle",
+    "state.flag_set",
+    "state.flag_clear",
+    "state.flag_is_set"
+  ],
+  "zero_bash": true,
+  "cases": [
+    {
+      "name": "status on unset flag exits 1",
+      "inputs": {
+        "name": "screensaver-off",
+        "requested_mode": "status",
+        "namespace": "omarchy",
+        "scope": "user"
+      },
+      "expect": {
+        "exit_status": 1,
+        "output": false
+      }
+    },
+    {
+      "name": "on sets the flag and exits 0",
+      "inputs": {
+        "name": "screensaver-off",
+        "requested_mode": "on",
+        "namespace": "omarchy",
+        "scope": "user"
+      },
+      "expect": {
+        "exit_status": 0,
+        "output": true
+      }
+    },
+    {
+      "name": "toggle flips an unset flag to true",
+      "inputs": {
+        "name": "bar-off",
+        "requested_mode": "",
+        "namespace": "omarchy",
+        "scope": "user"
+      },
+      "expect": {
+        "exit_status": 0,
+        "output": true
+      }
+    },
+    {
+      "name": "off clears the flag and exits 0",
+      "inputs": {
+        "name": "bar-off",
+        "requested_mode": "off",
+        "namespace": "omarchy",
+        "scope": "user"
+      },
+      "expect": {
+        "exit_status": 0,
+        "output": false
+      }
+    },
+    {
+      "name": "missing flag name exits 1",
+      "inputs": {
+        "name": "",
+        "requested_mode": "toggle",
+        "namespace": "omarchy",
+        "scope": "user"
+      },
+      "expect": {
+        "exit_status": 1
+      }
+    },
+    {
+      "name": "invalid mode exits 1",
+      "inputs": {
+        "name": "bar-off",
+        "requested_mode": "maybe",
+        "namespace": "omarchy",
+        "scope": "user"
+      },
+      "expect": {
+        "exit_status": 1
+      }
+    }
+  ]
+}

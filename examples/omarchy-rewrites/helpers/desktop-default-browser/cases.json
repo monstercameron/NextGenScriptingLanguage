@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "helper": "desktop-default-browser",
+  "omarchy_command": "omarchy-default-browser",
+  "applets": [
+    "desktop.default_for",
+    "desktop.set_default",
+    "json.get"
+  ],
+  "zero_bash": true,
+  "cases": [
+    {
+      "name": "query maps firefox.desktop to firefox",
+      "inputs": {
+        "selection": "",
+        "mimeapps_path": "$FIXTURE_ROOT/mimeapps.list"
+      },
+      "files": {
+        "mimeapps.list": "[Default Applications]\nx-scheme-handler/http=firefox.desktop\n"
+      },
+      "expect": {
+        "exit_status": 0,
+        "output": "firefox"
+      }
+    },
+    {
+      "name": "query returns unknown desktop id unchanged",
+      "inputs": {
+        "selection": "",
+        "mimeapps_path": "$FIXTURE_ROOT/mimeapps.list"
+      },
+      "files": {
+        "mimeapps.list": "[Default Applications]\nx-scheme-handler/http=custom-browser.desktop\n"
+      },
+      "expect": {
+        "exit_status": 0,
+        "output": "custom-browser.desktop"
+      }
+    },
+    {
+      "name": "query on empty mimeapps.list returns empty string",
+      "inputs": {
+        "selection": "",
+        "mimeapps_path": "$FIXTURE_ROOT/mimeapps.list"
+      },
+      "files": {},
+      "expect": {
+        "exit_status": 0,
+        "output": ""
+      }
+    },
+    {
+      "name": "set chromium writes mimeapps defaults",
+      "inputs": {
+        "selection": "chromium",
+        "mimeapps_path": "$FIXTURE_ROOT/mimeapps.list"
+      },
+      "files": {},
+      "expect": {
+        "exit_status": 0,
+        "output": "chromium.desktop"
+      }
+    },
+    {
+      "name": "unknown browser exits 1",
+      "inputs": {
+        "selection": "netscape",
+        "mimeapps_path": "$FIXTURE_ROOT/mimeapps.list"
+      },
+      "files": {},
+      "expect": {
+        "exit_status": 1
+      }
+    }
+  ]
+}

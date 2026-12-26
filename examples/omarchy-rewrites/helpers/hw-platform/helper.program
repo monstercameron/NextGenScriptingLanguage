@@ -1,0 +1,18 @@
+# Reusable typed helper module for platform detection and matching (omarchy-hw-platform).
+# Uses Execute's in-process sys.match and json.get applets; spawns zero bash or uname processes.
+execute 1
+accept root as text with default "/"
+accept expected_platform as text from argument 1 with default ""
+
+if expected_platform is ""
+  run sys.match with root root as result
+  run json.get with document result and pointer "/platform" and default "unknown" as platform_value
+  use value platform_value
+  exit with status 0
+otherwise
+  run sys.match with root root and platform expected_platform as result
+  take boolean at "/matched" from result as matched
+  if matched is true
+    exit with status 0
+  otherwise
+    exit with status 1

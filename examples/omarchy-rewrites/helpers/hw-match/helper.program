@@ -1,0 +1,107 @@
+# Reusable typed helper module for Omarchy hardware matching (omarchy-hw-match).
+# Evaluates one named hardware or OS predicate via Execute's in-process sys.match applet.
+# Spawns zero bash, dmidecode, lscpu, or lspci processes.
+execute 1
+accept criterion as text from argument 1 with default ""
+accept target as text from argument 2 with default ""
+accept root as text with default "/"
+
+if criterion is "platform"
+  run sys.match with root root and platform target as result
+  take boolean at "/matched" from result as matched
+  if matched is true
+    exit with status 0
+  otherwise
+    exit with status 1
+otherwise if criterion is "arch"
+  run sys.match with root root and arch target as result
+  take boolean at "/matched" from result as matched
+  if matched is true
+    exit with status 0
+  otherwise
+    exit with status 1
+otherwise if criterion is "cpu_vendor"
+  run sys.match with root root and cpu_vendor target as result
+  take boolean at "/matched" from result as matched
+  if matched is true
+    exit with status 0
+  otherwise
+    exit with status 1
+otherwise if criterion is "gpu_vendor"
+  run sys.match with root root and gpu_vendor target as result
+  take boolean at "/matched" from result as matched
+  if matched is true
+    exit with status 0
+  otherwise
+    exit with status 1
+otherwise if criterion is "os_id"
+  run sys.match with root root and os_id target as result
+  take boolean at "/matched" from result as matched
+  if matched is true
+    exit with status 0
+  otherwise
+    exit with status 1
+otherwise if criterion is "dmi_vendor"
+  run sys.match with root root and dmi_vendor target as result
+  take boolean at "/matched" from result as matched
+  if matched is true
+    exit with status 0
+  otherwise
+    exit with status 1
+otherwise if criterion is "dmi_product"
+  run sys.match with root root and dmi_product target as result
+  take boolean at "/matched" from result as matched
+  if matched is true
+    exit with status 0
+  otherwise
+    exit with status 1
+otherwise if criterion is "pci_vendor"
+  run sys.match with root root and pci_vendor target as result
+  take boolean at "/matched" from result as matched
+  if matched is true
+    exit with status 0
+  otherwise
+    exit with status 1
+otherwise if criterion is "pci_device"
+  run sys.match with root root and pci_device target as result
+  take boolean at "/matched" from result as matched
+  if matched is true
+    exit with status 0
+  otherwise
+    exit with status 1
+otherwise if criterion is "is_laptop"
+  if target is "true"
+    run sys.match with root root and is_laptop true as result
+    take boolean at "/matched" from result as matched
+    if matched is true
+      exit with status 0
+    otherwise
+      exit with status 1
+  otherwise if target is "false"
+    run sys.match with root root and is_laptop false as result
+    take boolean at "/matched" from result as matched
+    if matched is true
+      exit with status 0
+    otherwise
+      exit with status 1
+  otherwise
+    fail with message "is_laptop expects true or false" and status 1
+otherwise if criterion is "is_vm"
+  if target is "true"
+    run sys.match with root root and is_vm true as result
+    take boolean at "/matched" from result as matched
+    if matched is true
+      exit with status 0
+    otherwise
+      exit with status 1
+  otherwise if target is "false"
+    run sys.match with root root and is_vm false as result
+    take boolean at "/matched" from result as matched
+    if matched is true
+      exit with status 0
+    otherwise
+      exit with status 1
+  otherwise
+    fail with message "is_vm expects true or false" and status 1
+otherwise
+  fail with message "Usage: hw-match <platform|arch|cpu_vendor|gpu_vendor|os_id|dmi_vendor|dmi_product|pci_vendor|pci_device|is_laptop|is_vm> <value>" and status 1

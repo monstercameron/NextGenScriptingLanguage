@@ -1,0 +1,16 @@
+# Reusable typed helper module for Omarchy command availability checks (omarchy-cmd-present).
+# Uses Execute's in-process exec.require applet directly; spawns zero bash or which processes.
+execute 1
+accept commands as list of text from arguments
+accept search_path as text with default ""
+
+if search_path is ""
+  run exec.require with names commands and fail_if_missing false as result
+otherwise
+  run exec.require with names commands and path search_path and fail_if_missing false as result
+
+take boolean at "/ok" from result as all_present
+if all_present is true
+  exit with status 0
+otherwise
+  exit with status 1

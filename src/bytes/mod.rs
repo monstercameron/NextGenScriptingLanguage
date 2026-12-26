@@ -5,6 +5,9 @@
 //! - `x86_64`: AVX2 (runtime-detected via `is_x86_feature_detected!("avx2")`)
 //!   with baseline SSE2 fallback.
 //! - `aarch64`: baseline NEON.
+//! - `riscv64`: runtime V-extension detection via `getauxval(AT_HWCAP)` bit
+//!   `('V' - 'A')` on Linux, with RVV byte-kernel entry points when compiled
+//!   with `target_feature = "v"` and portable SWAR fallback otherwise.
 //! - All other targets (including `wasm32`): portable 8-byte SWAR / scalar.
 
 /// Inputs at or above this length use the vector JSON escape counter where the
@@ -14,6 +17,41 @@ pub(crate) const ESCAPE_VECTOR_THRESHOLD: usize = 64;
 
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+
+/// Bit mask for the RISC-V vector (`V`) extension in Linux `AT_HWCAP`.
+#[allow(dead_code)]
+const RISCV_HWCAP_ISA_V: usize = 1usize << (b'V' - b'A');
+
+/// Return `true` when a Linux `AT_HWCAP` bitmask advertises the RISC-V `V`
+/// vector extension.
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn riscv_hwcap_has_v(hwcap: usize) -> bool {
+    (hwcap & RISCV_HWCAP_ISA_V) != 0
+}
+
+/// Detect the RISC-V `V` vector extension at runtime on Linux via
+/// `getauxval(AT_HWCAP)`. Non-Linux `riscv64` targets fall back to `false`.
+#[cfg(target_arch = "riscv64")]
+#[inline]
+pub(crate) fn riscv_has_vector_extension() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::OnceLock;
+        static HAS_V: OnceLock<bool> = OnceLock::new();
+        *HAS_V.get_or_init(|| {
+            // SAFETY: `getauxval` is a thread-safe libc call taking the
+            // constant `AT_HWCAP` key with no pointer arguments or aliasing
+            // preconditions, and returning the kernel capability bitmask.
+            let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) as usize };
+            riscv_hwcap_has_v(hwcap)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
 
 /// Name of the SIMD/scalar kernel selected on the current CPU at runtime.
 #[allow(dead_code)]
@@ -30,7 +68,19 @@ pub(crate) fn active_isa() -> &'static str {
     {
         "neon"
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(target_arch = "riscv64")]
+    {
+        if riscv_has_vector_extension() {
+            "rvv"
+        } else {
+            "swar"
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )))]
     {
         "swar"
     }
@@ -93,6 +143,17 @@ pub(crate) fn is_ascii_fast(bytes: &[u8]) -> bool {
                 // inside `bytes` with unaligned loads and checks the tail with
                 // SWAR.
                 unsafe { is_ascii_fast_neon(bytes) }
+            };
+        }
+    }
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    {
+        if bytes.len() >= 16 && riscv_has_vector_extension() {
+            return {
+                // SAFETY: `riscv_has_vector_extension()` confirmed the RVV
+                // extension at runtime and `target_feature = "v"` is enabled
+                // for this build. The callee only reads within `bytes`.
+                unsafe { is_ascii_fast_rvv(bytes) }
             };
         }
     }
@@ -183,6 +244,18 @@ unsafe fn is_ascii_fast_neon(bytes: &[u8]) -> bool {
     all_ascii && is_ascii_fast_swar(remainder)
 }
 
+/// RVV ASCII check entry point for `riscv64` builds compiled with
+/// `target_feature = "v"`. Currently delegates to the verified SWAR kernel
+/// until inline RVV `asm!` loops are benchmarked and validated under
+/// `qemu-riscv64` and real hardware.
+///
+/// # Safety
+/// Callers must ensure the RISC-V `V` extension is available at runtime.
+#[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+unsafe fn is_ascii_fast_rvv(bytes: &[u8]) -> bool {
+    is_ascii_fast_swar(bytes)
+}
+
 /// Convert ASCII uppercase letters (`A`..=`Z`) in `bytes` to lowercase in
 /// place, leaving every other byte (including non-ASCII UTF-8) unchanged.
 pub(crate) fn to_ascii_lower_bytes(bytes: &mut [u8]) {
@@ -210,6 +283,16 @@ pub(crate) fn to_ascii_lower_bytes(bytes: &mut [u8]) {
             // and writes inside `bytes` with unaligned vector ops and
             // handles the tail with SWAR.
             unsafe { to_ascii_lower_neon(bytes) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    {
+        if bytes.len() >= 16 && riscv_has_vector_extension() {
+            // SAFETY: `riscv_has_vector_extension()` confirmed the RVV
+            // extension at runtime and `target_feature = "v"` is enabled
+            // for this build. The callee only modifies bytes within `bytes`.
+            unsafe { to_ascii_lower_rvv(bytes) };
             return;
         }
     }
@@ -243,6 +326,16 @@ pub(crate) fn to_ascii_upper_bytes(bytes: &mut [u8]) {
             // and writes inside `bytes` with unaligned vector ops and
             // handles the tail with SWAR.
             unsafe { to_ascii_upper_neon(bytes) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    {
+        if bytes.len() >= 16 && riscv_has_vector_extension() {
+            // SAFETY: `riscv_has_vector_extension()` confirmed the RVV
+            // extension at runtime and `target_feature = "v"` is enabled
+            // for this build. The callee only modifies bytes within `bytes`.
+            unsafe { to_ascii_upper_rvv(bytes) };
             return;
         }
     }
@@ -423,6 +516,26 @@ unsafe fn to_ascii_upper_neon(bytes: &mut [u8]) {
     to_ascii_upper_swar(remainder);
 }
 
+/// RVV ASCII lowercase conversion entry point for `riscv64` builds compiled
+/// with `target_feature = "v"`. Currently delegates to the verified SWAR kernel.
+///
+/// # Safety
+/// Callers must ensure the RISC-V `V` extension is available at runtime.
+#[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+unsafe fn to_ascii_lower_rvv(bytes: &mut [u8]) {
+    to_ascii_lower_swar(bytes);
+}
+
+/// RVV ASCII uppercase conversion entry point for `riscv64` builds compiled
+/// with `target_feature = "v"`. Currently delegates to the verified SWAR kernel.
+///
+/// # Safety
+/// Callers must ensure the RISC-V `V` extension is available at runtime.
+#[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+unsafe fn to_ascii_upper_rvv(bytes: &mut [u8]) {
+    to_ascii_upper_swar(bytes);
+}
+
 /// Map the ASCII letters of `text` to one case, leaving every other character
 /// unchanged. The result equals the Unicode mapping whenever `text` is ASCII,
 /// and non-ASCII characters are copied through as they are.
@@ -470,6 +583,17 @@ pub(crate) fn find_json_escape(bytes: &[u8]) -> Option<usize> {
                 // inside `bytes` with unaligned loads and scans the tail with
                 // SWAR.
                 unsafe { find_json_escape_neon(bytes) }
+            };
+        }
+    }
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    {
+        if bytes.len() >= 16 && riscv_has_vector_extension() {
+            return {
+                // SAFETY: `riscv_has_vector_extension()` confirmed the RVV
+                // extension at runtime and `target_feature = "v"` is enabled
+                // for this build. The callee only reads within `bytes`.
+                unsafe { find_json_escape_rvv(bytes) }
             };
         }
     }
@@ -596,6 +720,16 @@ unsafe fn find_json_escape_neon(bytes: &[u8]) -> Option<usize> {
         }
     };
     found.or_else(|| find_json_escape_swar(remainder).map(|pos| blocks.len() * 16 + pos))
+}
+
+/// RVV JSON escape scan entry point for `riscv64` builds compiled with
+/// `target_feature = "v"`. Currently delegates to the verified SWAR kernel.
+///
+/// # Safety
+/// Callers must ensure the RISC-V `V` extension is available at runtime.
+#[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+unsafe fn find_json_escape_rvv(bytes: &[u8]) -> Option<usize> {
+    find_json_escape_swar(bytes)
 }
 
 /// Extra bytes serde_json's compact encoding adds for `bytes`: `"` and `\`
@@ -862,6 +996,17 @@ pub(crate) fn find_csv_special(bytes: &[u8], delim: u8) -> Option<usize> {
             };
         }
     }
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    {
+        if bytes.len() >= 16 && riscv_has_vector_extension() {
+            return {
+                // SAFETY: `riscv_has_vector_extension()` confirmed the RVV
+                // extension at runtime and `target_feature = "v"` is enabled
+                // for this build. The callee only reads within `bytes`.
+                unsafe { find_csv_special_rvv(bytes, delim) }
+            };
+        }
+    }
     find_csv_special_swar(bytes, delim)
 }
 
@@ -990,6 +1135,16 @@ unsafe fn find_csv_special_neon(bytes: &[u8], delim: u8) -> Option<usize> {
     found.or_else(|| find_csv_special_swar(remainder, delim).map(|pos| blocks.len() * 16 + pos))
 }
 
+/// RVV CSV special-byte scan entry point for `riscv64` builds compiled with
+/// `target_feature = "v"`. Currently delegates to the verified SWAR kernel.
+///
+/// # Safety
+/// Callers must ensure the RISC-V `V` extension is available at runtime.
+#[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+unsafe fn find_csv_special_rvv(bytes: &[u8], delim: u8) -> Option<usize> {
+    find_csv_special_swar(bytes, delim)
+}
+
 /// Find the first byte that belongs to `set`.
 pub(crate) fn find_any(input: &[u8], set: &[u8]) -> Option<usize> {
     match set {
@@ -1047,6 +1202,11 @@ pub(crate) fn find_unsupported_control(input: &[u8]) -> Option<usize> {
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod isa_hooks {
+    /// Portable test hook for the Linux `AT_HWCAP` bit check used on `riscv64`.
+    pub(crate) const fn riscv_hwcap_has_v(hwcap: usize) -> bool {
+        super::riscv_hwcap_has_v(hwcap)
+    }
+
     pub(crate) fn find_json_escape_swar(bytes: &[u8]) -> Option<usize> {
         super::find_json_escape_swar(bytes)
     }
@@ -1211,6 +1371,41 @@ pub(crate) mod isa_hooks {
     pub(crate) fn json_escape_extra_neon(bytes: &[u8]) -> usize {
         // SAFETY: NEON is guaranteed on aarch64.
         unsafe { super::json_escape_extra_neon(bytes) }
+    }
+
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    pub(crate) fn find_json_escape_rvv(bytes: &[u8]) -> Option<usize> {
+        // SAFETY: `target_feature = "v"` is enabled; callers under RVV tests
+        // must only invoke this hook on V-capable CPUs or emulators.
+        unsafe { super::find_json_escape_rvv(bytes) }
+    }
+
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    pub(crate) fn find_csv_special_rvv(bytes: &[u8], delim: u8) -> Option<usize> {
+        // SAFETY: `target_feature = "v"` is enabled; callers under RVV tests
+        // must only invoke this hook on V-capable CPUs or emulators.
+        unsafe { super::find_csv_special_rvv(bytes, delim) }
+    }
+
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    pub(crate) fn is_ascii_fast_rvv(bytes: &[u8]) -> bool {
+        // SAFETY: `target_feature = "v"` is enabled; callers under RVV tests
+        // must only invoke this hook on V-capable CPUs or emulators.
+        unsafe { super::is_ascii_fast_rvv(bytes) }
+    }
+
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    pub(crate) fn to_ascii_lower_rvv(bytes: &mut [u8]) {
+        // SAFETY: `target_feature = "v"` is enabled; callers under RVV tests
+        // must only invoke this hook on V-capable CPUs or emulators.
+        unsafe { super::to_ascii_lower_rvv(bytes) }
+    }
+
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    pub(crate) fn to_ascii_upper_rvv(bytes: &mut [u8]) {
+        // SAFETY: `target_feature = "v"` is enabled; callers under RVV tests
+        // must only invoke this hook on V-capable CPUs or emulators.
+        unsafe { super::to_ascii_upper_rvv(bytes) }
     }
 }
 

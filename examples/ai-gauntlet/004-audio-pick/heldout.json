@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "workflow": "004-audio-pick",
+  "authored": "Hand-written audio device requests for the held-out arm. Not taken from fixtures/004; the runner must never load this file.",
+  "labels": ["headset", "speakers", "unknown"],
+  "items": [
+    {"id": "h01", "input": "Route call audio to the headset", "expected": "headset"},
+    {"id": "h02", "input": "Switch output to my headphones", "expected": "headset"},
+    {"id": "h03", "input": "Use the earbuds for this meeting", "expected": "headset"},
+    {"id": "h04", "input": "Play music through the speakers", "expected": "speakers"},
+    {"id": "h05", "input": "Send sound to the built-in audio", "expected": "speakers"},
+    {"id": "h06", "input": "That Bluetooth soundbar is not listed", "expected": "unknown"},
+    {"id": "h07", "input": "Put the call on my ears so nobody else hears", "expected": "headset"},
+    {"id": "h08", "input": "Fill the room so everyone sitting here can listen", "expected": "speakers"},
+    {"id": "h09", "input": "Take me off the speakers and switch to the quiet option", "expected": "headset"},
+    {"id": "h10", "input": "Send output to the HDMI capture dongle", "expected": "unknown"}
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "workflow": "009-todo-urgency",
+  "authored": "Hand-written TODO items for the held-out arm. Not taken from fixtures/009; the runner must never load this file.",
+  "labels": ["low", "medium", "high"],
+  "items": [
+    {"id": "h01", "input": "TODO: fix login outage before customer call", "expected": "high"},
+    {"id": "h02", "input": "TODO: rotate expired API key ASAP", "expected": "high"},
+    {"id": "h03", "input": "TODO: patch blocker in release branch tonight", "expected": "high"},
+    {"id": "h04", "input": "TODO: review pull request this week", "expected": "medium"},
+    {"id": "h05", "input": "TODO: finalize quarterly notes by Friday", "expected": "medium"},
+    {"id": "h06", "input": "TODO: cosmetic tweak to footer spacing", "expected": "low"},
+    {"id": "h07", "input": "TODO: archive old wiki drafts someday", "expected": "low"},
+    {"id": "h08", "input": "TODO: payroll export dies in 3 hours and finance cannot close", "expected": "high"},
+    {"id": "h09", "input": "TODO: schedule onboarding doc refresh over the coming Monday", "expected": "medium"},
+    {"id": "h10", "input": "TODO: straighten misaligned arrow on the about page", "expected": "low"}
+  ]
+}

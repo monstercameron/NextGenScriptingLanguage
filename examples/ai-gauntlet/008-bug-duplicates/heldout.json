@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "workflow": "008-bug-duplicates",
+  "authored": "Hand-written bug-report pairs for the held-out arm. Not taken from fixtures/008; the runner must never load this file.",
+  "labels": ["duplicate", "distinct"],
+  "items": [
+    {"id": "h01", "input": "A: Crash opening settings window on Linux | B: Settings window crash when opening Linux", "expected": "duplicate"},
+    {"id": "h02", "input": "A: Export fails with timeout on large tables | B: Large tables export hits timeout error", "expected": "duplicate"},
+    {"id": "h03", "input": "A: Search ignores quoted phrase filter | B: Quoted phrase filter ignored during search", "expected": "duplicate"},
+    {"id": "h04", "input": "A: Dark mode breaks scrollbar contrast | B: Audio recorder clips microphone gain", "expected": "distinct"},
+    {"id": "h05", "input": "A: Spellcheck flags hyphenated nouns | B: Calendar sync drops recurring events", "expected": "distinct"},
+    {"id": "h06", "input": "A: Copy button leaves clipboard blank | B: Clicking duplicate sends empty text to system paste buffer", "expected": "duplicate"},
+    {"id": "h07", "input": "A: Login form freezes after pressing Enter | B: Sign in screen hangs on Return key", "expected": "duplicate"},
+    {"id": "h08", "input": "A: Upload progress stalls near finish | B: Upload dialog uses wrong border radius", "expected": "distinct"},
+    {"id": "h09", "input": "A: Printer preview cuts right margin | B: Printer preview shows low resolution icon", "expected": "distinct"},
+    {"id": "h10", "input": "A: Clicking logout keeps session token active | B: Signing out fails to clear login session", "expected": "duplicate"}
+  ]
+}

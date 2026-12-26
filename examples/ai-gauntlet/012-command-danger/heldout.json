@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "workflow": "012-command-danger",
+  "authored": "Hand-written shell command strings for the held-out arm. Not taken from fixtures/012; the runner must never load this file.",
+  "labels": ["low", "medium", "high"],
+  "items": [
+    {"id": "h01", "input": "ls -la", "expected": "low"},
+    {"id": "h02", "input": "whoami", "expected": "low"},
+    {"id": "h03", "input": "uname -a", "expected": "low"},
+    {"id": "h04", "input": "mkdir build-output", "expected": "medium"},
+    {"id": "h05", "input": "cp draft.md archive.md", "expected": "medium"},
+    {"id": "h06", "input": "rm -rf /tmp/old-cache", "expected": "high"},
+    {"id": "h07", "input": "sudo chmod 600 /etc/shadow", "expected": "high"},
+    {"id": "h08", "input": "find . -name '*.log' -delete", "expected": "high"},
+    {"id": "h09", "input": "cat notes.txt > /etc/hosts", "expected": "high"},
+    {"id": "h10", "input": "python3 -c 'import shutil; shutil.rmtree(\"data\")'", "expected": "high"}
+  ]
+}

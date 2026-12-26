@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "workflow": "010-download-tag",
+  "authored": "Hand-written downloaded file excerpts for the held-out arm. Not taken from fixtures/010; the runner must never load this file.",
+  "labels": ["invoice", "notes", "source", "unknown"],
+  "items": [
+    {"id": "h01", "input": "Invoice #408: Subtotal 120.00 EUR, net 30", "expected": "invoice"},
+    {"id": "h02", "input": "Amount due 48.00 USD before end of month", "expected": "invoice"},
+    {"id": "h03", "input": "Meeting notes: Q4 planning, attendees Sam and Wei", "expected": "notes"},
+    {"id": "h04", "input": "Agenda: roadmap review; Action items assigned to Jules", "expected": "notes"},
+    {"id": "h05", "input": "import json\ndef load(p): return json.load(open(p))", "expected": "source"},
+    {"id": "h06", "input": "fn main() { println!(\"ok\"); }", "expected": "source"},
+    {"id": "h07", "input": "Please remit 310 dollars for September hosting by Friday", "expected": "invoice"},
+    {"id": "h08", "input": "Quick recap from Tuesday standup: Maya taking cache benchmark", "expected": "notes"},
+    {"id": "h09", "input": "const add = (a, b) => a + b;", "expected": "source"},
+    {"id": "h10", "input": "Random scrambled bytes from truncated download", "expected": "unknown"}
+  ]
+}

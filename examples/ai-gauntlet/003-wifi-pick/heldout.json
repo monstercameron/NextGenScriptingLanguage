@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "workflow": "003-wifi-pick",
+  "authored": "Hand-written Wi-Fi selection requests for the held-out arm. Not taken from fixtures/003; the runner must never load this file.",
+  "labels": ["home", "guest", "unknown"],
+  "items": [
+    {"id": "h01", "input": "Connect to the home network", "expected": "home"},
+    {"id": "h02", "input": "Use the private wifi", "expected": "home"},
+    {"id": "h03", "input": "Join the guest network for visitors", "expected": "guest"},
+    {"id": "h04", "input": "Switch over to the visitor hotspot", "expected": "guest"},
+    {"id": "h05", "input": "Put my laptop on the public hotspot", "expected": "guest"},
+    {"id": "h06", "input": "None of those SSIDs look right", "expected": "unknown"},
+    {"id": "h07", "input": "The encrypted one downstairs with the family password", "expected": "home"},
+    {"id": "h08", "input": "The temporary network I give to friends when they drop by", "expected": "guest"},
+    {"id": "h09", "input": "Skip the visitor hotspot and pick the other one", "expected": "home"},
+    {"id": "h10", "input": "Find whichever coffee shop router has stronger signal", "expected": "unknown"}
+  ]
+}

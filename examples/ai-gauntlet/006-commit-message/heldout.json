@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "workflow": "006-commit-message",
+  "authored": "Hand-written diff and change snippets for the held-out arm. Not taken from fixtures/006; the runner must never load this file.",
+  "labels": ["sufficient", "insufficient"],
+  "items": [
+    {"id": "h01", "input": "diff --git a/docs.md b/docs.md\n-teh guide\n+the guide", "expected": "sufficient"},
+    {"id": "h02", "input": "diff --git a/app.py b/app.py\n-timeout = 5\n+timeout = 10", "expected": "sufficient"},
+    {"id": "h03", "input": "@@ -12,1 +12,1 @@\n-return False\n+return True", "expected": "sufficient"},
+    {"id": "h04", "input": "diff --git a/logo.png b/logo.png\nbinary file changed", "expected": "insufficient"},
+    {"id": "h05", "input": "empty diff: no staged files", "expected": "insufficient"},
+    {"id": "h06", "input": "no changes detected in working tree", "expected": "insufficient"},
+    {"id": "h07", "input": "Renamed helper function parse_dt to parse_iso_date in util.py", "expected": "sufficient"},
+    {"id": "h08", "input": "Updated README badge URL from old mirror to new mirror", "expected": "sufficient"},
+    {"id": "h09", "input": "Various cleanups and minor adjustments across the project", "expected": "insufficient"},
+    {"id": "h10", "input": "diff --git a/config.toml b/config.toml\n-port = 8080\n+port = 8443", "expected": "sufficient"}
+  ]
+}

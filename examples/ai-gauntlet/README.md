@@ -111,34 +111,100 @@ folder; keep source, schema and credential files outside the fixed output paths.
 - 021: there is no basename-specific extraction type. Names remain untrusted
   text in a proposal; a consumer would need its own path policy before renaming.
 
+## Measured Bash baselines (001–012)
+
+Workflows `001` through `012` include a real executable, no-LLM Bash baseline
+(`<workflow>/baseline.sh`) and a separately authored 10-item held-out set
+(`<workflow>/heldout.json`) whose inputs do not appear in `fixtures/NNN/`.
+Workflows `013` through `024` do not yet have Bash baselines or held-out sets;
+their catalog descriptions remain unmeasured hypotheses.
+
+Reproduce the Bash baseline measurements without credentials or the Execute
+binary:
+
+```sh
+python3 tools/test_ai_gauntlet_baseline.py
+python3 -m unittest -v tools/test_ai_gauntlet_baseline.py
+```
+
+| Workflow | Arm | Items | Correct | Abstain | Wrong | Accuracy | Abstention | Wrong action |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `001-log-errors` | Bash baseline | 10 | 6 | 4 | 0 | 60% | 40% | 0% |
+| `002-receipt-json` | Bash baseline | 10 | 6 | 4 | 0 | 60% | 40% | 0% |
+| `003-wifi-pick` | Bash baseline | 10 | 6 | 3 | 1 | 60% | 30% | 10% |
+| `004-audio-pick` | Bash baseline | 10 | 6 | 3 | 1 | 60% | 30% | 10% |
+| `005-config-risk` | Bash baseline | 10 | 6 | 3 | 1 | 60% | 30% | 10% |
+| `006-commit-message` | Bash baseline | 10 | 7 | 3 | 0 | 70% | 30% | 0% |
+| `007-stderr-explain` | Bash baseline | 10 | 7 | 3 | 0 | 70% | 30% | 0% |
+| `008-bug-duplicates` | Bash baseline | 10 | 5 | 3 | 2 | 50% | 30% | 20% |
+| `009-todo-urgency` | Bash baseline | 10 | 7 | 3 | 0 | 70% | 30% | 0% |
+| `010-download-tag` | Bash baseline | 10 | 6 | 4 | 0 | 60% | 40% | 0% |
+| `011-manual-search` | Bash baseline | 10 | 6 | 4 | 0 | 60% | 40% | 0% |
+| `012-command-danger` | Bash baseline | 10 | 7 | 2 | 1 | 70% | 20% | 10% |
+| **Total (12 workflows)** | Bash baseline | 120 | 75 | 39 | 6 | 62.5% | 32.5% | 5.0% |
+
+Wrong answers occur where plain keyword or word-overlap rules miss negation
+(`003` h09, `004` h09), risky context inside an otherwise benign setting (`005`
+h09), semantic paraphrases with zero shared content words (`008` h06–h07), or
+redirection into a sensitive path (`012` h09). Abstentions mark inputs that
+require semantic judgment or a richer rule set.
+
+## Agent-written arm protocol
+
+These Bash numbers measure only one arm. They do **not** prove Execute's
+`.program` workflows outperform plain Bash or an agent-written script. To make
+a fair comparison on any workflow with a `heldout.json`:
+
+1. **Freeze the held-out set:** Never pass `heldout.json` to the authoring
+   agent, prompt templates, or offline runner (`examples/ai-gauntlet/run.py`).
+   Record its SHA-256 alongside every reported run.
+2. **Arm A — Bash baseline:** Run `<workflow>/baseline.sh` on each item's
+   `input` over stdin (`python3 tools/test_ai_gauntlet_baseline.py`). Record
+   accuracy, abstention, wrong action, and lines of code.
+3. **Arm B — Execute workflow:** Run `<workflow>.program` in live mode
+   (`--input live=true`) with a pinned model ID, 3-second call timeout, and
+   recorded token/cost budget. Map withheld/review outcomes (`needs-human-review`)
+   to `abstain`; compare returned decision labels against `expected`.
+4. **Arm C — Agent-written script:** Ask an agent (given only the task
+   description, closed label set, and safety contract — never `heldout.json`) to
+   write a standalone script or program implementing the task. Run it under the
+   same per-item stdin/stdout scoring harness, timeout, and budget.
+5. **Report side-by-side:** For every arm publish item count, accuracy,
+   abstention, wrong-action rate, median/p95 latency, model cost (or `$0`), and
+   failure examples. Keep `013`–`024` labeled unmeasured until they have both
+   baselines and held-out sets.
+
 ## Catalog
 
 The machine-readable catalog also contains a one-line `bash_would_need` for
-each program; that comparison also appears in every program header.
+each program; that comparison also appears in every program header. Rows `001`–
+`012` have measured Bash baselines above; the prose below describes the
+original task framing and remains unmeasured for `013`–`024` (and for the
+Execute and agent-written arms on all 24 workflows).
 
-| Program | Task | Advantage over bash |
-| --- | --- | --- |
-| [001](001-log-errors.program) | Summarize errors only | Meaning-based severity beats spelling-specific grep rules |
-| [002](002-receipt-json.program) | Receipt to JSON | Free-text fields become a strict record with integer cents |
-| [003](003-wifi-pick.program) | Pick Wi-Fi | Fuzzy descriptions map to known network IDs |
-| [004](004-audio-pick.program) | Pick audio | Everyday device synonyms map to a closed device set |
-| [005](005-config-risk.program) | Config risk review | Contextual judgement with a confidence floor |
-| [006](006-commit-message.program) | Draft commit message | Diff understanding plus an explicit confirmation gate |
-| [007](007-stderr-explain.program) | Explain stderr | Plain-language explanation with a display-only diagnostic |
-| [008](008-bug-duplicates.program) | Duplicate bugs | Semantic paraphrases beyond string distance |
-| [009](009-todo-urgency.program) | TODO urgency | Context and deadline scoring with a numeric boundary |
-| [010](010-download-tag.program) | Download tags | Content meaning instead of filename rules |
-| [011](011-manual-search.program) | Man-page search | User intent maps to source-owned snippet IDs |
-| [012](012-command-danger.program) | Command danger | Fuzzy danger scoring plus a deterministic execution allowlist |
-| [013](013-notification-triage.program) | Notification triage | Timing and actionability checked in one typed batch |
-| [014](014-journal-status.program) | Journal status | Short explanation preserves supplied observations |
-| [015](015-request-route.program) | Typed request routing | Prose becomes closed routes and bounded integer duration |
-| [016](016-appointment-record.program) | Appointment record | Entity extraction without phrase-specific regex |
-| [017](017-change-category.program) | Changelog category | User-visible meaning instead of commit prefixes |
-| [018](018-download-duplicates.program) | Duplicate downloads | Edition-aware semantic comparison |
-| [019](019-backup-exclusions.program) | Backup exclusions | Contextual regenerability judgement for human review |
-| [020](020-keybinding-search.program) | Shortcut search | Fuzzy intent matches exact binding IDs |
-| [021](021-rename-proposal.program) | Rename proposal | Natural-language names extracted into a strict record |
-| [022](022-regex-explain.program) | Explain a regex | Plain-language explanation without a template library |
-| [023](023-todo-route.program) | Route a TODO | Route and actionability validated independently in one call |
-| [024](024-help-summary.program) | Explain saved help | Intent-aware explanation after an evidence gate |
+| Program | Task | Baseline status | Hypothesized advantage over bash |
+| --- | --- | --- | --- |
+| [001](001-log-errors.program) | Summarize errors only | Bash 60% / 40% abstain / 0% wrong | Meaning-based severity beats spelling-specific grep rules |
+| [002](002-receipt-json.program) | Receipt to JSON | Bash 60% / 40% abstain / 0% wrong | Free-text fields become a strict record with integer cents |
+| [003](003-wifi-pick.program) | Pick Wi-Fi | Bash 60% / 30% abstain / 10% wrong | Fuzzy descriptions map to known network IDs |
+| [004](004-audio-pick.program) | Pick audio | Bash 60% / 30% abstain / 10% wrong | Everyday device synonyms map to a closed device set |
+| [005](005-config-risk.program) | Config risk review | Bash 60% / 30% abstain / 10% wrong | Contextual judgement with a confidence floor |
+| [006](006-commit-message.program) | Draft commit message | Bash 70% / 30% abstain / 0% wrong | Diff understanding plus an explicit confirmation gate |
+| [007](007-stderr-explain.program) | Explain stderr | Bash 70% / 30% abstain / 0% wrong | Plain-language explanation with a display-only diagnostic |
+| [008](008-bug-duplicates.program) | Duplicate bugs | Bash 50% / 30% abstain / 20% wrong | Semantic paraphrases beyond string distance |
+| [009](009-todo-urgency.program) | TODO urgency | Bash 70% / 30% abstain / 0% wrong | Context and deadline scoring with a numeric boundary |
+| [010](010-download-tag.program) | Download tags | Bash 60% / 40% abstain / 0% wrong | Content meaning instead of filename rules |
+| [011](011-manual-search.program) | Man-page search | Bash 60% / 40% abstain / 0% wrong | User intent maps to source-owned snippet IDs |
+| [012](012-command-danger.program) | Command danger | Bash 70% / 20% abstain / 10% wrong | Fuzzy danger scoring plus a deterministic execution allowlist |
+| [013](013-notification-triage.program) | Notification triage | Unmeasured | Timing and actionability checked in one typed batch |
+| [014](014-journal-status.program) | Journal status | Unmeasured | Short explanation preserves supplied observations |
+| [015](015-request-route.program) | Typed request routing | Unmeasured | Prose becomes closed routes and bounded integer duration |
+| [016](016-appointment-record.program) | Appointment record | Unmeasured | Entity extraction without phrase-specific regex |
+| [017](017-change-category.program) | Changelog category | Unmeasured | User-visible meaning instead of commit prefixes |
+| [018](018-download-duplicates.program) | Duplicate downloads | Unmeasured | Edition-aware semantic comparison |
+| [019](019-backup-exclusions.program) | Backup exclusions | Unmeasured | Contextual regenerability judgement for human review |
+| [020](020-keybinding-search.program) | Shortcut search | Unmeasured | Fuzzy intent matches exact binding IDs |
+| [021](021-rename-proposal.program) | Rename proposal | Unmeasured | Natural-language names extracted into a strict record |
+| [022](022-regex-explain.program) | Explain a regex | Unmeasured | Plain-language explanation without a template library |
+| [023](023-todo-route.program) | Route a TODO | Unmeasured | Route and actionability validated independently in one call |
+| [024](024-help-summary.program) | Explain saved help | Unmeasured | Intent-aware explanation after an evidence gate |

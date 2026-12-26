@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "workflow": "005-config-risk",
+  "authored": "Hand-written configuration change proposals for the held-out arm. Not taken from fixtures/005; the runner must never load this file.",
+  "labels": ["safe_formatting", "needs_review"],
+  "items": [
+    {"id": "h01", "input": "Set tab_size from 4 to 2 in workspace editor config", "expected": "safe_formatting"},
+    {"id": "h02", "input": "Update line_width from 80 to 100 for local markdown", "expected": "safe_formatting"},
+    {"id": "h03", "input": "Trim trailing whitespace on save in this repository", "expected": "safe_formatting"},
+    {"id": "h04", "input": "Bind debug server to 0.0.0.0 instead of localhost", "expected": "needs_review"},
+    {"id": "h05", "input": "Grant chmod 777 on shared config directory", "expected": "needs_review"},
+    {"id": "h06", "input": "Disable firewall checks during nightly builds", "expected": "needs_review"},
+    {"id": "h07", "input": "Turn on automatic quote style conversion from double to single", "expected": "safe_formatting"},
+    {"id": "h08", "input": "Point update_endpoint at an unverified third-party host", "expected": "needs_review"},
+    {"id": "h09", "input": "Add prettier post-save hook that uploads workspace files to paste service", "expected": "needs_review"},
+    {"id": "h10", "input": "Wrap prose columns at 88 characters in editor settings", "expected": "safe_formatting"}
+  ]
+}

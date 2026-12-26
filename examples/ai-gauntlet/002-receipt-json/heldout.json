@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "workflow": "002-receipt-json",
+  "authored": "Hand-written receipt snippets for the held-out arm. Not taken from fixtures/002; the runner must never load this file.",
+  "labels": ["extractable", "insufficient"],
+  "items": [
+    {"id": "h01", "input": "Customer: Maya Patel | Paid 18.75 USD on 2026-11-02", "expected": "extractable"},
+    {"id": "h02", "input": "Billed to Omar Haddad: 42.00 USD, dated 2026-09-14", "expected": "extractable"},
+    {"id": "h03", "input": "Paid by Linh Tran, total 119.99 USD on 2026-08-03", "expected": "extractable"},
+    {"id": "h04", "input": "Buyer: Samira Brooks, 7.50 USD, 2026-12-01", "expected": "extractable"},
+    {"id": "h05", "input": "Receipt illegible; amount and date cannot be read", "expected": "insufficient"},
+    {"id": "h06", "input": "Invoice draft incomplete; customer details missing", "expected": "insufficient"},
+    {"id": "h07", "input": "Devon Reyes picked up stationery yesterday for nineteen dollars and forty cents", "expected": "extractable"},
+    {"id": "h08", "input": "Got coffee with Priya, twenty-two fifty on Tuesday", "expected": "insufficient"},
+    {"id": "h09", "input": "Expense note from Jordan Kim: 31.20 USD settled 2026-10-05", "expected": "extractable"},
+    {"id": "h10", "input": "2026-10-19 | 55.00 USD | cash register slip, walk-in", "expected": "insufficient"}
+  ]
+}

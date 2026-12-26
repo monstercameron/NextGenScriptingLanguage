@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "workflow": "011-manual-search",
+  "authored": "Hand-written man-page search queries for the held-out arm. Not taken from fixtures/011; the runner must never load this file.",
+  "labels": ["all", "long", "unknown"],
+  "items": [
+    {"id": "h01", "input": "List hidden files in this folder", "expected": "all"},
+    {"id": "h02", "input": "Show my dotfiles too", "expected": "all"},
+    {"id": "h03", "input": "What flag prints names starting with .", "expected": "all"},
+    {"id": "h04", "input": "Switch ls to long listing mode", "expected": "long"},
+    {"id": "h05", "input": "Display file permissions for each entry", "expected": "long"},
+    {"id": "h06", "input": "Show file size alongside each filename", "expected": "long"},
+    {"id": "h07", "input": "Reveal the invisible config files tucked inside my home dir", "expected": "all"},
+    {"id": "h08", "input": "I want owner, group, and timestamps printed in columns", "expected": "long"},
+    {"id": "h09", "input": "Sort entries newest first by modification time", "expected": "unknown"},
+    {"id": "h10", "input": "How do I list recursively through subdirectories", "expected": "unknown"}
+  ]
+}

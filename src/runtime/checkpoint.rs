@@ -15,6 +15,10 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "../platform/publish.rs"]
+#[allow(dead_code)]
+mod publish;
+
 pub(super) mod elements;
 #[cfg(feature = "graph")]
 pub(crate) mod graph;
@@ -911,7 +915,8 @@ impl Journal {
             // A prior attempt may have installed a blob and failed its directory sync.
             // Make any surviving entries durable before they can be referenced again.
             #[cfg(unix)]
-            blobs_handle.sync_all()?;
+            sync_directory_handle(&blobs_handle)
+                .with_context(|| format!("syncing directory {}", blobs_directory.display()))?;
             #[cfg(not(unix))]
             sync_directory(&blobs_directory)?;
             let mut journal = Self {
@@ -1013,7 +1018,8 @@ impl Journal {
             #[cfg(not(unix))]
             restrict_directory(&blobs_directory)?;
             #[cfg(unix)]
-            directory_handle.sync_all()?;
+            sync_directory_handle(&directory_handle)
+                .with_context(|| format!("syncing directory {}", directory.display()))?;
             #[cfg(not(unix))]
             sync_directory(&directory)?;
             let identity = Identity {
@@ -2009,7 +2015,7 @@ impl Journal {
             .and_then(|()| {
                 #[cfg(feature = "failpoints")]
                 crate::failpoint::hit("checkpoint.append.sync")?;
-                file.sync_data()
+                sync_file_data(&file)
             })
             .context("appending checkpoint completed node")
     }
@@ -2108,7 +2114,7 @@ fn write_envelope(
         writer.write_all(b"}")?;
         writer.flush()?;
         drop(writer);
-        file.sync_all()
+        sync_file(file)
     };
     #[cfg(unix)]
     atomic_write_with_pinned(
@@ -3787,7 +3793,7 @@ fn atomic_write(
         file.write_all(bytes)?;
         #[cfg(feature = "failpoints")]
         crate::failpoint::hit("checkpoint.atomic.sync")?;
-        file.sync_all()
+        sync_file(file)
     })
 }
 
@@ -3816,7 +3822,7 @@ fn atomic_write_pinned(
             }
             #[cfg(feature = "failpoints")]
             crate::failpoint::hit("checkpoint.atomic.sync")?;
-            file.sync_all()
+            sync_file(file)
         },
     )
 }
@@ -3985,10 +3991,14 @@ fn atomic_write_with_inner(
     {
         #[cfg(feature = "failpoints")]
         crate::failpoint::hit("checkpoint.atomic.directory_sync")?;
-        pinned_directory
-            .expect("pinned checkpoint directory")
-            .sync_all()
-            .with_context(|| format!("syncing directory {}", directory.display()))?;
+        sync_directory_handle(pinned_directory.expect("pinned checkpoint directory"))
+            .with_context(|| {
+                format!(
+                    "syncing directory {} after publishing {}",
+                    directory.display(),
+                    target.display()
+                )
+            })?;
         Ok(())
     }
     #[cfg(not(unix))]
@@ -4154,8 +4164,7 @@ fn open_or_create_directory_tree_with_hook(
                         // an attacker could replace before cleanup.
                         bail!("{label} directory disappeared while it was being opened");
                     }
-                    directory
-                        .sync_all()
+                    sync_directory_handle(&directory)
                         .with_context(|| format!("syncing {label} directory parent"))?;
                 }
                 directory = open_child_at(&directory, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
@@ -4326,13 +4335,55 @@ pub(crate) fn unlink_at(directory: &File, name: &std::ffi::OsStr) {
     }
 }
 
+/// Flush file contents using the platform checkpoint durability contract:
+/// macOS `fcntl(fd, F_FULLFSYNC, 0)` (fail-closed if unsupported), `sync_data`
+/// elsewhere.
+pub(super) fn sync_file_data(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        publish::sync_unix_file(file, publish::SyncTarget::FileData)
+            .map(|_| ())
+            .map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        file.sync_data()
+    }
+}
+
+/// Flush file contents and metadata using the platform checkpoint durability
+/// contract: macOS `fcntl(fd, F_FULLFSYNC, 0)` (fail-closed if unsupported),
+/// `sync_all` elsewhere.
+pub(super) fn sync_file(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        publish::sync_unix_file(file, publish::SyncTarget::File)
+            .map(|_| ())
+            .map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        file.sync_all()
+    }
+}
+
+/// Flush an open directory descriptor using the platform checkpoint durability
+/// contract: macOS `fcntl(fd, F_FULLFSYNC, 0)` (fail-closed if unsupported),
+/// `sync_all` on other Unix targets.
+#[cfg(unix)]
+pub(super) fn sync_directory_handle(directory: &File) -> io::Result<()> {
+    publish::sync_unix_file(directory, publish::SyncTarget::Directory)
+        .map(|_| ())
+        .map_err(io::Error::from)
+}
+
 #[cfg(unix)]
 fn sync_directory(directory: &Path) -> Result<()> {
     #[cfg(feature = "failpoints")]
     crate::failpoint::hit("checkpoint.atomic.directory_sync")?;
-    File::open(directory)
-        .with_context(|| format!("opening directory {} for sync", directory.display()))?
-        .sync_all()
+    let file = File::open(directory)
+        .with_context(|| format!("opening directory {} for sync", directory.display()))?;
+    sync_directory_handle(&file)
         .with_context(|| format!("syncing directory {}", directory.display()))
 }
 
@@ -5757,7 +5808,7 @@ mod atomic_write_tests {
                 file.write_all(bytes)?;
                 fs::rename(&parent, &displaced)?;
                 fs::create_dir_all(&directory)?;
-                file.sync_all()
+                sync_file(file)
             },
         )
         .unwrap();
@@ -5767,6 +5818,25 @@ mod atomic_write_tests {
             b"pinned journal"
         );
         assert!(!directory.join("journal.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_durable_sync_helpers_succeed_for_files_and_directories() {
+        let temp = tempdir().unwrap();
+        let file_path = temp.path().join("state.bin");
+        fs::write(&file_path, b"data").unwrap();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&file_path)
+            .unwrap();
+        let dir_handle = File::open(temp.path()).unwrap();
+
+        sync_file_data(&file).unwrap();
+        sync_file(&file).unwrap();
+        sync_directory_handle(&dir_handle).unwrap();
+        sync_directory(temp.path()).unwrap();
     }
 }
 

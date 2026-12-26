@@ -74,3 +74,79 @@ leaves or changing their targets' permissions. Parent aliases remain supported
 parent directory. This does not pin every ancestor with directory descriptors,
 exclude hard links, enforce capabilities or make concurrent hostile filesystem
 replacement safe.
+
+### macOS power-loss flush guarantees
+
+On macOS, ordinary `fsync(2)` / `fdatasync` can leave writes in volatile drive
+caches and permit reordering across power loss (Apple's archived `fsync(2)`
+manual). To match the checkpoint recovery model, core checkpoint flushes in
+`src/runtime/checkpoint.rs` and `src/runtime/checkpoint/elements.rs` route
+through `sync_unix_file` in `src/platform/publish.rs`, which calls
+`fcntl(fd, F_FULLFSYNC, 0)` on macOS (retrying `EINTR`) and `sync_data` /
+`sync_all` on other Unix targets.
+
+#### Flush contract and ordering
+
+Every durability barrier in the program checkpoint path uses `F_FULLFSYNC` on
+macOS rather than assuming one flush covers all layers:
+
+- **Files and blobs (`atomic_write`, `atomic_write_pinned`)**: temporary file
+  bytes are flushed with `F_FULLFSYNC` before `renameat`, and the pinned parent
+  directory descriptor is flushed with `F_FULLFSYNC` after `renameat`.
+- **Journal publication (`write_envelope`)**: the staged `journal.json`
+  temporary file is flushed with `F_FULLFSYNC` before `renameat`, after any
+  pending element log commits are flushed; the checkpoint directory descriptor
+  is flushed with `F_FULLFSYNC` after `renameat`.
+- **Completed-node log (`completed.jsonl`)**: appended lines are flushed with
+  `F_FULLFSYNC` before `journal.json` is written and renamed. When
+  `completed.jsonl` is first created, its directory entry is made durable by the
+  subsequent `journal.json` publication's directory flush.
+- **Element log (`elements.jsonl`)**: creating the log flushes the checkpoint
+  directory descriptor with `F_FULLFSYNC` before any `begin` record is written;
+  each durable `begin` record, periodic commit sync, pre-journal
+  `sync_elements`, and log reset truncation flushes `elements.jsonl` with
+  `F_FULLFSYNC`.
+- **Directory creation and open recovery**: `open_or_create_directory_tree`
+  flushes parent directories after `mkdirat`; opening/resuming flushes
+  `blobs/` and the checkpoint root descriptor with `F_FULLFSYNC`.
+- **`sync_directory`**: used by checkpoint recovery and sibling modules
+  (`graph.rs`, `resolutions.rs`) for directory flushes; on macOS it opens the
+  directory and calls `F_FULLFSYNC`.
+
+If a post-rename directory `F_FULLFSYNC` fails, the temporary file has already
+been renamed onto the target path; the error reports the directory and target
+so the caller does not treat the write as cleanly rolled back.
+
+#### Unsupported filesystems and fail-closed behavior
+
+There is no silent degraded fallback from `F_FULLFSYNC` to weaker `fsync` on
+macOS:
+
+- If `fcntl(fd, F_FULLFSYNC, 0)` returns `ENOTSUP`, `EOPNOTSUPP`, `EINVAL`, or
+  `ENOTTY`, the call fails closed with `DurableSyncError::FullFsyncUnsupported`
+  (naming the target kind — `file data`, `file`, or `directory` — and advising
+  a local APFS or HFS+ volume).
+- Any other failure (such as `EIO`, `EBADF`, `ENOSPC`, or `EROFS`) fails with
+  `DurableSyncError::FullFsyncFailed`.
+
+Local **APFS** and **HFS+** volumes generally implement `F_FULLFSYNC` on both
+regular files and directory descriptors. External USB/Thunderbolt drives,
+FAT/exFAT volumes, disk images, FUSE mounts, and network shares (SMB/NFS) may
+return `ENOTSUP`, `EOPNOTSUPP`, `EINVAL`, or `ENOTTY`, or may acknowledge the
+command without enforcing a true media barrier.
+
+#### Remaining scope and verification limits
+
+- **Outside this change's file scope**: `src/runtime/checkpoint/resolutions.rs`
+  (`resolutions.jsonl` append) and `src/runtime/checkpoint/graph.rs`
+  (`graph.jsonl` append) still call plain `sync_all` / `sync_data` on their file
+  descriptors, though their directory syncs already route through
+  `checkpoint::sync_directory`.
+- **Unit/policy tests vs. hardware proof**: automated tests verify the
+  `F_FULLFSYNC` policy, fail-closed errno classification, `fsync` vs.
+  `F_FULLFSYNC` error distinction, and checkpoint flush ordering via injectable
+  backends and native calls. Calling `F_FULLFSYNC` and receiving `0` proves the
+  OS barrier call succeeded, **not** that specific SSD/controller/enclosure
+  firmware honors write-cache flushes across real power loss. End-to-end
+  power-loss proof requires hard-reset testing on target macOS hardware and
+  volumes.

@@ -1176,7 +1176,7 @@ impl Journal {
             if _inject_failpoints {
                 crate::failpoint::hit("checkpoint.elements.reset.sync")?;
             }
-            file.sync_data().context("syncing checkpoint element log")?;
+            super::sync_file_data(&file).context("syncing checkpoint element log")?;
         }
         self.elements_chain = Self::element_chain_start(fingerprint, start, end);
         self.elements_bytes = 0;
@@ -1458,7 +1458,8 @@ impl Journal {
                 #[cfg(test)]
                 sync(&self.directory)?;
                 #[cfg(not(test))]
-                self.directory_handle.sync_all()?;
+                super::sync_directory_handle(&self.directory_handle)
+                    .with_context(|| format!("syncing directory {}", self.directory.display()))?;
                 file
             };
             #[cfg(not(unix))]
@@ -1508,7 +1509,7 @@ impl Journal {
 
     fn sync_open_element_file(&mut self) -> Result<()> {
         if let Some(file) = self.elements_file.as_ref() {
-            file.sync_data().context("syncing checkpoint element log")?;
+            super::sync_file_data(file).context("syncing checkpoint element log")?;
         }
         self.elements_dirty = false;
         self.elements_synced_at = std::time::Instant::now();

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "release": "0.9.0-rc.5",
-  "commit": "7879a1094d9c61cd7943107cecde2e45817ec25d",
+  "commit": "cfe35951ec15e0930a3edcde89ed77b0defa744b",
   "overall_claim": "not_established",
   "full_replacement_claim_allowed": false,
   "aggregation": "All critical acceptance requirements must pass; scores are not averaged.",
@@ -50,8 +50,8 @@
       "id": 4,
       "priority": "P0",
       "requirement": "Complete scripting control flow",
-      "status": "not_implemented",
-      "evidence_and_gap": "Typed CLI input declarations now feed native parameters and argv, services and live bindings; 144 utilities expose 161 path inputs. Scalar `if`/`while` conditions and loops (`docs/language.md`, Loops), same-file reusable programs, and `parallel for each` exist in source (`src/parser.rs`, `src/ast.rs`). Still missing: general jobs, external modules, and jobs inside reusable programs (`docs/language.md`), plus the documented checkpoint and pre-effect loop restrictions."
+      "status": "partial",
+      "evidence_and_gap": "Typed CLI/env/positional/variadic inputs, scalar `if`/`while` conditions and loops (`docs/language.md`, `src/parser.rs`, `src/ast.rs`, `tests/language_control.rs`, `tests/loops.rs`), same-file reusable programs (`tests/reusable_programs.rs`), file-level calls (`run program file`, `tests/program_files.rs`), versioned external program modules (`src/modules.rs`, `docs/program-modules.md`, `tests/program_modules.rs`), named background jobs (`spawn`/`inspect`/`await`/`cancel`, `tests/named_background_jobs.rs`, `tests/checkpoint_jobs.rs`), and `parallel for each` (`tests/parallel_each_windows.rs`) exist in source. Still open: jobs inside reusable program definitions and imported program modules remain refused under checkpoints, documented checkpoint and pre-effect loop restrictions apply, and detach/disown, `fg`/`bg`, controlling-terminal job control, and full Bash syntax compatibility remain absent."
     },
     {
       "id": 5,
@@ -71,15 +71,15 @@
       "id": 7,
       "priority": "P1",
       "requirement": "1,000 applets across backends",
-      "status": "not_implemented",
-      "evidence_and_gap": "There are 208 bundled manifest entries (`src/bundled_manifests/index.rs`) plus manifest-free direct executable calls in 0.7.0. Arbitrary installed executables can run with literal argv, but this is not 1,000 verified backend integrations. Native/IPC/QML/remote backend abstraction remains absent."
+      "status": "partial",
+      "evidence_and_gap": "There are 241 top-level manifests (`manifests/*.json`), all 241 bundled in `src/bundled_manifests/index.rs`, plus 2 remote descriptor files in `manifests/descriptors/`. Across `contract.backend`: `in_process`: 161, `command`: 75, `json_lines_worker`: 2, `remote`: 2, and 1 `builtin` (`cd`), alongside manifest-free direct executable calls. This is far short of 1,000 verified integrations across backends, and broad native/IPC/QML/remote ecosystem coverage remains unbuilt."
     },
     {
       "id": 8,
       "priority": "P1",
       "requirement": "Five levels of nested programs",
-      "status": "not_implemented",
-      "evidence_and_gap": "Same-file terminal components have text ports. A `.program` cannot become an imported, typed, lifecycle-owned applet."
+      "status": "partial",
+      "evidence_and_gap": "Same-file reusable finite programs (`tests/reusable_programs.rs`) support up to 16 call levels, file-level calls (`run program file`, `tests/program_files.rs`) nest to 16 files and reach up to 256 distinct files, and versioned external `program_module` applets (`src/modules.rs`, `docs/program-modules.md`, `tests/program_modules.rs`, `tests/issue_453_module_pinning.rs`) support interface v1 finite pinned/locked exports and interface v2 `program_service` graph nodes. Still open: screen component `define a program` blocks keep separate layout/port semantics, independent multi-output event-port ABI, network package installation, general backend version-range negotiation, and full capability-policy isolation for program modules (`src/capabilities.rs`)."
     },
     {
       "id": 9,
@@ -106,8 +106,8 @@
       "id": 12,
       "priority": "P1",
       "requirement": "20 Quickshell integrations",
-      "status": "not_implemented",
-      "evidence_and_gap": "Execute renders terminal widgets. A Quickshell renderer adapter exists (`src/desktop.rs`, `QuickShellRenderer`; `desktop.quickshell` manifest). Its Wayland smoke check is still pending in `tests/desktop_acceptance.py`, and no twenty-integration acceptance suite exists."
+      "status": "partial",
+      "evidence_and_gap": "A Quickshell renderer process adapter exists (`src/desktop.rs`, `QuickShellRenderer`) with embedded `desktop/quickshell/shell.qml`, private runtime asset setup, the `desktop.quickshell` manifest (`manifests/desktop.quickshell.json`), and offline acceptance harness guards (`tools/omarchy_acceptance.py`, `tests/desktop_acceptance.py`). Still open: the native Wayland smoke check (`quickshell_wayland_smoke`) remains `PENDING`, and no 20-integration Quickshell acceptance suite has been run on a real Linux Wayland desktop."
     },
     {
       "id": 13,
@@ -201,5 +201,25 @@
         "evidence_and_gap": "Two 80-sample paired runs remove two helper processes for typed environment inputs. Median improves about 38% versus the equivalent prior-runtime workflow; Bash remains faster for that workload. Literal controls stay similar. No universal speed, cold-start, memory, desktop or native Linux timing claim."
       }
     ]
+  },
+  "metrics": {
+    "cargo_version": "0.9.0-rc.5",
+    "manifest_count": 241,
+    "manifest_descriptor_count": 2,
+    "bundled_manifest_count": 241,
+    "manifest_backends": {
+      "builtin": 1,
+      "command": 75,
+      "in_process": 161,
+      "json_lines_worker": 2,
+      "remote": 2
+    },
+    "fuzz_target_count": 16,
+    "omarchy_port_count": 30,
+    "omarchy_port_top_level_count": 10,
+    "omarchy_port_case_count": 20,
+    "test_suite_file_count": 465,
+    "rust_test_file_count": 426,
+    "python_test_file_count": 39
   }
 }

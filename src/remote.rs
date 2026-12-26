@@ -42,6 +42,8 @@ pub const DEFAULT_MAX_REQUEST_BYTES: usize = 1_048_576;
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 1_048_576;
 pub const MAX_TIMEOUT_MS: u64 = 300_000;
 pub const MAX_FRAME_BYTES: usize = 16 * 1_048_576;
+pub const IDEMPOTENCY_KEY_HEADER: &str = "Idempotency-Key";
+pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
 const MAX_CREDENTIAL_FILE_BYTES: usize = 64 * 1024;
 const MAX_TOKEN_BYTES: usize = 8192;
 const MAX_TEXT_FIELD_BYTES: usize = 16 * 1024;
@@ -1281,6 +1283,15 @@ impl RemoteClient {
         let authorization = token.map(|token| SecretHeader(format!("Bearer {}", token.as_str())));
         if let Some(authorization) = &authorization {
             remote_request = remote_request.header("Authorization", authorization.as_str());
+        }
+        if let Some(key) = &request.idempotency_key {
+            if !valid_idempotency_key(key) {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::InvalidRequest,
+                    EffectCertainty::NotStarted,
+                ));
+            }
+            remote_request = remote_request.header(IDEMPOTENCY_KEY_HEADER, key.as_str());
         }
         let response = remote_request
             .send(&request_bytes)
@@ -2757,7 +2768,11 @@ fn valid_request_id(value: &str) -> bool {
 }
 
 fn valid_idempotency_key(value: &str) -> bool {
-    valid_request_id(value) && value.len() <= 256
+    !value.is_empty()
+        && value.len() <= MAX_IDEMPOTENCY_KEY_LEN
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
 }
 
 fn valid_cursor(value: &str) -> bool {

@@ -44,6 +44,244 @@ impl From<std::fs::Metadata> for BinaryIdentity {
 }
 type BinaryDigests = HashMap<PathBuf, (BinaryIdentity, [u8; 32])>;
 
+/// Environment variable delivering a deterministic, per-attempt idempotency key
+/// to commands spawned inside a checkpointed run (issue #535).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) const IDEMPOTENCY_KEY_ENV: &str = "EXECUTE_IDEMPOTENCY_KEY";
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
+
+#[derive(Clone)]
+struct ActiveNodeIdempotency {
+    start: usize,
+    end: usize,
+    node_fingerprint: String,
+    is_element_node: bool,
+    last_element: Option<(usize, String)>,
+    call_ordinal: u64,
+}
+
+#[derive(Clone)]
+struct ActiveIdempotencyContext {
+    run_id: String,
+    checkpoint_dir: PathBuf,
+    node: Option<ActiveNodeIdempotency>,
+}
+
+thread_local! {
+    static ACTIVE_IDEMPOTENCY_CONTEXT: std::cell::RefCell<Option<ActiveIdempotencyContext>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ActiveIdempotencyGuard(Option<ActiveIdempotencyContext>);
+
+impl Drop for ActiveIdempotencyGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        ACTIVE_IDEMPOTENCY_CONTEXT.with(|slot| {
+            *slot.borrow_mut() = previous;
+        });
+    }
+}
+
+fn install_active_idempotency(
+    checkpoint_dir: &Path,
+    lineage_digest: Option<&str>,
+) -> ActiveIdempotencyGuard {
+    let canonical =
+        fs::canonicalize(checkpoint_dir).unwrap_or_else(|_| checkpoint_dir.to_path_buf());
+    let run_id = derive_checkpoint_run_id(&canonical, lineage_digest);
+    let context = ActiveIdempotencyContext {
+        run_id,
+        checkpoint_dir: canonical,
+        node: None,
+    };
+    let previous = ACTIVE_IDEMPOTENCY_CONTEXT.with(|slot| slot.borrow_mut().replace(context));
+    ActiveIdempotencyGuard(previous)
+}
+
+/// Derive a stable run identity for a checkpoint directory. The identity stays
+/// constant across resumes (including `--retry-uncertain`) even as
+/// `journal.json` is atomically replaced, and changes when a fresh checkpoint
+/// directory is created (including delete-and-recreate at the same path).
+fn derive_checkpoint_run_id(checkpoint_dir: &Path, lineage_digest: Option<&str>) -> String {
+    let mut hash = Sha256::new();
+    hash_field(&mut hash, b"execute-checkpoint-run-id-v1");
+    hash_field(&mut hash, checkpoint_dir.as_os_str().as_encoded_bytes());
+    if let Ok(meta) = fs::metadata(checkpoint_dir) {
+        #[cfg(unix)]
+        {
+            hash_field(&mut hash, &meta.dev().to_le_bytes());
+            hash_field(&mut hash, &meta.ino().to_le_bytes());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            hash_field(&mut hash, &meta.creation_time().to_le_bytes());
+        }
+    }
+    if let Some(lineage) = lineage_digest {
+        hash_field(&mut hash, lineage.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn update_active_idempotency_node(
+    program: &Program,
+    start: usize,
+    end: usize,
+    node_fingerprint: &str,
+) {
+    let is_element_node = program.steps.get(start).is_some_and(|step| {
+        matches!(
+            &step.kind,
+            StepKind::Loop {
+                kind: crate::ast::LoopKind::ForEach { .. },
+                ..
+            } | StepKind::TaskGroup { each: Some(_), .. }
+        )
+    });
+    ACTIVE_IDEMPOTENCY_CONTEXT.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let Some(context) = borrow.as_mut() else {
+            return;
+        };
+        context.node = Some(ActiveNodeIdempotency {
+            start,
+            end,
+            node_fingerprint: node_fingerprint.to_owned(),
+            is_element_node,
+            last_element: None,
+            call_ordinal: 0,
+        });
+    });
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) fn is_valid_idempotency_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_IDEMPOTENCY_KEY_LEN
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn derive_stage_idempotency_key(
+    run_id: &str,
+    node: &ActiveNodeIdempotency,
+    element: Option<&(usize, String)>,
+    call_ordinal: u64,
+    stage_index: usize,
+) -> String {
+    let mut hash = Sha256::new();
+    hash_field(&mut hash, b"execute-node-attempt-idempotency-key-v1");
+    hash_field(&mut hash, run_id.as_bytes());
+    hash_field(&mut hash, node.node_fingerprint.as_bytes());
+    hash_field(&mut hash, &(node.start as u64).to_le_bytes());
+    hash_field(&mut hash, &(node.end as u64).to_le_bytes());
+    match element {
+        Some((index, fingerprint)) => {
+            hash_field(&mut hash, b"element");
+            hash_field(&mut hash, &(*index as u64).to_le_bytes());
+            hash_field(&mut hash, fingerprint.as_bytes());
+        }
+        None => {
+            hash_field(&mut hash, b"node");
+        }
+    }
+    hash_field(&mut hash, &call_ordinal.to_le_bytes());
+    hash_field(&mut hash, &(stage_index as u64).to_le_bytes());
+    format!("{:x}", hash.finalize())
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn read_last_element_begin(checkpoint_dir: &Path) -> Option<(usize, String)> {
+    use std::io::{Seek, SeekFrom};
+    const TAIL_BYTES: u64 = 64 * 1024;
+    let path = checkpoint_dir.join("elements.jsonl");
+    let mut file = File::open(&path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let start = len.saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let slice = if start > 0 {
+        // Skip the partial first line when seeking into the middle of the log.
+        match buf.iter().position(|byte| *byte == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => return None,
+        }
+    } else {
+        buf.as_slice()
+    };
+    #[derive(serde::Deserialize)]
+    struct ElementBeginMarker {
+        kind: String,
+        #[serde(default)]
+        index: Option<usize>,
+        #[serde(default)]
+        fingerprint: Option<String>,
+    }
+    for raw in slice.split(|byte| *byte == b'\n').rev() {
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(marker) = serde_json::from_slice::<ElementBeginMarker>(raw) else {
+            continue;
+        };
+        if marker.kind == "begin" {
+            if let (Some(index), Some(fingerprint)) = (marker.index, marker.fingerprint) {
+                return Some((index, fingerprint));
+            }
+        }
+        // If the most recent complete record is a commit (for example, a
+        // non-uncertain element skipped writing begin), do not attribute this
+        // invocation to an earlier element's begin record.
+        if marker.kind == "commit" {
+            return None;
+        }
+    }
+    None
+}
+
+/// Derive one validated `EXECUTE_IDEMPOTENCY_KEY` per pipeline stage for the
+/// current checkpointed node attempt. Returns `None` outside a checkpointed run
+/// or before a node has started, so keys never leak to unrelated invocations.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) fn next_group_idempotency_keys(stage_count: usize) -> Option<Vec<String>> {
+    ACTIVE_IDEMPOTENCY_CONTEXT.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let context = borrow.as_mut()?;
+        let element = context
+            .node
+            .as_ref()
+            .filter(|node| node.is_element_node)
+            .and_then(|_| read_last_element_begin(&context.checkpoint_dir));
+        let node = context.node.as_mut()?;
+        if node.is_element_node && element != node.last_element {
+            node.last_element = element.clone();
+            node.call_ordinal = 0;
+        }
+        let ordinal = node.call_ordinal;
+        node.call_ordinal = node.call_ordinal.saturating_add(1);
+        let keys = (0..stage_count)
+            .map(|stage_index| {
+                derive_stage_idempotency_key(
+                    &context.run_id,
+                    node,
+                    element.as_ref(),
+                    ordinal,
+                    stage_index,
+                )
+            })
+            .collect();
+        Some(keys)
+    })
+}
+
 /// The end (exclusive) of the top-level checkpoint node starting at `start`.
 /// Nodes are the atomic unit of resume: a redirect with its command, an
 /// environment step with its command, a conditional/loop/call node, a try with a
@@ -401,7 +639,9 @@ pub(super) fn node_fingerprint_with_modules_and_bindings(
     bindings: &BTreeMap<String, Value>,
 ) -> Result<String> {
     let base = node_fingerprint_with_bindings(program, start, end, registry, cwd, bindings)?;
-    Ok(with_module_fingerprints(base, module_fingerprints))
+    let fingerprint = with_module_fingerprints(base, module_fingerprints);
+    update_active_idempotency_node(program, start, end, &fingerprint);
+    Ok(fingerprint)
 }
 
 fn with_module_fingerprints(
@@ -1293,6 +1533,12 @@ pub fn run_checkpointed_with_options(
     // node with operator-supplied output before execution resumes.
     journal.apply_committed_node_resolution()?;
     let already_finished = journal.is_finished();
+    #[cfg(feature = "records")]
+    let lineage_digest = journal.lineage_digest().ok();
+    #[cfg(not(feature = "records"))]
+    let lineage_digest: Option<String> = None;
+    let _idempotency_guard =
+        install_active_idempotency(&checkpoint.directory, lineage_digest.as_deref());
     let result = run_finite_inner(
         FiniteRun {
             program,

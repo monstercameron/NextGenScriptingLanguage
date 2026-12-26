@@ -1122,6 +1122,7 @@ fn execute_group_from(
             .any(|(_, manifest, _)| manifest.binary == "@execute-model"),
     );
     let mut model_leases = Vec::new();
+    let stage_idempotency_keys = super::resume::next_group_idempotency_keys(calls.len());
     // Assigned for each command before its first use, so it needs no initial value.
     let mut terminal_foreground: Option<TerminalForeground>;
     for (index, (call, manifest, line)) in calls.iter().enumerate() {
@@ -1194,6 +1195,14 @@ fn execute_group_from(
                 command.env(crate::capabilities::MODEL_GRANTED_ORIGIN_ENV, granted);
             }
         }
+        let has_idempotency_key = stage_idempotency_keys
+            .as_ref()
+            .and_then(|keys| keys.get(index))
+            .filter(|key| super::resume::is_valid_idempotency_key(key))
+            .map(|key| {
+                command.env(super::resume::IDEMPOTENCY_KEY_ENV, key);
+            })
+            .is_some();
         let resolved_io = resolved_call_stdio(call, manifest, signals);
         let stdout_disposition = resolved_io.stdout_for_stage(index + 1 == calls.len());
         command
@@ -1363,23 +1372,33 @@ fn execute_group_from(
         let pid = children.0.last().expect("just pushed child").child.id();
         if background_job {
             if options.trace {
-                pending_spawn_events.push((line, manifest.name_for(call).to_owned(), binary, pid));
+                pending_spawn_events.push((
+                    line,
+                    manifest.name_for(call).to_owned(),
+                    binary,
+                    pid,
+                    has_idempotency_key,
+                ));
             }
         } else {
-            lazy_event(
-                options.trace,
-                signals,
-                || serde_json::json!({"event":"spawn", "line":line,"applet":manifest.name_for(call),"binary":binary,"pid":pid}),
-            )?;
+            lazy_event(options.trace, signals, || {
+                if has_idempotency_key {
+                    serde_json::json!({"event":"spawn", "line":line,"applet":manifest.name_for(call),"binary":binary,"pid":pid,"idempotency_key_present":true})
+                } else {
+                    serde_json::json!({"event":"spawn", "line":line,"applet":manifest.name_for(call),"binary":binary,"pid":pid})
+                }
+            })?;
         }
     }
     signals.acknowledge_job_launch(calls, &children)?;
-    for (line, applet, binary, pid) in pending_spawn_events {
-        lazy_event(
-            options.trace,
-            signals,
-            || serde_json::json!({"event":"spawn", "line":line,"applet":applet,"binary":binary,"pid":pid}),
-        )?;
+    for (line, applet, binary, pid, has_idempotency_key) in pending_spawn_events {
+        lazy_event(options.trace, signals, || {
+            if has_idempotency_key {
+                serde_json::json!({"event":"spawn", "line":line,"applet":applet,"binary":binary,"pid":pid,"idempotency_key_present":true})
+            } else {
+                serde_json::json!({"event":"spawn", "line":line,"applet":applet,"binary":binary,"pid":pid})
+            }
+        })?;
     }
     let mut stdout = previous;
     // Only a captured terminal pipe is monitored. Intermediate bytes travel

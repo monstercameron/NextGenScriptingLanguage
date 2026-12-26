@@ -386,12 +386,40 @@ impl LeafContinuation {
     }
 }
 
+pub(crate) const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
+
+/// Validate an idempotency key for safe propagation via environment variables
+/// and HTTP `Idempotency-Key` headers (non-empty, bounded length, printable
+/// ASCII token bytes with no whitespace, control characters, or `\r`/`\n`).
+pub(crate) fn validate_idempotency_key(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > MAX_IDEMPOTENCY_KEY_LEN
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
+    {
+        bail!("idempotency key must be 1..=256 ASCII token characters without whitespace or control bytes");
+    }
+    Ok(())
+}
+
+/// Domain-separated SHA-256 fingerprint of a validated idempotency key, used
+/// in `EffectContract::DeclaredIdempotent` so plaintext keys are never persisted.
+pub(crate) fn idempotency_key_sha256(key: &str) -> Result<String> {
+    validate_idempotency_key(key)?;
+    let mut hash = Sha256::new();
+    hash.update(b"execute-idempotency-key-sha256-v1\0");
+    hash.update((key.len() as u64).to_le_bytes());
+    hash.update(key.as_bytes());
+    Ok(hex(&hash.finalize()))
+}
+
 /// Stable idempotency key for one checkpointed node attempt. It is a
 /// domain-separated SHA-256 over the run identity, the whole-program
 /// fingerprint and the serialized leaf identity (source site, step, end step
 /// and dynamic occurrence path). A resume of the same node in the same run
-/// yields the same key; a different node, program or run yields a different
-/// key. The key is not yet delivered to any command or applet.
+/// yields the same key; a different node, program, loop occurrence or run
+/// yields a different key.
 pub(crate) fn node_attempt_idempotency_key(
     run_id: &str,
     source: &SourceVersion,
@@ -400,6 +428,8 @@ pub(crate) fn node_attempt_idempotency_key(
     if run_id.is_empty() {
         bail!("idempotency key requires a non-empty run identity");
     }
+    validate_digest(&source.semantic_sha256, "program fingerprint")?;
+    validate_leaf(leaf, source.step_count)?;
     let leaf_bytes = serde_json::to_vec(leaf)?;
     let mut hash = Sha256::new();
     hash.update(b"execute-node-attempt-idempotency-key-v1\0");
@@ -772,5 +802,88 @@ mod tests {
         let cursor = cursor();
         let leaf = occurrence_leaf(2, "invoke send-mail", 3, 0);
         assert!(node_attempt_idempotency_key("", &cursor.source, &leaf).is_err());
+    }
+
+    #[test]
+    fn node_attempt_key_validates_program_and_leaf_bounds() {
+        let mut cursor = cursor();
+        let leaf = occurrence_leaf(2, "invoke send-mail", 3, 0);
+        let mut bad_leaf = leaf.clone();
+        bad_leaf.end_step = cursor.source.step_count + 1;
+        assert!(node_attempt_idempotency_key("run-a", &cursor.source, &bad_leaf).is_err());
+
+        cursor.source.semantic_sha256 = "not-a-hex-digest".to_owned();
+        assert!(node_attempt_idempotency_key("run-a", &cursor.source, &leaf).is_err());
+    }
+
+    #[test]
+    fn declared_idempotent_key_fingerprint_survives_resume_without_explicit_retry() {
+        let mut cursor = cursor();
+        let leaf = occurrence_leaf(2, "invoke apply-charge", 3, 0);
+        let key = node_attempt_idempotency_key("run-idem", &cursor.source, &leaf).unwrap();
+        let key_sha256 = idempotency_key_sha256(&key).unwrap();
+        assert_ne!(key_sha256, key);
+        assert_eq!(key_sha256.len(), 64);
+
+        cursor
+            .begin_leaf(
+                leaf.clone(),
+                EffectContract::DeclaredIdempotent {
+                    key_sha256: key_sha256.clone(),
+                },
+            )
+            .unwrap();
+        let encoded = serde_json::to_vec(&cursor).unwrap();
+        let resumed: LeafContinuation = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            resumed.resume_disposition(false).unwrap(),
+            ResumeDisposition::RetryWithDeclaredIdempotencyKey { key_sha256 }
+        );
+        let resumed_key = node_attempt_idempotency_key(
+            "run-idem",
+            &resumed.source,
+            &resumed.in_flight.unwrap().leaf,
+        )
+        .unwrap();
+        assert_eq!(key, resumed_key);
+    }
+
+    #[test]
+    fn idempotency_key_validation_blocks_injection_and_unbounded_values() {
+        assert!(validate_idempotency_key(&"a".repeat(MAX_IDEMPOTENCY_KEY_LEN)).is_ok());
+        assert!(validate_idempotency_key("run:1.step_2-leaf").is_ok());
+        for bad in [
+            "",
+            "has space",
+            "line1\r\nX-Injected: true",
+            "line1\nX-Injected: true",
+            "nul\0byte",
+            "unicode-\u{00e9}",
+        ] {
+            assert!(validate_idempotency_key(bad).is_err(), "accepted {bad:?}");
+        }
+        assert!(validate_idempotency_key(&"k".repeat(MAX_IDEMPOTENCY_KEY_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn node_attempt_key_separates_nested_call_and_loop_dynamic_paths() {
+        let cursor = cursor();
+        let mut first = occurrence_leaf(2, "invoke deploy", 3, 0);
+        first.dynamic_path.push(DynamicFrameIdentity {
+            kind: DynamicFrameKind::Call,
+            site: site(0, "call deploy-service"),
+            ordinal: 0,
+        });
+        let mut second_call = first.clone();
+        second_call.dynamic_path[1].ordinal = 1;
+        let mut second_iter = first.clone();
+        second_iter.dynamic_path[0].ordinal = 1;
+
+        let k0 = node_attempt_idempotency_key("run-x", &cursor.source, &first).unwrap();
+        let k_call = node_attempt_idempotency_key("run-x", &cursor.source, &second_call).unwrap();
+        let k_iter = node_attempt_idempotency_key("run-x", &cursor.source, &second_iter).unwrap();
+        assert_ne!(k0, k_call);
+        assert_ne!(k0, k_iter);
+        assert_ne!(k_call, k_iter);
     }
 }

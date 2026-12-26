@@ -12,6 +12,12 @@ use crate::ast::{InputDeclaration, Program, Step, StepKind, Trigger};
 use crate::parser::{logical_lines, parse, strip_comment};
 use std::collections::HashMap;
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Why a program was not formatted. Text is returned only when the output keeps the
@@ -46,6 +52,502 @@ impl std::error::Error for FormatError {}
 /// meaning as the input.
 pub fn format_program(source: &str) -> Result<String, FormatError> {
     format_with(source, canonical_layout)
+}
+
+/// Number of unchanged context lines around each hunk in [`format_diff`].
+const DIFF_CONTEXT: usize = 3;
+
+/// Maximum DP cell count for the exact LCS diff before falling back to a single
+/// replace hunk over the differing middle slice.
+const MAX_LCS_CELLS: usize = 250_000;
+
+/// Returns a unified diff between `original` and `formatted`, or an empty string when
+/// both texts are identical.
+pub fn format_diff(original: &str, formatted: &str) -> String {
+    format_diff_labeled("original", "formatted", original, formatted)
+}
+
+/// Returns a unified diff between `original` and `formatted` with caller-supplied
+/// header labels (for example, file paths for `execute fmt --diff`), or an empty string
+/// when both texts are identical. Line endings and missing final newlines are preserved
+/// in the comparison so CRLF-to-LF and trailing-newline fixes remain visible.
+pub fn format_diff_labeled(
+    original_label: &str,
+    formatted_label: &str,
+    original: &str,
+    formatted: &str,
+) -> String {
+    if original == formatted {
+        return String::new();
+    }
+    let old: Vec<&str> = original.split_inclusive('\n').collect();
+    let new: Vec<&str> = formatted.split_inclusive('\n').collect();
+
+    let mut prefix = 0;
+    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old.len() - prefix
+        && suffix < new.len() - prefix
+        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mut ops = Vec::with_capacity(old.len().max(new.len()));
+    for index in 0..prefix {
+        ops.push(DiffOp::Equal {
+            old_line: index,
+            new_line: index,
+        });
+    }
+    let old_mid = &old[prefix..old.len() - suffix];
+    let new_mid = &new[prefix..new.len() - suffix];
+    diff_middle(old_mid, new_mid, prefix, prefix, &mut ops);
+    let old_tail = old.len() - suffix;
+    let new_tail = new.len() - suffix;
+    for offset in 0..suffix {
+        ops.push(DiffOp::Equal {
+            old_line: old_tail + offset,
+            new_line: new_tail + offset,
+        });
+    }
+
+    render_unified_diff(original_label, formatted_label, &old, &new, &ops)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DiffOp {
+    Equal { old_line: usize, new_line: usize },
+    Delete { old_line: usize, new_line: usize },
+    Insert { old_line: usize, new_line: usize },
+}
+
+impl DiffOp {
+    fn is_change(self) -> bool {
+        !matches!(self, Self::Equal { .. })
+    }
+
+    fn positions(self) -> (usize, usize) {
+        match self {
+            Self::Equal { old_line, new_line }
+            | Self::Delete { old_line, new_line }
+            | Self::Insert { old_line, new_line } => (old_line, new_line),
+        }
+    }
+}
+
+fn diff_middle(
+    old_mid: &[&str],
+    new_mid: &[&str],
+    old_base: usize,
+    new_base: usize,
+    ops: &mut Vec<DiffOp>,
+) {
+    let m = old_mid.len();
+    let n = new_mid.len();
+    if m == 0 {
+        for j in 0..n {
+            ops.push(DiffOp::Insert {
+                old_line: old_base,
+                new_line: new_base + j,
+            });
+        }
+        return;
+    }
+    if n == 0 {
+        for i in 0..m {
+            ops.push(DiffOp::Delete {
+                old_line: old_base + i,
+                new_line: new_base,
+            });
+        }
+        return;
+    }
+    let use_lcs = m.checked_mul(n).is_some_and(|cells| cells <= MAX_LCS_CELLS);
+    if !use_lcs {
+        for i in 0..m {
+            ops.push(DiffOp::Delete {
+                old_line: old_base + i,
+                new_line: new_base,
+            });
+        }
+        for j in 0..n {
+            ops.push(DiffOp::Insert {
+                old_line: old_base + m,
+                new_line: new_base + j,
+            });
+        }
+        return;
+    }
+
+    let width = n + 1;
+    let mut table = vec![0u32; (m + 1) * width];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            table[i * width + j] = if old_mid[i] == new_mid[j] {
+                table[(i + 1) * width + (j + 1)] + 1
+            } else {
+                table[(i + 1) * width + j].max(table[i * width + (j + 1)])
+            };
+        }
+    }
+
+    let (mut i, mut j) = (0, 0);
+    while i < m && j < n {
+        if old_mid[i] == new_mid[j] {
+            ops.push(DiffOp::Equal {
+                old_line: old_base + i,
+                new_line: new_base + j,
+            });
+            i += 1;
+            j += 1;
+        } else if table[(i + 1) * width + j] >= table[i * width + (j + 1)] {
+            ops.push(DiffOp::Delete {
+                old_line: old_base + i,
+                new_line: new_base + j,
+            });
+            i += 1;
+        } else {
+            ops.push(DiffOp::Insert {
+                old_line: old_base + i,
+                new_line: new_base + j,
+            });
+            j += 1;
+        }
+    }
+    while i < m {
+        ops.push(DiffOp::Delete {
+            old_line: old_base + i,
+            new_line: new_base + j,
+        });
+        i += 1;
+    }
+    while j < n {
+        ops.push(DiffOp::Insert {
+            old_line: old_base + i,
+            new_line: new_base + j,
+        });
+        j += 1;
+    }
+}
+
+fn render_unified_diff(
+    original_label: &str,
+    formatted_label: &str,
+    old: &[&str],
+    new: &[&str],
+    ops: &[DiffOp],
+) -> String {
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0;
+    while index < ops.len() {
+        if !ops[index].is_change() {
+            index += 1;
+            continue;
+        }
+        let start = index.saturating_sub(DIFF_CONTEXT);
+        let mut last_change = index;
+        index += 1;
+        while index < ops.len() {
+            if ops[index].is_change() {
+                last_change = index;
+            } else if index - last_change > DIFF_CONTEXT * 2 {
+                break;
+            }
+            index += 1;
+        }
+        let end = (last_change + DIFF_CONTEXT + 1).min(ops.len());
+        hunks.push((start, end));
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("--- {original_label}\n+++ {formatted_label}\n"));
+    for (start, end) in hunks {
+        let slice = &ops[start..end];
+        let old_count = slice
+            .iter()
+            .filter(|op| matches!(op, DiffOp::Equal { .. } | DiffOp::Delete { .. }))
+            .count();
+        let new_count = slice
+            .iter()
+            .filter(|op| matches!(op, DiffOp::Equal { .. } | DiffOp::Insert { .. }))
+            .count();
+        let (first_old, first_new) = slice[0].positions();
+        let old_start = if old_count == 0 {
+            first_old
+        } else {
+            first_old + 1
+        };
+        let new_start = if new_count == 0 {
+            first_new
+        } else {
+            first_new + 1
+        };
+        out.push_str(&format!(
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+        ));
+        for op in slice {
+            match *op {
+                DiffOp::Equal { old_line, .. } => push_diff_line(&mut out, ' ', old[old_line]),
+                DiffOp::Delete { old_line, .. } => push_diff_line(&mut out, '-', old[old_line]),
+                DiffOp::Insert { new_line, .. } => push_diff_line(&mut out, '+', new[new_line]),
+            }
+        }
+    }
+    out
+}
+
+fn push_diff_line(out: &mut String, marker: char, line: &str) {
+    out.push(marker);
+    out.push_str(line);
+    if !line.ends_with('\n') {
+        out.push_str("\n\\ No newline at end of file\n");
+    }
+}
+
+/// Builds a single LSP `TextEdit` replacing `source` with its canonical layout.
+///
+/// Returns `Ok(None)` when `source` is already canonical, `Ok(Some(edit))` with a
+/// UTF-16 `TextEdit` object (`{ "range": { "start", "end" }, "newText" }`) when formatting
+/// changes the document, and `Err(FormatError)` when the input does not parse or
+/// formatting would change meaning.
+pub fn full_document_text_edit(source: &str) -> Result<Option<serde_json::Value>, FormatError> {
+    let formatted = format_program(source)?;
+    if formatted == source {
+        return Ok(None);
+    }
+    let (end_line, end_character) = end_position_utf16(source);
+    Ok(Some(serde_json::json!({
+        "range": {
+            "start": { "line": 0, "character": 0 },
+            "end": { "line": end_line, "character": end_character }
+        },
+        "newText": formatted
+    })))
+}
+
+fn end_position_utf16(source: &str) -> (usize, usize) {
+    let line = source.bytes().filter(|byte| *byte == b'\n').count();
+    let tail = source.rsplit_once('\n').map_or(source, |(_, rest)| rest);
+    (line, tail.encode_utf16().count())
+}
+
+/// Per-file outcome returned by [`format_check_paths`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathFormatStatus {
+    /// The file was already in the canonical layout.
+    Unchanged,
+    /// The file differs from the canonical layout and was left untouched.
+    NeedsFormat { diff: String },
+    /// The file differed from the canonical layout and was rewritten in place.
+    Formatted { diff: String },
+    /// The file could not be read, parsed, safely formatted, or written.
+    Error(String),
+}
+
+/// Result for one path processed by [`format_check_paths`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathFormatResult {
+    pub path: PathBuf,
+    pub status: PathFormatStatus,
+}
+
+/// Aggregate result for a batch of files checked or formatted by [`format_check_paths`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FormatCheckReport {
+    pub results: Vec<PathFormatResult>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FormatCheckReport {
+    /// Paths whose contents differed from the canonical layout (whether written or not).
+    pub fn changed_paths(&self) -> Vec<&Path> {
+        self.results
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.status,
+                    PathFormatStatus::NeedsFormat { .. } | PathFormatStatus::Formatted { .. }
+                )
+            })
+            .map(|entry| entry.path.as_path())
+            .collect()
+    }
+
+    /// Paths that still require formatting because `write_in_place` was `false`.
+    pub fn unformatted_paths(&self) -> Vec<&Path> {
+        self.results
+            .iter()
+            .filter(|entry| matches!(entry.status, PathFormatStatus::NeedsFormat { .. }))
+            .map(|entry| entry.path.as_path())
+            .collect()
+    }
+
+    /// Paths that failed to read, parse, format, or write.
+    pub fn errors(&self) -> Vec<(&Path, &str)> {
+        self.results
+            .iter()
+            .filter_map(|entry| match &entry.status {
+                PathFormatStatus::Error(message) => Some((entry.path.as_path(), message.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether every file parsed cleanly and is now in canonical layout.
+    pub fn all_clean(&self) -> bool {
+        self.results.iter().all(|entry| {
+            matches!(
+                entry.status,
+                PathFormatStatus::Unchanged | PathFormatStatus::Formatted { .. }
+            )
+        })
+    }
+
+    /// Exit code matching `execute fmt`: `0` when all files are clean, `1` otherwise.
+    pub fn exit_code(&self) -> i32 {
+        if self.all_clean() {
+            0
+        } else {
+            1
+        }
+    }
+}
+
+/// Checks (and optionally rewrites in place) each program file in `paths`.
+///
+/// Suitable for `execute fmt --check`, `execute fmt --diff`, and `execute fmt -w`.
+/// Unparseable files and files whose meaning would change are never modified and are
+/// reported as [`PathFormatStatus::Error`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn format_check_paths<P: AsRef<Path>>(paths: &[P], write_in_place: bool) -> FormatCheckReport {
+    let mut results = Vec::with_capacity(paths.len());
+    for raw_path in paths {
+        let path = raw_path.as_ref();
+        let path_buf = path.to_path_buf();
+        let source = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                results.push(PathFormatResult {
+                    path: path_buf,
+                    status: PathFormatStatus::Error(format!(
+                        "could not read workflow {}: {error}",
+                        path.display()
+                    )),
+                });
+                continue;
+            }
+        };
+        let formatted = match format_program(&source) {
+            Ok(text) => text,
+            Err(error) => {
+                results.push(PathFormatResult {
+                    path: path_buf,
+                    status: PathFormatStatus::Error(format!("{}: {error}", path.display())),
+                });
+                continue;
+            }
+        };
+        if formatted == source {
+            results.push(PathFormatResult {
+                path: path_buf,
+                status: PathFormatStatus::Unchanged,
+            });
+            continue;
+        }
+        let label = path.display().to_string();
+        let diff = format_diff_labeled(&label, &label, &source, &formatted);
+        if write_in_place {
+            if let Err(error) = write_file_atomically(path, formatted.as_bytes()) {
+                results.push(PathFormatResult {
+                    path: path_buf,
+                    status: PathFormatStatus::Error(error),
+                });
+                continue;
+            }
+            results.push(PathFormatResult {
+                path: path_buf,
+                status: PathFormatStatus::Formatted { diff },
+            });
+        } else {
+            results.push(PathFormatResult {
+                path: path_buf,
+                status: PathFormatStatus::NeedsFormat { diff },
+            });
+        }
+    }
+    FormatCheckReport { results }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<(), String> {
+    if path.file_name().is_none() {
+        return Err(format!("output path {} must name a file", path.display()));
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let existing_permissions = fs::metadata(path).ok().map(|meta| meta.permissions());
+    let mut temporary_path = None;
+    let mut temporary_file = None;
+    for attempt in 0..100u32 {
+        let candidate = parent.join(format!(
+            ".execute-fmt-{}.{}.tmp",
+            std::process::id(),
+            attempt
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                temporary_path = Some(candidate);
+                temporary_file = Some(file);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "creating temporary output beside {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let Some(temporary_path) = temporary_path else {
+        return Err(format!(
+            "could not allocate a unique temporary output file beside {}",
+            path.display()
+        ));
+    };
+    let result = (|| -> Result<(), String> {
+        let mut file =
+            temporary_file.ok_or_else(|| "temporary output file was not created".to_owned())?;
+        file.write_all(contents)
+            .map_err(|error| format!("writing temporary output for {}: {error}", path.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("syncing temporary output for {}: {error}", path.display()))?;
+        drop(file);
+        if let Some(permissions) = existing_permissions {
+            fs::set_permissions(&temporary_path, permissions).map_err(|error| {
+                format!("preserving permissions for {}: {error}", path.display())
+            })?;
+        }
+        fs::rename(&temporary_path, path)
+            .map_err(|error| format!("replacing {}: {error}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary_path);
+    }
+    result
 }
 
 /// Runs a layout function and returns its text only if it passes the meaning check.
@@ -88,7 +590,8 @@ fn canonical_layout(source: &str) -> Result<String, FormatError> {
 
     let physical: Vec<&str> = source.lines().collect();
     let mut rows = Vec::with_capacity(physical.len());
-    let mut owner_depth = 0;
+    let mut owner_depth = 0usize;
+    let mut bracket_depth = 0usize;
     let mut index = 0;
     while index < physical.len() {
         let line = physical[index];
@@ -104,15 +607,29 @@ fn canonical_layout(source: &str) -> Result<String, FormatError> {
             rows.push(Row::Comment(line.trim_start()));
             continue;
         }
+        let opens_raw_block = code.trim_end().ends_with(" \"\"\"");
+        let bracket_code = if opens_raw_block {
+            let trimmed = code.trim_end();
+            &trimmed[..trimmed.len() - 3]
+        } else {
+            code
+        };
+        let (leading_closers, delta) = count_brackets(bracket_code);
         // A line the statement splitter started is a statement at its block depth. Any
-        // other code line continues the bracketed statement above it.
+        // other code line continues the bracketed statement above it, aligning nested
+        // elements by bracket depth and closing brackets with their opener.
         let indent = match depths.get(&number) {
             Some(&depth) => {
                 owner_depth = depth;
+                bracket_depth = 0;
                 depth * INDENT_WIDTH
+            }
+            None if bracket_depth > 0 => {
+                (owner_depth + bracket_depth.saturating_sub(leading_closers)) * INDENT_WIDTH
             }
             None => (owner_depth + 1) * INDENT_WIDTH,
         };
+        bracket_depth = (bracket_depth as i64 + delta).max(0) as usize;
         // A line with a trailing comment keeps its bytes after the indent, so the comment's
         // own whitespace survives. Only a line without a comment loses trailing whitespace.
         let body = line.trim_start_matches(' ');
@@ -124,7 +641,7 @@ fn canonical_layout(source: &str) -> Result<String, FormatError> {
         rows.push(Row::Code { indent, text });
         // A line ending in ` """` opens a raw block that runs to a line holding only `"""`.
         // The parser reads that block verbatim, so its lines must not change at all.
-        if code.trim_end().ends_with(" \"\"\"") {
+        if opens_raw_block {
             while index < physical.len() {
                 let body = physical[index];
                 index += 1;
@@ -198,6 +715,50 @@ fn block_depths(statements: &[crate::parser::LogicalLine]) -> HashMap<usize, usi
         open.push(statement.indent);
     }
     depths
+}
+
+/// Counts leading closing brackets (`]`/`}`) before the first non-whitespace token and
+/// the net bracket/brace delta outside double-quoted strings. Input must already have
+/// comments (and any trailing raw-block `"""` opener) stripped.
+fn count_brackets(code: &str) -> (usize, i64) {
+    let mut leading_closers = 0usize;
+    let mut still_leading = true;
+    let mut delta = 0i64;
+    let mut quoted = false;
+    let mut escaped = false;
+    for byte in code.bytes() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => {
+                still_leading = false;
+                quoted = true;
+            }
+            b' ' | b'\t' => {}
+            b']' | b'}' => {
+                if still_leading {
+                    leading_closers += 1;
+                }
+                delta -= 1;
+            }
+            b'[' | b'{' => {
+                still_leading = false;
+                delta += 1;
+            }
+            _ => {
+                still_leading = false;
+            }
+        }
+    }
+    (leading_closers, delta)
 }
 
 /// Diagnostic for the corpus test: the first line where the span-free renderings of the
@@ -451,5 +1012,63 @@ mod tests {
     fn an_invalid_input_is_refused_not_reshaped() {
         let result = format_program("run printf with values [\"a\"\n");
         assert!(matches!(result, Err(FormatError::Input(_))), "{result:?}");
+    }
+
+    #[test]
+    fn aligns_nested_multiline_brackets_and_closing_delimiters() {
+        let source = "accept live as boolean with default false\n\
+                      if live is true\n\
+                      \x20\x20\x20\x20use value [\n\
+                      \"a\",\n\
+                      {\n\
+                      \"k\": \"v\"\n\
+                      }\n\
+                      \x20\x20\x20\x20\x20\x20]\n";
+        let expected = "accept live as boolean with default false\n\
+                        if live is true\n\
+                        \x20\x20use value [\n\
+                        \x20\x20\x20\x20\"a\",\n\
+                        \x20\x20\x20\x20{\n\
+                        \x20\x20\x20\x20\x20\x20\"k\": \"v\"\n\
+                        \x20\x20\x20\x20}\n\
+                        \x20\x20]\n";
+        let once = formatted(source);
+        assert_eq!(once, expected);
+        assert_eq!(formatted(&once), once);
+    }
+
+    #[test]
+    fn format_diff_reports_empty_when_equal_and_unified_hunks_when_changed() {
+        assert_eq!(format_diff("run \"true\"\n", "run \"true\"\n"), "");
+        let diff = format_diff("a\n\nb\n", "a\nb\n");
+        assert!(diff.contains("--- original\n+++ formatted\n"), "{diff}");
+        assert!(diff.contains("@@ -1,3 +1,2 @@\n"), "{diff}");
+        assert!(diff.contains("-\n"), "{diff}");
+        let eof_diff = format_diff("run \"true\"", "run \"true\"\n");
+        assert!(eof_diff.contains("No newline at end of file"), "{eof_diff}");
+        let crlf_diff = format_diff("run \"true\"\r\n", "run \"true\"\n");
+        assert!(crlf_diff.contains("-run \"true\"\r\n"), "{crlf_diff}");
+        assert!(crlf_diff.contains("+run \"true\"\n"), "{crlf_diff}");
+    }
+
+    #[test]
+    fn full_document_text_edit_uses_utf16_end_position_and_skips_clean_input() {
+        assert_eq!(full_document_text_edit("run \"true\"\n"), Ok(None));
+        let source = "use value \"😀\"   ";
+        let edit = full_document_text_edit(source)
+            .expect("edit should succeed")
+            .expect("unformatted input should yield an edit");
+        assert_eq!(edit["range"]["start"]["line"], 0);
+        assert_eq!(edit["range"]["start"]["character"], 0);
+        assert_eq!(edit["range"]["end"]["line"], 0);
+        assert_eq!(
+            edit["range"]["end"]["character"],
+            source.encode_utf16().count()
+        );
+        assert_eq!(edit["newText"], "use value \"😀\"\n");
+        assert!(matches!(
+            full_document_text_edit("run \"printf\" with values [\"a\"\n"),
+            Err(FormatError::Input(_))
+        ));
     }
 }

@@ -1,0 +1,511 @@
+{
+  "name": "apt.ensure",
+  "description": "Plans Debian and Ubuntu package installs from dpkg status fixtures or dpkg-query output, waits on dpkg and apt lock files with timeout, applies an explicit conffile_policy, and parses optional apt-get -s simulation output.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "packages": {
+      "type": "list",
+      "items": "string",
+      "description": "Debian package specs (name[:arch][=version]) that must be installed."
+    },
+    "root": {
+      "type": "string",
+      "description": "Absolute path to a fixture root whose var/lib/dpkg/status file is read; mutually exclusive with status_raw and installed."
+    },
+    "status_raw": {
+      "type": "string",
+      "description": "Raw dpkg-query -W -f output to parse instead of reading disk; mutually exclusive with root and installed."
+    },
+    "installed": {
+      "type": "list",
+      "items": "string",
+      "description": "Pre-fetched installed package specs; mutually exclusive with root and status_raw."
+    },
+    "simulate_raw": {
+      "type": "string",
+      "description": "Optional raw apt-get -s install stdout to parse into the typed plan and check for removals or errors."
+    },
+    "conffile_policy": {
+      "type": "string",
+      "enum": [
+        "keep_old",
+        "install_new"
+      ],
+      "description": "Policy for modified dpkg conffiles (keep_old emits --force-confold; install_new emits --force-confnew); defaults to keep_old."
+    },
+    "allow_removals": {
+      "type": "boolean",
+      "description": "Allow simulated plans that remove packages; defaults to false."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Return the computed plan and argv without executing privileged apt-get commands; defaults to true."
+    },
+    "lock_path": {
+      "type": "string",
+      "description": "Optional absolute path to a dpkg or apt lock file to wait on; mutually exclusive with lock_paths."
+    },
+    "lock_paths": {
+      "type": "list",
+      "items": "string",
+      "description": "Optional absolute paths to dpkg and apt lock files to wait on; mutually exclusive with lock_path."
+    },
+    "lock_timeout_ms": {
+      "type": "integer",
+      "description": "Maximum milliseconds to wait for lock files to clear, up to 900000; defaults to 0."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "apt.ensure"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "planned",
+            "lock_timeout",
+            "dpkg_configure_needed",
+            "held",
+            "unknown_package",
+            "removal_refused",
+            "failed"
+          ]
+        },
+        "conffile_policy": {
+          "type": "text",
+          "enum": [
+            "keep_old",
+            "install_new"
+          ]
+        },
+        "to_install": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "already": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "needs_configure": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "removals": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "plan": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "name": {
+                "type": "text"
+              },
+              "from": {
+                "type": "text",
+                "nullable": true
+              },
+              "to": {
+                "type": "text",
+                "nullable": true
+              },
+              "action": {
+                "type": "text"
+              }
+            },
+            "required": [
+              "name",
+              "from",
+              "to",
+              "action"
+            ]
+          }
+        },
+        "query_argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          },
+          "nullable": true
+        },
+        "simulate_argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          },
+          "nullable": true
+        },
+        "install_argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          },
+          "nullable": true
+        },
+        "configure_argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          },
+          "nullable": true
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "lock_path": {
+          "type": "text",
+          "nullable": true
+        },
+        "waited_ms": {
+          "type": "integer"
+        },
+        "error": {
+          "type": "text",
+          "nullable": true
+        }
+      },
+      "required": [
+        "outcome",
+        "conffile_policy",
+        "to_install",
+        "already",
+        "needs_configure",
+        "removals",
+        "plan",
+        "query_argv",
+        "simulate_argv",
+        "install_argv",
+        "configure_argv",
+        "changed",
+        "dry_run",
+        "lock_path",
+        "waited_ms",
+        "error"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "package.install"
+    ],
+    "effects": [
+      "filesystem.read",
+      "package.install"
+    ],
+    "ports": {
+      "inputs": {
+        "packages": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "root": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "status_raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "installed": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "simulate_raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "conffile_policy": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "keep_old",
+              "install_new"
+            ]
+          },
+          "delivery": "single"
+        },
+        "allow_removals": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "lock_path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "lock_paths": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "lock_timeout_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "planned",
+                  "lock_timeout",
+                  "dpkg_configure_needed",
+                  "held",
+                  "unknown_package",
+                  "removal_refused",
+                  "failed"
+                ]
+              },
+              "conffile_policy": {
+                "type": "text",
+                "enum": [
+                  "keep_old",
+                  "install_new"
+                ]
+              },
+              "to_install": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "already": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "needs_configure": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "removals": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "plan": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "name": {
+                      "type": "text"
+                    },
+                    "from": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "to": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "action": {
+                      "type": "text"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "from",
+                    "to",
+                    "action"
+                  ]
+                }
+              },
+              "query_argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                },
+                "nullable": true
+              },
+              "simulate_argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                },
+                "nullable": true
+              },
+              "install_argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                },
+                "nullable": true
+              },
+              "configure_argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                },
+                "nullable": true
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "lock_path": {
+                "type": "text",
+                "nullable": true
+              },
+              "waited_ms": {
+                "type": "integer"
+              },
+              "error": {
+                "type": "text",
+                "nullable": true
+              }
+            },
+            "required": [
+              "outcome",
+              "conffile_policy",
+              "to_install",
+              "already",
+              "needs_configure",
+              "removals",
+              "plan",
+              "query_argv",
+              "simulate_argv",
+              "install_argv",
+              "configure_argv",
+              "changed",
+              "dry_run",
+              "lock_path",
+              "waited_ms",
+              "error"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "apt ensure",
+    "ensure apt packages"
+  ],
+  "examples": [
+    {
+      "program": "run apt.ensure with packages [\"curl\", \"git\"] and status_raw \"git\\tamd64\\tinstall ok installed\\t1:2.43.0-1ubuntu7.1\\n\" and conffile_policy \"keep_old\" as result",
+      "expected_output": {
+        "outcome": "planned",
+        "conffile_policy": "keep_old",
+        "to_install": [
+          "curl"
+        ],
+        "already": [
+          "git"
+        ],
+        "needs_configure": [],
+        "removals": [],
+        "plan": [],
+        "query_argv": [
+          "dpkg-query",
+          "-W",
+          "-f=${Package}\\t${Architecture}\\t${Status}\\t${Version}\\n",
+          "--",
+          "curl",
+          "git"
+        ],
+        "simulate_argv": [
+          "apt-get",
+          "install",
+          "--simulate",
+          "--no-install-recommends",
+          "-y",
+          "--",
+          "curl"
+        ],
+        "install_argv": [
+          "apt-get",
+          "-o",
+          "DPkg::Lock::Timeout=0",
+          "-o",
+          "Dpkg::Options::=--force-confold",
+          "install",
+          "--no-install-recommends",
+          "-y",
+          "--",
+          "curl"
+        ],
+        "configure_argv": null,
+        "changed": true,
+        "dry_run": true,
+        "lock_path": null,
+        "waited_ms": 0,
+        "error": null
+      }
+    }
+  ]
+}

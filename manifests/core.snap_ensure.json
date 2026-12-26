@@ -1,0 +1,296 @@
+{
+  "name": "snap.ensure",
+  "description": "Plans snap install and remove operations against installed snap names or raw snap list --color=never output, emitting exact snap install and snap remove argv vectors.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "present": {
+      "type": "list",
+      "items": "string",
+      "description": "Snap package names that must be installed."
+    },
+    "absent": {
+      "type": "list",
+      "items": "string",
+      "description": "Snap package names that must be removed."
+    },
+    "installed": {
+      "type": "list",
+      "items": "string",
+      "description": "Pre-fetched installed snap names; mutually exclusive with raw."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Raw snap list --color=never stdout to parse for installed snaps; mutually exclusive with installed."
+    },
+    "channel": {
+      "type": "string",
+      "description": "Optional snap tracking channel (such as latest/stable) applied to planned installs."
+    },
+    "classic": {
+      "type": "boolean",
+      "description": "Pass --classic on planned snap install invocations; defaults to false."
+    },
+    "purge": {
+      "type": "boolean",
+      "description": "Pass --purge on planned snap remove invocations; defaults to false."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Return the computed plan and argv without executing snap commands; defaults to true."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "snap.ensure"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "planned"
+          ]
+        },
+        "to_install": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "to_remove": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "already": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "install_argvs": {
+          "type": "list",
+          "items": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          }
+        },
+        "remove_argvs": {
+          "type": "list",
+          "items": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          }
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "outcome",
+        "to_install",
+        "to_remove",
+        "already",
+        "install_argvs",
+        "remove_argvs",
+        "changed",
+        "dry_run"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "package.install"
+    ],
+    "effects": [
+      "filesystem.read",
+      "package.install"
+    ],
+    "ports": {
+      "inputs": {
+        "present": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "absent": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "installed": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "channel": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "classic": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "purge": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "planned"
+                ]
+              },
+              "to_install": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "to_remove": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "already": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "install_argvs": {
+                "type": "list",
+                "items": {
+                  "type": "list",
+                  "items": {
+                    "type": "text"
+                  }
+                }
+              },
+              "remove_argvs": {
+                "type": "list",
+                "items": {
+                  "type": "list",
+                  "items": {
+                    "type": "text"
+                  }
+                }
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "outcome",
+              "to_install",
+              "to_remove",
+              "already",
+              "install_argvs",
+              "remove_argvs",
+              "changed",
+              "dry_run"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "snap ensure",
+    "ensure snap packages"
+  ],
+  "examples": [
+    {
+      "program": "run snap.ensure with present [\"firefox\", \"jq\"] and absent [\"vlc\"] and installed [\"firefox\"] and channel \"latest/stable\" as result",
+      "expected_output": {
+        "outcome": "planned",
+        "to_install": [
+          "jq"
+        ],
+        "to_remove": [],
+        "already": [
+          "firefox",
+          "vlc"
+        ],
+        "install_argvs": [
+          [
+            "snap",
+            "install",
+            "--channel=latest/stable",
+            "--",
+            "jq"
+          ]
+        ],
+        "remove_argvs": [],
+        "changed": true,
+        "dry_run": true
+      }
+    }
+  ]
+}

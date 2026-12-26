@@ -1,0 +1,311 @@
+{
+  "name": "apt.policy",
+  "description": "Parses apt-cache policy output into typed installed, candidate, pin, and version-table records and emits the exact apt-cache policy argv.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "raw": {
+      "type": "string",
+      "description": "Raw apt-cache policy stdout to parse."
+    },
+    "packages": {
+      "type": "list",
+      "items": "string",
+      "description": "Optional Debian package specs used to construct the apt-cache policy argv."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "apt.policy"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "entries": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "name": {
+                "type": "text"
+              },
+              "installed": {
+                "type": "text",
+                "nullable": true
+              },
+              "candidate": {
+                "type": "text",
+                "nullable": true
+              },
+              "pin": {
+                "type": "text",
+                "nullable": true
+              },
+              "versions": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "version": {
+                      "type": "text"
+                    },
+                    "priority": {
+                      "type": "integer"
+                    },
+                    "installed": {
+                      "type": "boolean"
+                    },
+                    "sources": {
+                      "type": "list",
+                      "items": {
+                        "type": "record",
+                        "fields": {
+                          "priority": {
+                            "type": "integer"
+                          },
+                          "source": {
+                            "type": "text"
+                          }
+                        },
+                        "required": [
+                          "priority",
+                          "source"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "priority",
+                    "installed",
+                    "sources"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "name",
+              "installed",
+              "candidate",
+              "pin",
+              "versions"
+            ]
+          }
+        },
+        "count": {
+          "type": "integer"
+        },
+        "missing": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          },
+          "nullable": true
+        }
+      },
+      "required": [
+        "entries",
+        "count",
+        "missing",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "package.query"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "packages": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "entries": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "name": {
+                      "type": "text"
+                    },
+                    "installed": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "candidate": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "pin": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "versions": {
+                      "type": "list",
+                      "items": {
+                        "type": "record",
+                        "fields": {
+                          "version": {
+                            "type": "text"
+                          },
+                          "priority": {
+                            "type": "integer"
+                          },
+                          "installed": {
+                            "type": "boolean"
+                          },
+                          "sources": {
+                            "type": "list",
+                            "items": {
+                              "type": "record",
+                              "fields": {
+                                "priority": {
+                                  "type": "integer"
+                                },
+                                "source": {
+                                  "type": "text"
+                                }
+                              },
+                              "required": [
+                                "priority",
+                                "source"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "version",
+                          "priority",
+                          "installed",
+                          "sources"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "installed",
+                    "candidate",
+                    "pin",
+                    "versions"
+                  ]
+                }
+              },
+              "count": {
+                "type": "integer"
+              },
+              "missing": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                },
+                "nullable": true
+              }
+            },
+            "required": [
+              "entries",
+              "count",
+              "missing",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "apt policy",
+    "apt cache policy"
+  ],
+  "examples": [
+    {
+      "program": "run apt.policy with packages [\"curl\"] and raw \"curl:\\n  Installed: 8.5.0-2ubuntu10.3\\n  Candidate: 8.5.0-2ubuntu10.4\\n  Version table:\\n     8.5.0-2ubuntu10.4 500\\n        500 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages\\n *** 8.5.0-2ubuntu10.3 500\\n        100 /var/lib/dpkg/status\" as result",
+      "expected_output": {
+        "entries": [
+          {
+            "name": "curl",
+            "installed": "8.5.0-2ubuntu10.3",
+            "candidate": "8.5.0-2ubuntu10.4",
+            "pin": null,
+            "versions": [
+              {
+                "version": "8.5.0-2ubuntu10.4",
+                "priority": 500,
+                "installed": false,
+                "sources": [
+                  {
+                    "priority": 500,
+                    "source": "http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages"
+                  }
+                ]
+              },
+              {
+                "version": "8.5.0-2ubuntu10.3",
+                "priority": 500,
+                "installed": true,
+                "sources": [
+                  {
+                    "priority": 100,
+                    "source": "/var/lib/dpkg/status"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "count": 1,
+        "missing": [],
+        "argv": [
+          "apt-cache",
+          "policy",
+          "--",
+          "curl"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,189 @@
+{
+  "name": "snap.list",
+  "description": "Parses snap list --color=never output into typed snap package records and emits the exact snap list argv.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "raw": {
+      "type": "string",
+      "description": "Raw snap list --color=never stdout to parse."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "snap.list"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "snaps": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "name": {
+                "type": "text"
+              },
+              "version": {
+                "type": "text"
+              },
+              "rev": {
+                "type": "text"
+              },
+              "tracking": {
+                "type": "text"
+              },
+              "publisher": {
+                "type": "text"
+              },
+              "notes": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "rev",
+              "tracking",
+              "publisher",
+              "notes"
+            ]
+          }
+        },
+        "count": {
+          "type": "integer"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "snaps",
+        "count",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "package.query"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "snaps": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "name": {
+                      "type": "text"
+                    },
+                    "version": {
+                      "type": "text"
+                    },
+                    "rev": {
+                      "type": "text"
+                    },
+                    "tracking": {
+                      "type": "text"
+                    },
+                    "publisher": {
+                      "type": "text"
+                    },
+                    "notes": {
+                      "type": "list",
+                      "items": {
+                        "type": "text"
+                      }
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "version",
+                    "rev",
+                    "tracking",
+                    "publisher",
+                    "notes"
+                  ]
+                }
+              },
+              "count": {
+                "type": "integer"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "snaps",
+              "count",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "snap list",
+    "list installed snaps"
+  ],
+  "examples": [
+    {
+      "program": "run snap.list with raw \"Name    Version  Rev   Tracking       Publisher  Notes\\nfirefox 125.0-1  4173  latest/stable  mozilla    -\" as result",
+      "expected_output": {
+        "snaps": [
+          {
+            "name": "firefox",
+            "version": "125.0-1",
+            "rev": "4173",
+            "tracking": "latest/stable",
+            "publisher": "mozilla",
+            "notes": []
+          }
+        ],
+        "count": 1,
+        "argv": [
+          "snap",
+          "list",
+          "--color=never"
+        ]
+      }
+    }
+  ]
+}

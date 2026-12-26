@@ -14,7 +14,11 @@ use crate::packages::arch::{
     self, InstalledPackage, ListFilter, ListScope, LockWaitError, LockWaitOutcome, Ownership,
     PackageInfo, PackageSpec, RemoveMode,
 };
-use crate::packages::{parse_package_set, set_delta, PackagesError};
+use crate::packages::{
+    self as deb, parse_package_set, set_delta, AptFailure, Conffile, DpkgRecord,
+    PackageSpec as DebPackageSpec, PackageState, PackageStatus, PackagesError, Plan, PlanAction,
+    SnapSpec,
+};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -29,7 +33,9 @@ const MAX_PACKAGE_SET_BYTES: usize = 1024 * 1024;
 
 fn packages_error(operation: &str, error: PackagesError) -> AppletError {
     match error {
-        PackagesError::DbIo { .. } => failed("io_error", format!("{operation}: {error}")),
+        PackagesError::DbIo { .. } | PackagesError::DebianDbIo { .. } => {
+            failed("io_error", format!("{operation}: {error}"))
+        }
         _ => invalid(format!("{operation}: {error}")),
     }
 }
@@ -782,5 +788,818 @@ pub(super) fn pkg_sync_set(
         "changed": changed,
         "lock_path": lock_path,
         "waited_ms": waited_ms,
+    }))
+}
+
+fn parse_deb_specs(
+    operation: &str,
+    values: &[&str],
+    context: &ExecutionContext<'_>,
+) -> Result<Vec<DebPackageSpec>, AppletError> {
+    let mut specs = Vec::with_capacity(values.len());
+    for (index, raw) in values.iter().enumerate() {
+        checkpoint_work(context, index)?;
+        specs.push(DebPackageSpec::parse(raw).map_err(|error| packages_error(operation, error))?);
+    }
+    Ok(specs)
+}
+
+fn parse_snap_specs(
+    operation: &str,
+    values: &[&str],
+    context: &ExecutionContext<'_>,
+) -> Result<Vec<SnapSpec>, AppletError> {
+    let mut specs = Vec::with_capacity(values.len());
+    for (index, raw) in values.iter().enumerate() {
+        checkpoint_work(context, index)?;
+        specs.push(SnapSpec::parse(raw).map_err(|error| packages_error(operation, error))?);
+    }
+    Ok(specs)
+}
+
+fn format_deb_spec(spec: &DebPackageSpec) -> String {
+    let mut out = match spec.arch() {
+        Some(arch) => format!("{}:{arch}", spec.name()),
+        None => spec.name().to_string(),
+    };
+    if let Some(version) = spec.version() {
+        out.push('=');
+        out.push_str(version);
+    }
+    out
+}
+
+fn check_apt_locks_if_requested(
+    args: &Map<String, Value>,
+    context: &ExecutionContext<'_>,
+) -> Result<(Option<String>, u64, bool, u32), AppletError> {
+    let single = optional_absolute_path(args, "lock_path")?;
+    let multi = optional_string_list(args, "lock_paths", context)?;
+    if single.is_some() && multi.is_some() {
+        return Err(invalid(
+            "args.lock_path and args.lock_paths are mutually exclusive",
+        ));
+    }
+    let timeout_ms = optional_u64(args, "lock_timeout_ms", 0)?;
+    if timeout_ms > MAX_LOCK_TIMEOUT_MS {
+        return Err(invalid(format!(
+            "args.lock_timeout_ms must be at most {MAX_LOCK_TIMEOUT_MS}"
+        )));
+    }
+    let lock_timeout_secs = u32::try_from(timeout_ms.div_ceil(1000)).unwrap_or(u32::MAX);
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(path) = single {
+        paths.push(path.to_path_buf());
+    } else if let Some(list) = multi {
+        for (index, raw) in list.iter().enumerate() {
+            checkpoint_work(context, index)?;
+            if raw.contains('\0') {
+                return Err(invalid(format!(
+                    "args.lock_paths[{index}] cannot contain a NUL byte"
+                )));
+            }
+            let path = Path::new(raw);
+            if !path.is_absolute() {
+                return Err(invalid(format!(
+                    "args.lock_paths[{index}] must be an absolute path"
+                )));
+            }
+            paths.push(path.to_path_buf());
+        }
+    }
+
+    if paths.is_empty() {
+        return Ok((None, 0, false, lock_timeout_secs));
+    }
+    let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    match deb::wait_for_apt_locks(&refs, timeout_ms, LOCK_POLL_INTERVAL, || {
+        context.checkpoint()
+    }) {
+        Ok(LockWaitOutcome::Acquired { path, waited_ms }) => {
+            Ok((Some(path), waited_ms, false, lock_timeout_secs))
+        }
+        Ok(LockWaitOutcome::LockTimeout { path, waited_ms }) => {
+            Ok((Some(path), waited_ms, true, lock_timeout_secs))
+        }
+        Err(LockWaitError::Checkpoint(error)) => Err(error),
+        Err(LockWaitError::Io(error)) => Err(io_error(error, "checking apt/dpkg lock files")),
+    }
+}
+
+fn plan_to_json(plan: &Plan) -> Vec<Value> {
+    plan.lines
+        .iter()
+        .map(|line| {
+            json!({
+                "name": line.name,
+                "from": line.from,
+                "to": line.to,
+                "action": line.action.as_str(),
+            })
+        })
+        .collect()
+}
+
+fn dpkg_record_to_json(record: &DpkgRecord) -> Value {
+    json!({
+        "name": record.name,
+        "architecture": record.architecture,
+        "status": record.status,
+        "version": record.version,
+        "state": record.state_label(),
+        "held": record.is_held(),
+        "section": record.section,
+        "priority": record.priority,
+        "description": record.description,
+        "auto_installed": record.auto_installed,
+    })
+}
+
+/// `apt.ensure`: plans Debian/Ubuntu package installs from `root` (`var/lib/dpkg/status`),
+/// `status_raw` (`dpkg-query -W -f`), or `installed`, checks dpkg/apt locks, enforces
+/// `conffile_policy` (`keep_old` or `install_new`), and parses optional `apt-get -s` output.
+pub(super) fn apt_ensure(
+    args: &Map<String, Value>,
+    _cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let dry_run = optional_bool(args, "dry_run", true)?;
+    let allow_removals = optional_bool(args, "allow_removals", false)?;
+    let policy_str = optional_string(args, "conffile_policy", "keep_old")?;
+    let conffile = match policy_str {
+        "keep_old" => Conffile::KeepOld,
+        "install_new" => Conffile::KeepNew,
+        _ => {
+            return Err(invalid(
+                "args.conffile_policy must be \"keep_old\" or \"install_new\"",
+            ));
+        }
+    };
+    let packages_raw = optional_string_list(args, "packages", context)?.unwrap_or_default();
+    let specs = parse_deb_specs("apt.ensure", &packages_raw, context)?;
+    let root = optional_absolute_path(args, "root")?;
+    let status_raw = optional_present_string(args, "status_raw")?;
+    let installed_raw = optional_string_list(args, "installed", context)?;
+    let simulate_raw = optional_present_string(args, "simulate_raw")?;
+
+    let source_count = usize::from(root.is_some())
+        + usize::from(status_raw.is_some())
+        + usize::from(installed_raw.is_some());
+    if source_count > 1 {
+        return Err(invalid(
+            "args.root, args.status_raw, and args.installed are mutually exclusive",
+        ));
+    }
+
+    let (lock_path, waited_ms, timed_out, lock_timeout_secs) =
+        check_apt_locks_if_requested(args, context)?;
+    if timed_out {
+        let held = lock_path.as_deref().unwrap_or("");
+        return Ok(json!({
+            "outcome": "lock_timeout",
+            "conffile_policy": conffile.policy_name(),
+            "to_install": [],
+            "already": [],
+            "needs_configure": [],
+            "removals": [],
+            "plan": [],
+            "query_argv": null,
+            "simulate_argv": null,
+            "install_argv": null,
+            "configure_argv": null,
+            "changed": false,
+            "dry_run": dry_run,
+            "lock_path": lock_path,
+            "waited_ms": waited_ms,
+            "error": format!("timed out waiting for lock {held:?}"),
+        }));
+    }
+
+    if !dry_run {
+        return Err(failed(
+            "unsupported_operation",
+            "apt.ensure does not execute privileged apt-get commands in-process; pass dry_run: true",
+        ));
+    }
+
+    let statuses: Vec<PackageStatus> = if let Some(root) = root {
+        let records =
+            deb::read_dpkg_status(root).map_err(|error| packages_error("apt.ensure", error))?;
+        let partial: Vec<String> = deb::find_needs_configure(&records)
+            .into_iter()
+            .map(|r| r.name.clone())
+            .collect();
+        if !partial.is_empty() {
+            return Ok(json!({
+                "outcome": "dpkg_configure_needed",
+                "conffile_policy": conffile.policy_name(),
+                "to_install": [],
+                "already": [],
+                "needs_configure": partial,
+                "removals": [],
+                "plan": [],
+                "query_argv": null,
+                "simulate_argv": null,
+                "install_argv": null,
+                "configure_argv": deb::dpkg_configure_all().to_argv(),
+                "changed": false,
+                "dry_run": dry_run,
+                "lock_path": lock_path,
+                "waited_ms": waited_ms,
+                "error": "dpkg has interrupted packages; run dpkg --configure -a",
+            }));
+        }
+        specs
+            .iter()
+            .map(|spec| deb::status_for_spec(&records, spec))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| packages_error("apt.ensure", error))?
+    } else if let Some(raw) = status_raw {
+        deb::parse_query_output(&specs, raw).map_err(|error| packages_error("apt.ensure", error))?
+    } else if let Some(installed) = installed_raw {
+        let installed_specs = parse_deb_specs("apt.ensure", &installed, context)?;
+        specs
+            .iter()
+            .map(|spec| {
+                let matched = installed_specs.iter().find(|inst| {
+                    inst.name() == spec.name()
+                        && spec.arch().is_none_or(|arch| inst.arch() == Some(arch))
+                });
+                let state = match matched {
+                    Some(inst) => PackageState::Installed {
+                        version: inst.version().unwrap_or("installed").to_string(),
+                        held: false,
+                    },
+                    None => PackageState::NotInstalled,
+                };
+                PackageStatus {
+                    spec: spec.clone(),
+                    state,
+                }
+            })
+            .collect()
+    } else {
+        specs
+            .iter()
+            .map(|spec| PackageStatus {
+                spec: spec.clone(),
+                state: PackageState::NotInstalled,
+            })
+            .collect()
+    };
+
+    let decision = match deb::decide_ensure(&statuses) {
+        Ok(decision) => decision,
+        Err(PackagesError::NeedsConfigure { name, status }) => {
+            return Ok(json!({
+                "outcome": "dpkg_configure_needed",
+                "conffile_policy": conffile.policy_name(),
+                "to_install": [],
+                "already": [],
+                "needs_configure": [name],
+                "removals": [],
+                "plan": [],
+                "query_argv": null,
+                "simulate_argv": null,
+                "install_argv": null,
+                "configure_argv": deb::dpkg_configure_all().to_argv(),
+                "changed": false,
+                "dry_run": dry_run,
+                "lock_path": lock_path,
+                "waited_ms": waited_ms,
+                "error": format!("{name} is in state {status:?}; run dpkg --configure -a"),
+            }));
+        }
+        Err(PackagesError::Held { name }) => {
+            return Ok(json!({
+                "outcome": "held",
+                "conffile_policy": conffile.policy_name(),
+                "to_install": [],
+                "already": [],
+                "needs_configure": [],
+                "removals": [],
+                "plan": [],
+                "query_argv": null,
+                "simulate_argv": null,
+                "install_argv": null,
+                "configure_argv": null,
+                "changed": false,
+                "dry_run": dry_run,
+                "lock_path": lock_path,
+                "waited_ms": waited_ms,
+                "error": format!("{name} is held at another version; refusing to change it"),
+            }));
+        }
+        Err(error) => return Err(packages_error("apt.ensure", error)),
+    };
+
+    let to_install: Vec<String> = decision.to_install.iter().map(format_deb_spec).collect();
+    let mut seen_already = BTreeSet::new();
+    let mut already = Vec::new();
+    for spec in &specs {
+        if !decision.to_install.contains(spec) {
+            let formatted = format_deb_spec(spec);
+            if seen_already.insert(formatted.clone()) {
+                already.push(formatted);
+            }
+        }
+    }
+
+    let query_argv = if specs.is_empty() {
+        None
+    } else {
+        Some(
+            deb::query_installed(&specs)
+                .map_err(|error| packages_error("apt.ensure", error))?
+                .to_argv(),
+        )
+    };
+    let simulate_argv = if decision.to_install.is_empty() {
+        None
+    } else {
+        Some(
+            deb::simulate_install(&decision.to_install)
+                .map_err(|error| packages_error("apt.ensure", error))?
+                .to_argv(),
+        )
+    };
+    let install_argv = if decision.to_install.is_empty() {
+        None
+    } else {
+        Some(
+            deb::install(&decision.to_install, conffile, lock_timeout_secs)
+                .map_err(|error| packages_error("apt.ensure", error))?
+                .to_argv(),
+        )
+    };
+
+    let mut plan_json: Vec<Value> = Vec::new();
+    if let Some(raw) = simulate_raw {
+        let parsed_plan = match deb::parse_simulate(raw) {
+            Ok(plan) => plan,
+            Err(PackagesError::AptError { failure, message }) => {
+                let (outcome, configure_argv) = match failure {
+                    AptFailure::Locked => ("lock_timeout", None),
+                    AptFailure::Interrupted => (
+                        "dpkg_configure_needed",
+                        Some(deb::dpkg_configure_all().to_argv()),
+                    ),
+                    AptFailure::UnknownPackage => ("unknown_package", None),
+                    AptFailure::Other => ("failed", None),
+                };
+                return Ok(json!({
+                    "outcome": outcome,
+                    "conffile_policy": conffile.policy_name(),
+                    "to_install": to_install,
+                    "already": already,
+                    "needs_configure": [],
+                    "removals": [],
+                    "plan": [],
+                    "query_argv": query_argv,
+                    "simulate_argv": simulate_argv,
+                    "install_argv": install_argv,
+                    "configure_argv": configure_argv,
+                    "changed": false,
+                    "dry_run": dry_run,
+                    "lock_path": lock_path,
+                    "waited_ms": waited_ms,
+                    "error": message,
+                }));
+            }
+            Err(error) => return Err(packages_error("apt.ensure", error)),
+        };
+        plan_json = plan_to_json(&parsed_plan);
+        if let Err(PackagesError::RemovalRefused { names }) =
+            deb::approve_plan(&parsed_plan, allow_removals)
+        {
+            return Ok(json!({
+                "outcome": "removal_refused",
+                "conffile_policy": conffile.policy_name(),
+                "to_install": to_install,
+                "already": already,
+                "needs_configure": [],
+                "removals": names,
+                "plan": plan_json,
+                "query_argv": query_argv,
+                "simulate_argv": simulate_argv,
+                "install_argv": install_argv,
+                "configure_argv": null,
+                "changed": false,
+                "dry_run": dry_run,
+                "lock_path": lock_path,
+                "waited_ms": waited_ms,
+                "error": format!("the plan removes {}; set allow_removals: true to proceed", names.join(", ")),
+            }));
+        }
+    }
+
+    let outcome = if decision.changed { "planned" } else { "ok" };
+    Ok(json!({
+        "outcome": outcome,
+        "conffile_policy": conffile.policy_name(),
+        "to_install": to_install,
+        "already": already,
+        "needs_configure": [],
+        "removals": [],
+        "plan": plan_json,
+        "query_argv": query_argv,
+        "simulate_argv": simulate_argv,
+        "install_argv": install_argv,
+        "configure_argv": null,
+        "changed": decision.changed,
+        "dry_run": dry_run,
+        "lock_path": lock_path,
+        "waited_ms": waited_ms,
+        "error": null,
+    }))
+}
+
+/// `apt.policy`: parses `apt-cache policy` output into typed installed, candidate, pin, and
+/// version-table records.
+pub(super) fn apt_policy(
+    args: &Map<String, Value>,
+    _cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let Some(raw) = optional_present_string(args, "raw")? else {
+        return Err(invalid("apt.policy requires args.raw"));
+    };
+    let packages_raw = optional_string_list(args, "packages", context)?;
+    let argv = match packages_raw {
+        Some(list) if !list.is_empty() => {
+            let specs = parse_deb_specs("apt.policy", &list, context)?;
+            Some(
+                deb::apt_cache_policy(&specs)
+                    .map_err(|error| packages_error("apt.policy", error))?
+                    .to_argv(),
+            )
+        }
+        _ => None,
+    };
+    let (policies, missing) = deb::parse_apt_policy_with_missing(raw)
+        .map_err(|error| packages_error("apt.policy", error))?;
+    let entries: Vec<Value> = policies
+        .into_iter()
+        .map(|policy| {
+            let versions: Vec<Value> = policy
+                .versions
+                .into_iter()
+                .map(|v| {
+                    let sources: Vec<Value> = v
+                        .sources
+                        .into_iter()
+                        .map(|s| json!({ "priority": s.priority, "source": s.source }))
+                        .collect();
+                    json!({
+                        "version": v.version,
+                        "priority": v.priority,
+                        "installed": v.installed,
+                        "sources": sources,
+                    })
+                })
+                .collect();
+            json!({
+                "name": policy.name,
+                "installed": policy.installed,
+                "candidate": policy.candidate,
+                "pin": policy.pin,
+                "versions": versions,
+            })
+        })
+        .collect();
+    let count = entries.len();
+    context.checkpoint()?;
+    Ok(json!({
+        "entries": entries,
+        "count": count,
+        "missing": missing,
+        "argv": argv,
+    }))
+}
+
+/// `apt.autoremove`: parses `apt-get -s autoremove` output or computes unrequired
+/// auto-installed packages from a fixture `root` (`var/lib/dpkg/status` and optional
+/// `var/lib/apt/extended_states`).
+pub(super) fn apt_autoremove(
+    args: &Map<String, Value>,
+    _cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let purge = optional_bool(args, "purge", false)?;
+    let dry_run = optional_bool(args, "dry_run", true)?;
+    let raw = optional_present_string(args, "raw")?;
+    let root = optional_absolute_path(args, "root")?;
+    if raw.is_some() == root.is_some() {
+        return Err(invalid(
+            "apt.autoremove requires exactly one of args.raw or args.root",
+        ));
+    }
+
+    let simulate_argv = deb::simulate_autoremove(purge).to_argv();
+    let (lock_path, waited_ms, timed_out, lock_timeout_secs) =
+        check_apt_locks_if_requested(args, context)?;
+    if timed_out {
+        let held = lock_path.as_deref().unwrap_or("");
+        return Ok(json!({
+            "outcome": "lock_timeout",
+            "packages": [],
+            "plan": [],
+            "count": 0,
+            "purge": purge,
+            "simulate_argv": simulate_argv,
+            "autoremove_argv": null,
+            "changed": false,
+            "dry_run": dry_run,
+            "lock_path": lock_path,
+            "waited_ms": waited_ms,
+            "error": format!("timed out waiting for lock {held:?}"),
+        }));
+    }
+
+    if !dry_run {
+        return Err(failed(
+            "unsupported_operation",
+            "apt.autoremove does not execute privileged apt-get commands in-process; pass dry_run: true",
+        ));
+    }
+
+    let (packages, plan_json) = if let Some(raw) = raw {
+        let parsed = match deb::parse_simulate(raw) {
+            Ok(plan) => plan,
+            Err(PackagesError::AptError { failure, message }) => {
+                let outcome = match failure {
+                    AptFailure::Locked => "lock_timeout",
+                    AptFailure::Interrupted => "dpkg_configure_needed",
+                    AptFailure::UnknownPackage | AptFailure::Other => "failed",
+                };
+                return Ok(json!({
+                    "outcome": outcome,
+                    "packages": [],
+                    "plan": [],
+                    "count": 0,
+                    "purge": purge,
+                    "simulate_argv": simulate_argv,
+                    "autoremove_argv": null,
+                    "changed": false,
+                    "dry_run": dry_run,
+                    "lock_path": lock_path,
+                    "waited_ms": waited_ms,
+                    "error": message,
+                }));
+            }
+            Err(error) => return Err(packages_error("apt.autoremove", error)),
+        };
+        let mut seen = BTreeSet::new();
+        let mut packages = Vec::new();
+        for line in &parsed.lines {
+            if line.action == PlanAction::Remove && seen.insert(line.name.as_str()) {
+                packages.push(line.name.clone());
+            }
+        }
+        (packages, plan_to_json(&parsed))
+    } else {
+        let root = root.expect("checked raw or root is present");
+        let records =
+            deb::read_dpkg_status(root).map_err(|error| packages_error("apt.autoremove", error))?;
+        let partial: Vec<String> = deb::find_needs_configure(&records)
+            .into_iter()
+            .map(|r| r.name.clone())
+            .collect();
+        if !partial.is_empty() {
+            return Ok(json!({
+                "outcome": "dpkg_configure_needed",
+                "packages": [],
+                "plan": [],
+                "count": 0,
+                "purge": purge,
+                "simulate_argv": simulate_argv,
+                "autoremove_argv": null,
+                "changed": false,
+                "dry_run": dry_run,
+                "lock_path": lock_path,
+                "waited_ms": waited_ms,
+                "error": format!("dpkg has interrupted packages: {}", partial.join(", ")),
+            }));
+        }
+        (deb::compute_autoremove_candidates(&records), Vec::new())
+    };
+
+    let count = packages.len();
+    let changed = count > 0;
+    let autoremove_argv = if changed {
+        Some(deb::autoremove(lock_timeout_secs, purge).to_argv())
+    } else {
+        None
+    };
+    let outcome = if changed { "planned" } else { "ok" };
+    context.checkpoint()?;
+    Ok(json!({
+        "outcome": outcome,
+        "packages": packages,
+        "plan": plan_json,
+        "count": count,
+        "purge": purge,
+        "simulate_argv": simulate_argv,
+        "autoremove_argv": autoremove_argv,
+        "changed": changed,
+        "dry_run": dry_run,
+        "lock_path": lock_path,
+        "waited_ms": waited_ms,
+        "error": null,
+    }))
+}
+
+/// `dpkg.list`: lists Debian/Ubuntu packages from `<root>/var/lib/dpkg/status` or parses raw
+/// `dpkg-query -W -f` output.
+pub(super) fn dpkg_list(
+    args: &Map<String, Value>,
+    _cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let root = optional_absolute_path(args, "root")?;
+    let raw = optional_present_string(args, "raw")?;
+    if root.is_some() == raw.is_some() {
+        return Err(invalid(
+            "dpkg.list requires exactly one of args.root or args.raw",
+        ));
+    }
+    let packages_raw = optional_string_list(args, "packages", context)?.unwrap_or_default();
+    let filter_specs = parse_deb_specs("dpkg.list", &packages_raw, context)?;
+    let installed_only = optional_bool(args, "installed_only", false)?;
+    let argv = deb::dpkg_list_invocation(&filter_specs).to_argv();
+
+    let records = if let Some(root) = root {
+        deb::read_dpkg_status(root).map_err(|error| packages_error("dpkg.list", error))?
+    } else {
+        deb::parse_query_all(raw.expect("checked root or raw is present"))
+            .map_err(|error| packages_error("dpkg.list", error))?
+    };
+
+    let matched: Vec<&DpkgRecord> = records
+        .iter()
+        .filter(|record| {
+            filter_specs.is_empty()
+                || filter_specs.iter().any(|spec| {
+                    spec.name() == record.name
+                        && spec
+                            .arch()
+                            .is_none_or(|arch| arch == record.architecture.as_str())
+                })
+        })
+        .collect();
+
+    let needs_configure: Vec<String> = matched
+        .iter()
+        .filter(|record| matches!(record.state, PackageState::Partial { .. }))
+        .map(|record| record.name.clone())
+        .collect();
+
+    let packages: Vec<Value> = matched
+        .into_iter()
+        .filter(|record| !installed_only || matches!(record.state, PackageState::Installed { .. }))
+        .map(dpkg_record_to_json)
+        .collect();
+    let count = packages.len();
+    context.checkpoint()?;
+    Ok(json!({
+        "packages": packages,
+        "count": count,
+        "needs_configure": needs_configure,
+        "argv": argv,
+    }))
+}
+
+/// `snap.list`: parses `snap list --color=never` output into typed snap records.
+pub(super) fn snap_list(
+    args: &Map<String, Value>,
+    _cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let Some(raw) = optional_present_string(args, "raw")? else {
+        return Err(invalid("snap.list requires args.raw"));
+    };
+    let snaps: Vec<Value> = deb::parse_snap_list(raw)
+        .map_err(|error| packages_error("snap.list", error))?
+        .into_iter()
+        .map(|snap| {
+            json!({
+                "name": snap.name,
+                "version": snap.version,
+                "rev": snap.rev,
+                "tracking": snap.tracking,
+                "publisher": snap.publisher,
+                "notes": snap.notes,
+            })
+        })
+        .collect();
+    let count = snaps.len();
+    context.checkpoint()?;
+    Ok(json!({
+        "snaps": snaps,
+        "count": count,
+        "argv": deb::snap_list_invocation().to_argv(),
+    }))
+}
+
+/// `snap.ensure`: plans snap installs and removals against `installed` names or raw
+/// `snap list --color=never` output.
+pub(super) fn snap_ensure(
+    args: &Map<String, Value>,
+    _cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let dry_run = optional_bool(args, "dry_run", true)?;
+    let classic = optional_bool(args, "classic", false)?;
+    let purge = optional_bool(args, "purge", false)?;
+    let channel = optional_present_string(args, "channel")?;
+    let present_raw = optional_string_list(args, "present", context)?.unwrap_or_default();
+    let absent_raw = optional_string_list(args, "absent", context)?.unwrap_or_default();
+    let present = parse_snap_specs("snap.ensure", &present_raw, context)?;
+    let absent = parse_snap_specs("snap.ensure", &absent_raw, context)?;
+    let installed_raw = optional_string_list(args, "installed", context)?;
+    let raw = optional_present_string(args, "raw")?;
+    if installed_raw.is_some() && raw.is_some() {
+        return Err(invalid(
+            "args.installed and args.raw are mutually exclusive",
+        ));
+    }
+    if !dry_run {
+        return Err(failed(
+            "unsupported_operation",
+            "snap.ensure does not execute privileged snap commands in-process; pass dry_run: true",
+        ));
+    }
+    let current: Vec<String> = if let Some(raw) = raw {
+        deb::parse_snap_list(raw)
+            .map_err(|error| packages_error("snap.ensure", error))?
+            .into_iter()
+            .map(|snap| snap.name)
+            .collect()
+    } else if let Some(installed) = installed_raw {
+        parse_snap_specs("snap.ensure", &installed, context)?
+            .into_iter()
+            .map(|spec| spec.name().to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let current_refs: Vec<&str> = current.iter().map(String::as_str).collect();
+    let plan = deb::plan_snap_ensure(&present, &absent, &current_refs, channel, classic, purge)
+        .map_err(|error| packages_error("snap.ensure", error))?;
+    let install_argvs: Vec<Vec<String>> = plan.install_argvs.iter().map(|i| i.to_argv()).collect();
+    let remove_argvs: Vec<Vec<String>> = plan.remove_argvs.iter().map(|i| i.to_argv()).collect();
+    let outcome = if plan.changed { "planned" } else { "ok" };
+    context.checkpoint()?;
+    Ok(json!({
+        "outcome": outcome,
+        "to_install": plan.to_install,
+        "to_remove": plan.to_remove,
+        "already": plan.already,
+        "install_argvs": install_argvs,
+        "remove_argvs": remove_argvs,
+        "changed": plan.changed,
+        "dry_run": dry_run,
+    }))
+}
+
+/// `snap.refresh_plan`: parses `snap refresh --list` output into typed pending snap updates.
+pub(super) fn snap_refresh_plan(
+    args: &Map<String, Value>,
+    _cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let Some(raw) = optional_present_string(args, "raw")? else {
+        return Err(invalid("snap.refresh_plan requires args.raw"));
+    };
+    let updates: Vec<Value> = deb::parse_snap_refresh_list(raw)
+        .map_err(|error| packages_error("snap.refresh_plan", error))?
+        .into_iter()
+        .map(|item| {
+            json!({
+                "name": item.name,
+                "version": item.version,
+                "rev": item.rev,
+                "size": item.size,
+                "publisher": item.publisher,
+                "notes": item.notes,
+            })
+        })
+        .collect();
+    let count = updates.len();
+    let up_to_date = count == 0;
+    context.checkpoint()?;
+    Ok(json!({
+        "updates": updates,
+        "count": count,
+        "up_to_date": up_to_date,
+        "argv": deb::snap_refresh_list_invocation().to_argv(),
     }))
 }

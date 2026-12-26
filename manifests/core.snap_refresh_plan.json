@@ -1,0 +1,199 @@
+{
+  "name": "snap.refresh_plan",
+  "description": "Parses snap refresh --list output into typed pending snap updates and emits the exact snap refresh --list argv.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "raw": {
+      "type": "string",
+      "description": "Raw snap refresh --list stdout to parse."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "snap.refresh_plan"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "updates": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "name": {
+                "type": "text"
+              },
+              "version": {
+                "type": "text"
+              },
+              "rev": {
+                "type": "text"
+              },
+              "size": {
+                "type": "text"
+              },
+              "publisher": {
+                "type": "text"
+              },
+              "notes": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "rev",
+              "size",
+              "publisher",
+              "notes"
+            ]
+          }
+        },
+        "count": {
+          "type": "integer"
+        },
+        "up_to_date": {
+          "type": "boolean"
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "updates",
+        "count",
+        "up_to_date",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "package.query"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "updates": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "name": {
+                      "type": "text"
+                    },
+                    "version": {
+                      "type": "text"
+                    },
+                    "rev": {
+                      "type": "text"
+                    },
+                    "size": {
+                      "type": "text"
+                    },
+                    "publisher": {
+                      "type": "text"
+                    },
+                    "notes": {
+                      "type": "list",
+                      "items": {
+                        "type": "text"
+                      }
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "version",
+                    "rev",
+                    "size",
+                    "publisher",
+                    "notes"
+                  ]
+                }
+              },
+              "count": {
+                "type": "integer"
+              },
+              "up_to_date": {
+                "type": "boolean"
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "updates",
+              "count",
+              "up_to_date",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "snap refresh plan",
+    "list snap refreshes"
+  ],
+  "examples": [
+    {
+      "program": "run snap.refresh_plan with raw \"Name     Version  Rev   Size   Publisher  Notes\\nfirefox  126.0-1  4259  268MB  mozilla    -\" as result",
+      "expected_output": {
+        "updates": [
+          {
+            "name": "firefox",
+            "version": "126.0-1",
+            "rev": "4259",
+            "size": "268MB",
+            "publisher": "mozilla",
+            "notes": []
+          }
+        ],
+        "count": 1,
+        "up_to_date": false,
+        "argv": [
+          "snap",
+          "refresh",
+          "--list",
+          "--color=never"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,359 @@
+{
+  "name": "apt.autoremove",
+  "description": "Parses apt-get -s autoremove output or computes unrequired auto-installed Debian/Ubuntu packages from a fixture root, waits on dpkg/apt locks, and emits the exact apt-get autoremove argv.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "raw": {
+      "type": "string",
+      "description": "Raw apt-get -s autoremove stdout to parse; mutually exclusive with root."
+    },
+    "root": {
+      "type": "string",
+      "description": "Absolute path to a fixture root containing var/lib/dpkg/status and optional var/lib/apt/extended_states; mutually exclusive with raw."
+    },
+    "purge": {
+      "type": "boolean",
+      "description": "Include --purge in the generated apt-get autoremove argv; defaults to false."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Return the plan and argv without executing privileged apt-get commands; defaults to true."
+    },
+    "lock_path": {
+      "type": "string",
+      "description": "Optional absolute path to a dpkg or apt lock file to wait on; mutually exclusive with lock_paths."
+    },
+    "lock_paths": {
+      "type": "list",
+      "items": "string",
+      "description": "Optional absolute paths to dpkg and apt lock files to wait on; mutually exclusive with lock_path."
+    },
+    "lock_timeout_ms": {
+      "type": "integer",
+      "description": "Maximum milliseconds to wait for lock files to clear, up to 900000; defaults to 0."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "apt.autoremove"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "ok",
+            "planned",
+            "lock_timeout",
+            "dpkg_configure_needed",
+            "failed"
+          ]
+        },
+        "packages": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "plan": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "name": {
+                "type": "text"
+              },
+              "from": {
+                "type": "text",
+                "nullable": true
+              },
+              "to": {
+                "type": "text",
+                "nullable": true
+              },
+              "action": {
+                "type": "text"
+              }
+            },
+            "required": [
+              "name",
+              "from",
+              "to",
+              "action"
+            ]
+          }
+        },
+        "count": {
+          "type": "integer"
+        },
+        "purge": {
+          "type": "boolean"
+        },
+        "simulate_argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "autoremove_argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          },
+          "nullable": true
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "lock_path": {
+          "type": "text",
+          "nullable": true
+        },
+        "waited_ms": {
+          "type": "integer"
+        },
+        "error": {
+          "type": "text",
+          "nullable": true
+        }
+      },
+      "required": [
+        "outcome",
+        "packages",
+        "plan",
+        "count",
+        "purge",
+        "simulate_argv",
+        "autoremove_argv",
+        "changed",
+        "dry_run",
+        "lock_path",
+        "waited_ms",
+        "error"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "package.install"
+    ],
+    "effects": [
+      "filesystem.read",
+      "package.install"
+    ],
+    "ports": {
+      "inputs": {
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "root": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "purge": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "lock_path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "lock_paths": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "lock_timeout_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "ok",
+                  "planned",
+                  "lock_timeout",
+                  "dpkg_configure_needed",
+                  "failed"
+                ]
+              },
+              "packages": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "plan": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "name": {
+                      "type": "text"
+                    },
+                    "from": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "to": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "action": {
+                      "type": "text"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "from",
+                    "to",
+                    "action"
+                  ]
+                }
+              },
+              "count": {
+                "type": "integer"
+              },
+              "purge": {
+                "type": "boolean"
+              },
+              "simulate_argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "autoremove_argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                },
+                "nullable": true
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "lock_path": {
+                "type": "text",
+                "nullable": true
+              },
+              "waited_ms": {
+                "type": "integer"
+              },
+              "error": {
+                "type": "text",
+                "nullable": true
+              }
+            },
+            "required": [
+              "outcome",
+              "packages",
+              "plan",
+              "count",
+              "purge",
+              "simulate_argv",
+              "autoremove_argv",
+              "changed",
+              "dry_run",
+              "lock_path",
+              "waited_ms",
+              "error"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "apt autoremove",
+    "plan apt autoremove"
+  ],
+  "examples": [
+    {
+      "program": "run apt.autoremove with raw \"Reading package lists...\\nBuilding dependency tree...\\nThe following packages will be REMOVED:\\n  libold1\\n0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.\\nRemv libold1 [1.0-1]\" as result",
+      "expected_output": {
+        "outcome": "planned",
+        "packages": [
+          "libold1"
+        ],
+        "plan": [
+          {
+            "name": "libold1",
+            "from": "1.0-1",
+            "to": null,
+            "action": "remove"
+          }
+        ],
+        "count": 1,
+        "purge": false,
+        "simulate_argv": [
+          "apt-get",
+          "autoremove",
+          "--simulate",
+          "-y"
+        ],
+        "autoremove_argv": [
+          "apt-get",
+          "-o",
+          "DPkg::Lock::Timeout=0",
+          "autoremove",
+          "-y"
+        ],
+        "changed": true,
+        "dry_run": true,
+        "lock_path": null,
+        "waited_ms": 0,
+        "error": null
+      }
+    }
+  ]
+}

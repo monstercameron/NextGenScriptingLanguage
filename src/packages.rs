@@ -6,7 +6,12 @@
 //! only way to make a package name, so every name that reaches an argument has passed the
 //! Debian policy checks and cannot be read as an option.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
+use std::io::{ErrorKind, Read};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Environment for every apt-get and dpkg-query call.
 pub const NON_INTERACTIVE_ENV: &[(&str, &str)] =
@@ -100,6 +105,27 @@ pub enum PackagesError {
         path: String,
         message: String,
     },
+    DebianDbIo {
+        path: String,
+        message: String,
+    },
+    MalformedDpkgStatusLine {
+        line: String,
+    },
+    MalformedPolicyLine {
+        line: String,
+    },
+    MalformedSnapLine {
+        line: String,
+    },
+    InvalidSnapSpec {
+        input: String,
+        reason: &'static str,
+    },
+    InvalidSnapChannel {
+        input: String,
+        reason: &'static str,
+    },
 }
 
 /// Typed meaning of an `E:` line from apt-get.
@@ -186,6 +212,24 @@ impl fmt::Display for PackagesError {
             }
             Self::DbIo { path, message } => {
                 write!(f, "reading pacman database {path:?}: {message}")
+            }
+            Self::DebianDbIo { path, message } => {
+                write!(f, "reading debian database {path:?}: {message}")
+            }
+            Self::MalformedDpkgStatusLine { line } => {
+                write!(f, "unreadable dpkg status line {line:?}")
+            }
+            Self::MalformedPolicyLine { line } => {
+                write!(f, "unreadable apt-cache policy line {line:?}")
+            }
+            Self::MalformedSnapLine { line } => {
+                write!(f, "unreadable snap output line {line:?}")
+            }
+            Self::InvalidSnapSpec { input, reason } => {
+                write!(f, "invalid snap {reason} in {input:?}")
+            }
+            Self::InvalidSnapChannel { input, reason } => {
+                write!(f, "invalid snap channel {reason} in {input:?}")
             }
         }
     }
@@ -333,6 +377,31 @@ pub enum Conffile {
 }
 
 impl Conffile {
+    /// Parses a conffile policy string (`"keep_old"` or `"install_new"`; accepts `"keep_new"`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "keep_old" => Some(Self::KeepOld),
+            "install_new" | "keep_new" => Some(Self::KeepNew),
+            _ => None,
+        }
+    }
+
+    /// Canonical policy name emitted by the Ubuntu package applets.
+    pub fn policy_name(self) -> &'static str {
+        match self {
+            Self::KeepOld => "keep_old",
+            Self::KeepNew => "install_new",
+        }
+    }
+
+    /// Underlying dpkg flag for this conffile policy.
+    pub fn dpkg_flag(self) -> &'static str {
+        match self {
+            Self::KeepOld => "--force-confold",
+            Self::KeepNew => "--force-confnew",
+        }
+    }
+
     fn apt_option(self) -> &'static str {
         match self {
             Self::KeepOld => "Dpkg::Options::=--force-confold",
@@ -593,6 +662,18 @@ pub enum PlanAction {
     Configure,
 }
 
+impl PlanAction {
+    /// Lowercase wire name emitted by Ubuntu package applets.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Upgrade => "upgrade",
+            Self::Remove => "remove",
+            Self::Configure => "configure",
+        }
+    }
+}
+
 /// One line of `apt-get --simulate` output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanLine {
@@ -776,6 +857,1023 @@ pub fn approve_plan(plan: &Plan, allow_removals: bool) -> Result<(), PackagesErr
     } else {
         Err(PackagesError::RemovalRefused { names })
     }
+}
+
+/// Default dpkg frontend lock path on Debian/Ubuntu systems.
+pub const DEFAULT_DPKG_LOCK_PATH: &str = "/var/lib/dpkg/lock-frontend";
+
+/// Default apt lists lock path on Debian/Ubuntu systems.
+pub const DEFAULT_APT_LISTS_LOCK_PATH: &str = "/var/lib/apt/lists/lock";
+
+/// Relative path to dpkg's status database under a filesystem root.
+pub const DPKG_STATUS_PATH: &str = "var/lib/dpkg/status";
+
+/// Relative path to apt's extended_states database under a filesystem root.
+pub const APT_EXTENDED_STATES_PATH: &str = "var/lib/apt/extended_states";
+
+/// Environment for snap commands; C locale keeps headers and messages predictable.
+pub const SNAP_ENV: &[(&str, &str)] = &[("LC_ALL", "C")];
+
+const DPKG_STATUS_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const APT_EXTENDED_STATES_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// `apt-get autoremove --simulate [--purge] -y`. Takes no locks.
+pub fn simulate_autoremove(purge: bool) -> Invocation {
+    let mut args = vec!["autoremove".to_string(), "--simulate".to_string()];
+    if purge {
+        args.push("--purge".to_string());
+    }
+    args.push("-y".to_string());
+    invocation("apt-get", args)
+}
+
+/// `apt-get -o DPkg::Lock::Timeout=N autoremove [--purge] -y`.
+pub fn autoremove(lock_timeout_secs: u32, purge: bool) -> Invocation {
+    let mut args = lock_args(lock_timeout_secs);
+    args.push("autoremove".to_string());
+    if purge {
+        args.push("--purge".to_string());
+    }
+    args.push("-y".to_string());
+    invocation("apt-get", args)
+}
+
+/// `apt-get dist-upgrade --simulate -y`. Takes no locks.
+pub fn simulate_dist_upgrade() -> Invocation {
+    invocation("apt-get", owned(&["dist-upgrade", "--simulate", "-y"]))
+}
+
+/// `apt-cache policy -- names...`.
+pub fn apt_cache_policy(names: &[PackageSpec]) -> Result<Invocation, PackagesError> {
+    require_names(names)?;
+    let mut args = owned(&["policy", "--"]);
+    args.extend(names.iter().map(PackageSpec::query_arg));
+    Ok(invocation("apt-cache", args))
+}
+
+/// `dpkg-query -W -f=<format> [-- names...]`.
+pub fn dpkg_list_invocation(names: &[PackageSpec]) -> Invocation {
+    let mut args = vec!["-W".to_string(), format!("-f={DPKG_QUERY_FORMAT}")];
+    if !names.is_empty() {
+        args.push("--".to_string());
+        args.extend(names.iter().map(PackageSpec::query_arg));
+    }
+    invocation("dpkg-query", args)
+}
+
+/// `dpkg --configure -a`: repairs an interrupted dpkg run.
+pub fn dpkg_configure_all() -> Invocation {
+    invocation("dpkg", owned(&["--configure", "-a"]))
+}
+
+/// Waits for all given apt/dpkg lock files (such as `/var/lib/dpkg/lock-frontend` and
+/// `/var/lib/apt/lists/lock`) to be absent, calling `checkpoint` before each poll so
+/// cancellation and runtime budgets interrupt waiting cooperatively.
+pub fn wait_for_apt_locks<E>(
+    lock_paths: &[&Path],
+    timeout_ms: u64,
+    poll_interval: Duration,
+    mut checkpoint: impl FnMut() -> Result<(), E>,
+) -> Result<arch::LockWaitOutcome, arch::LockWaitError<E>> {
+    if lock_paths.is_empty() {
+        return Ok(arch::LockWaitOutcome::Acquired {
+            path: String::new(),
+            waited_ms: 0,
+        });
+    }
+    let start = Instant::now();
+    let deadline = Duration::from_millis(timeout_ms);
+    loop {
+        checkpoint().map_err(arch::LockWaitError::Checkpoint)?;
+        let mut held: Option<String> = None;
+        for lock_path in lock_paths {
+            match fs::symlink_metadata(lock_path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(arch::LockWaitError::Io(error)),
+                Ok(_) => {
+                    held = Some(lock_path.display().to_string());
+                    break;
+                }
+            }
+        }
+        let elapsed = start.elapsed();
+        let waited_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+        match held {
+            None => {
+                let path = lock_paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Ok(arch::LockWaitOutcome::Acquired { path, waited_ms });
+            }
+            Some(path) => {
+                if elapsed >= deadline {
+                    return Ok(arch::LockWaitOutcome::LockTimeout { path, waited_ms });
+                }
+                let remaining = deadline.saturating_sub(elapsed);
+                let sleep_for = poll_interval.min(remaining);
+                if !sleep_for.is_zero() {
+                    std::thread::sleep(sleep_for);
+                }
+            }
+        }
+    }
+}
+
+fn read_debian_file(path: &Path, max_bytes: u64) -> Result<Option<String>, PackagesError> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(PackagesError::DebianDbIo {
+                path: path.display().to_string(),
+                message: error.to_string(),
+            });
+        }
+    };
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| PackagesError::DebianDbIo {
+            path: path.display().to_string(),
+            message: error.to_string(),
+        })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(PackagesError::DebianDbIo {
+            path: path.display().to_string(),
+            message: format!("file exceeds {max_bytes}-byte limit"),
+        });
+    }
+    let text = String::from_utf8(bytes).map_err(|error| PackagesError::DebianDbIo {
+        path: path.display().to_string(),
+        message: format!("invalid UTF-8: {error}"),
+    })?;
+    Ok(Some(text))
+}
+
+/// One package record parsed from `/var/lib/dpkg/status` or `dpkg-query -W -f`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DpkgRecord {
+    pub name: String,
+    pub architecture: String,
+    pub status: String,
+    pub version: Option<String>,
+    pub state: PackageState,
+    pub section: Option<String>,
+    pub priority: Option<String>,
+    pub depends: Vec<String>,
+    pub description: Option<String>,
+    pub auto_installed: bool,
+}
+
+impl DpkgRecord {
+    /// Short state label emitted by `dpkg.list`.
+    pub fn state_label(&self) -> &'static str {
+        match self.state {
+            PackageState::Installed { .. } => "installed",
+            PackageState::ConfigFiles { .. } => "config-files",
+            PackageState::NotInstalled => "not-installed",
+            PackageState::Partial { .. } => "partial",
+        }
+    }
+
+    /// True when the package status is `hold ok installed`.
+    pub fn is_held(&self) -> bool {
+        matches!(self.state, PackageState::Installed { held: true, .. })
+    }
+}
+
+fn parse_dpkg_stanza(stanza: &str) -> Result<DpkgRecord, PackagesError> {
+    let mut name: Option<String> = None;
+    let mut architecture: Option<String> = None;
+    let mut status: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut section: Option<String> = None;
+    let mut priority: Option<String> = None;
+    let mut depends: Vec<String> = Vec::new();
+    let mut description: Option<String> = None;
+    let mut auto_installed = false;
+
+    for line in stanza.lines() {
+        if line.starts_with([' ', '\t']) {
+            // Multiline continuation (Description body, Conffiles, etc.).
+            continue;
+        }
+        let Some((raw_key, raw_value)) = line.split_once(':') else {
+            return Err(PackagesError::MalformedDpkgStatusLine {
+                line: line.to_string(),
+            });
+        };
+        let key = raw_key.trim();
+        let value = raw_value.trim();
+        if key.eq_ignore_ascii_case("Package") {
+            name = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("Architecture") {
+            architecture = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("Status") {
+            status = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("Version") {
+            if !value.is_empty() {
+                version = Some(value.to_string());
+            }
+        } else if key.eq_ignore_ascii_case("Section") {
+            if !value.is_empty() {
+                section = Some(value.to_string());
+            }
+        } else if key.eq_ignore_ascii_case("Priority") {
+            if !value.is_empty() {
+                priority = Some(value.to_string());
+            }
+        } else if key.eq_ignore_ascii_case("Depends") {
+            depends = value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect();
+        } else if key.eq_ignore_ascii_case("Description") {
+            if !value.is_empty() {
+                description = Some(value.to_string());
+            }
+        } else if key.eq_ignore_ascii_case("Auto-Installed") {
+            auto_installed = value == "1";
+        }
+    }
+
+    let malformed = || PackagesError::MalformedDpkgStatusLine {
+        line: stanza.lines().next().unwrap_or("").to_string(),
+    };
+    let name = name.ok_or_else(malformed)?;
+    let architecture = architecture.ok_or_else(malformed)?;
+    let status = status.ok_or_else(malformed)?;
+    if !is_package_name(&name) || !is_arch(&architecture) || status.split_whitespace().count() != 3
+    {
+        return Err(malformed());
+    }
+    let state = state_of(&QueryRow {
+        name: name.clone(),
+        arch: architecture.clone(),
+        status: status.clone(),
+        version: version.clone().unwrap_or_default(),
+    });
+    Ok(DpkgRecord {
+        name,
+        architecture,
+        status,
+        version,
+        state,
+        section,
+        priority,
+        depends,
+        description,
+        auto_installed,
+    })
+}
+
+/// Parses Debian `/var/lib/dpkg/status` RFC822-style stanzas, sorted by `(name, architecture)`.
+pub fn parse_dpkg_status(input: &str) -> Result<Vec<DpkgRecord>, PackagesError> {
+    let mut records = Vec::new();
+    let mut current = String::new();
+    for line in input.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                records.push(parse_dpkg_stanza(&current)?);
+                current.clear();
+            }
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    if !current.is_empty() {
+        records.push(parse_dpkg_stanza(&current)?);
+    }
+    records.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.architecture.cmp(&b.architecture))
+    });
+    Ok(records)
+}
+
+/// Parses every line of `dpkg-query -W -f=DPKG_QUERY_FORMAT` output into [`DpkgRecord`]s
+/// without requiring a pre-supplied requested-package list.
+pub fn parse_query_all(output: &str) -> Result<Vec<DpkgRecord>, PackagesError> {
+    let mut records = Vec::new();
+    for line in output.lines().filter(|line| !line.is_empty()) {
+        let row = parse_query_row(line)?;
+        let state = state_of(&row);
+        let version = if row.version.is_empty() {
+            None
+        } else {
+            Some(row.version)
+        };
+        records.push(DpkgRecord {
+            name: row.name,
+            architecture: row.arch,
+            status: row.status,
+            version,
+            state,
+            section: None,
+            priority: None,
+            depends: Vec::new(),
+            description: None,
+            auto_installed: false,
+        });
+    }
+    records.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.architecture.cmp(&b.architecture))
+    });
+    Ok(records)
+}
+
+/// Parses Debian `/var/lib/apt/extended_states` into `(package, Option<arch>) -> auto_installed`.
+pub fn parse_apt_extended_states(input: &str) -> BTreeMap<(String, Option<String>), bool> {
+    let mut states = BTreeMap::new();
+    let mut package: Option<String> = None;
+    let mut arch: Option<String> = None;
+    let mut auto_installed: Option<bool> = None;
+
+    let flush = |states: &mut BTreeMap<(String, Option<String>), bool>,
+                 package: &mut Option<String>,
+                 arch: &mut Option<String>,
+                 auto_installed: &mut Option<bool>| {
+        if let (Some(name), Some(auto)) = (package.take(), auto_installed.take()) {
+            let arch_val = arch.take();
+            if is_package_name(&name) {
+                states.insert((name, arch_val), auto);
+            }
+        } else {
+            package.take();
+            arch.take();
+            auto_installed.take();
+        }
+    };
+
+    for line in input.lines() {
+        if line.trim().is_empty() {
+            flush(&mut states, &mut package, &mut arch, &mut auto_installed);
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("Package") {
+            package = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("Architecture") {
+            if is_arch(value) {
+                arch = Some(value.to_string());
+            }
+        } else if key.eq_ignore_ascii_case("Auto-Installed") {
+            auto_installed = Some(value == "1");
+        }
+    }
+    flush(&mut states, &mut package, &mut arch, &mut auto_installed);
+    states
+}
+
+/// Reads `<root>/var/lib/dpkg/status` and, if present, overlays `Auto-Installed` flags from
+/// `<root>/var/lib/apt/extended_states`. Returns an empty list if `status` does not exist.
+pub fn read_dpkg_status(root: &Path) -> Result<Vec<DpkgRecord>, PackagesError> {
+    let status_path = root.join(DPKG_STATUS_PATH);
+    let Some(status_text) = read_debian_file(&status_path, DPKG_STATUS_MAX_BYTES)? else {
+        return Ok(Vec::new());
+    };
+    let mut records = parse_dpkg_status(&status_text)?;
+    let ext_path = root.join(APT_EXTENDED_STATES_PATH);
+    if let Some(ext_text) = read_debian_file(&ext_path, APT_EXTENDED_STATES_MAX_BYTES)? {
+        let ext = parse_apt_extended_states(&ext_text);
+        for record in &mut records {
+            if let Some(&auto) = ext
+                .get(&(record.name.clone(), Some(record.architecture.clone())))
+                .or_else(|| ext.get(&(record.name.clone(), None)))
+            {
+                record.auto_installed = auto;
+            }
+        }
+    }
+    Ok(records)
+}
+
+/// Returns records that are not cleanly installed or removed (requiring `dpkg --configure -a`).
+pub fn find_needs_configure(records: &[DpkgRecord]) -> Vec<&DpkgRecord> {
+    records
+        .iter()
+        .filter(|record| matches!(record.state, PackageState::Partial { .. }))
+        .collect()
+}
+
+/// Resolves a single [`PackageSpec`] against parsed [`DpkgRecord`]s using the same multiarch
+/// ambiguity rule as [`parse_query_output`].
+pub fn status_for_spec(
+    records: &[DpkgRecord],
+    spec: &PackageSpec,
+) -> Result<PackageStatus, PackagesError> {
+    let matches: Vec<&DpkgRecord> = records
+        .iter()
+        .filter(|record| {
+            record.name == spec.name
+                && spec
+                    .arch()
+                    .is_none_or(|arch| arch == record.architecture.as_str())
+        })
+        .collect();
+    let state = match matches.as_slice() {
+        [] => PackageState::NotInstalled,
+        [record] => record.state.clone(),
+        _ => {
+            return Err(PackagesError::AmbiguousPackage {
+                name: spec.name.clone(),
+            })
+        }
+    };
+    Ok(PackageStatus {
+        spec: spec.clone(),
+        state,
+    })
+}
+
+fn strip_dpkg_dep_name(clause: &str) -> &str {
+    let base = clause.split('(').next().unwrap_or(clause).trim();
+    base.split(':').next().unwrap_or(base).trim()
+}
+
+/// Computes auto-installed installed packages that are no longer depended on by any remaining
+/// installed package, iterating to a fixed point (matching `apt-get autoremove` semantics).
+pub fn compute_autoremove_candidates(records: &[DpkgRecord]) -> Vec<String> {
+    let mut removed: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut required: BTreeSet<String> = BTreeSet::new();
+        for record in records {
+            if !matches!(record.state, PackageState::Installed { .. }) {
+                continue;
+            }
+            if removed.contains(&record.name) {
+                continue;
+            }
+            for dep in &record.depends {
+                for alt in dep.split('|') {
+                    let base = strip_dpkg_dep_name(alt);
+                    if !base.is_empty() && base != record.name {
+                        required.insert(base.to_string());
+                    }
+                }
+            }
+        }
+        let mut newly_removed = Vec::new();
+        for record in records {
+            if !matches!(record.state, PackageState::Installed { .. }) {
+                continue;
+            }
+            if !record.auto_installed || removed.contains(&record.name) {
+                continue;
+            }
+            if matches!(
+                record.priority.as_deref(),
+                Some("required") | Some("important")
+            ) {
+                continue;
+            }
+            if !required.contains(&record.name) {
+                newly_removed.push(record.name.clone());
+            }
+        }
+        if newly_removed.is_empty() {
+            break;
+        }
+        for name in newly_removed {
+            removed.insert(name);
+        }
+    }
+    removed.into_iter().collect()
+}
+
+/// One repository or status-file source line under a version in `apt-cache policy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicySource {
+    pub priority: i32,
+    pub source: String,
+}
+
+/// One candidate version entry in `apt-cache policy`'s version table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyVersion {
+    pub version: String,
+    pub priority: i32,
+    pub installed: bool,
+    pub sources: Vec<PolicySource>,
+}
+
+/// Parsed `apt-cache policy` entry for one package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AptPolicy {
+    pub name: String,
+    pub installed: Option<String>,
+    pub candidate: Option<String>,
+    pub pin: Option<String>,
+    pub versions: Vec<PolicyVersion>,
+}
+
+fn parse_policy_optional(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed == "(none)" {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn parse_policy_version_tokens(line: &str, rest: &str) -> Result<(String, i32), PackagesError> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let malformed = || PackagesError::MalformedPolicyLine {
+        line: line.to_string(),
+    };
+    let [version, prio_str, trailing @ ..] = parts.as_slice() else {
+        return Err(malformed());
+    };
+    if !trailing.is_empty() && !trailing[0].starts_with("(phased") {
+        return Err(malformed());
+    }
+    let priority = prio_str.parse::<i32>().map_err(|_| malformed())?;
+    if !is_version(version) {
+        return Err(malformed());
+    }
+    Ok(((*version).to_string(), priority))
+}
+
+/// Parses `apt-cache policy` output into package policies and any `N: Unable to locate package`
+/// names reported by apt-cache.
+pub fn parse_apt_policy_with_missing(
+    output: &str,
+) -> Result<(Vec<AptPolicy>, Vec<String>), PackagesError> {
+    let mut policies: Vec<AptPolicy> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut in_version_table = false;
+
+    for line in output.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let leading_ws = line.len() - trimmed.len();
+
+        if let Some(message) = trimmed.strip_prefix("E: ") {
+            return Err(PackagesError::AptError {
+                failure: classify_apt_error(message),
+                message: message.to_string(),
+            });
+        }
+        if let Some(pkg) = trimmed.strip_prefix("N: Unable to locate package ") {
+            let pkg = pkg.trim();
+            if !pkg.is_empty() {
+                missing.push(pkg.to_string());
+            }
+            continue;
+        }
+        if trimmed.starts_with("N: ") || trimmed.starts_with("W: ") {
+            continue;
+        }
+
+        if leading_ws == 0 {
+            let Some(name) = trimmed.strip_suffix(':') else {
+                return Err(PackagesError::MalformedPolicyLine {
+                    line: line.to_string(),
+                });
+            };
+            if !valid_plan_name(name) {
+                return Err(PackagesError::MalformedPolicyLine {
+                    line: line.to_string(),
+                });
+            }
+            policies.push(AptPolicy {
+                name: name.to_string(),
+                installed: None,
+                candidate: None,
+                pin: None,
+                versions: Vec::new(),
+            });
+            in_version_table = false;
+            continue;
+        }
+
+        let Some(current) = policies.last_mut() else {
+            return Err(PackagesError::MalformedPolicyLine {
+                line: line.to_string(),
+            });
+        };
+
+        if !in_version_table {
+            if let Some(val) = trimmed.strip_prefix("Installed:") {
+                current.installed = parse_policy_optional(val);
+            } else if let Some(val) = trimmed.strip_prefix("Candidate:") {
+                current.candidate = parse_policy_optional(val);
+            } else if let Some(val) = trimmed.strip_prefix("Package pin:") {
+                current.pin = parse_policy_optional(val);
+            } else if trimmed == "Version table:" {
+                in_version_table = true;
+            } else {
+                return Err(PackagesError::MalformedPolicyLine {
+                    line: line.to_string(),
+                });
+            }
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("***") {
+            let (version, priority) = parse_policy_version_tokens(line, rest)?;
+            current.versions.push(PolicyVersion {
+                version,
+                priority,
+                installed: true,
+                sources: Vec::new(),
+            });
+        } else if leading_ws >= 7 {
+            let Some(last_version) = current.versions.last_mut() else {
+                return Err(PackagesError::MalformedPolicyLine {
+                    line: line.to_string(),
+                });
+            };
+            let Some((prio_str, source)) = trimmed.split_once(char::is_whitespace) else {
+                return Err(PackagesError::MalformedPolicyLine {
+                    line: line.to_string(),
+                });
+            };
+            let priority =
+                prio_str
+                    .parse::<i32>()
+                    .map_err(|_| PackagesError::MalformedPolicyLine {
+                        line: line.to_string(),
+                    })?;
+            let source = source.trim();
+            if source.is_empty() {
+                return Err(PackagesError::MalformedPolicyLine {
+                    line: line.to_string(),
+                });
+            }
+            last_version.sources.push(PolicySource {
+                priority,
+                source: source.to_string(),
+            });
+        } else {
+            let (version, priority) = parse_policy_version_tokens(line, trimmed)?;
+            current.versions.push(PolicyVersion {
+                version,
+                priority,
+                installed: false,
+                sources: Vec::new(),
+            });
+        }
+    }
+
+    Ok((policies, missing))
+}
+
+/// Parses `apt-cache policy` output into package policies.
+pub fn parse_apt_policy(output: &str) -> Result<Vec<AptPolicy>, PackagesError> {
+    parse_apt_policy_with_missing(output).map(|(policies, _)| policies)
+}
+
+/// A validated snap package name per snapd naming rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapSpec {
+    name: String,
+}
+
+impl SnapSpec {
+    /// Parses a snap name: 2-40 lowercase ASCII letters/digits/single hyphens, starting and
+    /// ending with alphanumeric, containing at least one letter.
+    pub fn parse(input: &str) -> Result<Self, PackagesError> {
+        if is_snap_name(input) {
+            Ok(Self {
+                name: input.to_string(),
+            })
+        } else {
+            Err(PackagesError::InvalidSnapSpec {
+                input: input.to_string(),
+                reason: "name",
+            })
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+fn is_snap_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 2 || b.len() > 40 {
+        return false;
+    }
+    if !(b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) {
+        return false;
+    }
+    if !(b[b.len() - 1].is_ascii_lowercase() || b[b.len() - 1].is_ascii_digit()) {
+        return false;
+    }
+    let mut has_letter = false;
+    let mut prev_hyphen = false;
+    for &c in b {
+        if c.is_ascii_lowercase() {
+            has_letter = true;
+            prev_hyphen = false;
+        } else if c.is_ascii_digit() {
+            prev_hyphen = false;
+        } else if c == b'-' {
+            if prev_hyphen {
+                return false;
+            }
+            prev_hyphen = true;
+        } else {
+            return false;
+        }
+    }
+    has_letter
+}
+
+fn validate_snap_channel(channel: &str) -> Result<(), PackagesError> {
+    let refuse = |reason: &'static str| PackagesError::InvalidSnapChannel {
+        input: channel.to_string(),
+        reason,
+    };
+    if channel.is_empty() {
+        return Err(refuse("cannot be empty"));
+    }
+    if channel.starts_with('-') {
+        return Err(refuse("cannot start with '-'"));
+    }
+    if channel.contains("..") {
+        return Err(refuse("cannot contain '..'"));
+    }
+    if !channel
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'/' | b'-'))
+    {
+        return Err(refuse("contains unsupported characters"));
+    }
+    Ok(())
+}
+
+fn snap_invocation(args: Vec<String>) -> Invocation {
+    Invocation {
+        program: "snap",
+        args,
+        env: SNAP_ENV,
+    }
+}
+
+/// `snap list --color=never`.
+pub fn snap_list_invocation() -> Invocation {
+    snap_invocation(owned(&["list", "--color=never"]))
+}
+
+/// `snap refresh --list --color=never`.
+pub fn snap_refresh_list_invocation() -> Invocation {
+    snap_invocation(owned(&["refresh", "--list", "--color=never"]))
+}
+
+/// `snap install [--channel=<ch>] [--classic] -- <name>`.
+pub fn snap_install(
+    spec: &SnapSpec,
+    channel: Option<&str>,
+    classic: bool,
+) -> Result<Invocation, PackagesError> {
+    let mut args = vec!["install".to_string()];
+    if let Some(ch) = channel {
+        validate_snap_channel(ch)?;
+        args.push(format!("--channel={ch}"));
+    }
+    if classic {
+        args.push("--classic".to_string());
+    }
+    args.push("--".to_string());
+    args.push(spec.name.clone());
+    Ok(snap_invocation(args))
+}
+
+/// `snap remove [--purge] -- <name>`.
+pub fn snap_remove(spec: &SnapSpec, purge: bool) -> Invocation {
+    let mut args = vec!["remove".to_string()];
+    if purge {
+        args.push("--purge".to_string());
+    }
+    args.push("--".to_string());
+    args.push(spec.name.clone());
+    snap_invocation(args)
+}
+
+/// One installed snap from `snap list --color=never`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapPackage {
+    pub name: String,
+    pub version: String,
+    pub rev: String,
+    pub tracking: String,
+    pub publisher: String,
+    pub notes: Vec<String>,
+}
+
+/// One pending snap update from `snap refresh --list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapRefreshItem {
+    pub name: String,
+    pub version: String,
+    pub rev: String,
+    pub size: String,
+    pub publisher: String,
+    pub notes: Vec<String>,
+}
+
+fn parse_snap_notes(raw: &str) -> Vec<String> {
+    if raw == "-" || raw.is_empty() {
+        Vec::new()
+    } else {
+        raw.split(',')
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// Parses `snap list --color=never` output.
+pub fn parse_snap_list(output: &str) -> Result<Vec<SnapPackage>, PackagesError> {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    if lines.len() == 1 && lines[0].starts_with("No snaps are installed") {
+        return Ok(Vec::new());
+    }
+    let header: Vec<&str> = lines[0].split_whitespace().collect();
+    if header.as_slice() != ["Name", "Version", "Rev", "Tracking", "Publisher", "Notes"] {
+        return Err(PackagesError::MalformedSnapLine {
+            line: lines[0].to_string(),
+        });
+    }
+    let mut snaps = Vec::with_capacity(lines.len().saturating_sub(1));
+    for line in &lines[1..] {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [name, version, rev, tracking, publisher, notes] = fields.as_slice() else {
+            return Err(PackagesError::MalformedSnapLine {
+                line: (*line).to_string(),
+            });
+        };
+        if !is_snap_name(name)
+            || version.is_empty()
+            || !rev.bytes().all(|c| c.is_ascii_alphanumeric())
+            || rev.is_empty()
+        {
+            return Err(PackagesError::MalformedSnapLine {
+                line: (*line).to_string(),
+            });
+        }
+        snaps.push(SnapPackage {
+            name: (*name).to_string(),
+            version: (*version).to_string(),
+            rev: (*rev).to_string(),
+            tracking: (*tracking).to_string(),
+            publisher: (*publisher).to_string(),
+            notes: parse_snap_notes(notes),
+        });
+    }
+    Ok(snaps)
+}
+
+/// Parses `snap refresh --list` output.
+pub fn parse_snap_refresh_list(output: &str) -> Result<Vec<SnapRefreshItem>, PackagesError> {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    if lines.len() == 1 && lines[0] == "All snaps up to date." {
+        return Ok(Vec::new());
+    }
+    let header: Vec<&str> = lines[0].split_whitespace().collect();
+    if header.as_slice() != ["Name", "Version", "Rev", "Size", "Publisher", "Notes"] {
+        return Err(PackagesError::MalformedSnapLine {
+            line: lines[0].to_string(),
+        });
+    }
+    let mut items = Vec::with_capacity(lines.len().saturating_sub(1));
+    for line in &lines[1..] {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [name, version, rev, size, publisher, notes] = fields.as_slice() else {
+            return Err(PackagesError::MalformedSnapLine {
+                line: (*line).to_string(),
+            });
+        };
+        if !is_snap_name(name)
+            || version.is_empty()
+            || !rev.bytes().all(|c| c.is_ascii_alphanumeric())
+            || rev.is_empty()
+            || size.is_empty()
+        {
+            return Err(PackagesError::MalformedSnapLine {
+                line: (*line).to_string(),
+            });
+        }
+        items.push(SnapRefreshItem {
+            name: (*name).to_string(),
+            version: (*version).to_string(),
+            rev: (*rev).to_string(),
+            size: (*size).to_string(),
+            publisher: (*publisher).to_string(),
+            notes: parse_snap_notes(notes),
+        });
+    }
+    Ok(items)
+}
+
+/// Pure plan for `snap.ensure`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapEnsurePlan {
+    pub to_install: Vec<String>,
+    pub to_remove: Vec<String>,
+    pub already: Vec<String>,
+    pub install_argvs: Vec<Invocation>,
+    pub remove_argvs: Vec<Invocation>,
+    pub changed: bool,
+}
+
+/// Plans snap installs and removals against currently installed snap names.
+/// Refuses conflicting names that appear in both `present` and `absent`.
+pub fn plan_snap_ensure(
+    present: &[SnapSpec],
+    absent: &[SnapSpec],
+    installed: &[&str],
+    channel: Option<&str>,
+    classic: bool,
+    purge: bool,
+) -> Result<SnapEnsurePlan, PackagesError> {
+    if let Some(ch) = channel {
+        validate_snap_channel(ch)?;
+    }
+    let absent_names: BTreeSet<&str> = absent.iter().map(SnapSpec::name).collect();
+    if let Some(conflict) = present
+        .iter()
+        .find(|spec| absent_names.contains(spec.name()))
+    {
+        return Err(PackagesError::PlanInconsistent {
+            detail: format!(
+                "snap {} cannot be in both present and absent",
+                conflict.name()
+            ),
+        });
+    }
+    let installed_set: BTreeSet<&str> = installed.iter().copied().collect();
+    let mut seen_present = BTreeSet::new();
+    let mut seen_absent = BTreeSet::new();
+    let mut to_install = Vec::new();
+    let mut to_remove = Vec::new();
+    let mut already = Vec::new();
+    let mut install_argvs = Vec::new();
+    let mut remove_argvs = Vec::new();
+
+    for spec in present {
+        if !seen_present.insert(spec.name()) {
+            continue;
+        }
+        if installed_set.contains(spec.name()) {
+            already.push(spec.name().to_string());
+        } else {
+            to_install.push(spec.name().to_string());
+            install_argvs.push(snap_install(spec, channel, classic)?);
+        }
+    }
+    for spec in absent {
+        if !seen_absent.insert(spec.name()) {
+            continue;
+        }
+        if installed_set.contains(spec.name()) {
+            to_remove.push(spec.name().to_string());
+            remove_argvs.push(snap_remove(spec, purge));
+        } else {
+            already.push(spec.name().to_string());
+        }
+    }
+
+    let changed = !to_install.is_empty() || !to_remove.is_empty();
+    Ok(SnapEnsurePlan {
+        to_install,
+        to_remove,
+        already,
+        install_argvs,
+        remove_argvs,
+        changed,
+    })
 }
 
 /// Arch Linux pacman layer (#328): names, argument vectors and output parsers.

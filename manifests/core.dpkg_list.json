@@ -1,0 +1,290 @@
+{
+  "name": "dpkg.list",
+  "description": "Lists Debian and Ubuntu packages from a fixture root var/lib/dpkg/status file or parses raw dpkg-query -W -f output, highlighting any packages needing dpkg --configure -a.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "root": {
+      "type": "string",
+      "description": "Absolute path to a fixture root whose var/lib/dpkg/status database is read; mutually exclusive with raw."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Raw dpkg-query -W -f stdout to parse instead of reading disk; mutually exclusive with root."
+    },
+    "packages": {
+      "type": "list",
+      "items": "string",
+      "description": "Optional Debian package specs to filter the returned list."
+    },
+    "installed_only": {
+      "type": "boolean",
+      "description": "Return only packages in install ok installed or hold ok installed state; defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "dpkg.list"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "packages": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "name": {
+                "type": "text"
+              },
+              "architecture": {
+                "type": "text"
+              },
+              "status": {
+                "type": "text"
+              },
+              "version": {
+                "type": "text",
+                "nullable": true
+              },
+              "state": {
+                "type": "text"
+              },
+              "held": {
+                "type": "boolean"
+              },
+              "section": {
+                "type": "text",
+                "nullable": true
+              },
+              "priority": {
+                "type": "text",
+                "nullable": true
+              },
+              "description": {
+                "type": "text",
+                "nullable": true
+              },
+              "auto_installed": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name",
+              "architecture",
+              "status",
+              "version",
+              "state",
+              "held",
+              "section",
+              "priority",
+              "description",
+              "auto_installed"
+            ]
+          }
+        },
+        "count": {
+          "type": "integer"
+        },
+        "needs_configure": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "packages",
+        "count",
+        "needs_configure",
+        "argv"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "root": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "packages": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "installed_only": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "packages": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "name": {
+                      "type": "text"
+                    },
+                    "architecture": {
+                      "type": "text"
+                    },
+                    "status": {
+                      "type": "text"
+                    },
+                    "version": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "state": {
+                      "type": "text"
+                    },
+                    "held": {
+                      "type": "boolean"
+                    },
+                    "section": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "priority": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "description": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "auto_installed": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "architecture",
+                    "status",
+                    "version",
+                    "state",
+                    "held",
+                    "section",
+                    "priority",
+                    "description",
+                    "auto_installed"
+                  ]
+                }
+              },
+              "count": {
+                "type": "integer"
+              },
+              "needs_configure": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "packages",
+              "count",
+              "needs_configure",
+              "argv"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "dpkg list",
+    "list dpkg packages"
+  ],
+  "examples": [
+    {
+      "program": "run dpkg.list with raw \"curl\\tamd64\\tinstall ok installed\\t8.5.0-2ubuntu10.4\\ngit\\tamd64\\tinstall ok installed\\t1:2.43.0-1ubuntu7.1\" as result",
+      "expected_output": {
+        "packages": [
+          {
+            "name": "curl",
+            "architecture": "amd64",
+            "status": "install ok installed",
+            "version": "8.5.0-2ubuntu10.4",
+            "state": "installed",
+            "held": false,
+            "section": null,
+            "priority": null,
+            "description": null,
+            "auto_installed": false
+          },
+          {
+            "name": "git",
+            "architecture": "amd64",
+            "status": "install ok installed",
+            "version": "1:2.43.0-1ubuntu7.1",
+            "state": "installed",
+            "held": false,
+            "section": null,
+            "priority": null,
+            "description": null,
+            "auto_installed": false
+          }
+        ],
+        "count": 2,
+        "needs_configure": [],
+        "argv": [
+          "dpkg-query",
+          "-W",
+          "-f=${Package}\\t${Architecture}\\t${Status}\\t${Version}\\n"
+        ]
+      }
+    }
+  ]
+}

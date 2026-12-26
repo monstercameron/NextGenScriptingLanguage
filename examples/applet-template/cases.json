@@ -1,0 +1,46 @@
+{
+  "applet": "example.template_echo",
+  "protocol_versions": [1, 2],
+  "cases": [
+    {
+      "name": "basic_echo",
+      "arguments": { "message": "hello" },
+      "expect": {
+        "status": 0,
+        "output": { "message": "hello", "length": 5 }
+      }
+    },
+    {
+      "name": "uppercase_echo",
+      "arguments": { "message": "hello", "uppercase": true },
+      "expect": {
+        "status": 0,
+        "output": { "message": "HELLO", "length": 5 }
+      }
+    },
+    {
+      "name": "missing_message",
+      "arguments": {},
+      "expect": {
+        "status": 2,
+        "stderr_contains": "message must be a string"
+      }
+    },
+    {
+      "name": "wrong_message_type",
+      "arguments": { "message": 42 },
+      "expect": {
+        "status": 2,
+        "stderr_contains": "message must be a string"
+      }
+    },
+    {
+      "name": "wrong_uppercase_type",
+      "arguments": { "message": "hi", "uppercase": "yes" },
+      "expect": {
+        "status": 2,
+        "stderr_contains": "uppercase must be a boolean"
+      }
+    }
+  ]
+}

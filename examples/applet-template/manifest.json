@@ -1,0 +1,75 @@
+{
+  "name": "example.template_echo",
+  "description": "Echoes a text message and its character length using the JSON-lines worker v2 protocol.",
+  "phrases": ["template echo"],
+  "binary": "python3",
+  "accepts_stdin": false,
+  "parameters": {
+    "message": {
+      "type": "string",
+      "required": true,
+      "description": "Text message echoed back by the template worker."
+    },
+    "uppercase": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true, converts the echoed message to uppercase."
+    }
+  },
+  "arguments": [
+    { "json_arguments": true }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "json_lines_worker",
+    "lifecycle": {
+      "kind": "json_lines",
+      "protocol_version": 2,
+      "startup_arguments": [
+        "-u",
+        "examples/applet-template/worker.py"
+      ],
+      "timeout_ms": 5000,
+      "max_frame_bytes": 1048576,
+      "max_stderr_bytes": 8192
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "message": { "type": "text" },
+        "length": { "type": "integer" }
+      },
+      "required": ["message", "length"]
+    },
+    "capabilities": ["text.transform"],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "message": {
+          "schema": { "type": "text" },
+          "delivery": "single",
+          "sensitivity": "internal"
+        },
+        "uppercase": {
+          "schema": { "type": "boolean" },
+          "delivery": "single",
+          "sensitivity": "public"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "message": { "type": "text" },
+              "length": { "type": "integer" }
+            },
+            "required": ["message", "length"]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  }
+}

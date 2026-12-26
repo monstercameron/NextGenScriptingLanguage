@@ -1341,12 +1341,17 @@ table and fails if a `run NAME` applet named in it is not in the bundled index.
 
 ## Authoring an applet: a worked example
 
+For the standalone authoring guide—covering backend selection, naming
+conventions, manifest and port-parity checklists, capabilities/effects, v1 and
+v2 worker framing, testing, and conformance verification—see
+[writing applets](writing-applets.md). For a runnable starter template, copy
+[`examples/applet-template/`](../examples/applet-template/).
+
 This section walks through one complete applet, from manifest to tested call.
 The manifest fields named here are read by the manifest parser in
 `src/manifest.rs` (`RawManifest` and `RawParameter`, then `parse_manifest`).
-The worker protocol is the one implemented by `examples/desktop/workers.py`.
-Execute has no SDK, scaffolding command or conformance command for worker
-authors (see the end of this section), so the protocol is implemented directly.
+The worker protocol is implemented by the standard-library Python SDK in
+`examples/desktop/workers.py` (supporting both protocol v1 and v2).
 
 Choose a backend first. `command` launches an executable for each call, which
 suits an existing CLI. `json_lines_worker` keeps a helper process alive across
@@ -1558,8 +1563,16 @@ the test run.
 The gate narrows check-then-use races but does not remove them (the comment on
 the trusted-input checks in `src/security.rs`).
 
-### What is not provided
+### SDK, template, and what is not yet provided
 
-No SDK, template or `execute applets conformance` command exists in the current
-source. A worker author implements the framing described above. The worker in
-`examples/desktop/workers.py` is a demonstration and not a supported library.
+The Python worker SDK in [`examples/desktop/workers.py`](../examples/desktop/workers.py)
+implements JSON-lines worker protocol v1 and v2 with strict JSON parsing,
+standard base64 payloads, frame-size cap enforcement, bounded stderr truncation,
+and graceful shutdown. A runnable v2 starter template lives in
+[`examples/applet-template/`](../examples/applet-template/), and the standalone
+authoring guide is in [writing applets](writing-applets.md).
+
+A Rust worker SDK crate and the `execute applets conformance` CLI subcommand
+are not yet provided in this source tree; use `tools/test_workers_sdk.py`,
+`execute applets inspect`, `execute check`, and `tests/issue_428_applet_guide.rs`
+in the meantime.

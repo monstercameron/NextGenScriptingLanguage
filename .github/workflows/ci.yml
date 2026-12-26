@@ -8,16 +8,95 @@ on:
 permissions:
   contents: read
 concurrency:
-  # Each commit on main gets its own group, so every pushed commit runs to completion and
-  # nothing is replaced while queued. Other refs share a group and cancel stale runs.
-  group: native-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # Each commit on main (and each workflow_call / manual dispatch) gets its own group so
+  # it runs to completion. Pull request runs share a ref group and cancel superseded pushes
+  # to save runner-hours.
+  group: native-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  changes:
+    # Pure git-diff path filter (no third-party actions, no paths-ignore hang on
+    # required checks). Code PRs, main pushes, dispatches, and release calls run
+    # every native job; strictly inert docs-only PRs skip heavy Rust builds while
+    # still running the fast `workflows` contract/lint job.
+    name: Detect changed paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      docs_only: ${{ steps.filter.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Classify pull request changes
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          emit() {
+            local code="$1" docs_only="$2" reason="$3"
+            echo "code=$code" >> "$GITHUB_OUTPUT"
+            echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+            echo "Path filter: code=$code docs_only=$docs_only ($reason)"
+            echo "Path filter: \`code=$code\`, \`docs_only=$docs_only\` — $reason" >> "$GITHUB_STEP_SUMMARY"
+          }
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            emit true false "event is $EVENT_NAME"
+            exit 0
+          fi
+          if ! [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            emit true false "invalid PR base SHA; failing closed"
+            exit 0
+          fi
+          if ! git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"; then
+            emit true false "could not fetch PR base commit; failing closed"
+            exit 0
+          fi
+          if ! changed="$(git diff --name-only --no-renames "$PR_BASE_SHA" HEAD)"; then
+            emit true false "git diff failed; failing closed"
+            exit 0
+          fi
+          if [[ -z "$changed" ]]; then
+            emit true false "empty diff; failing closed"
+            exit 0
+          fi
+          docs_only=true
+          non_doc=""
+          while IFS= read -r path; do
+            [[ -z "$path" ]] && continue
+            case "$path" in
+              docs/migrating-from-bash.md|docs/applet-contracts.md|docs/applets/*|docs/schemas/*|docs/man/*)
+                docs_only=false
+                non_doc="$path"
+                break
+                ;;
+              README.md|CONTRIBUTING.md|CHANGELOG.md|DESIGN.md|SECURITY.md|LICENSE|llms.txt)
+                ;;
+              .github/*.md|.github/*/*.md|docs/*.md|docs/internals/*.md|docs/agents/*.md)
+                ;;
+              *)
+                docs_only=false
+                non_doc="$path"
+                break
+                ;;
+            esac
+          done <<< "$changed"
+          if [[ "$docs_only" == "true" ]]; then
+            emit false true "all changed files are inert docs"
+          else
+            emit true false "non-doc change detected: $non_doc"
+          fi
   feature-matrix:
     # Every optional feature alone, the core build and the default build, linted and
     # tested in one job per platform with one shared cache. The full feature set is
     # linted and tested by the Unix and Windows jobs below.
     name: Feature matrix (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -263,6 +342,8 @@ jobs:
     # Size, latency, hot-path and port budgets for the default Linux build. A job of its
     # own, so a failing test elsewhere no longer skips these checks.
     name: Linux budgets
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -516,6 +597,8 @@ jobs:
           python3 tools/check_binary_size.py "target/$musl/min/execute" tools/linux-min-musl-budget.json
   unix:
     name: Unix (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -535,6 +618,8 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: editors/vscode/package-lock.json
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: editors/vscode
       - name: Verify inherited stdio remains blocking
@@ -572,6 +657,8 @@ jobs:
     # 60 minutes as the feature-matrix Clippy job. The macos-15 leg of the
     # unix job still runs Clippy as part of its full make check.
     name: Unix Clippy (ubuntu-24.04)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -587,6 +674,8 @@ jobs:
         run: make clippy-check
   windows:
     name: Native Windows (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:

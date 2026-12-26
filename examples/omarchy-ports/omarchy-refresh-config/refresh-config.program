@@ -1,0 +1,62 @@
+#!/usr/bin/env -S execute --
+# Bounded Omarchy refresh-config merge classifier (issue #385).
+#
+# Deterministic three-way diff3 selects single-side hunks without calling a model.
+# Only conflicting hunks pass through `jev.classify` with a closed label set
+# (`keep-user`, `take-default`, `human`) and minimum confidence 85. Any response
+# below 85, unrecognized label, or failure deterministically falls back to `human`.
+# Model output is data only and is never emitted as config text; composition,
+# allowlist enforcement, staging, validation, `.bak` backup, and atomic replace
+# are performed deterministically by `flow::merge3`.
+execute 1
+accept config_path as text from argument 1
+accept hunk_path as text with default "fixtures/04-hyprland-bindings-conflict/default.lua"
+accept fixture as text with default "fixtures/04-hyprland-bindings-conflict/classification.json"
+accept live as boolean with default false
+accept confirm as boolean with default false # execute-allow: lint.unused_input reserved for interactive confirmation before atomic replace
+
+if config_path is "hypr/bindings.lua"
+  use value "allowed" as path_gate # execute-allow: lint.unused_binding explicit allowlist gate marker
+otherwise if config_path is "hypr/hyprland.lua"
+  use value "allowed" as path_gate # execute-allow: lint.unused_binding explicit allowlist gate marker
+otherwise if config_path is "hypr/hyprsunset.conf"
+  use value "allowed" as path_gate # execute-allow: lint.unused_binding explicit allowlist gate marker
+otherwise if config_path is "alacritty/alacritty.toml"
+  use value "allowed" as path_gate # execute-allow: lint.unused_binding explicit allowlist gate marker
+otherwise if config_path is "ghostty/config"
+  use value "allowed" as path_gate # execute-allow: lint.unused_binding explicit allowlist gate marker
+otherwise if config_path is "foot/foot.ini"
+  use value "allowed" as path_gate # execute-allow: lint.unused_binding explicit allowlist gate marker
+otherwise if config_path is "waybar/config.json"
+  use value "allowed" as path_gate # execute-allow: lint.unused_binding explicit allowlist gate marker
+otherwise if config_path is "waybar/style.css"
+  use value "allowed" as path_gate # execute-allow: lint.unused_binding explicit allowlist gate marker
+otherwise if config_path is "starship.toml"
+  use value "allowed" as path_gate # execute-allow: lint.unused_binding explicit allowlist gate marker
+otherwise if config_path is "mako/config"
+  use value "allowed" as path_gate # execute-allow: lint.unused_binding explicit allowlist gate marker
+otherwise
+  fail with message "Refusing config path outside the omarchy-refresh-config allowlist" and status 1
+
+try
+  read hunk_path
+  if live is true
+    then jev.classify with question "Which side should this conflicting Omarchy config hunk keep? Choose human whenever intent is unclear or risky." and labels ["keep-user", "take-default", "human"] and minimum 85 and timeout_ms 3000 and max_bytes 65536 as raw # execute-allow: lint.unused_binding intentional model-result capture for acceptance analysis and downstream parsing
+  otherwise
+    then jev.classify with question "Which side should this conflicting Omarchy config hunk keep? Choose human whenever intent is unclear or risky." and labels ["keep-user", "take-default", "human"] and minimum 85 and timeout_ms 3000 and max_bytes 65536 and fixture fixture as raw
+  then parse json as verdict
+  take boolean at "/accepted" from verdict as accepted
+  take integer at "/confidence_percent" from verdict as confidence # execute-allow: lint.unused_binding intentional typed take validates the model confidence field
+  take text at "/label" from verdict as label
+  if accepted is true
+    if label is "keep-user"
+      run json.set with document {"apply":false,"config_path":null,"decision":"keep-user","status":"classified"} and pointer "/config_path" and value config_path
+    otherwise if label is "take-default"
+      run json.set with document {"apply":false,"config_path":null,"decision":"take-default","status":"classified"} and pointer "/config_path" and value config_path
+    otherwise
+      run json.set with document {"apply":false,"config_path":null,"decision":"human","status":"needs-human-review"} and pointer "/config_path" and value config_path
+  otherwise
+    run json.set with document {"apply":false,"config_path":null,"decision":"human","status":"needs-human-review"} and pointer "/config_path" and value config_path
+catch failure # execute-allow: lint.unused_binding intentional catch control binding; recovery uses the handler path rather than the error value
+  run json.set with document {"apply":false,"config_path":null,"decision":"human","status":"needs-human-review"} and pointer "/config_path" and value config_path
+then save to "out/refresh-config.json"

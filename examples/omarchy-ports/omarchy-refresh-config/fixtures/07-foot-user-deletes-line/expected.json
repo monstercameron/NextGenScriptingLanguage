@@ -1,0 +1,13 @@
+{
+  "config_path": "foot/foot.ini",
+  "ext": "ini",
+  "expected_decisions": [
+    "KeepUser"
+  ],
+  "expected_human_count": 0,
+  "expected_lines": [
+    "[main]",
+    "font=JetBrainsMono Nerd Font:size=11",
+    "[bell]"
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "label": "human",
+  "confidence_percent": 60,
+  "accepted": false,
+  "patch": "default-timeout=0"
+}

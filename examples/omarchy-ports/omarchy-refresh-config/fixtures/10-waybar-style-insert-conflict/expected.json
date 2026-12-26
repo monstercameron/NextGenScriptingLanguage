@@ -1,0 +1,18 @@
+{
+  "config_path": "waybar/style.css",
+  "ext": "css",
+  "expected_decisions": [
+    "Human"
+  ],
+  "expected_human_count": 1,
+  "expected_lines": [
+    "window#waybar {",
+    "<<<<<<< user",
+    "  background: #1a1b26;",
+    "=======",
+    "  background: #1e1e2e;",
+    ">>>>>>> default",
+    "  font-size: 13px;",
+    "}"
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "config_path": "starship.toml",
+  "ext": "toml",
+  "expected_decisions": [],
+  "expected_human_count": 0,
+  "expected_lines": [
+    "add_newline = false",
+    "[character]",
+    "success_symbol = \"[\u276f](bold green)\""
+  ]
+}

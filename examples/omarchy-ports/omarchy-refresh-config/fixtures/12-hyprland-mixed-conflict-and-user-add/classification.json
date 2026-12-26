@@ -1,0 +1,6 @@
+{
+  "label": "keep-user",
+  "confidence_percent": 85,
+  "accepted": true,
+  "code": "do_not_emit()"
+}

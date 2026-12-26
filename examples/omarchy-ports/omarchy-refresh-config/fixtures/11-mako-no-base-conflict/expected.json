@@ -1,0 +1,15 @@
+{
+  "config_path": "mako/config",
+  "ext": "conf",
+  "expected_decisions": [
+    "Human"
+  ],
+  "expected_human_count": 1,
+  "expected_lines": [
+    "<<<<<<< user",
+    "default-timeout=4000",
+    "=======",
+    "default-timeout=8000",
+    ">>>>>>> default"
+  ]
+}

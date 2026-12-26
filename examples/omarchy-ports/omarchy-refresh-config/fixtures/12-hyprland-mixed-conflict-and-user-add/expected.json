@@ -1,0 +1,19 @@
+{
+  "config_path": "hypr/hyprland.lua",
+  "ext": "lua",
+  "expected_decisions": [
+    "Human",
+    "KeepUser"
+  ],
+  "expected_human_count": 1,
+  "expected_lines": [
+    "local o = require(\"omarchy\")",
+    "<<<<<<< user",
+    "o.general({ gaps_out = 14 })",
+    "=======",
+    "o.general({ gaps_out = 8 })",
+    ">>>>>>> default",
+    "o.decoration({ rounding = 6 })",
+    "o.misc({ disable_hyprland_logo = true })"
+  ]
+}

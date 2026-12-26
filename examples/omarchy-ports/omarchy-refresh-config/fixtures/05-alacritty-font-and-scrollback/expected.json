@@ -1,0 +1,15 @@
+{
+  "config_path": "alacritty/alacritty.toml",
+  "ext": "toml",
+  "expected_decisions": [
+    "KeepUser",
+    "TakeDefault"
+  ],
+  "expected_human_count": 0,
+  "expected_lines": [
+    "[font]",
+    "size = 13.0",
+    "[scrolling]",
+    "history = 10000"
+  ]
+}

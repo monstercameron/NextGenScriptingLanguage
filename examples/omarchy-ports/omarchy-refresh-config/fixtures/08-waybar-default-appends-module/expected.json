@@ -1,0 +1,17 @@
+{
+  "config_path": "waybar/config.json",
+  "ext": "json",
+  "expected_decisions": [
+    "TakeDefault"
+  ],
+  "expected_human_count": 0,
+  "expected_lines": [
+    "{",
+    "  \"layer\": \"top\",",
+    "  \"modules-right\": [",
+    "    \"clock\",",
+    "    \"battery\"",
+    "  ]",
+    "}"
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "label": "take-default",
+  "confidence_percent": 72,
+  "accepted": false,
+  "replacement_text": "/* injected css */"
+}

@@ -1,0 +1,14 @@
+{
+  "config_path": "hypr/hyprsunset.conf",
+  "ext": "conf",
+  "expected_decisions": [
+    "KeepUser"
+  ],
+  "expected_human_count": 0,
+  "expected_lines": [
+    "profile {",
+    "    time = 20:00",
+    "    temperature = 3800",
+    "}"
+  ]
+}

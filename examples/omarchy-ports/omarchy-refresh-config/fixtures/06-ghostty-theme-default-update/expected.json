@@ -1,0 +1,13 @@
+{
+  "config_path": "ghostty/config",
+  "ext": "conf",
+  "expected_decisions": [
+    "TakeDefault"
+  ],
+  "expected_human_count": 0,
+  "expected_lines": [
+    "font-family = JetBrainsMono Nerd Font",
+    "theme = catppuccin-mocha",
+    "cursor-style = bar"
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "config_path": "hypr/bindings.lua",
+  "ext": "lua",
+  "expected_decisions": [
+    "Human"
+  ],
+  "expected_human_count": 1,
+  "expected_lines": [
+    "local o = require(\"omarchy\")",
+    "o.bind(\"SUPER, Q\", \"killactive\")",
+    "<<<<<<< user",
+    "o.bind(\"SUPER, T\", \"exec\", \"foot\")",
+    "=======",
+    "o.bind(\"SUPER, T\", \"exec\", \"alacritty\")",
+    ">>>>>>> default",
+    "o.bind(\"SUPER, E\", \"exec\", \"nvim\")"
+  ]
+}

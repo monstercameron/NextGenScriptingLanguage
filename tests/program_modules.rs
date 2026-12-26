@@ -117,6 +117,7 @@ fn package(source: &str, name: &str, version: &str) -> ProgramModulePackageManif
                     name: "payload".into(),
                     kind: ProgramModuleInputType::Json,
                     required: true,
+                    schema_path: None,
                 }],
                 output: record_output(),
                 outcomes: Vec::new(),

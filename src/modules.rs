@@ -128,6 +128,9 @@ pub struct ProgramModuleInput {
     #[serde(rename = "type")]
     pub kind: ProgramModuleInputType,
     pub required: bool,
+    /// Relative schema path from `matching "PATH"` on a `json` input (#512).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_path: Option<String>,
 }
 
 /// Lifecycle vocabulary is intentionally broader than the finite runtime so
@@ -847,7 +850,9 @@ fn build_dependency_scope(
             };
             reference.validate()?;
             let identity = format!("{alias}.{export_name}");
-            let manifest_json = generated_export_manifest(&identity, &reference, &exported.export)?;
+            let input_schemas = dependency.input_schemas(export_name)?;
+            let manifest_json =
+                generated_export_manifest(&identity, &reference, &exported.export, &input_schemas)?;
             if loaded_by_alias.contains_key(&identity) {
                 bail!("duplicate module import alias {identity:?}");
             }
@@ -908,6 +913,7 @@ fn generated_export_manifest(
     name: &str,
     reference: &ProgramModule,
     export: &ProgramModuleExport,
+    input_schemas: &BTreeMap<String, ValueSchema>,
 ) -> Result<String> {
     let parameters = export
         .inputs
@@ -925,6 +931,13 @@ fn generated_export_manifest(
             schema.insert("required".into(), input.required.into());
             if let Some(items) = items {
                 schema.insert("items".into(), items.into());
+            }
+            if input.kind == ProgramModuleInputType::Json {
+                if let Some(parsed) = input_schemas.get(&input.name) {
+                    if let Some(parameter_schema) = value_schema_to_parameter_schema_json(parsed) {
+                        schema.insert("schema".into(), parameter_schema);
+                    }
+                }
             }
             (input.name.clone(), serde_json::Value::Object(schema))
         })
@@ -1073,9 +1086,34 @@ pub struct LoadedProgramModulePackage {
     /// Total manifest and source bytes in this resolved package graph.
     pub expanded_bytes: usize,
     fingerprints: Vec<ModuleFingerprint>,
+    /// Validated JSON input schemas keyed by `export.inputs[].schema_path`.
+    input_schemas: BTreeMap<String, ValueSchema>,
 }
 
 impl LoadedProgramModulePackage {
+    /// Return validated input schemas keyed by input name for the given export.
+    pub fn input_schemas(&self, export_name: &str) -> Result<BTreeMap<String, ValueSchema>> {
+        let export = self.manifest.exports.get(export_name).ok_or_else(|| {
+            anyhow!(
+                "program module {:?} does not export {export_name:?}",
+                self.manifest.name
+            )
+        })?;
+        let mut schemas = BTreeMap::new();
+        for input in &export.inputs {
+            if let Some(schema_path) = &input.schema_path {
+                let schema = self.input_schemas.get(schema_path).ok_or_else(|| {
+                    anyhow!(
+                        "program module export {export_name:?} input {:?} schema {schema_path:?} was not loaded",
+                        input.name
+                    )
+                })?;
+                schemas.insert(input.name.clone(), schema.clone());
+            }
+        }
+        Ok(schemas)
+    }
+
     pub fn export(&self, name: &str) -> Result<LoadedProgramModule> {
         let export = self.manifest.exports.get(name).ok_or_else(|| {
             anyhow!(
@@ -1474,6 +1512,20 @@ pub fn generate_program_module_manifest(
         )
     })?;
     let inputs = derive_export_inputs(&definition.inputs)?;
+    let source_dir = source_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    for input in &inputs {
+        if let Some(schema_path) = &input.schema_path {
+            validate_input_schema_path(entry, &input.name, schema_path)?;
+            ensure_no_symlink_components(source_dir, Path::new(schema_path), "input schema")?;
+            let schema_file = source_dir.join(schema_path);
+            let schema_bytes =
+                read_limited(&schema_file, MAX_MODULE_MANIFEST_BYTES, "input schema")?;
+            validate_input_schema_bytes(&schema_bytes, &schema_file)?;
+        }
+    }
     let output = derive_output_schema(None)?;
     let source_name = relative_source_path(manifest_dir, source_path)?;
     let manifest = ProgramModulePackageManifest {
@@ -1960,11 +2012,13 @@ pub fn export_program_module(
         None => derive_output_schema(program.output.as_ref())?,
     };
     let (capabilities, effects) = derive_capabilities_and_effects(definition, registry)?;
+    let staged_schemas =
+        read_and_validate_export_schemas(&source_path, &root_dir, &export_name, &inputs)?;
 
     let export = ProgramModuleExport {
         entry: entry.clone(),
         interface_version: PROGRAM_MODULE_INTERFACE_VERSION,
-        inputs,
+        inputs: inputs.clone(),
         output,
         outcomes: Vec::new(),
         result_envelope: false,
@@ -1998,6 +2052,7 @@ pub fn export_program_module(
     };
     validate_package_manifest(&package_manifest)?;
     validate_export_declaration(&export_name, &export, &package_manifest)?;
+    copy_export_input_schemas(&manifest_dir, &root_dir, &staged_schemas)?;
 
     let mut manifest_json = serde_json::to_string_pretty(&package_manifest)?;
     manifest_json.push('\n');
@@ -2032,7 +2087,9 @@ pub fn export_program_module(
     };
     reference.validate()?;
 
-    let compact_applet = generated_export_manifest(&applet_name, &reference, &export)?;
+    let input_schemas = loaded_package.input_schemas(&export_name)?;
+    let compact_applet =
+        generated_export_manifest(&applet_name, &reference, &export, &input_schemas)?;
     let applet_value: serde_json::Value = serde_json::from_str(&compact_applet)?;
     let mut applet_json = serde_json::to_string_pretty(&applet_value)?;
     applet_json.push('\n');
@@ -2464,6 +2521,115 @@ pub fn check_module_interface_drift(package_dir: &Path) -> Result<Vec<ModuleInte
                     export: Some(export_name.clone()),
                     field: format!("inputs.{}.required", declared.name),
                 });
+            }
+            if declared.schema_path != actual.schema_path {
+                drifts.push(ModuleInterfaceDrift {
+                    code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                    message: format!(
+                        "export {export_name:?} input {:?} declares schema_path={:?}, source declares schema_path={:?}",
+                        declared.name, declared.schema_path, actual.schema_path
+                    ),
+                    path: source_path.clone(),
+                    line: actual.line,
+                    export: Some(export_name.clone()),
+                    field: format!("inputs.{}.schema_path", declared.name),
+                });
+            } else if let Some(schema_path) = &declared.schema_path {
+                if declared.kind != ProgramModuleInputType::Json {
+                    drifts.push(ModuleInterfaceDrift {
+                        code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                        message: format!(
+                            "export {export_name:?} input {:?} declares schema_path, which applies only to json inputs",
+                            declared.name
+                        ),
+                        path: manifest_path.clone(),
+                        line: actual.line,
+                        export: Some(export_name.clone()),
+                        field: format!("inputs.{}.schema_path", declared.name),
+                    });
+                } else if let Err(error) =
+                    validate_input_schema_path(export_name, &declared.name, schema_path)
+                {
+                    drifts.push(ModuleInterfaceDrift {
+                        code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                        message: format!("{error:#}"),
+                        path: manifest_path.clone(),
+                        line: actual.line,
+                        export: Some(export_name.clone()),
+                        field: format!("inputs.{}.schema_path", declared.name),
+                    });
+                } else {
+                    let pkg_schema_result = resolve_relative_file(
+                        &manifest_path,
+                        Path::new(schema_path),
+                        &root_dir,
+                        "input schema",
+                    )
+                    .and_then(|path| {
+                        let bytes = read_limited(&path, MAX_MODULE_MANIFEST_BYTES, "input schema")?;
+                        validate_input_schema_bytes(&bytes, &path)?;
+                        Ok((path, bytes))
+                    });
+                    match pkg_schema_result {
+                        Err(error) => drifts.push(ModuleInterfaceDrift {
+                            code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                            message: format!(
+                                "export {export_name:?} input {:?} package schema {schema_path:?} is invalid: {error:#}",
+                                declared.name
+                            ),
+                            path: manifest_path.clone(),
+                            line: actual.line,
+                            export: Some(export_name.clone()),
+                            field: format!("inputs.{}.schema_path", declared.name),
+                        }),
+                        Ok((pkg_schema_path, pkg_schema_bytes)) => {
+                            let src_schema_result = resolve_relative_file(
+                                &source_path,
+                                Path::new(schema_path),
+                                &root_dir,
+                                "input schema",
+                            )
+                            .and_then(|path| {
+                                let bytes =
+                                    read_limited(&path, MAX_MODULE_MANIFEST_BYTES, "input schema")?;
+                                validate_input_schema_bytes(&bytes, &path)?;
+                                Ok((path, bytes))
+                            });
+                            match src_schema_result {
+                                Err(error) => drifts.push(ModuleInterfaceDrift {
+                                    code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                                    message: format!(
+                                        "export {export_name:?} input {:?} source schema {schema_path:?} is invalid: {error:#}",
+                                        declared.name
+                                    ),
+                                    path: source_path.clone(),
+                                    line: actual.line,
+                                    export: Some(export_name.clone()),
+                                    field: format!("inputs.{}.schema_path", declared.name),
+                                }),
+                                Ok((src_schema_path, src_schema_bytes))
+                                    if src_schema_path != pkg_schema_path
+                                        && src_schema_bytes != pkg_schema_bytes =>
+                                {
+                                    drifts.push(ModuleInterfaceDrift {
+                                        code: MODULE_INTERFACE_DRIFT_CODE.into(),
+                                        message: format!(
+                                            "export {export_name:?} input {:?} copied schema {} differs from source schema {}",
+                                            declared.name,
+                                            pkg_schema_path.display(),
+                                            src_schema_path.display()
+                                        ),
+                                        path: pkg_schema_path,
+                                        line: actual.line,
+                                        export: Some(export_name.clone()),
+                                        field: format!("inputs.{}.schema_path", declared.name),
+                                    });
+                                }
+                                Ok(_) => {}
+                            }
+                        }
+                    }
+                }
             }
         }
         for actual in source_inputs {
@@ -2993,7 +3159,8 @@ pub fn modules_cli_with_output(arguments: &[String], out: &mut impl Write) -> Re
                     let mut exports = Vec::with_capacity(package.manifest.exports.len());
                     for (name, specification) in &package.manifest.exports {
                         let loaded = package.export(name)?;
-                        exports.push(serde_json::json!({
+                        let input_schemas = package.input_schemas(name)?;
+                        let mut entry = serde_json::json!({
                             "name": name,
                             "entry": specification.entry,
                             "interface_version": specification.interface_version,
@@ -3005,7 +3172,14 @@ pub fn modules_cli_with_output(arguments: &[String], out: &mut impl Write) -> Re
                             "capabilities": specification.capabilities,
                             "effects": specification.effects,
                             "source_sha256": loaded.source_sha256
-                        }));
+                        });
+                        if !input_schemas.is_empty() {
+                            entry.as_object_mut().expect("export is object").insert(
+                                "input_schemas".into(),
+                                serde_json::to_value(&input_schemas)?,
+                            );
+                        }
+                        exports.push(entry);
                     }
                     write_cli_json(
                         out,
@@ -3092,13 +3266,205 @@ fn derive_export_inputs(source_inputs: &[InputDeclaration]) -> Result<Vec<Progra
                     input.name
                 ),
             };
+            if let Some(schema_path) = &input.schema_path {
+                if kind != ProgramModuleInputType::Json {
+                    bail!(
+                        "program module input {:?} declares schema_path, which applies only to json inputs",
+                        input.name
+                    );
+                }
+                validate_input_schema_path("source", &input.name, schema_path)?;
+            }
             Ok(ProgramModuleInput {
                 name: input.name.clone(),
                 kind,
                 required: input.default.is_none(),
+                schema_path: input.schema_path.clone(),
             })
         })
         .collect()
+}
+
+fn validate_input_schema_path(
+    export_name: &str,
+    input_name: &str,
+    schema_path: &str,
+) -> Result<()> {
+    if schema_path.is_empty() || schema_path.contains('\0') {
+        bail!(
+            "program module export {export_name:?} input {input_name:?} schema_path must be nonempty and contain no NUL bytes"
+        );
+    }
+    if schema_path.contains('\\') {
+        bail!(
+            "program module export {export_name:?} input {input_name:?} schema_path {schema_path:?} must use `/` separators"
+        );
+    }
+    if !is_manifest_relative_path(Path::new(schema_path)) {
+        bail!(
+            "program module export {export_name:?} input {input_name:?} schema_path {schema_path:?} must be a relative path without `..` or root components"
+        );
+    }
+    Ok(())
+}
+
+fn validate_input_schema_bytes(bytes: &[u8], path: &Path) -> Result<ValueSchema> {
+    let schema: ValueSchema = serde_json::from_slice(bytes)
+        .with_context(|| format!("decoding input schema {}", path.display()))?;
+    schema
+        .validate()
+        .with_context(|| format!("validating input schema {}", path.display()))?;
+    Ok(schema)
+}
+
+fn value_schema_to_parameter_schema_json(schema: &ValueSchema) -> Option<serde_json::Value> {
+    if schema.nullable
+        || schema.scalar_only
+        || schema.additional_properties.is_some()
+        || schema.min_properties.is_some()
+        || schema.max_properties.is_some()
+        || schema.nonempty
+        || schema.single_line
+        || schema.minimum.is_some()
+        || schema.pattern.is_some()
+    {
+        return None;
+    }
+    let kind = match schema.kind {
+        OutputType::Bytes => return None,
+        OutputType::Text => "string",
+        OutputType::Path => "path",
+        OutputType::Integer => "integer",
+        OutputType::UnsignedInteger | OutputType::Usize => "unsigned_integer",
+        OutputType::Number => "number",
+        OutputType::Boolean => "boolean",
+        OutputType::Json => "json",
+        OutputType::Record => "record",
+        OutputType::List => "list",
+    };
+    let mut node = serde_json::Map::new();
+    node.insert("type".into(), kind.into());
+    if let Some(items) = &schema.items {
+        node.insert(
+            "items".into(),
+            value_schema_to_parameter_schema_json(items)?,
+        );
+    }
+    if let Some(min_items) = schema.min_items {
+        node.insert("min_items".into(), min_items.into());
+    }
+    if !schema.fields.is_empty() {
+        let mut fields = serde_json::Map::new();
+        for (name, field) in &schema.fields {
+            fields.insert(name.clone(), value_schema_to_parameter_schema_json(field)?);
+        }
+        node.insert("fields".into(), serde_json::Value::Object(fields));
+    }
+    if !schema.required.is_empty() {
+        node.insert(
+            "required".into(),
+            serde_json::to_value(&schema.required).ok()?,
+        );
+    }
+    if let Some(enum_values) = &schema.enum_values {
+        node.insert("enum".into(), serde_json::to_value(enum_values).ok()?);
+    }
+    Some(serde_json::Value::Object(node))
+}
+
+struct StagedInputSchema {
+    rel_path: String,
+    source_path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+fn read_and_validate_export_schemas(
+    source_path: &Path,
+    root_dir: &Path,
+    export_name: &str,
+    inputs: &[ProgramModuleInput],
+) -> Result<Vec<StagedInputSchema>> {
+    let mut staged = Vec::new();
+    let mut seen = BTreeSet::new();
+    for input in inputs {
+        let Some(rel_path) = &input.schema_path else {
+            continue;
+        };
+        validate_input_schema_path(export_name, &input.name, rel_path)?;
+        if !seen.insert(rel_path.clone()) {
+            continue;
+        }
+        let resolved =
+            resolve_relative_file(source_path, Path::new(rel_path), root_dir, "input schema")?;
+        let bytes = read_limited(&resolved, MAX_MODULE_MANIFEST_BYTES, "input schema")?;
+        validate_input_schema_bytes(&bytes, &resolved)?;
+        staged.push(StagedInputSchema {
+            rel_path: rel_path.clone(),
+            source_path: resolved,
+            bytes,
+        });
+    }
+    Ok(staged)
+}
+
+fn ensure_no_symlink_components(base: &Path, relative: &Path, what: &str) -> Result<()> {
+    let mut current = base.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(segment) => {
+                current.push(segment);
+                if let Ok(metadata) = fs::symlink_metadata(&current) {
+                    if metadata.file_type().is_symlink() {
+                        bail!(
+                            "{what} destination {} traverses symbolic link {}",
+                            base.join(relative).display(),
+                            current.display()
+                        );
+                    }
+                }
+            }
+            _ => bail!("{what} destination path must be strictly relative"),
+        }
+    }
+    Ok(())
+}
+
+fn copy_export_input_schemas(
+    manifest_dir: &Path,
+    root_dir: &Path,
+    staged: &[StagedInputSchema],
+) -> Result<()> {
+    for schema in staged {
+        let rel = Path::new(&schema.rel_path);
+        ensure_lexically_inside_root(manifest_dir, rel, root_dir, "input schema")?;
+        ensure_no_symlink_components(manifest_dir, rel, "input schema")?;
+        let dest = manifest_dir.join(rel);
+        if let Ok(existing_canonical) = fs::canonicalize(&dest) {
+            if existing_canonical == schema.source_path {
+                continue;
+            }
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating input schema directory {}", parent.display()))?;
+        }
+        let parent = dest
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(manifest_dir);
+        let canonical_parent = canonical_directory(parent, "input schema directory")?;
+        if !canonical_parent.starts_with(root_dir) {
+            bail!(
+                "input schema destination {} escapes allowed module root {}",
+                dest.display(),
+                root_dir.display()
+            );
+        }
+        write_module_file_atomically(&dest, &schema.bytes)
+            .with_context(|| format!("writing input schema {}", dest.display()))?;
+    }
+    Ok(())
 }
 
 fn ast_output_type_to_contract_type(kind: AstOutputType) -> Option<OutputType> {
@@ -3519,6 +3885,7 @@ fn load_package_inner(
             }
             version => bail!("unsupported program module interface version {version}"),
         }
+        let mut input_schemas = BTreeMap::new();
         for (export_name, export) in &manifest.exports {
             validate_export_declaration(export_name, export, &manifest)?;
             validate_output_schema(&export.output)?;
@@ -3557,6 +3924,25 @@ fn load_package_inner(
                     "program module export {export_name:?} lifecycle does not match package interface version {}",
                     manifest.interface_version
                 ),
+            }
+            for input in &export.inputs {
+                let Some(schema_path) = &input.schema_path else {
+                    continue;
+                };
+                if input_schemas.contains_key(schema_path) {
+                    continue;
+                }
+                let schema_file = resolve_relative_file(
+                    &manifest_path,
+                    Path::new(schema_path),
+                    &state.root,
+                    "input schema",
+                )?;
+                let schema_bytes =
+                    read_limited(&schema_file, MAX_MODULE_MANIFEST_BYTES, "input schema")?;
+                charge_bytes(state, schema_bytes.len())?;
+                let parsed = validate_input_schema_bytes(&schema_bytes, &schema_file)?;
+                input_schemas.insert(schema_path.clone(), parsed);
             }
         }
 
@@ -3639,6 +4025,7 @@ fn load_package_inner(
             dependencies,
             expanded_bytes: 0,
             fingerprints,
+            input_schemas,
         })
     })();
     state.active.pop();
@@ -3727,6 +4114,15 @@ fn validate_export_declaration(
                 input.name
             );
         }
+        if let Some(schema_path) = &input.schema_path {
+            if input.kind != ProgramModuleInputType::Json {
+                bail!(
+                    "program module export {name:?} input {:?} declares schema_path, which applies only to json inputs",
+                    input.name
+                );
+            }
+            validate_input_schema_path(name, &input.name, schema_path)?;
+        }
     }
     let mut capabilities = BTreeSet::new();
     for capability in &export.capabilities {
@@ -3797,6 +4193,7 @@ fn validate_export_inputs(
         };
         if InputType::from(contract.kind) != source.kind
             || contract.required != source.default.is_none()
+            || contract.schema_path != source.schema_path
         {
             bail!(
                 "program module export {export_name:?} input {:?} does not match its source declaration",
@@ -6039,6 +6436,7 @@ mod tests {
                         name: "text".into(),
                         kind: ProgramModuleInputType::Text,
                         required: true,
+                        schema_path: None,
                     }],
                     output: schema(),
                     outcomes: Vec::new(),
@@ -6939,6 +7337,7 @@ mod tests {
                 name: "payload".into(),
                 kind: ProgramModuleInputType::Json,
                 required: true,
+                schema_path: None,
             }]
         );
         assert_eq!(export.export.output.kind, OutputType::Json);

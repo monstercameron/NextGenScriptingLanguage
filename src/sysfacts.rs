@@ -6,6 +6,7 @@
 //! symlink, and nothing is executed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -1477,6 +1478,492 @@ fn attr(root: &Path, parts: &[&str]) -> Option<String> {
 fn attr_at(root: &Path, path: &Path) -> Option<String> {
     let path = contained(root, path)?;
     sysfs_value(&path)
+}
+
+/// Alias highlighting the injectable host-fact snapshot consumed by
+/// [`HostCapabilityProfile`] resolution (#330).
+pub type SysFacts = Facts;
+
+/// Normalized Linux distribution family for cross-distro capability selection (#330).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DistroFamily {
+    Arch,
+    Debian,
+    Fedora,
+    Unknown,
+}
+
+impl DistroFamily {
+    /// Canonical lowercase identifier used in manifest `when.distro_family` rules.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Arch => "arch",
+            Self::Debian => "debian",
+            Self::Fedora => "fedora",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for DistroFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Normalized primary package manager for a host profile (#330).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageManager {
+    Pacman,
+    Apt,
+    Snap,
+    Dnf,
+    Unknown,
+}
+
+impl PackageManager {
+    /// Canonical lowercase identifier used in manifest `when.package_manager` rules.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pacman => "pacman",
+            Self::Apt => "apt",
+            Self::Snap => "snap",
+            Self::Dnf => "dnf",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for PackageManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Normalized service manager for a host profile (#330).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceManager {
+    Systemd,
+    Unknown,
+}
+
+impl ServiceManager {
+    /// Canonical lowercase identifier used in manifest `when.service_manager` rules.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Systemd => "systemd",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for ServiceManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Normalized audio stack for a host profile (#330).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioStack {
+    Pipewire,
+    Pulseaudio,
+    Unknown,
+}
+
+impl AudioStack {
+    /// Canonical lowercase identifier used in manifest `when.audio_stack` rules.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pipewire => "pipewire",
+            Self::Pulseaudio => "pulseaudio",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for AudioStack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Normalized display server or compositor for a host profile (#330).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayServer {
+    Hyprland,
+    Wayland,
+    X11,
+    Unknown,
+}
+
+impl DisplayServer {
+    /// Canonical lowercase identifier used in manifest `when.display_server` rules.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hyprland => "hyprland",
+            Self::Wayland => "wayland",
+            Self::X11 => "x11",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for DisplayServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Normalized notification daemon or frontend for a host profile (#330).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationDaemon {
+    Mako,
+    Swaync,
+    Gnome,
+    NotifySend,
+    Unknown,
+}
+
+impl NotificationDaemon {
+    /// Canonical lowercase identifier used in manifest `when.notification_daemon` rules.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mako => "mako",
+            Self::Swaync => "swaync",
+            Self::Gnome => "gnome",
+            Self::NotifySend => "notify_send",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for NotificationDaemon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Injectable binary-availability and environment snapshot used to derive a
+/// [`HostCapabilityProfile`] without probing the live host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostProbeHints {
+    /// Basenames of executables reported present (e.g. `"pacman"`, `"apt-get"`, `"snap"`).
+    #[serde(default)]
+    pub binaries: BTreeSet<String>,
+    /// Environment variables such as `XDG_SESSION_TYPE`, `XDG_CURRENT_DESKTOP`,
+    /// `WAYLAND_DISPLAY`, `DISPLAY`, or `HYPRLAND_INSTANCE_SIGNATURE`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+impl HostProbeHints {
+    /// Creates an empty hint set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds executable basenames to the injected availability set.
+    pub fn with_binaries<I, S>(mut self, binaries: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for bin in binaries {
+            let trimmed = bin.into().trim().to_owned();
+            if !trimmed.is_empty() {
+                self.binaries.insert(trimmed);
+            }
+        }
+        self
+    }
+
+    /// Adds a single environment key/value pair to the injected snapshot.
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(key.into(), value.into());
+        self
+    }
+}
+
+/// Normalized host capability profile derived strictly from injectable
+/// [`Facts`] (and optional [`HostProbeHints`]), never from live host state (#330).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCapabilityProfile {
+    /// Lowercased `os-release` `ID`, when present.
+    #[serde(default)]
+    pub os_id: Option<String>,
+    /// Lowercased `os-release` `ID_LIKE` entries, in source order.
+    #[serde(default)]
+    pub os_id_like: Vec<String>,
+    pub distro_family: DistroFamily,
+    pub package_manager: PackageManager,
+    pub service_manager: ServiceManager,
+    pub audio_stack: AudioStack,
+    pub display_server: DisplayServer,
+    pub notification_daemon: NotificationDaemon,
+    /// Executable basenames supplied via [`HostProbeHints`].
+    #[serde(default)]
+    pub available_binaries: BTreeSet<String>,
+}
+
+impl Default for HostCapabilityProfile {
+    fn default() -> Self {
+        Self {
+            os_id: None,
+            os_id_like: Vec::new(),
+            distro_family: DistroFamily::Unknown,
+            package_manager: PackageManager::Unknown,
+            service_manager: ServiceManager::Unknown,
+            audio_stack: AudioStack::Unknown,
+            display_server: DisplayServer::Unknown,
+            notification_daemon: NotificationDaemon::Unknown,
+            available_binaries: BTreeSet::new(),
+        }
+    }
+}
+
+impl HostCapabilityProfile {
+    /// Derives a normalized profile purely from `facts` with no binary/env probing.
+    pub fn from_facts(facts: &Facts) -> Self {
+        Self::from_facts_with_hints(facts, &HostProbeHints::default())
+    }
+
+    /// Derives a normalized profile from `facts` and injectable `hints`.
+    /// Nothing in the live filesystem, `$PATH`, or process environment is consulted.
+    pub fn from_facts_with_hints(facts: &Facts, hints: &HostProbeHints) -> Self {
+        let os_id = facts
+            .os
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_ascii_lowercase);
+        let os_id_like: Vec<String> = facts
+            .os
+            .id_like
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|entry| entry.trim().to_ascii_lowercase())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        let distro_family = detect_distro_family(os_id.as_deref(), &os_id_like);
+        let available_binaries: BTreeSet<String> = hints
+            .binaries
+            .iter()
+            .map(|bin| bin.trim())
+            .filter(|bin| !bin.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let package_manager = detect_package_manager(distro_family, &available_binaries);
+        let service_manager = detect_service_manager(distro_family, &available_binaries);
+        let audio_stack = detect_audio_stack(distro_family, &available_binaries);
+        let display_server = detect_display_server(
+            distro_family,
+            os_id.as_deref(),
+            &available_binaries,
+            &hints.env,
+        );
+        let notification_daemon = detect_notification_daemon(
+            distro_family,
+            os_id.as_deref(),
+            &available_binaries,
+            &hints.env,
+        );
+        Self {
+            os_id,
+            os_id_like,
+            distro_family,
+            package_manager,
+            service_manager,
+            audio_stack,
+            display_server,
+            notification_daemon,
+            available_binaries,
+        }
+    }
+
+    /// Reads [`Facts`] strictly below fixture `root` and derives a profile.
+    pub fn from_root(root: &Path) -> Self {
+        Self::from_facts(&facts(root))
+    }
+
+    /// Returns true when the distribution family is recognized.
+    pub fn is_supported(&self) -> bool {
+        self.distro_family != DistroFamily::Unknown
+    }
+
+    /// Returns true when `binary` was supplied in the injected availability set.
+    pub fn has_binary(&self, binary: &str) -> bool {
+        let trimmed = binary.trim();
+        !trimmed.is_empty() && self.available_binaries.contains(trimmed)
+    }
+
+    /// Matches `want` (ASCII case-insensitive exact) against `os_id`, `os_id_like`,
+    /// or the normalized `distro_family` name.
+    pub fn supports_os_id(&self, want: &str) -> bool {
+        let want = want.trim();
+        if want.is_empty() {
+            return false;
+        }
+        if self
+            .os_id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(want))
+        {
+            return true;
+        }
+        if self
+            .os_id_like
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(want))
+        {
+            return true;
+        }
+        self.distro_family != DistroFamily::Unknown
+            && self.distro_family.as_str().eq_ignore_ascii_case(want)
+    }
+}
+
+fn detect_distro_family(os_id: Option<&str>, os_id_like: &[String]) -> DistroFamily {
+    let classify = |token: &str| match token {
+        "arch" | "omarchy" | "manjaro" | "endeavouros" | "cachyos" | "garuda" | "artix" => {
+            Some(DistroFamily::Arch)
+        }
+        "ubuntu" | "debian" | "pop" | "linuxmint" | "elementary" | "kali" | "raspbian" => {
+            Some(DistroFamily::Debian)
+        }
+        "fedora" | "rhel" | "centos" | "rocky" | "almalinux" => Some(DistroFamily::Fedora),
+        _ => None,
+    };
+    if let Some(id) = os_id {
+        if let Some(family) = classify(id) {
+            return family;
+        }
+    }
+    for like in os_id_like {
+        if let Some(family) = classify(like) {
+            return family;
+        }
+    }
+    DistroFamily::Unknown
+}
+
+fn detect_package_manager(family: DistroFamily, binaries: &BTreeSet<String>) -> PackageManager {
+    if binaries.contains("pacman") {
+        PackageManager::Pacman
+    } else if binaries.contains("apt-get") || binaries.contains("apt") {
+        PackageManager::Apt
+    } else if binaries.contains("snap") {
+        PackageManager::Snap
+    } else if binaries.contains("dnf") {
+        PackageManager::Dnf
+    } else {
+        match family {
+            DistroFamily::Arch => PackageManager::Pacman,
+            DistroFamily::Debian => PackageManager::Apt,
+            DistroFamily::Fedora => PackageManager::Dnf,
+            DistroFamily::Unknown => PackageManager::Unknown,
+        }
+    }
+}
+
+fn detect_service_manager(family: DistroFamily, binaries: &BTreeSet<String>) -> ServiceManager {
+    if binaries.contains("systemctl") {
+        ServiceManager::Systemd
+    } else {
+        match family {
+            DistroFamily::Arch | DistroFamily::Debian | DistroFamily::Fedora => {
+                ServiceManager::Systemd
+            }
+            DistroFamily::Unknown => ServiceManager::Unknown,
+        }
+    }
+}
+
+fn detect_audio_stack(family: DistroFamily, binaries: &BTreeSet<String>) -> AudioStack {
+    if binaries.contains("wpctl") || binaries.contains("pipewire") {
+        AudioStack::Pipewire
+    } else if binaries.contains("pactl") || binaries.contains("pulseaudio") {
+        AudioStack::Pulseaudio
+    } else {
+        match family {
+            DistroFamily::Arch | DistroFamily::Debian | DistroFamily::Fedora => {
+                AudioStack::Pipewire
+            }
+            DistroFamily::Unknown => AudioStack::Unknown,
+        }
+    }
+}
+
+fn detect_display_server(
+    family: DistroFamily,
+    os_id: Option<&str>,
+    binaries: &BTreeSet<String>,
+    env: &BTreeMap<String, String>,
+) -> DisplayServer {
+    let session_type = nonempty_env(env, "XDG_SESSION_TYPE").map(str::to_ascii_lowercase);
+    if nonempty_env(env, "HYPRLAND_INSTANCE_SIGNATURE").is_some()
+        || (binaries.contains("hyprctl") && session_type.as_deref() != Some("x11"))
+    {
+        return DisplayServer::Hyprland;
+    }
+    if session_type.as_deref() == Some("wayland") || nonempty_env(env, "WAYLAND_DISPLAY").is_some()
+    {
+        return DisplayServer::Wayland;
+    }
+    if session_type.as_deref() == Some("x11") || nonempty_env(env, "DISPLAY").is_some() {
+        return DisplayServer::X11;
+    }
+    match (family, os_id) {
+        (DistroFamily::Arch, Some("omarchy")) => DisplayServer::Hyprland,
+        (DistroFamily::Arch | DistroFamily::Debian | DistroFamily::Fedora, _) => {
+            DisplayServer::Wayland
+        }
+        (DistroFamily::Unknown, _) => DisplayServer::Unknown,
+    }
+}
+
+fn detect_notification_daemon(
+    family: DistroFamily,
+    os_id: Option<&str>,
+    binaries: &BTreeSet<String>,
+    env: &BTreeMap<String, String>,
+) -> NotificationDaemon {
+    if binaries.contains("makoctl") || binaries.contains("mako") {
+        return NotificationDaemon::Mako;
+    }
+    if binaries.contains("swaync-client") || binaries.contains("swaync") {
+        return NotificationDaemon::Swaync;
+    }
+    let desktop_is_gnome = nonempty_env(env, "XDG_CURRENT_DESKTOP")
+        .is_some_and(|desktop| desktop.to_ascii_lowercase().contains("gnome"));
+    if desktop_is_gnome || binaries.contains("gnome-shell") {
+        return NotificationDaemon::Gnome;
+    }
+    if binaries.contains("notify-send") {
+        return NotificationDaemon::NotifySend;
+    }
+    match (family, os_id) {
+        (DistroFamily::Arch, Some("omarchy")) => NotificationDaemon::Mako,
+        (DistroFamily::Debian, Some("ubuntu")) => NotificationDaemon::Gnome,
+        (DistroFamily::Arch | DistroFamily::Debian | DistroFamily::Fedora, _) => {
+            NotificationDaemon::NotifySend
+        }
+        (DistroFamily::Unknown, _) => NotificationDaemon::Unknown,
+    }
+}
+
+fn nonempty_env<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    env.get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
 }
 
 fn sysfs_value(path: &Path) -> Option<String> {

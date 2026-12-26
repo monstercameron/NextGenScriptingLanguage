@@ -126,6 +126,22 @@ pub enum PackagesError {
         input: String,
         reason: &'static str,
     },
+    UnsupportedDistro {
+        distro: String,
+        detail: String,
+    },
+    UnsupportedProvider {
+        provider: String,
+        distro: String,
+    },
+    InvalidFlatpakSpec {
+        input: String,
+        reason: &'static str,
+    },
+    MissingPackageMapping {
+        name: String,
+        provider: String,
+    },
 }
 
 /// Typed meaning of an `E:` line from apt-get.
@@ -230,6 +246,24 @@ impl fmt::Display for PackagesError {
             }
             Self::InvalidSnapChannel { input, reason } => {
                 write!(f, "invalid snap channel {reason} in {input:?}")
+            }
+            Self::UnsupportedDistro { distro, detail } => {
+                write!(f, "unsupported distribution {distro:?}: {detail}")
+            }
+            Self::UnsupportedProvider { provider, distro } => {
+                write!(
+                    f,
+                    "package provider {provider:?} is not supported on distribution {distro:?}"
+                )
+            }
+            Self::InvalidFlatpakSpec { input, reason } => {
+                write!(f, "invalid flatpak {reason} in {input:?}")
+            }
+            Self::MissingPackageMapping { name, provider } => {
+                write!(
+                    f,
+                    "no package mapping for {name:?} on provider {provider:?}"
+                )
             }
         }
     }
@@ -3598,6 +3632,530 @@ pub fn set_delta(desired: &[arch::PackageSpec], installed: &[&str]) -> SetDelta 
         .map(|name| name.to_string())
         .collect();
     SetDelta { install, remove }
+}
+
+const FLATPAK_ENV: &[(&str, &str)] = &[("LC_ALL", "C")];
+
+/// Cross-distro package provider targeted by [`resolve_distro_package_plan`] (#330).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PackageProvider {
+    Pacman,
+    Apt,
+    Snap,
+    Flatpak,
+}
+
+impl PackageProvider {
+    /// Canonical lowercase identifier for diagnostics and capability matching.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pacman => "pacman",
+            Self::Apt => "apt",
+            Self::Snap => "snap",
+            Self::Flatpak => "flatpak",
+        }
+    }
+
+    /// Default primary package provider for a normalized distribution family.
+    pub fn default_for_distro(family: crate::sysfacts::DistroFamily) -> Option<Self> {
+        match family {
+            crate::sysfacts::DistroFamily::Arch => Some(Self::Pacman),
+            crate::sysfacts::DistroFamily::Debian => Some(Self::Apt),
+            crate::sysfacts::DistroFamily::Fedora | crate::sysfacts::DistroFamily::Unknown => None,
+        }
+    }
+
+    /// Maps a normalized host [`crate::sysfacts::PackageManager`] to a provider when supported.
+    pub fn from_package_manager(pm: crate::sysfacts::PackageManager) -> Option<Self> {
+        match pm {
+            crate::sysfacts::PackageManager::Pacman => Some(Self::Pacman),
+            crate::sysfacts::PackageManager::Apt => Some(Self::Apt),
+            crate::sysfacts::PackageManager::Snap => Some(Self::Snap),
+            crate::sysfacts::PackageManager::Dnf | crate::sysfacts::PackageManager::Unknown => None,
+        }
+    }
+
+    /// Returns true when the injected host capability profile reports this provider present.
+    pub fn is_available_on(self, profile: &crate::sysfacts::HostCapabilityProfile) -> bool {
+        use crate::sysfacts::PackageManager;
+        match self {
+            Self::Pacman => {
+                profile.package_manager == PackageManager::Pacman || profile.has_binary("pacman")
+            }
+            Self::Apt => {
+                profile.package_manager == PackageManager::Apt
+                    || profile.has_binary("apt-get")
+                    || profile.has_binary("apt")
+            }
+            Self::Snap => {
+                profile.package_manager == PackageManager::Snap || profile.has_binary("snap")
+            }
+            Self::Flatpak => profile.has_binary("flatpak"),
+        }
+    }
+}
+
+impl fmt::Display for PackageProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Logical operation requested in a cross-distro package plan (#330).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PackageOperation {
+    Ensure,
+    Query,
+    Remove,
+}
+
+impl PackageOperation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ensure => "ensure",
+            Self::Query => "query",
+            Self::Remove => "remove",
+        }
+    }
+}
+
+/// Mapping from abstract capability/package names to concrete per-provider package names (#330).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageNameMap {
+    entries: BTreeMap<String, BTreeMap<PackageProvider, Vec<String>>>,
+}
+
+impl PackageNameMap {
+    /// Creates an empty mapping table (requests fall back to identity names).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Common Arch/Ubuntu/Snap/Flatpak package-name translations used when callers
+    /// do not supply a custom override table.
+    pub fn default_mappings() -> Self {
+        Self::new()
+            .with_mapping("curl", PackageProvider::Pacman, ["curl"])
+            .with_mapping("curl", PackageProvider::Apt, ["curl"])
+            .with_mapping("curl", PackageProvider::Snap, ["curl"])
+            .with_mapping("fd", PackageProvider::Pacman, ["fd"])
+            .with_mapping("fd", PackageProvider::Apt, ["fd-find"])
+            .with_mapping("python", PackageProvider::Pacman, ["python"])
+            .with_mapping("python", PackageProvider::Apt, ["python3"])
+            .with_mapping("openssh", PackageProvider::Pacman, ["openssh"])
+            .with_mapping("openssh", PackageProvider::Apt, ["openssh-client"])
+            .with_mapping("build-essential", PackageProvider::Pacman, ["base-devel"])
+            .with_mapping("build-essential", PackageProvider::Apt, ["build-essential"])
+            .with_mapping("netcat", PackageProvider::Pacman, ["openbsd-netcat"])
+            .with_mapping("netcat", PackageProvider::Apt, ["netcat-openbsd"])
+            .with_mapping("libssl-dev", PackageProvider::Pacman, ["openssl"])
+            .with_mapping("libssl-dev", PackageProvider::Apt, ["libssl-dev"])
+            .with_mapping(
+                "pipewire",
+                PackageProvider::Pacman,
+                ["pipewire", "wireplumber"],
+            )
+            .with_mapping(
+                "pipewire",
+                PackageProvider::Apt,
+                ["pipewire", "wireplumber"],
+            )
+            .with_mapping("pulseaudio-utils", PackageProvider::Pacman, ["libpulse"])
+            .with_mapping(
+                "pulseaudio-utils",
+                PackageProvider::Apt,
+                ["pulseaudio-utils"],
+            )
+            .with_mapping("notify-send", PackageProvider::Pacman, ["libnotify"])
+            .with_mapping("notify-send", PackageProvider::Apt, ["libnotify-bin"])
+            .with_mapping("firefox", PackageProvider::Pacman, ["firefox"])
+            .with_mapping("firefox", PackageProvider::Apt, ["firefox"])
+            .with_mapping("firefox", PackageProvider::Snap, ["firefox"])
+            .with_mapping("firefox", PackageProvider::Flatpak, ["org.mozilla.firefox"])
+    }
+
+    /// Inserts or replaces the concrete packages for `(abstract_name, provider)`.
+    pub fn insert<I, S>(
+        &mut self,
+        abstract_name: impl Into<String>,
+        provider: PackageProvider,
+        packages: I,
+    ) where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let names: Vec<String> = packages.into_iter().map(Into::into).collect();
+        self.entries
+            .entry(abstract_name.into())
+            .or_default()
+            .insert(provider, names);
+    }
+
+    /// Fluent builder wrapper around [`Self::insert`].
+    pub fn with_mapping<I, S>(
+        mut self,
+        abstract_name: impl Into<String>,
+        provider: PackageProvider,
+        packages: I,
+    ) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.insert(abstract_name, provider, packages);
+        self
+    }
+
+    /// Looks up concrete package names mapped for `(abstract_name, provider)`.
+    pub fn lookup(&self, abstract_name: &str, provider: PackageProvider) -> Option<&[String]> {
+        self.entries
+            .get(abstract_name)
+            .and_then(|providers| providers.get(&provider))
+            .map(Vec::as_slice)
+    }
+}
+
+/// Abstract cross-distro package request translated by [`resolve_distro_package_plan`] (#330).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistroPackageRequest {
+    pub operation: PackageOperation,
+    pub packages: Vec<String>,
+    pub preferred_provider: Option<PackageProvider>,
+    pub fallback_providers: Vec<PackageProvider>,
+    pub conffile: Option<Conffile>,
+    pub lock_timeout_secs: Option<u32>,
+    pub arch_needed: bool,
+    pub snap_purge: bool,
+}
+
+impl DistroPackageRequest {
+    /// Requests that all abstract packages be present/installed.
+    pub fn ensure<I, S>(packages: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            operation: PackageOperation::Ensure,
+            packages: packages.into_iter().map(Into::into).collect(),
+            preferred_provider: None,
+            fallback_providers: Vec::new(),
+            conffile: None,
+            lock_timeout_secs: None,
+            arch_needed: true,
+            snap_purge: false,
+        }
+    }
+
+    /// Requests exact installed-state queries for all abstract packages.
+    pub fn query<I, S>(packages: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            operation: PackageOperation::Query,
+            ..Self::ensure(packages)
+        }
+    }
+
+    /// Requests removal of all abstract packages.
+    pub fn remove<I, S>(packages: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            operation: PackageOperation::Remove,
+            ..Self::ensure(packages)
+        }
+    }
+
+    /// Requests a specific provider (still validated against the host profile).
+    pub fn with_provider(mut self, provider: PackageProvider) -> Self {
+        self.preferred_provider = Some(provider);
+        self
+    }
+
+    /// Sets ordered fallback providers consulted when the primary provider has no mapping.
+    pub fn with_fallbacks<I>(mut self, providers: I) -> Self
+    where
+        I: IntoIterator<Item = PackageProvider>,
+    {
+        self.fallback_providers = providers.into_iter().collect();
+        self
+    }
+}
+
+/// One resolved package action inside a [`DistroPackagePlan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistroPackageAction {
+    pub abstract_name: String,
+    pub provider: PackageProvider,
+    pub resolved_packages: Vec<String>,
+    pub invocations: Vec<Invocation>,
+    pub reason: String,
+}
+
+/// Complete, side-effect-free cross-distro package plan produced by
+/// [`resolve_distro_package_plan`] (#330).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistroPackagePlan {
+    pub distro_family: crate::sysfacts::DistroFamily,
+    pub provider: PackageProvider,
+    pub operation: PackageOperation,
+    pub actions: Vec<DistroPackageAction>,
+    pub reason: String,
+}
+
+fn provider_allowed_on(
+    provider: PackageProvider,
+    profile: &crate::sysfacts::HostCapabilityProfile,
+) -> bool {
+    if !profile.available_binaries.is_empty() {
+        return provider.is_available_on(profile);
+    }
+    match (profile.distro_family, provider) {
+        (
+            crate::sysfacts::DistroFamily::Arch,
+            PackageProvider::Pacman | PackageProvider::Flatpak,
+        ) => true,
+        (
+            crate::sysfacts::DistroFamily::Debian,
+            PackageProvider::Apt | PackageProvider::Snap | PackageProvider::Flatpak,
+        ) => true,
+        (crate::sysfacts::DistroFamily::Fedora, PackageProvider::Flatpak) => true,
+        _ => false,
+    }
+}
+
+fn validate_flatpak_id(input: &str) -> Result<(), PackagesError> {
+    let valid = !input.is_empty()
+        && !input.starts_with('-')
+        && !input.starts_with('.')
+        && !input.ends_with('.')
+        && input.contains('.')
+        && input
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    if valid {
+        Ok(())
+    } else {
+        Err(PackagesError::InvalidFlatpakSpec {
+            input: input.to_string(),
+            reason: "application id",
+        })
+    }
+}
+
+fn build_provider_invocations(
+    provider: PackageProvider,
+    operation: PackageOperation,
+    resolved: &[String],
+    request: &DistroPackageRequest,
+) -> Result<Vec<Invocation>, PackagesError> {
+    if resolved.is_empty() {
+        return Err(PackagesError::NoNames);
+    }
+    match provider {
+        PackageProvider::Pacman => {
+            let specs: Vec<arch::PackageSpec> = resolved
+                .iter()
+                .map(|name| arch::PackageSpec::parse(name))
+                .collect::<Result<_, _>>()?;
+            let inv = match operation {
+                PackageOperation::Ensure => arch::install(&specs, request.arch_needed)?,
+                PackageOperation::Query => arch::query_exact(&specs)?,
+                PackageOperation::Remove => arch::remove(&specs, arch::RemoveMode::Plain)?,
+            };
+            Ok(vec![inv])
+        }
+        PackageProvider::Apt => {
+            let specs: Vec<PackageSpec> = resolved
+                .iter()
+                .map(|name| PackageSpec::parse(name))
+                .collect::<Result<_, _>>()?;
+            let lock_timeout = request.lock_timeout_secs.unwrap_or(60);
+            let conffile = request.conffile.unwrap_or(Conffile::KeepOld);
+            let inv = match operation {
+                PackageOperation::Ensure => install(&specs, conffile, lock_timeout)?,
+                PackageOperation::Query => query_installed(&specs)?,
+                PackageOperation::Remove => remove(&specs, lock_timeout)?,
+            };
+            Ok(vec![inv])
+        }
+        PackageProvider::Snap => {
+            let specs: Vec<SnapSpec> = resolved
+                .iter()
+                .map(|name| SnapSpec::parse(name))
+                .collect::<Result<_, _>>()?;
+            match operation {
+                PackageOperation::Ensure => specs
+                    .iter()
+                    .map(|spec| snap_install(spec, None, false))
+                    .collect(),
+                PackageOperation::Query => Ok(vec![snap_list_invocation()]),
+                PackageOperation::Remove => Ok(specs
+                    .iter()
+                    .map(|spec| snap_remove(spec, request.snap_purge))
+                    .collect()),
+            }
+        }
+        PackageProvider::Flatpak => {
+            for id in resolved {
+                validate_flatpak_id(id)?;
+            }
+            match operation {
+                PackageOperation::Ensure => {
+                    let mut args = owned(&["install", "-y", "--"]);
+                    args.extend(resolved.iter().cloned());
+                    Ok(vec![Invocation {
+                        program: "flatpak",
+                        args,
+                        env: FLATPAK_ENV,
+                    }])
+                }
+                PackageOperation::Query => Ok(resolved
+                    .iter()
+                    .map(|id| Invocation {
+                        program: "flatpak",
+                        args: vec!["info".to_string(), "--".to_string(), id.clone()],
+                        env: FLATPAK_ENV,
+                    })
+                    .collect()),
+                PackageOperation::Remove => {
+                    let mut args = owned(&["uninstall", "-y", "--"]);
+                    args.extend(resolved.iter().cloned());
+                    Ok(vec![Invocation {
+                        program: "flatpak",
+                        args,
+                        env: FLATPAK_ENV,
+                    }])
+                }
+            }
+        }
+    }
+}
+
+/// Resolves an abstract cross-distro package request into validated provider invocations
+/// for `profile` without probing or mutating the host (#330).
+pub fn resolve_distro_package_plan(
+    profile: &crate::sysfacts::HostCapabilityProfile,
+    request: &DistroPackageRequest,
+    mappings: &PackageNameMap,
+) -> Result<DistroPackagePlan, PackagesError> {
+    if request.packages.is_empty() {
+        return Err(PackagesError::NoNames);
+    }
+    let distro_label = profile
+        .os_id
+        .clone()
+        .unwrap_or_else(|| profile.distro_family.as_str().to_string());
+    if !profile.is_supported() {
+        return Err(PackagesError::UnsupportedDistro {
+            distro: distro_label,
+            detail: "no cross-distro package provider contract exists for this distribution family"
+                .to_string(),
+        });
+    }
+
+    let primary_provider = match request.preferred_provider {
+        Some(preferred) => {
+            if !provider_allowed_on(preferred, profile) {
+                return Err(PackagesError::UnsupportedProvider {
+                    provider: preferred.as_str().to_string(),
+                    distro: distro_label,
+                });
+            }
+            preferred
+        }
+        None => PackageProvider::from_package_manager(profile.package_manager)
+            .or_else(|| PackageProvider::default_for_distro(profile.distro_family))
+            .ok_or_else(|| PackagesError::UnsupportedDistro {
+                distro: distro_label.clone(),
+                detail: format!(
+                    "package manager {:?} has no supported provider contract",
+                    profile.package_manager.as_str()
+                ),
+            })?,
+    };
+
+    let mut candidate_providers = vec![primary_provider];
+    for fallback in &request.fallback_providers {
+        if !candidate_providers.contains(fallback) && provider_allowed_on(*fallback, profile) {
+            candidate_providers.push(*fallback);
+        }
+    }
+
+    let mut actions = Vec::with_capacity(request.packages.len());
+    for abstract_name in &request.packages {
+        if abstract_name.trim().is_empty() {
+            return Err(PackagesError::InvalidSpec {
+                input: abstract_name.clone(),
+                reason: "name",
+            });
+        }
+
+        let chosen = candidate_providers.iter().find_map(|provider| {
+            mappings
+                .lookup(abstract_name, *provider)
+                .map(|names| (*provider, names.to_vec(), true))
+        });
+
+        let (provider, resolved_packages, mapped) = match chosen {
+            Some(found) => found,
+            None => {
+                if primary_provider == PackageProvider::Flatpak
+                    && validate_flatpak_id(abstract_name).is_err()
+                {
+                    return Err(PackagesError::MissingPackageMapping {
+                        name: abstract_name.clone(),
+                        provider: primary_provider.as_str().to_string(),
+                    });
+                }
+                (primary_provider, vec![abstract_name.clone()], false)
+            }
+        };
+
+        let invocations =
+            build_provider_invocations(provider, request.operation, &resolved_packages, request)?;
+        let reason = if mapped && provider == primary_provider {
+            format!(
+                "mapped {abstract_name} -> {} via primary provider {provider}",
+                resolved_packages.join(", ")
+            )
+        } else if mapped {
+            format!(
+                "fallback provider {provider} mapped {abstract_name} -> {}",
+                resolved_packages.join(", ")
+            )
+        } else {
+            format!(
+                "identity package {abstract_name} via primary provider {provider} (no explicit override)"
+            )
+        };
+
+        actions.push(DistroPackageAction {
+            abstract_name: abstract_name.clone(),
+            provider,
+            resolved_packages,
+            invocations,
+            reason,
+        });
+    }
+
+    let plan_reason = format!(
+        "selected primary provider {primary_provider} for distro_family={} (package_manager={})",
+        profile.distro_family.as_str(),
+        profile.package_manager.as_str()
+    );
+    Ok(DistroPackagePlan {
+        distro_family: profile.distro_family,
+        provider: primary_provider,
+        operation: request.operation,
+        actions,
+        reason: plan_reason,
+    })
 }
 
 #[cfg(test)]

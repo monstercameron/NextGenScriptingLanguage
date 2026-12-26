@@ -60,6 +60,12 @@ pub struct Manifest {
     build_feature: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stdio: Option<StdioContract>,
+    /// Optional abstract cross-distro capability provided by this manifest (#330).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provides: Option<String>,
+    /// Optional host-matching rules selecting this manifest for `provides` (#330).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    when: Option<CapabilityWhen>,
     /// Canonical source path for file-loaded manifests; embedded manifests
     /// have no origin. This runtime identity is excluded from serialization.
     #[serde(skip)]
@@ -76,6 +82,541 @@ pub struct Manifest {
 pub struct ManifestExample {
     pub program: String,
     pub expected_output: serde_json::Value,
+}
+
+fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
+}
+
+/// Declarative host-selection predicate for a capability-providing manifest (#330).
+/// Every specified field must match (logical AND); `None`/empty fields match any host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CapabilityWhen {
+    /// Matches `os-release` `ID`, `ID_LIKE`, or normalized distro family (ASCII case-insensitive).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub os_id: Vec<String>,
+    /// Matches normalized distro family (`arch`, `debian`, `fedora`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distro_family: Option<String>,
+    /// Matches normalized package manager (`pacman`, `apt`, `snap`, `dnf`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_manager: Option<String>,
+    /// Matches normalized service manager (`systemd`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_manager: Option<String>,
+    /// Matches normalized audio stack (`pipewire`, `pulseaudio`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_stack: Option<String>,
+    /// Matches normalized display server (`hyprland`, `wayland`, `x11`).
+    /// `wayland` also matches `hyprland`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_server: Option<String>,
+    /// Matches normalized notification daemon (`mako`, `swaync`, `gnome`, `notify_send`).
+    /// Accepts hyphenated `notify-send` as equivalent to `notify_send`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notification_daemon: Option<String>,
+    /// Executable basenames that must all be present in the profile's `available_binaries`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub binaries: Vec<String>,
+    /// Explicit tie-breaking priority (higher wins). Defaults to 0.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub priority: i32,
+}
+
+impl CapabilityWhen {
+    /// Returns true when no host constraints are set (priority alone does not constrain).
+    pub fn is_empty(&self) -> bool {
+        self.os_id.is_empty()
+            && self.distro_family.is_none()
+            && self.package_manager.is_none()
+            && self.service_manager.is_none()
+            && self.audio_stack.is_none()
+            && self.display_server.is_none()
+            && self.notification_daemon.is_none()
+            && self.binaries.is_empty()
+    }
+
+    /// Counts how many host constraints this predicate enforces, used for tie-breaking.
+    pub fn specificity(&self) -> usize {
+        usize::from(!self.os_id.is_empty())
+            + usize::from(self.distro_family.is_some())
+            + usize::from(self.package_manager.is_some())
+            + usize::from(self.service_manager.is_some())
+            + usize::from(self.audio_stack.is_some())
+            + usize::from(self.display_server.is_some())
+            + usize::from(self.notification_daemon.is_some())
+            + self.binaries.len()
+    }
+
+    fn validate(&self, manifest_name: &str) -> Result<()> {
+        let check_token = |field: &str, value: &str| -> Result<()> {
+            if value.trim().is_empty() || value.contains(['\0', '\n', '\r']) {
+                bail!(
+                    "manifest {manifest_name:?} has invalid when.{field} value {value:?}; must be nonempty single-line text"
+                );
+            }
+            Ok(())
+        };
+        for id in &self.os_id {
+            check_token("os_id", id)?;
+        }
+        if let Some(value) = &self.distro_family {
+            check_token("distro_family", value)?;
+        }
+        if let Some(value) = &self.package_manager {
+            check_token("package_manager", value)?;
+        }
+        if let Some(value) = &self.service_manager {
+            check_token("service_manager", value)?;
+        }
+        if let Some(value) = &self.audio_stack {
+            check_token("audio_stack", value)?;
+        }
+        if let Some(value) = &self.display_server {
+            check_token("display_server", value)?;
+        }
+        if let Some(value) = &self.notification_daemon {
+            check_token("notification_daemon", value)?;
+        }
+        for bin in &self.binaries {
+            check_token("binaries", bin)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Evaluates every constraint in `self` against `profile`.
+    /// Returns `Ok(())` on match, or `Err(reasons)` describing each unmet predicate.
+    pub fn matches_profile(
+        &self,
+        profile: &crate::sysfacts::HostCapabilityProfile,
+    ) -> std::result::Result<(), Vec<String>> {
+        let mut mismatches = Vec::new();
+        if !self.os_id.is_empty() && !self.os_id.iter().any(|id| profile.supports_os_id(id)) {
+            mismatches.push(format!(
+                "os_id {:?} does not match {:?}",
+                profile.os_id.as_deref().unwrap_or("unknown"),
+                self.os_id
+            ));
+        }
+        if let Some(want) = &self.distro_family {
+            let actual = profile.distro_family.as_str();
+            if profile.distro_family == crate::sysfacts::DistroFamily::Unknown
+                || !actual.eq_ignore_ascii_case(want)
+            {
+                mismatches.push(format!("distro_family={actual} (want {want})"));
+            }
+        }
+        if let Some(want) = &self.package_manager {
+            let actual = profile.package_manager.as_str();
+            if !actual.eq_ignore_ascii_case(want) {
+                mismatches.push(format!("package_manager={actual} (want {want})"));
+            }
+        }
+        if let Some(want) = &self.service_manager {
+            let actual = profile.service_manager.as_str();
+            if !actual.eq_ignore_ascii_case(want) {
+                mismatches.push(format!("service_manager={actual} (want {want})"));
+            }
+        }
+        if let Some(want) = &self.audio_stack {
+            let actual = profile.audio_stack.as_str();
+            if !actual.eq_ignore_ascii_case(want) {
+                mismatches.push(format!("audio_stack={actual} (want {want})"));
+            }
+        }
+        if let Some(want) = &self.display_server {
+            let actual = profile.display_server;
+            let matched = actual.as_str().eq_ignore_ascii_case(want)
+                || (want.eq_ignore_ascii_case("wayland")
+                    && actual == crate::sysfacts::DisplayServer::Hyprland);
+            if !matched {
+                mismatches.push(format!("display_server={} (want {want})", actual.as_str()));
+            }
+        }
+        if let Some(want) = &self.notification_daemon {
+            let normalized_want = want.replace('-', "_");
+            let actual = profile.notification_daemon.as_str();
+            if !actual.eq_ignore_ascii_case(&normalized_want) {
+                mismatches.push(format!("notification_daemon={actual} (want {want})"));
+            }
+        }
+        for bin in &self.binaries {
+            if !profile.has_binary(bin) {
+                mismatches.push(format!("missing binary {bin:?}"));
+            }
+        }
+        if mismatches.is_empty() {
+            Ok(())
+        } else {
+            Err(mismatches)
+        }
+    }
+}
+
+/// One mapping rule connecting an abstract capability name to a concrete applet (#330).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityProviderRule {
+    pub capability: String,
+    pub applet: String,
+    #[serde(default)]
+    pub when: CapabilityWhen,
+}
+
+/// Declarative map from abstract cross-distro capability names to concrete applets (#330).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityProviderMap {
+    rules: BTreeMap<String, Vec<CapabilityProviderRule>>,
+}
+
+impl Default for CapabilityProviderMap {
+    fn default() -> Self {
+        Self::default_cross_distro()
+    }
+}
+
+impl CapabilityProviderMap {
+    /// Creates an empty provider map.
+    pub fn new() -> Self {
+        Self {
+            rules: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the built-in cross-distro capability mappings for Arch/Omarchy and
+    /// Ubuntu/Debian backed by the repository's existing concrete applets.
+    pub fn default_cross_distro() -> Self {
+        let mut map = Self::new();
+        for cap in ["package.ensure", "package.install"] {
+            map.register(
+                cap,
+                "pkg.ensure",
+                CapabilityWhen {
+                    distro_family: Some("arch".into()),
+                    package_manager: Some("pacman".into()),
+                    priority: 10,
+                    ..CapabilityWhen::default()
+                },
+            );
+            map.register(
+                cap,
+                "apt.ensure",
+                CapabilityWhen {
+                    distro_family: Some("debian".into()),
+                    package_manager: Some("apt".into()),
+                    priority: 10,
+                    ..CapabilityWhen::default()
+                },
+            );
+            map.register(
+                cap,
+                "snap.ensure",
+                CapabilityWhen {
+                    distro_family: Some("debian".into()),
+                    package_manager: Some("snap".into()),
+                    priority: 5,
+                    ..CapabilityWhen::default()
+                },
+            );
+        }
+        map.register(
+            "package.list",
+            "pkg.list",
+            CapabilityWhen {
+                distro_family: Some("arch".into()),
+                package_manager: Some("pacman".into()),
+                priority: 10,
+                ..CapabilityWhen::default()
+            },
+        );
+        map.register(
+            "package.list",
+            "dpkg.list",
+            CapabilityWhen {
+                distro_family: Some("debian".into()),
+                package_manager: Some("apt".into()),
+                priority: 10,
+                ..CapabilityWhen::default()
+            },
+        );
+        map.register(
+            "package.list",
+            "snap.list",
+            CapabilityWhen {
+                distro_family: Some("debian".into()),
+                package_manager: Some("snap".into()),
+                priority: 5,
+                ..CapabilityWhen::default()
+            },
+        );
+        map.register(
+            "package.query",
+            "pkg.info",
+            CapabilityWhen {
+                distro_family: Some("arch".into()),
+                package_manager: Some("pacman".into()),
+                priority: 10,
+                ..CapabilityWhen::default()
+            },
+        );
+        map.register(
+            "package.query",
+            "apt.policy",
+            CapabilityWhen {
+                distro_family: Some("debian".into()),
+                package_manager: Some("apt".into()),
+                priority: 10,
+                ..CapabilityWhen::default()
+            },
+        );
+        map.register(
+            "package.upgrade_plan",
+            "pkg.upgrade_plan",
+            CapabilityWhen {
+                distro_family: Some("arch".into()),
+                package_manager: Some("pacman".into()),
+                priority: 10,
+                ..CapabilityWhen::default()
+            },
+        );
+        map.register(
+            "package.upgrade_plan",
+            "snap.refresh_plan",
+            CapabilityWhen {
+                distro_family: Some("debian".into()),
+                package_manager: Some("snap".into()),
+                priority: 5,
+                ..CapabilityWhen::default()
+            },
+        );
+        map.register(
+            "package.autoremove",
+            "apt.autoremove",
+            CapabilityWhen {
+                distro_family: Some("debian".into()),
+                package_manager: Some("apt".into()),
+                priority: 10,
+                ..CapabilityWhen::default()
+            },
+        );
+
+        let systemd_when = CapabilityWhen {
+            service_manager: Some("systemd".into()),
+            priority: 10,
+            ..CapabilityWhen::default()
+        };
+        for (cap, applet) in [
+            ("service.ensure", "systemd.ensure"),
+            ("service.state", "systemd.unit_state"),
+            ("service.status", "systemd.unit_state"),
+            ("service.reload", "systemd.reload"),
+            ("service.restart", "systemd.try_restart"),
+            ("service.daemon_reload", "systemd.daemon_reload"),
+            ("service.list_failed", "systemd.list_failed"),
+            ("service.enable", "systemd.user.enable"),
+            ("service.disable", "systemd.user.disable"),
+            ("service.start", "systemd.user.start"),
+            ("service.stop", "systemd.user.stop"),
+        ] {
+            map.register(cap, applet, systemd_when.clone());
+        }
+
+        map.register(
+            "audio.volume.osd",
+            "osd.volume",
+            CapabilityWhen {
+                audio_stack: Some("pipewire".into()),
+                priority: 10,
+                ..CapabilityWhen::default()
+            },
+        );
+
+        let hypr_when = CapabilityWhen {
+            display_server: Some("hyprland".into()),
+            priority: 10,
+            ..CapabilityWhen::default()
+        };
+        for (cap, applet) in [
+            ("display.monitors", "hypr.monitors"),
+            ("display.workspaces", "hypr.workspaces"),
+            ("display.clients", "hypr.clients"),
+            ("display.active_window", "hypr.activewindow"),
+        ] {
+            map.register(cap, applet, hypr_when.clone());
+        }
+
+        for daemon in ["mako", "swaync", "gnome", "notify_send"] {
+            map.register(
+                "notification.send",
+                "notify.send",
+                CapabilityWhen {
+                    notification_daemon: Some(daemon.into()),
+                    priority: 10,
+                    ..CapabilityWhen::default()
+                },
+            );
+        }
+        map.register(
+            "notification.dismiss",
+            "notify.dismiss",
+            CapabilityWhen {
+                notification_daemon: Some("mako".into()),
+                priority: 10,
+                ..CapabilityWhen::default()
+            },
+        );
+        map.register(
+            "notification.restore",
+            "notify.restore",
+            CapabilityWhen {
+                notification_daemon: Some("mako".into()),
+                priority: 10,
+                ..CapabilityWhen::default()
+            },
+        );
+        map
+    }
+
+    /// Registers a single provider rule.
+    pub fn register(
+        &mut self,
+        capability: impl Into<String>,
+        applet: impl Into<String>,
+        when: CapabilityWhen,
+    ) {
+        let capability = capability.into();
+        let rule = CapabilityProviderRule {
+            capability: capability.clone(),
+            applet: applet.into(),
+            when,
+        };
+        self.rules.entry(capability).or_default().push(rule);
+    }
+
+    /// Fluent builder wrapper around [`Self::register`].
+    pub fn with_rule(
+        mut self,
+        capability: impl Into<String>,
+        applet: impl Into<String>,
+        when: CapabilityWhen,
+    ) -> Self {
+        self.register(capability, applet, when);
+        self
+    }
+
+    /// Returns all rules registered for `capability`.
+    pub fn rules_for(&self, capability: &str) -> &[CapabilityProviderRule] {
+        self.rules.get(capability).map_or(&[], Vec::as_slice)
+    }
+
+    /// Iterates over every capability name present in this map in sorted order.
+    pub fn capabilities(&self) -> impl Iterator<Item = &str> {
+        self.rules.keys().map(String::as_str)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Resolves `capability` to a concrete applet name for `profile` with deterministic
+    /// tie-breaking by `(priority, specificity)` descending.
+    pub fn resolve_name(
+        &self,
+        capability: &str,
+        profile: &crate::sysfacts::HostCapabilityProfile,
+    ) -> Result<CapabilitySelection> {
+        let rules = self.rules_for(capability);
+        if rules.is_empty() {
+            bail!("unknown capability {capability:?}");
+        }
+        let mut matched: Vec<(&CapabilityProviderRule, usize)> = Vec::new();
+        let mut rejected: Vec<String> = Vec::new();
+        for rule in rules {
+            match rule.when.matches_profile(profile) {
+                Ok(()) => matched.push((rule, rule.when.specificity())),
+                Err(reasons) => rejected.push(format!("{} ({})", rule.applet, reasons.join("; "))),
+            }
+        }
+        if matched.is_empty() {
+            bail!(
+                "unsupported platform for capability {capability:?} on {}: no candidate matched [{}]",
+                profile_summary(profile),
+                rejected.join(", ")
+            );
+        }
+        matched.sort_by(|(a, a_spec), (b, b_spec)| {
+            std::cmp::Reverse(a.when.priority)
+                .cmp(&std::cmp::Reverse(b.when.priority))
+                .then_with(|| std::cmp::Reverse(*a_spec).cmp(&std::cmp::Reverse(*b_spec)))
+                .then_with(|| a.applet.cmp(&b.applet))
+        });
+        let (best, best_spec) = matched[0];
+        let tied: Vec<&str> = matched
+            .iter()
+            .filter(|(rule, spec)| rule.when.priority == best.when.priority && *spec == best_spec)
+            .map(|(rule, _)| rule.applet.as_str())
+            .collect();
+        if tied.len() > 1 {
+            bail!(
+                "ambiguous capability {capability:?} on {}: tied candidates [{}] (priority={}, specificity={best_spec})",
+                profile_summary(profile),
+                tied.join(", "),
+                best.when.priority
+            );
+        }
+        Ok(CapabilitySelection {
+            capability: capability.to_string(),
+            applet: best.applet.clone(),
+            reason: format!(
+                "selected {} for {capability} on {} (priority={}, specificity={best_spec})",
+                best.applet,
+                profile_summary(profile),
+                best.when.priority
+            ),
+            candidates_considered: rules.iter().map(|rule| rule.applet.clone()).collect(),
+        })
+    }
+}
+
+/// How a capability/name lookup resolved to a concrete manifest (#330).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionSource {
+    DirectName,
+    ManifestProvides,
+    ProviderMap,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Result of resolving a capability name against a [`CapabilityProviderMap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilitySelection {
+    pub capability: String,
+    pub applet: String,
+    pub reason: String,
+    pub candidates_considered: Vec<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Detailed resolution result returned by [`Registry::resolve_for_profile_explained`].
+#[derive(Debug, Clone)]
+pub struct CapabilityResolution<'a> {
+    pub requested: String,
+    pub manifest: &'a Manifest,
+    pub reason: String,
+    pub source: ResolutionSource,
+    pub candidates_considered: Vec<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn profile_summary(profile: &crate::sysfacts::HostCapabilityProfile) -> String {
+    format!(
+        "distro_family={}, package_manager={}, service_manager={}, audio_stack={}, display_server={}, notification_daemon={}",
+        profile.distro_family.as_str(),
+        profile.package_manager.as_str(),
+        profile.service_manager.as_str(),
+        profile.audio_stack.as_str(),
+        profile.display_server.as_str(),
+        profile.notification_daemon.as_str(),
+    )
 }
 
 /// An invocation is valid if at least one branch can match. References whose
@@ -1358,6 +1899,8 @@ impl Registry {
             replayable_stream: false,
             contract: None,
             stdio: None,
+            provides: None,
+            when: None,
             origin: None,
             build_feature: None,
             phrases: Vec::new(),
@@ -2240,6 +2783,170 @@ impl Registry {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Resolves either a concrete applet name/phrase or an abstract cross-distro
+    /// capability name (such as `"package.ensure"` or `"service.ensure"`) against
+    /// `profile`, using the built-in [`CapabilityProviderMap::default_cross_distro`]
+    /// rules alongside any manifest-declared `provides`/`when` metadata (#330).
+    pub fn resolve_for_profile(
+        &self,
+        abstract_capability_or_name: &str,
+        profile: &crate::sysfacts::HostCapabilityProfile,
+    ) -> Result<&Manifest> {
+        self.resolve_for_profile_explained(abstract_capability_or_name, profile)
+            .map(|resolution| resolution.manifest)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Like [`Self::resolve_for_profile`], returning the selected backend, source,
+    /// explanation reason, and considered candidates for `explain` diagnostics (#330).
+    pub fn resolve_for_profile_explained(
+        &self,
+        abstract_capability_or_name: &str,
+        profile: &crate::sysfacts::HostCapabilityProfile,
+    ) -> Result<CapabilityResolution<'_>> {
+        let map = CapabilityProviderMap::default_cross_distro();
+        self.resolve_for_profile_with_map(abstract_capability_or_name, profile, &map)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Resolves a concrete name or abstract capability using an explicit
+    /// [`CapabilityProviderMap`] merged with manifest-declared `provides`/`when`
+    /// rules. Manifest-declared rules take precedence over map rules for the same
+    /// applet name and break ties strictly before failing closed on ambiguity (#330).
+    pub fn resolve_for_profile_with_map<'a>(
+        &'a self,
+        abstract_capability_or_name: &str,
+        profile: &crate::sysfacts::HostCapabilityProfile,
+        provider_map: &CapabilityProviderMap,
+    ) -> Result<CapabilityResolution<'a>> {
+        if let Ok(manifest) = self.resolve(abstract_capability_or_name) {
+            return Ok(CapabilityResolution {
+                requested: abstract_capability_or_name.to_string(),
+                manifest,
+                reason: format!("matched concrete applet name {:?}", manifest.name),
+                source: ResolutionSource::DirectName,
+                candidates_considered: vec![manifest.name.clone()],
+            });
+        }
+
+        struct Candidate<'a> {
+            applet: String,
+            manifest: &'a Manifest,
+            when: CapabilityWhen,
+            from_manifest: bool,
+        }
+
+        let mut candidates: Vec<Candidate<'a>> = Vec::new();
+        let mut seen_manifest_applets: BTreeSet<String> = BTreeSet::new();
+
+        for manifest in self.data.manifests.all()? {
+            if manifest.provides.as_deref() == Some(abstract_capability_or_name) {
+                let when = manifest.when.clone().unwrap_or_default();
+                seen_manifest_applets.insert(manifest.name.clone());
+                candidates.push(Candidate {
+                    applet: manifest.name.clone(),
+                    manifest,
+                    when,
+                    from_manifest: true,
+                });
+            }
+        }
+
+        for rule in provider_map.rules_for(abstract_capability_or_name) {
+            if seen_manifest_applets.contains(&rule.applet) {
+                continue;
+            }
+            if let Ok(manifest) = self.resolve(&rule.applet) {
+                candidates.push(Candidate {
+                    applet: manifest.name.clone(),
+                    manifest,
+                    when: rule.when.clone(),
+                    from_manifest: false,
+                });
+            }
+        }
+
+        if candidates.is_empty() {
+            bail!("unknown applet or capability {abstract_capability_or_name:?}");
+        }
+
+        let candidates_considered: Vec<String> =
+            candidates.iter().map(|c| c.applet.clone()).collect();
+        let mut matched: Vec<(&Candidate<'a>, usize)> = Vec::new();
+        let mut rejected: Vec<String> = Vec::new();
+
+        for candidate in &candidates {
+            match candidate.when.matches_profile(profile) {
+                Ok(()) => matched.push((candidate, candidate.when.specificity())),
+                Err(reasons) => {
+                    rejected.push(format!("{} ({})", candidate.applet, reasons.join("; ")))
+                }
+            }
+        }
+
+        if matched.is_empty() {
+            bail!(
+                "unsupported platform for capability {abstract_capability_or_name:?} on {}: no candidate matched [{}]",
+                profile_summary(profile),
+                rejected.join(", ")
+            );
+        }
+
+        matched.sort_by(|(a, a_spec), (b, b_spec)| {
+            std::cmp::Reverse(a.when.priority)
+                .cmp(&std::cmp::Reverse(b.when.priority))
+                .then_with(|| std::cmp::Reverse(*a_spec).cmp(&std::cmp::Reverse(*b_spec)))
+                .then_with(|| {
+                    std::cmp::Reverse(a.from_manifest).cmp(&std::cmp::Reverse(b.from_manifest))
+                })
+                .then_with(|| a.applet.cmp(&b.applet))
+        });
+
+        let (best, best_spec) = matched[0];
+        let tied: Vec<&str> = matched
+            .iter()
+            .filter(|(c, spec)| {
+                c.when.priority == best.when.priority
+                    && *spec == best_spec
+                    && c.from_manifest == best.from_manifest
+            })
+            .map(|(c, _)| c.applet.as_str())
+            .collect();
+        if tied.len() > 1 {
+            bail!(
+                "ambiguous capability {abstract_capability_or_name:?} on {}: tied candidates [{}] (priority={}, specificity={best_spec})",
+                profile_summary(profile),
+                tied.join(", "),
+                best.when.priority
+            );
+        }
+
+        let source = if best.from_manifest {
+            ResolutionSource::ManifestProvides
+        } else {
+            ResolutionSource::ProviderMap
+        };
+        let reason = format!(
+            "selected {} for {abstract_capability_or_name} via {} on {} (priority={}, specificity={best_spec})",
+            best.applet,
+            if best.from_manifest {
+                "manifest provides"
+            } else {
+                "provider map"
+            },
+            profile_summary(profile),
+            best.when.priority
+        );
+        Ok(CapabilityResolution {
+            requested: abstract_capability_or_name.to_string(),
+            manifest: best.manifest,
+            reason,
+            source,
+            candidates_considered,
+        })
+    }
+
     /// Like `resolve`, then by description words for discovery (`applets inspect`, the
     /// language server). Execution and capability checks use `resolve` only: a free-text
     /// description must never decide which applet a program runs.
@@ -2550,6 +3257,16 @@ impl Manifest {
 
     pub fn stdio(&self) -> Option<&StdioContract> {
         self.stdio.as_ref()
+    }
+
+    /// Abstract cross-distro capability name declared by this manifest, if any (#330).
+    pub fn provides(&self) -> Option<&str> {
+        self.provides.as_deref()
+    }
+
+    /// Host-matching predicate declared for [`Self::provides`], if any (#330).
+    pub fn when(&self) -> Option<&CapabilityWhen> {
+        self.when.as_ref()
     }
 
     pub fn environment(&self) -> Option<&AppletEnvironment> {
@@ -4556,6 +5273,10 @@ struct RawManifest {
     build_feature: Option<String>,
     #[serde(default, deserialize_with = "crate::contracts::deserialize_present")]
     stdio: Option<StdioContract>,
+    #[serde(default, deserialize_with = "crate::contracts::deserialize_present")]
+    provides: Option<String>,
+    #[serde(default, deserialize_with = "crate::contracts::deserialize_present")]
+    when: Option<CapabilityWhen>,
     #[serde(default, deserialize_with = "deserialize_unique_map")]
     parameters: BTreeMap<String, ParameterSpec>,
     #[serde(default)]
@@ -5073,6 +5794,27 @@ fn parse_manifest(raw: &str) -> Result<Manifest> {
             bail!("non-Capture stdio dispositions are only supported by the command backend");
         }
     }
+    if let Some(capability) = &raw.provides {
+        if capability.trim().is_empty()
+            || capability
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            bail!(
+                "manifest {:?} has invalid provides capability {capability:?}; expected nonempty identifier without whitespace or control characters",
+                raw.name
+            );
+        }
+    }
+    if let Some(when) = &raw.when {
+        if raw.provides.is_none() {
+            bail!(
+                "manifest {:?} declares when rules without a provides capability",
+                raw.name
+            );
+        }
+        when.validate(&raw.name)?;
+    }
     let arguments = raw
         .arguments
         .into_iter()
@@ -5094,6 +5836,8 @@ fn parse_manifest(raw: &str) -> Result<Manifest> {
         contract: raw.contract,
         build_feature: raw.build_feature,
         stdio: raw.stdio,
+        provides: raw.provides,
+        when: raw.when,
         origin: None,
         parameters,
         parameter_alternatives: raw.parameter_alternatives,

@@ -25,6 +25,7 @@ mod ini;
 mod journal;
 mod jsonc;
 mod list;
+mod lock;
 mod lua_config;
 mod path;
 mod redact;
@@ -418,6 +419,10 @@ pub fn execute_with_context(
         "unix.request" => unix_socket::request(args, cwd, context),
         "hypr.request" => hypr::request(args, cwd, context),
         "hypr.events" => hypr::events(args, cwd, context),
+        "lock.try" => lock::try_lock(args, context),
+        "lock.acquire" => lock::acquire(args, context),
+        "lock.held" => lock::held(args, context),
+        "lock.release" => lock::release(args, context),
         "sudo.authorize" => sudo_authorize(args),
         "sudo.revoke" => sudo_revoke(),
         "sudo.withhold" => sudo_withhold(),

@@ -1,0 +1,152 @@
+{
+  "name": "lock.acquire",
+  "description": "Waits up to timeout_ms to acquire a named lock, honoring cooperative cancellation, and stores it in the process lock registry until released or process exit. Returns acquired status, name, mode, path, and wait_ms.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "name": {
+      "type": "string",
+      "required": true,
+      "description": "Lock name: 1 to 250 bytes of ASCII letters, digits, '-', '_' and '.'; starts with a letter or digit, does not end with '.', and is not a reserved Windows device name."
+    },
+    "mode": {
+      "type": "string",
+      "required": false,
+      "enum": [
+        "exclusive",
+        "shared"
+      ],
+      "description": "Lock mode: exclusive (default) or shared."
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "required": false,
+      "description": "Maximum wait in milliseconds, from 0 through 86400000 (24 hours). Defaults to 0 (single attempt)."
+    },
+    "dir": {
+      "type": "string",
+      "required": false,
+      "description": "Optional absolute directory override for lock files; defaults to the per-user runtime lock directory."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "lock.acquire"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "acquired": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "text"
+        },
+        "mode": {
+          "type": "text"
+        },
+        "path": {
+          "type": "text"
+        },
+        "wait_ms": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "acquired",
+        "name",
+        "mode",
+        "path",
+        "wait_ms"
+      ]
+    },
+    "capabilities": [
+      "filesystem.lock"
+    ],
+    "effects": [
+      "filesystem.lock"
+    ],
+    "ports": {
+      "inputs": {
+        "name": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "mode": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "exclusive",
+              "shared"
+            ]
+          },
+          "delivery": "single"
+        },
+        "timeout_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "dir": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "acquired": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "text"
+              },
+              "mode": {
+                "type": "text"
+              },
+              "path": {
+                "type": "text"
+              },
+              "wait_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "acquired",
+              "name",
+              "mode",
+              "path",
+              "wait_ms"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "acquire named lock",
+    "wait for lock"
+  ]
+}

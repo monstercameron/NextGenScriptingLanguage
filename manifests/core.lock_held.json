@@ -1,0 +1,74 @@
+{
+  "name": "lock.held",
+  "description": "Reports whether a named lock is currently held in this process or by another process, without creating a missing lock file.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "name": {
+      "type": "string",
+      "required": true,
+      "description": "Lock name: 1 to 250 bytes of ASCII letters, digits, '-', '_' and '.'; starts with a letter or digit, does not end with '.', and is not a reserved Windows device name."
+    },
+    "dir": {
+      "type": "string",
+      "required": false,
+      "description": "Optional absolute directory override for lock files; defaults to the per-user runtime lock directory."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "lock.held"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "boolean",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "name": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dir": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "check named lock",
+    "lock is held"
+  ]
+}

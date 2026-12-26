@@ -10,9 +10,11 @@
 //! inherited by spawned children, because the files are opened close-on-exec.
 
 use anyhow::{bail, Context, Result};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -210,11 +212,14 @@ fn check_lock_path(path: &Path) -> Result<bool> {
 /// Open the lock file for a lock that may be taken, creating it if absent.
 fn create_lock_file(path: &Path) -> Result<File> {
     check_lock_path(path)?;
-    OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    options
         .open(path)
         .with_context(|| format!("opening lock file {}", path.display()))
 }
@@ -224,8 +229,14 @@ fn existing_lock_file(path: &Path) -> Result<Option<File>> {
     if !check_lock_path(path)? {
         return Ok(None);
     }
-    OpenOptions::new()
-        .read(true)
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    options
         .open(path)
         .map(Some)
         .with_context(|| format!("opening lock file {}", path.display()))
@@ -323,5 +334,337 @@ pub fn named_lock_held(dir: &Path, name: &str) -> Result<bool> {
         Err(TryLockError::Error(error)) => {
             Err(error).with_context(|| format!("probing lock file {}", path.display()))
         }
+    }
+}
+
+/// Outcome metadata for `hold_try` and `hold_acquire`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedLockAttempt {
+    pub acquired: bool,
+    pub name: String,
+    pub mode: LockMode,
+    pub path: PathBuf,
+    pub wait_ms: u64,
+}
+
+impl NamedLockAttempt {
+    /// Serialize the attempt outcome for applet responses.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "acquired": self.acquired,
+            "name": self.name,
+            "mode": self.mode.as_str(),
+            "path": self.path.to_string_lossy(),
+            "wait_ms": self.wait_ms,
+        })
+    }
+}
+
+/// Outcome metadata for `release_held`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedLockRelease {
+    pub released: bool,
+    pub name: String,
+}
+
+impl NamedLockRelease {
+    /// Serialize the release outcome for applet responses.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "released": self.released,
+            "name": self.name,
+        })
+    }
+}
+
+/// Failure from a checkpointed waiting acquire: either a lock/IO error or a caller checkpoint stop.
+#[derive(Debug)]
+pub enum NamedLockAcquireError<E> {
+    Lock(anyhow::Error),
+    Checkpoint(E),
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Normalize the registry key directory so symlinks and relative forms match the same entry.
+fn lock_key(dir: &Path, name: &str) -> (PathBuf, String) {
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    (canonical, name.to_owned())
+}
+
+/// Process-local registry of named locks acquired through the `lock.*` applets.
+/// Each `(dir, name)` entry stays held until explicitly released via `release_held`
+/// or until the process exits (when the OS releases the file lock).
+#[derive(Debug, Default)]
+pub struct NamedLockRegistry {
+    held: Mutex<BTreeMap<(PathBuf, String), NamedLock>>,
+}
+
+impl NamedLockRegistry {
+    /// Create an empty registry.
+    pub fn new() -> Self {
+        Self {
+            held: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn lock_held(&self) -> MutexGuard<'_, BTreeMap<(PathBuf, String), NamedLock>> {
+        self.held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Try to acquire `(dir, name)` without blocking and store it in the registry.
+    /// If this registry already holds `(dir, name)`, returns `acquired: false` without
+    /// replacing or dropping the existing handle.
+    pub fn hold_try(&self, dir: &Path, name: &str, mode: LockMode) -> Result<NamedLockAttempt> {
+        let path = lock_file_path(dir, name)?;
+        ensure_lock_directory(dir)?;
+        let key = lock_key(dir, name);
+        let mut held = self.lock_held();
+        if held.contains_key(&key) {
+            return Ok(NamedLockAttempt {
+                acquired: false,
+                name: name.to_owned(),
+                mode,
+                path,
+                wait_ms: 0,
+            });
+        }
+        let file = create_lock_file(&path)?;
+        match try_lock_mode(&file, mode) {
+            Ok(()) => {
+                held.insert(
+                    key,
+                    NamedLock {
+                        _file: file,
+                        name: name.to_owned(),
+                        mode,
+                    },
+                );
+                Ok(NamedLockAttempt {
+                    acquired: true,
+                    name: name.to_owned(),
+                    mode,
+                    path,
+                    wait_ms: 0,
+                })
+            }
+            Err(TryLockError::WouldBlock) => Ok(NamedLockAttempt {
+                acquired: false,
+                name: name.to_owned(),
+                mode,
+                path,
+                wait_ms: 0,
+            }),
+            Err(TryLockError::Error(error)) => {
+                Err(error).with_context(|| format!("locking lock file {}", path.display()))
+            }
+        }
+    }
+
+    /// Acquire `(dir, name)`, retrying until it is free or `timeout` has passed, and
+    /// store the handle in the registry on success.
+    pub fn hold_acquire(
+        &self,
+        dir: &Path,
+        name: &str,
+        mode: LockMode,
+        timeout: Duration,
+    ) -> Result<NamedLockAttempt> {
+        match self.hold_acquire_with_checkpoint(dir, name, mode, timeout, || {
+            Ok::<(), std::convert::Infallible>(())
+        }) {
+            Ok(attempt) => Ok(attempt),
+            Err(NamedLockAcquireError::Lock(error)) => Err(error),
+            Err(NamedLockAcquireError::Checkpoint(never)) => match never {},
+        }
+    }
+
+    /// Acquire `(dir, name)`, checking `checkpoint` before opening the lock file,
+    /// before each retry, and immediately after acquiring. The registry mutex is never
+    /// held across sleep intervals, so another thread can call `release_held` cleanly.
+    pub fn hold_acquire_with_checkpoint<F, E>(
+        &self,
+        dir: &Path,
+        name: &str,
+        mode: LockMode,
+        timeout: Duration,
+        mut checkpoint: F,
+    ) -> std::result::Result<NamedLockAttempt, NamedLockAcquireError<E>>
+    where
+        F: FnMut() -> std::result::Result<(), E>,
+    {
+        let path = lock_file_path(dir, name).map_err(NamedLockAcquireError::Lock)?;
+        checkpoint().map_err(NamedLockAcquireError::Checkpoint)?;
+        ensure_lock_directory(dir).map_err(NamedLockAcquireError::Lock)?;
+        let file = create_lock_file(&path).map_err(NamedLockAcquireError::Lock)?;
+        let key = lock_key(dir, name);
+        let started = Instant::now();
+        // A timeout too long to represent never times out.
+        let deadline = started.checked_add(timeout);
+        loop {
+            checkpoint().map_err(NamedLockAcquireError::Checkpoint)?;
+            let attempt_outcome = {
+                let mut held = self.lock_held();
+                if held.contains_key(&key) {
+                    Ok(false)
+                } else {
+                    match try_lock_mode(&file, mode) {
+                        Ok(()) => {
+                            held.insert(
+                                key.clone(),
+                                NamedLock {
+                                    _file: file,
+                                    name: name.to_owned(),
+                                    mode,
+                                },
+                            );
+                            return Ok(NamedLockAttempt {
+                                acquired: true,
+                                name: name.to_owned(),
+                                mode,
+                                path,
+                                wait_ms: elapsed_ms(started),
+                            });
+                        }
+                        Err(TryLockError::WouldBlock) => Ok(false),
+                        Err(TryLockError::Error(error)) => Err(anyhow::Error::new(error)
+                            .context(format!("locking lock file {}", path.display()))),
+                    }
+                }
+            };
+            attempt_outcome.map_err(NamedLockAcquireError::Lock)?;
+            let pause = match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Ok(NamedLockAttempt {
+                            acquired: false,
+                            name: name.to_owned(),
+                            mode,
+                            path,
+                            wait_ms: elapsed_ms(started),
+                        });
+                    }
+                    (deadline - now).min(WAIT_POLL_INTERVAL)
+                }
+                None => WAIT_POLL_INTERVAL,
+            };
+            thread::sleep(pause);
+        }
+    }
+
+    /// Whether this registry or another process/handle holds `(dir, name)`.
+    /// Never creates the lock file.
+    pub fn is_held(&self, dir: &Path, name: &str) -> Result<bool> {
+        validate_lock_name(name)?;
+        let key = lock_key(dir, name);
+        if self.lock_held().contains_key(&key) {
+            return Ok(true);
+        }
+        named_lock_held(dir, name)
+    }
+
+    /// Release `(dir, name)` if held by this registry. Releasing an unheld lock is
+    /// idempotent and returns `released: false`.
+    pub fn release_held(&self, dir: &Path, name: &str) -> Result<NamedLockRelease> {
+        validate_lock_name(name)?;
+        let key = lock_key(dir, name);
+        let removed = {
+            let mut held = self.lock_held();
+            held.remove(&key)
+        };
+        let released = removed.is_some();
+        drop(removed);
+        Ok(NamedLockRelease {
+            released,
+            name: name.to_owned(),
+        })
+    }
+}
+
+/// The process-wide registry backing the `lock.*` applets.
+pub fn global_named_locks() -> &'static NamedLockRegistry {
+    static REGISTRY: OnceLock<NamedLockRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(NamedLockRegistry::new)
+}
+
+#[cfg(all(test, unix))]
+mod unix_cloexec_tests {
+    use super::*;
+    use std::os::unix::io::AsRawFd;
+
+    fn assert_fd_cloexec(file: &File, label: &str) {
+        let fd = file.as_raw_fd();
+        // SAFETY: F_GETFD reads only this open descriptor's flags.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_ne!(flags, -1, "fcntl(F_GETFD) failed for {label}");
+        assert_ne!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "{label} descriptor must have FD_CLOEXEC set"
+        );
+    }
+
+    #[test]
+    fn named_lock_descriptors_are_close_on_exec() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("locks");
+
+        let direct = try_named_lock(&dir, "direct", LockMode::Exclusive)
+            .expect("try")
+            .expect("acquired");
+        assert_fd_cloexec(&direct._file, "try_named_lock");
+        drop(direct);
+
+        match acquire_named_lock(&dir, "waited", LockMode::Shared, Duration::from_millis(50))
+            .expect("acquire")
+        {
+            NamedLockWait::Acquired { lock, .. } => {
+                assert_fd_cloexec(&lock._file, "acquire_named_lock");
+            }
+            NamedLockWait::TimedOut { .. } => panic!("free lock timed out"),
+        }
+
+        let registry = NamedLockRegistry::new();
+        let attempt = registry
+            .hold_try(&dir, "reg-try", LockMode::Exclusive)
+            .expect("hold_try");
+        assert!(attempt.acquired);
+        {
+            let held = registry.lock_held();
+            let key = lock_key(&dir, "reg-try");
+            assert_fd_cloexec(&held[&key]._file, "hold_try");
+        }
+        assert!(
+            registry
+                .release_held(&dir, "reg-try")
+                .expect("release")
+                .released
+        );
+
+        let waited = registry
+            .hold_acquire(
+                &dir,
+                "reg-acquire",
+                LockMode::Shared,
+                Duration::from_millis(50),
+            )
+            .expect("hold_acquire");
+        assert!(waited.acquired);
+        {
+            let held = registry.lock_held();
+            let key = lock_key(&dir, "reg-acquire");
+            assert_fd_cloexec(&held[&key]._file, "hold_acquire");
+        }
+        assert!(
+            registry
+                .release_held(&dir, "reg-acquire")
+                .expect("release")
+                .released
+        );
     }
 }

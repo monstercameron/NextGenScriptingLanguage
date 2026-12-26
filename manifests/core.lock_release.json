@@ -1,0 +1,98 @@
+{
+  "name": "lock.release",
+  "description": "Releases a named lock held in the process lock registry. Releasing an unheld lock is idempotent and returns released false.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "name": {
+      "type": "string",
+      "required": true,
+      "description": "Lock name: 1 to 250 bytes of ASCII letters, digits, '-', '_' and '.'; starts with a letter or digit, does not end with '.', and is not a reserved Windows device name."
+    },
+    "dir": {
+      "type": "string",
+      "required": false,
+      "description": "Optional absolute directory override for lock files; defaults to the per-user runtime lock directory."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "lock.release"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "released": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "text"
+        }
+      },
+      "required": [
+        "released",
+        "name"
+      ]
+    },
+    "capabilities": [
+      "filesystem.lock"
+    ],
+    "effects": [
+      "filesystem.lock"
+    ],
+    "ports": {
+      "inputs": {
+        "name": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dir": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "released": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "text"
+              }
+            },
+            "required": [
+              "released",
+              "name"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "release named lock",
+    "lock release"
+  ]
+}

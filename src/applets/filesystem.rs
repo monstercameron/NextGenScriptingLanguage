@@ -230,13 +230,15 @@ pub(super) fn unlink_checked(
 }
 
 /// `fs.stat`: one typed record for `path`. A trailing symbolic link is not
-/// followed unless `follow` is true, so `type` then names the link itself. An
-/// absent path, or one whose parent is not a directory, answers
+/// followed unless `follow` (or its alias `follow_symlinks`) is true, so
+/// `type` then names the link itself and `symlink_target` reports its raw link
+/// target. An absent path, or one whose parent is not a directory, answers
 /// `{"type": "absent"}` with null fields rather than an error, as `fs.test`
-/// does. A dangling link is absent under `follow`. `mode` is Unix permission
-/// bits and `read_only` is the Windows attribute; each is null elsewhere.
-/// `mtime_ns` is nanoseconds since the Unix epoch, null when the platform
-/// does not report it.
+/// does. A dangling link is absent under `follow`. `mode`, `ctime_unix_ms`,
+/// `uid`, `gid`, `nlink`, `device` and `inode` are Unix metadata fields and
+/// `read_only` is the Windows attribute; each is null elsewhere. `mtime_ns` is
+/// nanoseconds since the Unix epoch and `atime_unix_ms` is milliseconds since
+/// the Unix epoch, null when the platform does not report them.
 pub(super) fn stat(
     args: &Map<String, Value>,
     cwd: &Path,
@@ -244,7 +246,16 @@ pub(super) fn stat(
 ) -> Result<Value, AppletError> {
     context.checkpoint()?;
     let path = resolve_path(required_string(args, "path")?, cwd);
-    let follow = optional_bool(args, "follow", false)?;
+    let follow = match (args.get("follow"), args.get("follow_symlinks")) {
+        (Some(_), Some(_)) => {
+            return Err(invalid(
+                "pass only one of args.follow or args.follow_symlinks",
+            ));
+        }
+        (Some(_), None) => optional_bool(args, "follow", false)?,
+        (None, Some(_)) => optional_bool(args, "follow_symlinks", false)?,
+        (None, None) => false,
+    };
     context.checkpoint()?;
     let looked_up = if follow {
         fs::metadata(&path)
@@ -265,6 +276,14 @@ pub(super) fn stat(
                 "mode": null,
                 "read_only": null,
                 "mtime_ns": null,
+                "atime_unix_ms": null,
+                "ctime_unix_ms": null,
+                "uid": null,
+                "gid": null,
+                "nlink": null,
+                "device": null,
+                "inode": null,
+                "symlink_target": null,
             }));
         }
         Err(error) => return Err(io_error(error, format!("checking {}", path.display()))),
@@ -279,12 +298,734 @@ pub(super) fn stat(
     } else {
         "other"
     };
+    let symlink_target = if !follow && file_type.is_symlink() {
+        match fs::read_link(&path) {
+            Ok(target) => Some(target.to_string_lossy().into_owned()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(io_error(
+                    error,
+                    format!("reading symlink {}", path.display()),
+                ))
+            }
+        }
+    } else {
+        None
+    };
+    let (uid, gid, nlink, device, inode) = unix_stat_fields(&metadata);
     Ok(serde_json::json!({
         "type": kind,
         "size": metadata.len(),
         "mode": file_mode(&metadata),
         "read_only": read_only_flag(&metadata),
         "mtime_ns": modified_ns(&metadata),
+        "atime_unix_ms": metadata.accessed().ok().and_then(system_time_unix_ms),
+        "ctime_unix_ms": ctime_unix_ms(&metadata),
+        "uid": uid,
+        "gid": gid,
+        "nlink": nlink,
+        "device": device,
+        "inode": inode,
+        "symlink_target": symlink_target,
+    }))
+}
+
+#[cfg(unix)]
+fn unix_stat_fields(
+    metadata: &fs::Metadata,
+) -> (
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        Some(u64::from(metadata.uid())),
+        Some(u64::from(metadata.gid())),
+        Some(metadata.nlink()),
+        Some(metadata.dev()),
+        Some(metadata.ino()),
+    )
+}
+
+#[cfg(not(unix))]
+fn unix_stat_fields(
+    _metadata: &fs::Metadata,
+) -> (
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+) {
+    (None, None, None, None, None)
+}
+
+#[cfg(unix)]
+fn ctime_unix_ms(metadata: &fs::Metadata) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    metadata
+        .ctime()
+        .checked_mul(1_000)?
+        .checked_add(metadata.ctime_nsec().div_euclid(1_000_000))
+}
+
+#[cfg(not(unix))]
+fn ctime_unix_ms(_metadata: &fs::Metadata) -> Option<i64> {
+    None
+}
+
+fn system_time_unix_ms(time: std::time::SystemTime) -> Option<i64> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_millis()).ok(),
+        Err(before) => i64::try_from(before.duration().as_millis())
+            .ok()
+            .and_then(i64::checked_neg),
+    }
+}
+
+const DEFAULT_DISCOVERY_MAX_ENTRIES: usize = 10_000;
+const MAX_DISCOVERY_ENTRIES: usize = 100_000;
+const MAX_DISCOVERY_SCANNED: usize = 1_000_000;
+const MAX_FIND_DEPTH: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscoveryKind {
+    File,
+    Dir,
+    Symlink,
+}
+
+impl DiscoveryKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Dir => "dir",
+            Self::Symlink => "symlink",
+        }
+    }
+}
+
+fn classify_entry_kind(file_type: fs::FileType) -> &'static str {
+    if file_type.is_symlink() {
+        "symlink"
+    } else if file_type.is_file() {
+        "file"
+    } else if file_type.is_dir() {
+        "dir"
+    } else {
+        "other"
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct DiscoveryEntry {
+    name: String,
+    path: String,
+    kind: &'static str,
+    size: u64,
+    mtime_unix_ms: Option<i64>,
+    mode: Option<u32>,
+}
+
+impl DiscoveryEntry {
+    fn into_json(self) -> Value {
+        serde_json::json!({
+            "name": self.name,
+            "path": self.path,
+            "kind": self.kind,
+            "size": self.size,
+            "mtime_unix_ms": self.mtime_unix_ms,
+            "mode": self.mode,
+        })
+    }
+}
+
+impl Ord for DiscoveryEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.name
+            .cmp(&other.name)
+            .then_with(|| self.path.cmp(&other.path))
+    }
+}
+
+impl PartialOrd for DiscoveryEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NameGlobToken {
+    Literal(char),
+    AnyOne,
+    AnyRun,
+    Set(NameCharSet),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NameCharSet {
+    negated: bool,
+    ranges: Vec<(char, char)>,
+}
+
+impl NameCharSet {
+    fn contains(&self, character: char) -> bool {
+        let inside = self
+            .ranges
+            .iter()
+            .any(|(low, high)| *low <= character && character <= *high);
+        inside != self.negated
+    }
+}
+
+fn compile_name_glob(pattern: &str) -> Result<Vec<NameGlobToken>, AppletError> {
+    if pattern.is_empty() {
+        return Err(invalid("args.name_glob cannot be empty"));
+    }
+    if pattern.contains('\0') {
+        return Err(invalid("args.name_glob must not contain NUL"));
+    }
+    if pattern.contains('/') || (cfg!(windows) && pattern.contains('\\')) {
+        return Err(invalid(
+            "args.name_glob must match a single entry name without path separators",
+        ));
+    }
+    let characters: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        index += 1;
+        match character {
+            '*' => {
+                if tokens.last() != Some(&NameGlobToken::AnyRun) {
+                    tokens.push(NameGlobToken::AnyRun);
+                }
+            }
+            '?' => tokens.push(NameGlobToken::AnyOne),
+            '[' => tokens.push(NameGlobToken::Set(parse_name_set(&characters, &mut index)?)),
+            other => tokens.push(NameGlobToken::Literal(other)),
+        }
+    }
+    Ok(tokens)
+}
+
+fn parse_name_set(characters: &[char], index: &mut usize) -> Result<NameCharSet, AppletError> {
+    let unterminated = || invalid("args.name_glob has an unterminated [ set");
+    let negated = matches!(characters.get(*index), Some('!' | '^'));
+    if negated {
+        *index += 1;
+    }
+    let mut ranges = Vec::new();
+    let mut first = true;
+    loop {
+        let low = *characters.get(*index).ok_or_else(unterminated)?;
+        *index += 1;
+        if low == ']' && !first {
+            break;
+        }
+        first = false;
+        let is_range = characters.get(*index) == Some(&'-')
+            && characters.get(*index + 1).is_some_and(|next| *next != ']');
+        if is_range {
+            let high = characters[*index + 1];
+            *index += 2;
+            if high < low {
+                return Err(invalid(format!(
+                    "args.name_glob has a reversed range {low}-{high} in a [ set"
+                )));
+            }
+            ranges.push((low, high));
+        } else {
+            ranges.push((low, low));
+        }
+    }
+    Ok(NameCharSet { negated, ranges })
+}
+
+fn name_glob_matches(tokens: &[NameGlobToken], name: &[char]) -> bool {
+    let (mut token, mut character) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while character < name.len() {
+        match tokens.get(token) {
+            Some(NameGlobToken::AnyRun) => {
+                star = Some((token + 1, character));
+                token += 1;
+                continue;
+            }
+            Some(NameGlobToken::AnyOne) => {
+                token += 1;
+                character += 1;
+                continue;
+            }
+            Some(NameGlobToken::Literal(expected)) if *expected == name[character] => {
+                token += 1;
+                character += 1;
+                continue;
+            }
+            Some(NameGlobToken::Set(set)) if set.contains(name[character]) => {
+                token += 1;
+                character += 1;
+                continue;
+            }
+            _ => {}
+        }
+        match star {
+            Some((resume_token, resume_character)) => {
+                token = resume_token;
+                character = resume_character + 1;
+                star = Some((resume_token, character));
+            }
+            None => return false,
+        }
+    }
+    while matches!(tokens.get(token), Some(NameGlobToken::AnyRun)) {
+        token += 1;
+    }
+    token == tokens.len()
+}
+
+fn parse_discovery_kind(args: &Map<String, Value>) -> Result<Option<DiscoveryKind>, AppletError> {
+    match args.get("kind") {
+        None => Ok(None),
+        Some(Value::String(value)) => match value.as_str() {
+            "file" => Ok(Some(DiscoveryKind::File)),
+            "dir" => Ok(Some(DiscoveryKind::Dir)),
+            "symlink" => Ok(Some(DiscoveryKind::Symlink)),
+            other => Err(invalid(format!(
+                "args.kind must be \"file\", \"dir\", or \"symlink\"; received {other:?}"
+            ))),
+        },
+        Some(_) => Err(invalid("args.kind must be a string")),
+    }
+}
+
+fn parse_max_entries(args: &Map<String, Value>) -> Result<usize, AppletError> {
+    match args.get("max_entries") {
+        None => Ok(DEFAULT_DISCOVERY_MAX_ENTRIES),
+        Some(value) => value
+            .as_u64()
+            .filter(|&limit| limit <= MAX_DISCOVERY_ENTRIES as u64)
+            .map(|limit| limit as usize)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "args.max_entries must be an integer from 0 through {MAX_DISCOVERY_ENTRIES}"
+                ))
+            }),
+    }
+}
+
+fn parse_optional_i64(args: &Map<String, Value>, name: &str) -> Result<Option<i64>, AppletError> {
+    match args.get(name) {
+        None => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| invalid(format!("args.{name} must be an integer"))),
+    }
+}
+
+fn parse_optional_u64(args: &Map<String, Value>, name: &str) -> Result<Option<u64>, AppletError> {
+    match args.get(name) {
+        None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| invalid(format!("args.{name} must be a nonnegative integer"))),
+    }
+}
+
+fn parse_extension_filter(args: &Map<String, Value>) -> Result<Option<String>, AppletError> {
+    match args.get("extension") {
+        None => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.strip_prefix('.').unwrap_or(raw.as_str());
+            if trimmed.is_empty()
+                || trimmed.contains('\0')
+                || trimmed.contains('/')
+                || (cfg!(windows) && trimmed.contains('\\'))
+            {
+                return Err(invalid(
+                    "args.extension must be a nonempty extension without path separators or NUL",
+                ));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        Some(_) => Err(invalid("args.extension must be a string")),
+    }
+}
+
+fn is_hidden_name(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().first() == Some(&b'.')
+}
+
+fn utf8_entry_name(name: &std::ffi::OsStr, dir: &Path) -> Result<String, AppletError> {
+    name.to_str().map(str::to_owned).ok_or_else(|| {
+        failed(
+            "io_error",
+            format!("non-UTF-8 entry name in {}", dir.display()),
+        )
+    })
+}
+
+#[cfg(unix)]
+type DirId = (u64, u64);
+
+#[cfg(not(unix))]
+type DirId = PathBuf;
+
+fn dir_id(path: &Path, metadata: &fs::Metadata) -> Result<DirId, AppletError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        let resolved = fs::canonicalize(path)
+            .map_err(|error| io_error(error, format!("resolving {}", path.display())))?;
+        Ok(strip_verbatim(resolved))
+    }
+}
+
+fn is_symlink_loop_or_missing(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return true;
+    }
+    false
+}
+
+/// `fs.list`: list one directory's direct entries deterministically sorted by
+/// name. Does not follow symbolic links. Hidden entries (names beginning with
+/// `.`) are omitted unless `include_hidden` is true. Bounded by `max_entries`
+/// (default 10,000, hard limit 100,000) using a bounded max-heap so memory
+/// stays `O(max_entries)` and the lexicographically smallest entries are kept.
+pub(super) fn list_dir(
+    args: &Map<String, Value>,
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let dir = resolve_path(required_string(args, "path")?, cwd);
+    let _ = result_path(&dir)?;
+    let include_hidden = optional_bool(args, "include_hidden", false)?;
+    let kind_filter = parse_discovery_kind(args)?;
+    let max_entries = parse_max_entries(args)?;
+
+    context.checkpoint()?;
+    let read_dir = fs::read_dir(&dir)
+        .map_err(|error| io_error(error, format!("listing directory {}", dir.display())))?;
+
+    let mut heap = std::collections::BinaryHeap::<DiscoveryEntry>::with_capacity(
+        max_entries.min(1024).saturating_add(1),
+    );
+    let mut truncated = false;
+    let mut scanned = 0usize;
+
+    for item in read_dir {
+        scanned += 1;
+        if scanned > MAX_DISCOVERY_SCANNED {
+            truncated = true;
+            break;
+        }
+        checkpoint_work(context, scanned)?;
+        let entry =
+            item.map_err(|error| io_error(error, format!("reading directory {}", dir.display())))?;
+        let os_name = entry.file_name();
+        if !include_hidden && is_hidden_name(&os_name) {
+            continue;
+        }
+        if let Some(expected_kind) = kind_filter {
+            let file_type = entry.file_type().map_err(|error| {
+                io_error(error, format!("inspecting {}", entry.path().display()))
+            })?;
+            if classify_entry_kind(file_type) != expected_kind.as_str() {
+                continue;
+            }
+        }
+        let name = utf8_entry_name(&os_name, &dir)?;
+        let entry_path = entry.path();
+        let path_text = result_path(&entry_path)?.to_owned();
+        if max_entries == 0 {
+            truncated = true;
+            break;
+        }
+        if heap.len() == max_entries {
+            if let Some(largest) = heap.peek() {
+                if name.as_str() > largest.name.as_str()
+                    || (name.as_str() == largest.name.as_str()
+                        && path_text.as_str() >= largest.path.as_str())
+                {
+                    truncated = true;
+                    continue;
+                }
+            }
+        }
+        let metadata = entry
+            .metadata()
+            .map_err(|error| io_error(error, format!("statting {}", entry_path.display())))?;
+        let record = DiscoveryEntry {
+            name,
+            path: path_text,
+            kind: classify_entry_kind(metadata.file_type()),
+            size: metadata.len(),
+            mtime_unix_ms: metadata.modified().ok().and_then(system_time_unix_ms),
+            mode: file_mode(&metadata),
+        };
+        if heap.len() == max_entries {
+            heap.pop();
+            truncated = true;
+        }
+        heap.push(record);
+    }
+
+    context.checkpoint()?;
+    let entries: Vec<Value> = heap
+        .into_sorted_vec()
+        .into_iter()
+        .map(DiscoveryEntry::into_json)
+        .collect();
+    Ok(serde_json::json!({
+        "entries": entries,
+        "truncated": truncated,
+    }))
+}
+
+/// `fs.find`: iterative deterministic recursive directory walk bounded by
+/// `max_entries` (default 10,000, hard limit 100,000), `max_depth` (hard limit
+/// 256), and a scan cap, observing cooperative cancellation checkpoints. When
+/// `follow_symlinks` is true, symlinked directories are traversed with cycle
+/// protection keyed by `(dev, ino)` on Unix or canonical path elsewhere.
+pub(super) fn find(
+    args: &Map<String, Value>,
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let root = resolve_path(required_string(args, "path")?, cwd);
+    let _ = result_path(&root)?;
+    let kind_filter = parse_discovery_kind(args)?;
+    let name_glob = match args.get("name_glob") {
+        None => None,
+        Some(Value::String(pattern)) => Some(compile_name_glob(pattern)?),
+        Some(_) => return Err(invalid("args.name_glob must be a string")),
+    };
+    let extension = parse_extension_filter(args)?;
+    let max_depth = match args.get("max_depth") {
+        None => MAX_FIND_DEPTH,
+        Some(value) => value
+            .as_u64()
+            .map(|depth| depth.min(MAX_FIND_DEPTH as u64) as usize)
+            .ok_or_else(|| invalid("args.max_depth must be a nonnegative integer"))?,
+    };
+    let min_size = parse_optional_u64(args, "min_size")?;
+    let max_size = parse_optional_u64(args, "max_size")?;
+    let newer_than_unix_ms = parse_optional_i64(args, "newer_than_unix_ms")?;
+    let include_hidden = optional_bool(args, "include_hidden", false)?;
+    let follow_symlinks = optional_bool(args, "follow_symlinks", false)?;
+    let max_entries = parse_max_entries(args)?;
+
+    context.checkpoint()?;
+    let root_metadata = fs::metadata(&root)
+        .map_err(|error| io_error(error, format!("inspecting {}", root.display())))?;
+    if !root_metadata.is_dir() {
+        return Err(invalid(format!(
+            "path is not a directory: {}",
+            root.display()
+        )));
+    }
+
+    let mut visited = std::collections::HashSet::<DirId>::new();
+    if follow_symlinks {
+        visited.insert(dir_id(&root, &root_metadata)?);
+    }
+
+    let mut stack: Vec<(PathBuf, usize)> = Vec::new();
+    if max_depth >= 1 {
+        stack.push((root, 1));
+    }
+    let mut results: Vec<DiscoveryEntry> = Vec::with_capacity(max_entries.min(1024));
+    let mut name_chars: Vec<char> = Vec::new();
+    let mut truncated = false;
+    let mut scanned = 0usize;
+
+    'walk: while let Some((dir, depth)) = stack.pop() {
+        context.checkpoint()?;
+        let read_dir = match fs::read_dir(&dir) {
+            Ok(read_dir) => read_dir,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(io_error(
+                    error,
+                    format!("reading directory {}", dir.display()),
+                ));
+            }
+        };
+
+        let mut os_names = Vec::new();
+        for item in read_dir {
+            scanned += 1;
+            if scanned > MAX_DISCOVERY_SCANNED {
+                truncated = true;
+                break 'walk;
+            }
+            checkpoint_work(context, scanned)?;
+            let entry = item
+                .map_err(|error| io_error(error, format!("reading directory {}", dir.display())))?;
+            let os_name = entry.file_name();
+            if !include_hidden && is_hidden_name(&os_name) {
+                continue;
+            }
+            os_names.push(os_name);
+        }
+        os_names.sort_unstable();
+
+        let mut child_dirs: Vec<(PathBuf, usize)> = Vec::new();
+        for os_name in os_names {
+            checkpoint_work(context, scanned)?;
+            let entry_path = dir.join(&os_name);
+            let metadata = if follow_symlinks {
+                match fs::metadata(&entry_path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if is_symlink_loop_or_missing(&error) => {
+                        match fs::symlink_metadata(&entry_path) {
+                            Ok(metadata) => metadata,
+                            Err(inner)
+                                if matches!(
+                                    inner.kind(),
+                                    std::io::ErrorKind::NotFound
+                                        | std::io::ErrorKind::NotADirectory
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(inner) => {
+                                return Err(io_error(
+                                    inner,
+                                    format!("statting {}", entry_path.display()),
+                                ));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        return Err(io_error(
+                            error,
+                            format!("statting {}", entry_path.display()),
+                        ));
+                    }
+                }
+            } else {
+                match fs::symlink_metadata(&entry_path) {
+                    Ok(metadata) => metadata,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(io_error(
+                            error,
+                            format!("statting {}", entry_path.display()),
+                        ));
+                    }
+                }
+            };
+
+            let file_type = metadata.file_type();
+            let kind = classify_entry_kind(file_type);
+            let is_dir = file_type.is_dir();
+
+            if is_dir && depth < max_depth {
+                let should_descend = if follow_symlinks {
+                    visited.insert(dir_id(&entry_path, &metadata)?)
+                } else {
+                    true
+                };
+                if should_descend {
+                    child_dirs.push((entry_path.clone(), depth + 1));
+                }
+            }
+
+            if let Some(expected_kind) = kind_filter {
+                if kind != expected_kind.as_str() {
+                    continue;
+                }
+            }
+
+            let name = utf8_entry_name(&os_name, &dir)?;
+            if let Some(tokens) = name_glob.as_deref() {
+                name_chars.clear();
+                name_chars.extend(name.chars());
+                if !name_glob_matches(tokens, &name_chars) {
+                    continue;
+                }
+            }
+            if let Some(expected_ext) = extension.as_deref() {
+                let actual_ext = Path::new(&name).extension().and_then(|ext| ext.to_str());
+                if actual_ext != Some(expected_ext) {
+                    continue;
+                }
+            }
+
+            let size = metadata.len();
+            if min_size.is_some_and(|min| size < min) || max_size.is_some_and(|max| size > max) {
+                continue;
+            }
+            let mtime_unix_ms = metadata.modified().ok().and_then(system_time_unix_ms);
+            if let Some(threshold) = newer_than_unix_ms {
+                if !mtime_unix_ms.is_some_and(|mtime| mtime > threshold) {
+                    continue;
+                }
+            }
+
+            if results.len() >= max_entries {
+                truncated = true;
+                break 'walk;
+            }
+            let path_text = result_path(&entry_path)?.to_owned();
+            results.push(DiscoveryEntry {
+                name,
+                path: path_text,
+                kind,
+                size,
+                mtime_unix_ms,
+                mode: file_mode(&metadata),
+            });
+        }
+
+        for child in child_dirs.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+
+    context.checkpoint()?;
+    results.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    let entries: Vec<Value> = results.into_iter().map(DiscoveryEntry::into_json).collect();
+    Ok(serde_json::json!({
+        "entries": entries,
+        "truncated": truncated,
     }))
 }
 

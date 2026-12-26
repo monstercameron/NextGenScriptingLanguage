@@ -1,0 +1,268 @@
+{
+  "name": "fs.find",
+  "description": "Recursively searches a directory tree in deterministic sorted order with kind, name_glob, extension, depth, size, mtime, hidden-entry, symlink-follow (with cycle protection) and entry-budget controls, observing cooperative cancellation.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "path",
+      "required": true,
+      "description": "Root directory to search; relative paths resolve from the program working directory."
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "file",
+        "dir",
+        "symlink"
+      ],
+      "description": "Optional entry kind filter: file, dir, or symlink."
+    },
+    "name_glob": {
+      "type": "string",
+      "description": "Optional single-name wildcard pattern supporting *, ? and [...] character sets."
+    },
+    "extension": {
+      "type": "string",
+      "description": "Optional file extension filter (with or without a leading dot)."
+    },
+    "max_depth": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional maximum directory depth below path (0 returns no entries, 1 searches direct children only)."
+    },
+    "min_size": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional inclusive minimum size in bytes."
+    },
+    "max_size": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional inclusive maximum size in bytes."
+    },
+    "newer_than_unix_ms": {
+      "type": "integer",
+      "description": "Optional exclusive minimum modification time in milliseconds since the Unix epoch."
+    },
+    "include_hidden": {
+      "type": "boolean",
+      "description": "Set true to include and descend into entries whose names begin with a dot; defaults to false."
+    },
+    "follow_symlinks": {
+      "type": "boolean",
+      "description": "Set true to follow symbolic links during traversal with cycle protection; defaults to false."
+    },
+    "max_entries": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000,
+      "description": "Maximum number of matching entries to return (default 10000, maximum 100000)."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "fs.find"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "entries": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "name": {
+                "type": "text"
+              },
+              "path": {
+                "type": "text"
+              },
+              "kind": {
+                "type": "text"
+              },
+              "size": {
+                "type": "integer"
+              },
+              "mtime_unix_ms": {
+                "type": "integer",
+                "nullable": true
+              },
+              "mode": {
+                "type": "integer",
+                "nullable": true
+              }
+            },
+            "required": [
+              "name",
+              "path",
+              "kind",
+              "size",
+              "mtime_unix_ms",
+              "mode"
+            ]
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "entries",
+        "truncated"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "kind": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "file",
+              "dir",
+              "symlink"
+            ]
+          },
+          "delivery": "single"
+        },
+        "name_glob": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "extension": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "max_depth": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "min_size": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "max_size": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "newer_than_unix_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "include_hidden": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "follow_symlinks": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "max_entries": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "entries": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "name": {
+                      "type": "text"
+                    },
+                    "path": {
+                      "type": "text"
+                    },
+                    "kind": {
+                      "type": "text"
+                    },
+                    "size": {
+                      "type": "integer"
+                    },
+                    "mtime_unix_ms": {
+                      "type": "integer",
+                      "nullable": true
+                    },
+                    "mode": {
+                      "type": "integer",
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "path",
+                    "kind",
+                    "size",
+                    "mtime_unix_ms",
+                    "mode"
+                  ]
+                }
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "entries",
+              "truncated"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "fs find"
+  ],
+  "examples": []
+}

@@ -1,6 +1,6 @@
 {
   "name": "fs.stat",
-  "description": "Returns one record describing a path: its type (absent, file, directory, symlink or other), size in bytes, Unix mode bits, Windows read-only flag and modification time in nanoseconds since the Unix epoch. An absent path answers type absent with null fields.",
+  "description": "Returns one record describing a path: its type (absent, file, directory, symlink or other), size in bytes, Unix mode bits, Windows read-only flag, modification time in nanoseconds, access and metadata-change times in milliseconds, Unix ownership/link/device/inode fields and raw symlink target when not following symlinks. An absent path answers type absent with null fields.",
   "binary": "@execute-applet",
   "accepts_stdin": false,
   "parameters": {
@@ -12,6 +12,10 @@
     "follow": {
       "type": "boolean",
       "description": "Set true to follow a trailing symbolic link and describe its target; omitted or false describes the link itself as type symlink."
+    },
+    "follow_symlinks": {
+      "type": "boolean",
+      "description": "Alias for follow; cannot be supplied together with follow."
     }
   },
   "arguments": [
@@ -53,6 +57,38 @@
         "mtime_ns": {
           "type": "integer",
           "nullable": true
+        },
+        "atime_unix_ms": {
+          "type": "integer",
+          "nullable": true
+        },
+        "ctime_unix_ms": {
+          "type": "integer",
+          "nullable": true
+        },
+        "uid": {
+          "type": "integer",
+          "nullable": true
+        },
+        "gid": {
+          "type": "integer",
+          "nullable": true
+        },
+        "nlink": {
+          "type": "integer",
+          "nullable": true
+        },
+        "device": {
+          "type": "integer",
+          "nullable": true
+        },
+        "inode": {
+          "type": "integer",
+          "nullable": true
+        },
+        "symlink_target": {
+          "type": "text",
+          "nullable": true
         }
       },
       "required": [
@@ -60,7 +96,15 @@
         "size",
         "mode",
         "read_only",
-        "mtime_ns"
+        "mtime_ns",
+        "atime_unix_ms",
+        "ctime_unix_ms",
+        "uid",
+        "gid",
+        "nlink",
+        "device",
+        "inode",
+        "symlink_target"
       ]
     },
     "capabilities": [
@@ -78,6 +122,12 @@
           "delivery": "single"
         },
         "follow": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "follow_symlinks": {
           "schema": {
             "type": "boolean"
           },
@@ -107,6 +157,38 @@
               "mtime_ns": {
                 "type": "integer",
                 "nullable": true
+              },
+              "atime_unix_ms": {
+                "type": "integer",
+                "nullable": true
+              },
+              "ctime_unix_ms": {
+                "type": "integer",
+                "nullable": true
+              },
+              "uid": {
+                "type": "integer",
+                "nullable": true
+              },
+              "gid": {
+                "type": "integer",
+                "nullable": true
+              },
+              "nlink": {
+                "type": "integer",
+                "nullable": true
+              },
+              "device": {
+                "type": "integer",
+                "nullable": true
+              },
+              "inode": {
+                "type": "integer",
+                "nullable": true
+              },
+              "symlink_target": {
+                "type": "text",
+                "nullable": true
               }
             },
             "required": [
@@ -114,7 +196,15 @@
               "size",
               "mode",
               "read_only",
-              "mtime_ns"
+              "mtime_ns",
+              "atime_unix_ms",
+              "ctime_unix_ms",
+              "uid",
+              "gid",
+              "nlink",
+              "device",
+              "inode",
+              "symlink_target"
             ]
           },
           "delivery": "single"
@@ -133,7 +223,15 @@
         "size": null,
         "mode": null,
         "read_only": null,
-        "mtime_ns": null
+        "mtime_ns": null,
+        "atime_unix_ms": null,
+        "ctime_unix_ms": null,
+        "uid": null,
+        "gid": null,
+        "nlink": null,
+        "device": null,
+        "inode": null,
+        "symlink_target": null
       }
     }
   ]

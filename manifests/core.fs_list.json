@@ -1,0 +1,195 @@
+{
+  "name": "fs.list",
+  "description": "Lists one directory's direct entries sorted deterministically by name, with optional hidden-entry inclusion, entry kind filtering, and bounded truncation.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "path",
+      "required": true,
+      "description": "Directory to list; relative paths resolve from the program working directory."
+    },
+    "include_hidden": {
+      "type": "boolean",
+      "description": "Set true to include entries whose names begin with a dot; defaults to false."
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "file",
+        "dir",
+        "symlink"
+      ],
+      "description": "Optional entry kind filter: file, dir, or symlink."
+    },
+    "max_entries": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000,
+      "description": "Maximum number of sorted entries to return (default 10000, maximum 100000)."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "fs.list"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "entries": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "name": {
+                "type": "text"
+              },
+              "path": {
+                "type": "text"
+              },
+              "kind": {
+                "type": "text"
+              },
+              "size": {
+                "type": "integer"
+              },
+              "mtime_unix_ms": {
+                "type": "integer",
+                "nullable": true
+              },
+              "mode": {
+                "type": "integer",
+                "nullable": true
+              }
+            },
+            "required": [
+              "name",
+              "path",
+              "kind",
+              "size",
+              "mtime_unix_ms",
+              "mode"
+            ]
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "entries",
+        "truncated"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "include_hidden": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "kind": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "file",
+              "dir",
+              "symlink"
+            ]
+          },
+          "delivery": "single"
+        },
+        "max_entries": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "entries": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "name": {
+                      "type": "text"
+                    },
+                    "path": {
+                      "type": "text"
+                    },
+                    "kind": {
+                      "type": "text"
+                    },
+                    "size": {
+                      "type": "integer"
+                    },
+                    "mtime_unix_ms": {
+                      "type": "integer",
+                      "nullable": true
+                    },
+                    "mode": {
+                      "type": "integer",
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "path",
+                    "kind",
+                    "size",
+                    "mtime_unix_ms",
+                    "mode"
+                  ]
+                }
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "entries",
+              "truncated"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "fs list"
+  ],
+  "examples": []
+}

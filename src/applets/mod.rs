@@ -401,6 +401,8 @@ pub fn execute_with_context(
         "fs.transaction.recover" => transaction::recover(args, cwd, context),
         "fs.read" | "fs.snapshot" => filesystem::read(args, cwd, context),
         "fs.stat" => filesystem::stat(args, cwd, context),
+        "fs.list" => filesystem::list_dir(args, cwd, context),
+        "fs.find" => filesystem::find(args, cwd, context),
         "fs.realpath" => filesystem::realpath(args, cwd, context),
         "fs.copy" => filesystem::copy(args, cwd, context),
         "fs.move" => filesystem::move_file(args, cwd, context),
@@ -901,7 +903,21 @@ mod tests {
         let output = run("fs.stat", json!({"path": "missing.txt"}), dir.path()).unwrap();
         assert_eq!(
             output,
-            json!({"type": "absent", "size": null, "mode": null, "read_only": null, "mtime_ns": null})
+            json!({
+                "type": "absent",
+                "size": null,
+                "mode": null,
+                "read_only": null,
+                "mtime_ns": null,
+                "atime_unix_ms": null,
+                "ctime_unix_ms": null,
+                "uid": null,
+                "gid": null,
+                "nlink": null,
+                "device": null,
+                "inode": null,
+                "symlink_target": null
+            })
         );
     }
 

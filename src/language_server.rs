@@ -5,10 +5,14 @@
 //! It uses JSON-RPC framing from the LSP specification and writes no logs to
 //! stdout, keeping the channel safe for editor clients.
 
-use crate::diagnostics::{analyze_source, analyze_source_scoped, Diagnostic, DiagnosticSeverity};
+use crate::diagnostics::{
+    analyze_source, analyze_source_scoped, Diagnostic, DiagnosticSeverity, SourceSpan,
+    SpanPrecision,
+};
 use crate::manifest::Registry;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value as JsonValue};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -337,12 +341,16 @@ pub fn run_with_io<R: Read, W: Write>(reader: R, writer: W, registry: Registry) 
                 None
             }
             "textDocument/completion" => {
-                let manifests = registry.manifests()?;
-                Some(completion(&params, &documents, &registry, &manifests))
+                let doc_registry =
+                    document_registry_for_request(&params, &documents, &workspace, &registry);
+                let manifests = doc_registry.manifests()?;
+                Some(completion(&params, &documents, &doc_registry, &manifests))
             }
             "textDocument/hover" => {
-                let manifests = registry.manifests()?;
-                Some(hover(&params, &documents, &registry, &manifests))
+                let doc_registry =
+                    document_registry_for_request(&params, &documents, &workspace, &registry);
+                let manifests = doc_registry.manifests()?;
+                Some(hover(&params, &documents, &doc_registry, &manifests))
             }
             "textDocument/definition" => Some(definition(&params, &documents)),
             "textDocument/references" => Some(references(&params, &documents)),
@@ -357,16 +365,29 @@ pub fn run_with_io<R: Read, W: Write>(reader: R, writer: W, registry: Registry) 
                     None
                 }
             },
-            "textDocument/codeAction" => Some(code_actions(&params, &documents, &registry)),
+            "textDocument/codeAction" => {
+                let doc_registry =
+                    document_registry_for_request(&params, &documents, &workspace, &registry);
+                Some(code_actions(&params, &documents, &doc_registry))
+            }
             "textDocument/documentSymbol" => Some(document_symbols(&params, &documents)),
             "textDocument/foldingRange" => Some(folding_ranges(&params, &documents)),
             "textDocument/documentLink" => Some(document_links(&params, &documents)),
             "textDocument/semanticTokens/full" => {
-                Some(semantic_tokens(&params, &documents, &registry))
+                let doc_registry =
+                    document_registry_for_request(&params, &documents, &workspace, &registry);
+                Some(semantic_tokens(&params, &documents, &doc_registry))
             }
             "textDocument/signatureHelp" => {
-                let manifests = registry.manifests()?;
-                Some(signature_help(&params, &documents, &registry, &manifests))
+                let doc_registry =
+                    document_registry_for_request(&params, &documents, &workspace, &registry);
+                let manifests = doc_registry.manifests()?;
+                Some(signature_help(
+                    &params,
+                    &documents,
+                    &doc_registry,
+                    &manifests,
+                ))
             }
             "workspace/symbol" => Some(workspace_symbols(&params, &documents, &workspace)),
             "textDocument/inlayHint" => Some(if inlay_hints_enabled {
@@ -374,7 +395,11 @@ pub fn run_with_io<R: Read, W: Write>(reader: R, writer: W, registry: Registry) 
             } else {
                 json!([])
             }),
-            "textDocument/codeLens" => Some(code_lenses(&params, &documents, &registry)),
+            "textDocument/codeLens" => {
+                let doc_registry =
+                    document_registry_for_request(&params, &documents, &workspace, &registry);
+                Some(code_lenses(&params, &documents, &doc_registry))
+            }
             _ if id.is_some() => {
                 write_error(
                     &mut writer,
@@ -671,6 +696,231 @@ fn diagnostics_for_document(
     )
 }
 
+fn document_registry_for_request<'a>(
+    params: &JsonValue,
+    documents: &BTreeMap<String, Document>,
+    workspace: &Workspace,
+    base_registry: &'a Registry,
+) -> Cow<'a, Registry> {
+    let Some(uri) = params
+        .pointer("/textDocument/uri")
+        .and_then(JsonValue::as_str)
+    else {
+        return Cow::Borrowed(base_registry);
+    };
+    let Some(document) = documents.get(uri) else {
+        return Cow::Borrowed(base_registry);
+    };
+    match resolve_document_registry(uri, document, workspace, base_registry) {
+        Ok(registry) => registry,
+        Err(_) => Cow::Borrowed(base_registry),
+    }
+}
+
+/// Resolve a document's effective registry by merging any leading
+/// `# execute-modules:` catalog alongside `base_registry`. Declared paths must
+/// stay inside both the program's directory tree and the LSP workspace root,
+/// and catalog applets may never shadow shipped applets or phrases.
+fn resolve_document_registry<'a>(
+    uri: &str,
+    document: &Document,
+    workspace: &Workspace,
+    base_registry: &'a Registry,
+) -> Result<Cow<'a, Registry>> {
+    let Some(relative) = crate::manifest::execute_modules_header(&document.text)? else {
+        return Ok(Cow::Borrowed(base_registry));
+    };
+    let path = local_file_path(uri)
+        .and_then(|path| fs::canonicalize(path).ok())
+        .or_else(|| document.canonical_path.clone())
+        .ok_or_else(|| {
+            anyhow!(
+                "execute-modules catalog {} requires a saved local file location to resolve",
+                relative.display()
+            )
+        })?;
+    let program_dir = path.parent().ok_or_else(|| {
+        anyhow!(
+            "execute-modules catalog {} requires a program directory",
+            relative.display()
+        )
+    })?;
+    let workspace_root = workspace.root_for(&path).ok_or_else(|| {
+        anyhow!(
+            "execute-modules catalog {} cannot be resolved outside the language server workspace",
+            relative.display()
+        )
+    })?;
+    let catalog_dir = crate::manifest::resolve_execute_modules_dir(program_dir, &relative)?;
+    if !catalog_dir.starts_with(&workspace_root) {
+        bail!(
+            "execute-modules catalog {} escapes the language server workspace",
+            relative.display()
+        );
+    }
+    let merged = merge_execute_modules_registry(base_registry, &catalog_dir)?;
+    Ok(Cow::Owned(merged))
+}
+
+fn read_manifest_source(path: &Path) -> Result<String> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("inspecting manifest {}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        bail!("manifest {} must be a regular file", path.display());
+    }
+    fs::read_to_string(path).with_context(|| format!("reading manifest {}", path.display()))
+}
+
+fn read_catalog_manifest_sources(catalog_dir: &Path) -> Result<(Vec<String>, PathBuf)> {
+    let mut paths = fs::read_dir(catalog_dir)
+        .with_context(|| format!("reading execute-modules catalog {}", catalog_dir.display()))?
+        .map(|entry| entry.map(|item| item.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.retain(|path| path.extension().is_some_and(|ext| ext == "json"));
+    paths.sort();
+    let Some(first_origin) = paths.first().cloned() else {
+        bail!(
+            "no JSON manifests found in execute-modules catalog {}",
+            catalog_dir.display()
+        );
+    };
+    let mut sources = Vec::with_capacity(paths.len());
+    for path in &paths {
+        sources.push(read_manifest_source(path)?);
+    }
+    Ok((sources, first_origin))
+}
+
+fn merge_execute_modules_registry(
+    base_registry: &Registry,
+    catalog_dir: &Path,
+) -> Result<Registry> {
+    let catalog_registry = Registry::load(catalog_dir)?;
+    let shipped_names = base_registry.applet_names();
+    if shipped_names.is_empty() {
+        return Ok(catalog_registry);
+    }
+    let catalog_names = catalog_registry.applet_names();
+    crate::manifest::ensure_no_shadowed_applets(&shipped_names, &catalog_names)?;
+    let shipped_manifests = base_registry.manifests()?;
+    let catalog_manifests = catalog_registry.manifests()?;
+    let shipped_keys: BTreeSet<&str> = shipped_manifests
+        .iter()
+        .flat_map(|manifest| {
+            std::iter::once(manifest.name.as_str())
+                .chain(manifest.phrases.iter().map(String::as_str))
+        })
+        .collect();
+    let mut shadowed_keys = Vec::new();
+    for manifest in &catalog_manifests {
+        for key in std::iter::once(manifest.name.as_str())
+            .chain(manifest.phrases.iter().map(String::as_str))
+        {
+            if shipped_keys.contains(key) {
+                shadowed_keys.push(key);
+            }
+        }
+    }
+    if !shadowed_keys.is_empty() {
+        shadowed_keys.sort_unstable();
+        shadowed_keys.dedup();
+        bail!(
+            "execute-modules catalog shadows shipped applet(s): {}",
+            shadowed_keys.join(", ")
+        );
+    }
+    let catalog_has_program_module = catalog_manifests.iter().any(|manifest| {
+        manifest.execution_backend() == crate::contracts::AppletBackend::ProgramModule
+    });
+    if !catalog_has_program_module {
+        let (sources, origin) = read_catalog_manifest_sources(catalog_dir)?;
+        return base_registry.with_scoped_manifest_sources(&sources, &origin);
+    }
+    if shipped_manifests.iter().any(|manifest| {
+        manifest.execution_backend() == crate::contracts::AppletBackend::ProgramModule
+    }) {
+        bail!(
+            "execute-modules catalog with program_module applets cannot merge with a base catalog that also contains program_module applets"
+        );
+    }
+    let mut origin_paths = BTreeSet::new();
+    for manifest in &shipped_manifests {
+        let Some(origin) = manifest.origin() else {
+            bail!(
+                "execute-modules catalog with program_module applets requires file-backed base manifests to merge without shadowing"
+            );
+        };
+        origin_paths.insert(origin.to_path_buf());
+    }
+    let mut shipped_sources = Vec::with_capacity(origin_paths.len());
+    let mut first_origin = None;
+    for origin in &origin_paths {
+        if first_origin.is_none() {
+            first_origin = Some(origin.clone());
+        }
+        shipped_sources.push(read_manifest_source(origin)?);
+    }
+    let Some(first_origin) = first_origin else {
+        return Ok(catalog_registry);
+    };
+    catalog_registry.with_scoped_manifest_sources(&shipped_sources, &first_origin)
+}
+
+fn execute_modules_header_diagnostic(source: &str, message: &str) -> Diagnostic {
+    let stripped = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let bom_len = source.len() - stripped.len();
+    let mut offset = bom_len;
+    let mut found = None;
+    for (index, raw_line) in stripped.split_inclusive('\n').enumerate() {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            offset += raw_line.len();
+            continue;
+        }
+        if !trimmed.starts_with('#') {
+            break;
+        }
+        if trimmed.contains("execute-modules") {
+            found = Some((
+                index + 1,
+                offset,
+                offset + line.len(),
+                line.chars().count() + 1,
+            ));
+            break;
+        }
+        offset += raw_line.len();
+    }
+    let (line, start_byte, end_byte, end_column) = found.unwrap_or_else(|| {
+        let first_line = stripped.lines().next().unwrap_or_default();
+        (
+            1,
+            bom_len,
+            bom_len + first_line.len(),
+            first_line.chars().count() + 1,
+        )
+    });
+    Diagnostic {
+        severity: DiagnosticSeverity::Error,
+        code: "execute.modules.header".to_owned(),
+        message: message.to_owned(),
+        span: SourceSpan {
+            start_byte,
+            end_byte,
+            line,
+            column: 1,
+            end_line: line,
+            end_column,
+            precision: SpanPrecision::Line,
+            path: None,
+            path_bytes: None,
+        },
+        fixes: Vec::new(),
+        related: Vec::new(),
+    }
+}
+
 fn diagnostics_with_overlays<'a>(
     uri: &str,
     documents: &BTreeMap<String, Document>,
@@ -689,13 +939,26 @@ fn diagnostics_with_overlays<'a>(
             .with_open_document_aliases(aliases)
             .with_source_snapshots()
     });
+    let effective_registry = match resolve_document_registry(uri, document, workspace, registry) {
+        Ok(effective) => effective,
+        Err(error) => {
+            return vec![execute_modules_header_diagnostic(
+                &document.text,
+                &format!("{error:#}"),
+            )];
+        }
+    };
     let usable_path = if scope.is_some() {
         path.as_deref()
     } else {
         None
     };
-    let mut diagnostics =
-        analyze_source_scoped(&document.text, usable_path, registry, scope.as_ref());
+    let mut diagnostics = analyze_source_scoped(
+        &document.text,
+        usable_path,
+        &effective_registry,
+        scope.as_ref(),
+    );
     if usable_path.is_none() {
         for diagnostic in &mut diagnostics {
             if diagnostic
@@ -731,6 +994,7 @@ fn publish_affected_diagnostics<W: Write>(
         // This is a conservative filter; comments can cause harmless extra checks.
         if changed_uri != Some(uri.as_str())
             && !(document.text.contains("program") && document.text.contains("file"))
+            && !document.text.contains("execute-modules")
         {
             continue;
         }

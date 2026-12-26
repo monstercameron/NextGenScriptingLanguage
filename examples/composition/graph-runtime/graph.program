@@ -1,3 +1,4 @@
+# execute-modules: .
 graph graph_runtime_composition
   listen to composition.remote_feed as remote
   stream from composition.native_stream as native

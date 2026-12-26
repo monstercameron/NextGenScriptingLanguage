@@ -738,6 +738,12 @@ impl RendererProtocol {
         Ok(requests)
     }
 
+    fn remove_widget_snapshot(&mut self, applet_id: &str, widget_id: &str) -> bool {
+        self.widgets
+            .remove(&(applet_id.to_owned(), widget_id.to_owned()))
+            .is_some()
+    }
+
     fn validate_event(&self, event: &RendererEvent) -> Result<bool> {
         if event.generation != self.generation {
             return Ok(false);
@@ -1355,16 +1361,556 @@ impl Drop for QuickShellRenderer {
     }
 }
 
+/// Shared Quickshell renderer session multiplexer. Multiple widget and surface
+/// registrations share a single renderer process and typed IPC target, with
+/// per-widget event subscription queues, independent detach without tearing
+/// down siblings, automatic replay of all active widgets across reload/crash,
+/// and process teardown only when the last widget detaches or the session is
+/// closed.
+pub struct SharedQuickShellSession {
+    binary: PathBuf,
+    config: PathBuf,
+    embedded: bool,
+    session_id: String,
+    supported: ProtocolRange,
+    registry: crate::manifest::Registry,
+    inner: std::sync::Mutex<SharedSessionInner>,
+}
+
+#[derive(Default)]
+struct SharedSessionInner {
+    renderer: Option<QuickShellRenderer>,
+    subscribers: BTreeMap<(String, String), VecDeque<RendererEvent>>,
+    closed: bool,
+    restart_count: u64,
+    spawn_count: u64,
+}
+
+impl SharedQuickShellSession {
+    pub fn new(
+        binary: impl AsRef<Path>,
+        config: impl AsRef<Path>,
+        session_id: impl Into<String>,
+        supported: ProtocolRange,
+        registry: crate::manifest::Registry,
+    ) -> Result<Self> {
+        let session_id = session_id.into();
+        validate_identifier(&session_id, "renderer session id")?;
+        supported.validate()?;
+        Ok(Self::new_unchecked(
+            binary.as_ref().to_owned(),
+            config.as_ref().to_owned(),
+            false,
+            session_id,
+            supported,
+            registry,
+        ))
+    }
+
+    pub fn new_embedded(
+        binary: impl AsRef<Path>,
+        session_id: impl Into<String>,
+        supported: ProtocolRange,
+        registry: crate::manifest::Registry,
+    ) -> Result<Self> {
+        let session_id = session_id.into();
+        validate_identifier(&session_id, "renderer session id")?;
+        supported.validate()?;
+        Ok(Self::new_unchecked(
+            binary.as_ref().to_owned(),
+            PathBuf::new(),
+            true,
+            session_id,
+            supported,
+            registry,
+        ))
+    }
+
+    fn new_unchecked(
+        binary: PathBuf,
+        config: PathBuf,
+        embedded: bool,
+        session_id: String,
+        supported: ProtocolRange,
+        registry: crate::manifest::Registry,
+    ) -> Self {
+        Self {
+            binary,
+            config,
+            embedded,
+            session_id,
+            supported,
+            registry,
+            inner: std::sync::Mutex::new(SharedSessionInner::default()),
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn generation(&self) -> Result<Option<u64>> {
+        let inner = self.lock()?;
+        Ok(inner.renderer.as_ref().map(QuickShellRenderer::generation))
+    }
+
+    pub fn widget_count(&self) -> Result<usize> {
+        let inner = self.lock()?;
+        Ok(inner.subscribers.len())
+    }
+
+    pub fn has_widget(&self, applet_id: &str, widget_id: &str) -> Result<bool> {
+        let inner = self.lock()?;
+        Ok(inner
+            .subscribers
+            .contains_key(&(applet_id.to_owned(), widget_id.to_owned())))
+    }
+
+    pub fn widget_revision(&self, applet_id: &str, widget_id: &str) -> Result<Option<u64>> {
+        let inner = self.lock()?;
+        Ok(inner
+            .renderer
+            .as_ref()
+            .and_then(|renderer| {
+                renderer
+                    .protocol
+                    .widgets
+                    .get(&(applet_id.to_owned(), widget_id.to_owned()))
+            })
+            .map(|widget| widget.revision))
+    }
+
+    pub fn spawn_count(&self) -> Result<u64> {
+        let inner = self.lock()?;
+        Ok(inner.spawn_count)
+    }
+
+    pub fn restart_count(&self) -> Result<u64> {
+        let inner = self.lock()?;
+        Ok(inner.restart_count)
+    }
+
+    pub fn is_running(&self) -> Result<bool> {
+        let mut inner = self.lock()?;
+        match inner.renderer.as_mut() {
+            Some(renderer) => renderer.is_running(),
+            None => Ok(false),
+        }
+    }
+
+    pub fn is_closed(&self) -> Result<bool> {
+        let inner = self.lock()?;
+        Ok(inner.closed)
+    }
+
+    pub fn register_widget(
+        &self,
+        applet_id: &str,
+        widget_id: &str,
+        contract: WidgetContract,
+        properties: Value,
+    ) -> Result<()> {
+        validate_identifier(applet_id, "applet identity")?;
+        validate_identifier(widget_id, "widget identity")?;
+        contract.validate()?;
+        validate_properties(&contract, &properties, true)?;
+        let mut inner = self.lock()?;
+        if inner.closed {
+            bail!("shared Quickshell renderer session is closed");
+        }
+        let key = (applet_id.to_owned(), widget_id.to_owned());
+        if inner.subscribers.contains_key(&key) {
+            bail!("widget {applet_id:?}/{widget_id:?} is already registered on shared session");
+        }
+        self.ensure_renderer_ready_locked(&mut inner)?;
+        let result = {
+            let renderer = inner
+                .renderer
+                .as_mut()
+                .ok_or_else(|| anyhow!("shared Quickshell renderer is not available"))?;
+            renderer.instantiate(applet_id, widget_id, contract.clone(), properties.clone())
+        };
+        if let Err(error) = result {
+            let still_running = inner
+                .renderer
+                .as_mut()
+                .map(QuickShellRenderer::is_running)
+                .transpose()?
+                .unwrap_or(false);
+            if still_running {
+                let teardown = inner
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|renderer| renderer.protocol.widget_count() == 0)
+                    && inner.subscribers.is_empty();
+                if teardown {
+                    if let Some(mut renderer) = inner.renderer.take() {
+                        renderer.shutdown();
+                    }
+                }
+                return Err(error).context("creating shared Quickshell widget");
+            }
+            if let Err(restart_error) = Self::restart_locked(&mut inner) {
+                if inner.subscribers.is_empty() {
+                    if let Some(mut renderer) = inner.renderer.take() {
+                        renderer.shutdown();
+                    }
+                }
+                return Err(restart_error)
+                    .context("recovering uncertain shared renderer widget creation");
+            }
+            let retry_result = {
+                let renderer = inner
+                    .renderer
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("shared Quickshell renderer is not available"))?;
+                renderer.instantiate(applet_id, widget_id, contract, properties)
+            };
+            if let Err(retry_error) = retry_result {
+                let teardown = inner
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|renderer| renderer.protocol.widget_count() == 0)
+                    && inner.subscribers.is_empty();
+                if teardown {
+                    if let Some(mut renderer) = inner.renderer.take() {
+                        renderer.shutdown();
+                    }
+                }
+                return Err(retry_error)
+                    .context("retrying shared Quickshell widget creation after restart");
+            }
+        }
+        inner.subscribers.insert(key, VecDeque::new());
+        Ok(())
+    }
+
+    pub fn patch_widget(&self, applet_id: &str, widget_id: &str, properties: Value) -> Result<()> {
+        let mut inner = self.lock()?;
+        if inner.closed {
+            bail!("shared Quickshell renderer session is closed");
+        }
+        let key = (applet_id.to_owned(), widget_id.to_owned());
+        if !inner.subscribers.contains_key(&key) {
+            bail!("widget {applet_id:?}/{widget_id:?} is not registered on shared session");
+        }
+        self.ensure_renderer_ready_locked(&mut inner)?;
+        let result = {
+            let renderer = inner
+                .renderer
+                .as_mut()
+                .ok_or_else(|| anyhow!("shared Quickshell renderer is not available"))?;
+            renderer.patch(applet_id, widget_id, properties.clone())
+        };
+        if let Err(error) = result {
+            let still_running = inner
+                .renderer
+                .as_mut()
+                .map(QuickShellRenderer::is_running)
+                .transpose()?
+                .unwrap_or(false);
+            if still_running {
+                return Err(error).context("updating shared Quickshell widget properties");
+            }
+            Self::restart_locked(&mut inner)
+                .context("recovering failed shared Quickshell property update")?;
+            let renderer = inner
+                .renderer
+                .as_mut()
+                .ok_or_else(|| anyhow!("shared Quickshell renderer is not available"))?;
+            renderer
+                .patch(applet_id, widget_id, properties)
+                .context("reapplying shared Quickshell property update after restart")?;
+        }
+        let new_revision = inner
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.protocol.widgets.get(&key))
+            .map(|widget| widget.revision);
+        if let Some(new_revision) = new_revision {
+            if let Some(queue) = inner.subscribers.get_mut(&key) {
+                queue.retain(|event| event.source_revision >= new_revision);
+            }
+        }
+        Ok(())
+    }
+
+    /// Detach a single widget from the shared renderer session without tearing
+    /// down sibling widgets. The underlying renderer process is shut down only
+    /// when the last registered widget detaches (or when [`Self::close`] is
+    /// called). Idempotent for unknown widgets.
+    pub fn unregister_widget(&self, applet_id: &str, widget_id: &str) -> Result<()> {
+        let mut inner = self.lock()?;
+        let key = (applet_id.to_owned(), widget_id.to_owned());
+        if inner.subscribers.remove(&key).is_none() {
+            return Ok(());
+        }
+        if inner.subscribers.is_empty() {
+            if let Some(mut renderer) = inner.renderer.take() {
+                let destroy_result = if renderer.is_running().unwrap_or(false) {
+                    renderer.destroy(applet_id, widget_id)
+                } else {
+                    renderer
+                        .protocol
+                        .remove_widget_snapshot(applet_id, widget_id);
+                    Ok(())
+                };
+                renderer.shutdown();
+                return destroy_result;
+            }
+            return Ok(());
+        }
+        if let Some(renderer) = inner.renderer.as_mut() {
+            if renderer.is_running()? {
+                if let Err(error) = renderer.destroy(applet_id, widget_id) {
+                    if renderer.is_running()? {
+                        return Err(error).context("destroying shared Quickshell widget");
+                    }
+                    renderer
+                        .protocol
+                        .remove_widget_snapshot(applet_id, widget_id);
+                    return Err(error)
+                        .context("destroying shared Quickshell widget failed as renderer exited");
+                }
+            } else {
+                renderer
+                    .protocol
+                    .remove_widget_snapshot(applet_id, widget_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Poll the shared renderer event stream, route each validated event into
+    /// its owning widget's subscription queue, acknowledge the cursor once
+    /// buffered, and return up to `limit` queued events for the requested
+    /// widget.
+    pub fn poll_events_for(
+        &self,
+        applet_id: &str,
+        widget_id: &str,
+        limit: usize,
+    ) -> Result<Vec<RendererEvent>> {
+        if limit == 0 {
+            bail!("renderer event poll limit must be at least 1");
+        }
+        let mut inner = self.lock()?;
+        if inner.closed {
+            bail!("shared Quickshell renderer session is closed");
+        }
+        let key = (applet_id.to_owned(), widget_id.to_owned());
+        if !inner.subscribers.contains_key(&key) {
+            bail!("widget {applet_id:?}/{widget_id:?} is not registered on shared session");
+        }
+        self.poll_and_route_locked(&mut inner, limit)?;
+        let queue = inner
+            .subscribers
+            .get_mut(&key)
+            .ok_or_else(|| anyhow!("widget {applet_id:?}/{widget_id:?} disappeared during poll"))?;
+        let count = queue.len().min(limit);
+        let mut events = Vec::with_capacity(count);
+        for _ in 0..count {
+            if let Some(event) = queue.pop_front() {
+                events.push(event);
+            }
+        }
+        Ok(events)
+    }
+
+    /// Explicitly restart the shared renderer process and replay all active
+    /// widgets from host-owned state under a new generation.
+    pub fn restart(&self) -> Result<()> {
+        let mut inner = self.lock()?;
+        if inner.closed {
+            bail!("shared Quickshell renderer session is closed");
+        }
+        if inner.renderer.is_none() {
+            return Ok(());
+        }
+        Self::restart_locked(&mut inner)
+    }
+
+    /// Close the shared session and terminate the underlying renderer process
+    /// regardless of remaining registrations.
+    pub fn close(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.closed = true;
+        inner.subscribers.clear();
+        if let Some(mut renderer) = inner.renderer.take() {
+            renderer.shutdown();
+        }
+    }
+
+    fn ensure_renderer_ready_locked(&self, inner: &mut SharedSessionInner) -> Result<()> {
+        if let Some(renderer) = inner.renderer.as_mut() {
+            if renderer.is_running()? {
+                return Ok(());
+            }
+            Self::restart_locked(inner)?;
+            return Ok(());
+        }
+        let renderer = if self.embedded {
+            QuickShellRenderer::start_embedded_with_registry(
+                &self.binary,
+                self.session_id.as_str(),
+                self.supported,
+                self.registry.clone(),
+            )?
+        } else {
+            QuickShellRenderer::start_with_registry(
+                &self.binary,
+                &self.config,
+                self.session_id.as_str(),
+                self.supported,
+                self.registry.clone(),
+            )?
+        };
+        inner.spawn_count = inner.spawn_count.saturating_add(1);
+        inner.renderer = Some(renderer);
+        Ok(())
+    }
+
+    fn restart_locked(inner: &mut SharedSessionInner) -> Result<()> {
+        let renderer = inner
+            .renderer
+            .as_mut()
+            .ok_or_else(|| anyhow!("shared Quickshell renderer is not started"))?;
+        renderer
+            .restart()
+            .context("restarting shared Quickshell renderer")?;
+        let generation = renderer.generation();
+        inner.restart_count = inner.restart_count.saturating_add(1);
+        inner.spawn_count = inner.spawn_count.saturating_add(1);
+        for queue in inner.subscribers.values_mut() {
+            queue.retain(|event| event.generation == generation);
+        }
+        Ok(())
+    }
+
+    fn poll_and_route_locked(&self, inner: &mut SharedSessionInner, limit: usize) -> Result<()> {
+        self.ensure_renderer_ready_locked(inner)?;
+        let poll_limit = {
+            let renderer = inner
+                .renderer
+                .as_ref()
+                .ok_or_else(|| anyhow!("shared Quickshell renderer is not available"))?;
+            EVENT_POLL_LIMIT
+                .max(limit)
+                .min(renderer.protocol.max_queued_events)
+        };
+        let batch_result = {
+            let renderer = inner
+                .renderer
+                .as_mut()
+                .ok_or_else(|| anyhow!("shared Quickshell renderer is not available"))?;
+            renderer.poll_events_unacked(poll_limit)
+        };
+        let (events, next_cursor) = match batch_result {
+            Ok(batch) => batch,
+            Err(error) => {
+                let still_running = inner
+                    .renderer
+                    .as_mut()
+                    .map(QuickShellRenderer::is_running)
+                    .transpose()?
+                    .unwrap_or(false);
+                if still_running {
+                    return Err(error).context("polling shared Quickshell renderer events");
+                }
+                Self::restart_locked(inner)
+                    .context("recovering failed shared Quickshell renderer")?;
+                let renderer = inner
+                    .renderer
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("shared Quickshell renderer is not available"))?;
+                renderer
+                    .poll_events_unacked(poll_limit)
+                    .context("polling restarted shared Quickshell renderer")?
+            }
+        };
+        let max_queued = {
+            let renderer = inner
+                .renderer
+                .as_ref()
+                .ok_or_else(|| anyhow!("shared Quickshell renderer is not available"))?;
+            renderer.protocol.max_queued_events
+        };
+        let mut pending_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for event in &events {
+            let key = (event.applet_id.clone(), event.widget_id.clone());
+            let Some(queue) = inner.subscribers.get(&key) else {
+                bail!("shared Quickshell emitted an event for an unregistered widget");
+            };
+            let count = pending_counts.entry(key).or_insert(0);
+            *count += 1;
+            if queue.len().saturating_add(*count) > max_queued {
+                bail!(
+                    "shared Quickshell event queue overflowed for widget {:?}/{:?}",
+                    event.applet_id,
+                    event.widget_id
+                );
+            }
+        }
+        let needs_ack = inner
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| next_cursor > renderer.protocol.event_cursor);
+        if needs_ack {
+            let ack_result = {
+                let renderer = inner
+                    .renderer
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("shared Quickshell renderer is not available"))?;
+                renderer.acknowledge_events(next_cursor)
+            };
+            if let Err(error) = ack_result {
+                let still_running = inner
+                    .renderer
+                    .as_mut()
+                    .map(QuickShellRenderer::is_running)
+                    .transpose()?
+                    .unwrap_or(false);
+                if !still_running {
+                    Self::restart_locked(inner)
+                        .context("recovering shared Quickshell renderer after failed event ack")?;
+                    return Ok(());
+                }
+                return Err(error).context("acknowledging shared Quickshell event batch");
+            }
+        }
+        for event in events {
+            let key = (event.applet_id.clone(), event.widget_id.clone());
+            if let Some(queue) = inner.subscribers.get_mut(&key) {
+                queue.push_back(event);
+            }
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, SharedSessionInner>> {
+        self.inner
+            .lock()
+            .map_err(|_| anyhow!("shared Quickshell renderer session lock was poisoned"))
+    }
+}
+
+impl Drop for SharedQuickShellSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Graph executor that routes ordinary graph nodes through the shared runtime
-/// backend and owns one Quickshell process for each persistent renderer node.
-/// The renderer node id is the stable applet identity; its single `main`
-/// widget is a generic `text` or `button` component selected by the backend.
+/// backend and multiplexes persistent Quickshell renderer nodes over one shared
+/// renderer session per executor. Each renderer node id is the stable applet
+/// identity; its single `main` widget is a generic `text` or `button` component
+/// selected by the backend.
 pub struct DesktopGraphExecutor {
     runtime: RuntimeGraphExecutor,
-    registry: crate::manifest::Registry,
-    quickshell_binary: PathBuf,
-    quickshell_config: PathBuf,
-    embedded_quickshell: bool,
+    quickshell_session: std::sync::Arc<SharedQuickShellSession>,
     #[cfg(feature = "tui")]
     tui: std::sync::Arc<std::sync::Mutex<TuiRendererState>>,
 }
@@ -1408,12 +1954,21 @@ impl DesktopGraphExecutor {
         quickshell_config: impl Into<PathBuf>,
         embedded_quickshell: bool,
     ) -> Self {
+        let supported = ProtocolRange {
+            minimum: RENDERER_PROTOCOL_VERSION,
+            maximum: RENDERER_PROTOCOL_VERSION,
+        };
+        let quickshell_session = std::sync::Arc::new(SharedQuickShellSession::new_unchecked(
+            quickshell_binary.into(),
+            quickshell_config.into(),
+            embedded_quickshell,
+            shared_renderer_session_id(),
+            supported,
+            registry,
+        ));
         Self {
             runtime,
-            registry,
-            quickshell_binary: quickshell_binary.into(),
-            quickshell_config: quickshell_config.into(),
-            embedded_quickshell,
+            quickshell_session,
             #[cfg(feature = "tui")]
             tui: std::sync::Arc::new(std::sync::Mutex::new(TuiRendererState::default())),
         }
@@ -1447,6 +2002,10 @@ impl DesktopGraphExecutor {
         )
     }
 
+    pub fn quickshell_session(&self) -> &std::sync::Arc<SharedQuickShellSession> {
+        &self.quickshell_session
+    }
+
     fn execute_quickshell(
         &self,
         node: &GraphNode,
@@ -1461,30 +2020,30 @@ impl DesktopGraphExecutor {
             bail!("unsupported Quickshell component {component:?}");
         }
         let contract = validate_renderer_node(node, component)?;
-        let session_id = renderer_session_id(node, context);
-        let mut renderer: Option<QuickShellRenderer> = None;
+        let mut registered = false;
         if let Some(initial) = io.recv("properties")? {
             ensure_current_graph_event(&initial, context)?;
             let initial = graph_record_json(initial.payload, "Quickshell initial properties")?;
-            renderer =
-                Some(self.create_quickshell_widget(node, &session_id, &contract, initial)?);
+            self.quickshell_session.register_widget(
+                &node.id,
+                WIDGET_ID,
+                contract.clone(),
+                initial,
+            )?;
+            registered = true;
         }
 
         let outcome = 'renderer: loop {
             if io.is_cancelled() {
                 break Ok(());
             }
-            if let Some(active) = renderer.as_mut() {
-                let (events, next_cursor) = match active.poll_events_unacked(EVENT_POLL_LIMIT) {
-                    Ok(batch) => batch,
-                    Err(_error) if !active.is_running()? => {
-                        active
-                            .restart()
-                            .context("recovering failed Quickshell renderer")?;
-                        active
-                            .poll_events_unacked(EVENT_POLL_LIMIT)
-                            .context("polling restarted Quickshell renderer")?
-                    }
+            if registered {
+                let events = match self.quickshell_session.poll_events_for(
+                    &node.id,
+                    WIDGET_ID,
+                    EVENT_POLL_LIMIT,
+                ) {
+                    Ok(events) => events,
                     Err(error) => break Err(error).context("polling Quickshell renderer events"),
                 };
                 for event in events {
@@ -1497,9 +2056,6 @@ impl DesktopGraphExecutor {
                         &event.signal,
                         PortValue::Value(structured::from_json(event.payload)),
                     )?;
-                }
-                if next_cursor > active.protocol.event_cursor {
-                    active.acknowledge_events(next_cursor)?;
                 }
             }
 
@@ -1522,84 +2078,43 @@ impl DesktopGraphExecutor {
                 Ok(properties) => properties,
                 Err(error) => break 'renderer Err(error),
             };
-            if let Some(active) = renderer.as_mut() {
-                if let Err(error) = active.patch(&node.id, WIDGET_ID, properties.clone()) {
-                    if active.is_running()? {
-                        break 'renderer Err(error)
-                            .context("updating Quickshell widget properties");
-                    }
-                    if let Err(restart_error) = active.restart() {
-                        break 'renderer Err(restart_error)
-                            .context("recovering failed Quickshell property update");
-                    }
-                    if let Err(retry_error) = active.patch(&node.id, WIDGET_ID, properties) {
-                        break 'renderer Err(retry_error)
-                            .context("reapplying Quickshell property update after restart");
-                    }
+            if registered {
+                if let Err(error) = self
+                    .quickshell_session
+                    .patch_widget(&node.id, WIDGET_ID, properties)
+                {
+                    break 'renderer Err(error).context("updating Quickshell widget properties");
                 }
             } else {
-                match self.create_quickshell_widget(node, &session_id, &contract, properties) {
-                    Ok(created) => renderer = Some(created),
+                match self.quickshell_session.register_widget(
+                    &node.id,
+                    WIDGET_ID,
+                    contract.clone(),
+                    properties,
+                ) {
+                    Ok(()) => registered = true,
                     Err(error) => break 'renderer Err(error),
                 }
             }
         };
 
         if io.is_cancelled() {
-            if let Some(active) = renderer.as_mut() {
-                if active.is_running()? {
-                    let _ = active.destroy(&node.id, WIDGET_ID);
-                }
-                active.shutdown();
+            if registered {
+                let _ = self
+                    .quickshell_session
+                    .unregister_widget(&node.id, WIDGET_ID);
             }
             return Ok(());
         }
-        outcome?;
-        if let Some(active) = renderer.as_mut() {
-            if active.is_running()? {
-                active.destroy(&node.id, WIDGET_ID)?;
-            }
-            active.shutdown();
-        }
-        Ok(())
-    }
-
-    fn create_quickshell_widget(
-        &self,
-        node: &GraphNode,
-        session_id: &str,
-        contract: &WidgetContract,
-        properties: Value,
-    ) -> Result<QuickShellRenderer> {
-        let mut renderer = if self.embedded_quickshell {
-            QuickShellRenderer::start_embedded_with_registry(
-                &self.quickshell_binary,
-                session_id,
-                ProtocolRange::new(RENDERER_PROTOCOL_VERSION, RENDERER_PROTOCOL_VERSION)?,
-                self.registry.clone(),
-            )?
+        let cleanup = if registered {
+            self.quickshell_session
+                .unregister_widget(&node.id, WIDGET_ID)
         } else {
-            QuickShellRenderer::start_with_registry(
-                &self.quickshell_binary,
-                &self.quickshell_config,
-                session_id,
-                ProtocolRange::new(RENDERER_PROTOCOL_VERSION, RENDERER_PROTOCOL_VERSION)?,
-                self.registry.clone(),
-            )?
+            Ok(())
         };
-        if let Err(error) =
-            renderer.instantiate(&node.id, WIDGET_ID, contract.clone(), properties.clone())
-        {
-            if !renderer.is_running()? {
-                renderer
-                    .restart()
-                    .context("recovering uncertain renderer widget creation")?;
-                renderer.instantiate(&node.id, WIDGET_ID, contract.clone(), properties)?;
-            } else {
-                return Err(error).context("creating Quickshell widget");
-            }
-        }
-        Ok(renderer)
+        outcome?;
+        cleanup?;
+        Ok(())
     }
 
     #[cfg(not(feature = "tui"))]
@@ -2413,17 +2928,11 @@ fn graph_record_json(payload: PortValue, label: &str) -> Result<Value> {
     Ok(json)
 }
 
-fn renderer_session_id(node: &GraphNode, context: &GraphContext) -> String {
+fn shared_renderer_session_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
     let sequence = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
-    let node_prefix = node.id.chars().take(64).collect::<String>();
-    format!(
-        "desktop-{}-{sequence}-{}-{}",
-        std::process::id(),
-        context.generation,
-        node_prefix
-    )
+    format!("desktop-shared-{}-{sequence}", std::process::id())
 }
 
 fn response_error(reply: &RendererReply) -> Result<()> {

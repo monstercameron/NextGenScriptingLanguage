@@ -257,8 +257,39 @@ pub struct PortEmitReport {
     pub dropped: usize,
 }
 
+/// Internal queue entry. Single-sink emits stay inline (`Owned`) with no `Arc`
+/// allocation; multi-sink fan-out shares the envelope across subscribers via
+/// `Arc` so extra edges never deep-clone the payload or metadata (#563).
+enum QueuedEnvelope {
+    Owned(EventEnvelope),
+    Shared {
+        event: Arc<EventEnvelope>,
+        input: Option<PortRef>,
+    },
+}
+
+impl QueuedEnvelope {
+    fn sequence(&self) -> u64 {
+        match self {
+            Self::Owned(event) => event.sequence,
+            Self::Shared { event, .. } => event.sequence,
+        }
+    }
+
+    fn into_envelope(self) -> EventEnvelope {
+        match self {
+            Self::Owned(event) => event,
+            Self::Shared { event, input } => {
+                let mut envelope = Arc::try_unwrap(event).unwrap_or_else(|arc| (*arc).clone());
+                envelope.input = input;
+                envelope
+            }
+        }
+    }
+}
+
 struct QueueState {
-    items: VecDeque<EventEnvelope>,
+    items: VecDeque<QueuedEnvelope>,
     closed: bool,
     /// The consumer will never read again (a checkpointed node replaying its
     /// recorded outputs instead of consuming its inputs, #818). Sends drop
@@ -266,10 +297,10 @@ struct QueueState {
     consumer_detached: bool,
 }
 
-enum TrySendOutcome {
+enum TrySendOutcome<T> {
     Delivered,
     Dropped,
-    Full(EventEnvelope),
+    Full(T),
 }
 
 struct BoundedQueue {
@@ -406,12 +437,12 @@ impl BoundedQueue {
     /// full lossless queue. Returns `TrySendOutcome::Full(envelope)` when the
     /// queue is lossless and currently full with an active consumer, so fan-out
     /// delivers to every ready or lossy sibling before waiting (#561).
-    fn try_send_if_ready(
+    fn try_send_owned_if_ready(
         &self,
         mut envelope: EventEnvelope,
         input: Option<PortRef>,
         token: &CancellationToken,
-    ) -> Result<TrySendOutcome> {
+    ) -> Result<TrySendOutcome<EventEnvelope>> {
         envelope.input = input;
         let mut state = self
             .state
@@ -427,7 +458,7 @@ impl BoundedQueue {
             bail!("graph edge was closed while its producer was active");
         }
         if state.items.len() < self.capacity {
-            state.items.push_back(envelope);
+            state.items.push_back(QueuedEnvelope::Owned(envelope));
             self.changed.notify_all();
             self.notify_observer();
             return Ok(TrySendOutcome::Delivered);
@@ -441,7 +472,7 @@ impl BoundedQueue {
             BufferPolicy::DropOldest => {
                 state.items.pop_front();
                 self.record_dropped(1);
-                state.items.push_back(envelope);
+                state.items.push_back(QueuedEnvelope::Owned(envelope));
                 self.changed.notify_all();
                 self.notify_observer();
                 Ok(TrySendOutcome::Delivered)
@@ -450,7 +481,7 @@ impl BoundedQueue {
                 let removed = state.items.len();
                 state.items.clear();
                 self.record_dropped(removed);
-                state.items.push_back(envelope);
+                state.items.push_back(QueuedEnvelope::Owned(envelope));
                 self.changed.notify_all();
                 self.notify_observer();
                 Ok(TrySendOutcome::Delivered)
@@ -458,6 +489,125 @@ impl BoundedQueue {
         }
     }
 
+    /// Share-friendly counterpart to [`Self::try_send_owned_if_ready`]. Clones
+    /// the `Arc` pointer and edge `input` only when the item is actually
+    /// enqueued; full lossless and `drop_newest` checks do not clone (#563).
+    fn try_send_shared_if_ready(
+        &self,
+        event: &Arc<EventEnvelope>,
+        input: &Option<PortRef>,
+        token: &CancellationToken,
+    ) -> Result<TrySendOutcome<()>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("graph queue lock poisoned"))?;
+        token.check()?;
+        if state.consumer_detached {
+            return Ok(TrySendOutcome::Dropped);
+        }
+        if state.closed {
+            bail!("graph edge was closed while its producer was active");
+        }
+        if state.items.len() < self.capacity {
+            state.items.push_back(QueuedEnvelope::Shared {
+                event: Arc::clone(event),
+                input: input.clone(),
+            });
+            self.changed.notify_all();
+            self.notify_observer();
+            return Ok(TrySendOutcome::Delivered);
+        }
+        match self.policy {
+            BufferPolicy::Lossless => Ok(TrySendOutcome::Full(())),
+            BufferPolicy::DropNewest => {
+                self.record_dropped(1);
+                Ok(TrySendOutcome::Dropped)
+            }
+            BufferPolicy::DropOldest => {
+                state.items.pop_front();
+                self.record_dropped(1);
+                state.items.push_back(QueuedEnvelope::Shared {
+                    event: Arc::clone(event),
+                    input: input.clone(),
+                });
+                self.changed.notify_all();
+                self.notify_observer();
+                Ok(TrySendOutcome::Delivered)
+            }
+            BufferPolicy::Latest => {
+                let removed = state.items.len();
+                state.items.clear();
+                self.record_dropped(removed);
+                state.items.push_back(QueuedEnvelope::Shared {
+                    event: Arc::clone(event),
+                    input: input.clone(),
+                });
+                self.changed.notify_all();
+                self.notify_observer();
+                Ok(TrySendOutcome::Delivered)
+            }
+        }
+    }
+
+    /// Move-only variant of [`Self::try_send_shared_if_ready`] for the final
+    /// fan-out sink, avoiding a redundant `Arc::clone` and drop (#563).
+    fn try_send_shared_owned_if_ready(
+        &self,
+        event: Arc<EventEnvelope>,
+        input: Option<PortRef>,
+        token: &CancellationToken,
+    ) -> Result<TrySendOutcome<Arc<EventEnvelope>>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("graph queue lock poisoned"))?;
+        token.check()?;
+        if state.consumer_detached {
+            return Ok(TrySendOutcome::Dropped);
+        }
+        if state.closed {
+            bail!("graph edge was closed while its producer was active");
+        }
+        if state.items.len() < self.capacity {
+            state
+                .items
+                .push_back(QueuedEnvelope::Shared { event, input });
+            self.changed.notify_all();
+            self.notify_observer();
+            return Ok(TrySendOutcome::Delivered);
+        }
+        match self.policy {
+            BufferPolicy::Lossless => Ok(TrySendOutcome::Full(event)),
+            BufferPolicy::DropNewest => {
+                self.record_dropped(1);
+                Ok(TrySendOutcome::Dropped)
+            }
+            BufferPolicy::DropOldest => {
+                state.items.pop_front();
+                self.record_dropped(1);
+                state
+                    .items
+                    .push_back(QueuedEnvelope::Shared { event, input });
+                self.changed.notify_all();
+                self.notify_observer();
+                Ok(TrySendOutcome::Delivered)
+            }
+            BufferPolicy::Latest => {
+                let removed = state.items.len();
+                state.items.clear();
+                self.record_dropped(removed);
+                state
+                    .items
+                    .push_back(QueuedEnvelope::Shared { event, input });
+                self.changed.notify_all();
+                self.notify_observer();
+                Ok(TrySendOutcome::Delivered)
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     fn send(
         &self,
         mut envelope: EventEnvelope,
@@ -465,6 +615,10 @@ impl BoundedQueue {
         token: &CancellationToken,
     ) -> Result<bool> {
         envelope.input = input;
+        self.send_queued(QueuedEnvelope::Owned(envelope), token)
+    }
+
+    fn send_queued(&self, queued: QueuedEnvelope, token: &CancellationToken) -> Result<bool> {
         let mut state = self
             .state
             .lock()
@@ -481,7 +635,7 @@ impl BoundedQueue {
                 bail!("graph edge was closed while its producer was active");
             }
             if state.items.len() < self.capacity {
-                state.items.push_back(envelope);
+                state.items.push_back(queued);
                 self.changed.notify_all();
                 self.notify_observer();
                 return Ok(true);
@@ -501,7 +655,7 @@ impl BoundedQueue {
                 BufferPolicy::DropOldest => {
                     state.items.pop_front();
                     self.record_dropped(1);
-                    state.items.push_back(envelope);
+                    state.items.push_back(queued);
                     self.changed.notify_all();
                     self.notify_observer();
                     return Ok(true);
@@ -510,7 +664,7 @@ impl BoundedQueue {
                     let removed = state.items.len();
                     state.items.clear();
                     self.record_dropped(removed);
-                    state.items.push_back(envelope);
+                    state.items.push_back(queued);
                     self.changed.notify_all();
                     self.notify_observer();
                     return Ok(true);
@@ -528,7 +682,7 @@ impl BoundedQueue {
         if item.is_some() {
             self.changed.notify_all();
         }
-        Ok(item)
+        Ok(item.map(QueuedEnvelope::into_envelope))
     }
 
     /// Sequence number of the oldest queued event, without removing it.
@@ -537,7 +691,7 @@ impl BoundedQueue {
             .state
             .lock()
             .map_err(|_| anyhow!("graph queue lock poisoned"))?;
-        Ok(state.items.front().map(|event| event.sequence))
+        Ok(state.items.front().map(QueuedEnvelope::sequence))
     }
 
     fn recv(&self, token: &CancellationToken) -> Result<Option<EventEnvelope>> {
@@ -549,7 +703,7 @@ impl BoundedQueue {
             token.check()?;
             if let Some(item) = state.items.pop_front() {
                 self.changed.notify_all();
-                return Ok(Some(item));
+                return Ok(Some(item.into_envelope()));
             }
             if state.closed {
                 return Ok(None);
@@ -593,7 +747,7 @@ struct QueueSink {
 }
 
 impl QueueSink {
-    fn try_send_and_update_report(
+    fn try_send_owned_and_update_report(
         &self,
         envelope: EventEnvelope,
         token: &CancellationToken,
@@ -602,7 +756,7 @@ impl QueueSink {
         let before = self.queue.dropped.load(Ordering::Relaxed);
         match self
             .queue
-            .try_send_if_ready(envelope, self.input.clone(), token)?
+            .try_send_owned_if_ready(envelope, self.input.clone(), token)?
         {
             TrySendOutcome::Delivered => {
                 report.delivered += 1;
@@ -626,14 +780,80 @@ impl QueueSink {
         }
     }
 
-    fn send_and_update_report(
+    fn try_send_shared_and_update_report(
         &self,
-        envelope: EventEnvelope,
+        event: &Arc<EventEnvelope>,
+        token: &CancellationToken,
+        report: &mut PortEmitReport,
+    ) -> Result<bool> {
+        let before = self.queue.dropped.load(Ordering::Relaxed);
+        match self
+            .queue
+            .try_send_shared_if_ready(event, &self.input, token)?
+        {
+            TrySendOutcome::Delivered => {
+                report.delivered += 1;
+                report.dropped += self
+                    .queue
+                    .dropped
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(before);
+                Ok(false)
+            }
+            TrySendOutcome::Dropped => {
+                report.dropped += 1;
+                report.dropped += self
+                    .queue
+                    .dropped
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(before);
+                Ok(false)
+            }
+            TrySendOutcome::Full(()) => Ok(true),
+        }
+    }
+
+    fn try_send_shared_owned_and_update_report(
+        &self,
+        event: Arc<EventEnvelope>,
+        token: &CancellationToken,
+        report: &mut PortEmitReport,
+    ) -> Result<Option<Arc<EventEnvelope>>> {
+        let before = self.queue.dropped.load(Ordering::Relaxed);
+        match self
+            .queue
+            .try_send_shared_owned_if_ready(event, self.input.clone(), token)?
+        {
+            TrySendOutcome::Delivered => {
+                report.delivered += 1;
+                report.dropped += self
+                    .queue
+                    .dropped
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(before);
+                Ok(None)
+            }
+            TrySendOutcome::Dropped => {
+                report.dropped += 1;
+                report.dropped += self
+                    .queue
+                    .dropped
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(before);
+                Ok(None)
+            }
+            TrySendOutcome::Full(returned) => Ok(Some(returned)),
+        }
+    }
+
+    fn send_queued_and_update_report(
+        &self,
+        queued: QueuedEnvelope,
         token: &CancellationToken,
         report: &mut PortEmitReport,
     ) -> Result<()> {
         let before = self.queue.dropped.load(Ordering::Relaxed);
-        if self.queue.send(envelope, self.input.clone(), token)? {
+        if self.queue.send_queued(queued, token)? {
             report.delivered += 1;
         } else {
             report.dropped += 1;
@@ -1077,15 +1297,14 @@ impl NodeIo {
             }
             let all_closed = self.active_input_names.iter().all(|name_index| {
                 let name = &self.input_names[*name_index];
-                !self.initial_inputs.contains_key(name)
-                    && self
-                        .inputs
-                        .get(name)
-                        .into_iter()
-                        .flatten()
-                        .map(|queue| queue.is_closed_and_empty())
-                        .collect::<Result<Vec<_>>>()
-                        .is_ok_and(|states| states.iter().all(|closed| *closed))
+                if self.initial_inputs.contains_key(name) {
+                    return false;
+                }
+                self.inputs
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .all(|queue| queue.is_closed_and_empty().unwrap_or(false))
             });
             if all_closed || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Ok(None);
@@ -1378,42 +1597,71 @@ impl NodeIo {
         // Deliver to every edge that can accept immediately (ready, drop-oldest,
         // drop-newest, latest) under a single queue lock before waiting on any
         // full lossless edge, so a slow subscriber does not hold back or race
-        // with its siblings (#561).
-        // The producer still waits on each full lossless edge in turn, so the
-        // event is accepted by every edge before this call returns and per-edge
-        // order holds.
+        // with its siblings (#561). Single-sink emits move the envelope inline
+        // with no `Arc`; multi-sink fan-out shares it via `Arc` so extra edges
+        // never deep-clone the payload or metadata (#563).
+        if sinks.len() == 1 {
+            if let Some(returned) =
+                sinks[0].try_send_owned_and_update_report(envelope, &self.token, &mut report)?
+            {
+                sinks[0].send_queued_and_update_report(
+                    QueuedEnvelope::Owned(returned),
+                    &self.token,
+                    &mut report,
+                )?;
+            }
+            return Ok(report);
+        }
         let last_index = sinks.len() - 1;
-        let mut envelope = Some(envelope);
+        let mut shared = Some(Arc::new(envelope));
         let mut waiting = Vec::new();
         for (index, sink) in sinks.iter().enumerate() {
             let take_owned = index == last_index && waiting.is_empty();
-            let copy = if take_owned {
-                envelope.take().expect("envelope retained for final sink")
-            } else {
-                envelope
-                    .as_ref()
-                    .expect("envelope retained until final sink")
-                    .clone()
-            };
-            if let Some(returned) =
-                sink.try_send_and_update_report(copy, &self.token, &mut report)?
-            {
-                if take_owned {
-                    envelope = Some(returned);
+            let full = if take_owned {
+                let arc = shared
+                    .take()
+                    .expect("shared envelope retained for final sink");
+                match sink.try_send_shared_owned_and_update_report(arc, &self.token, &mut report)? {
+                    Some(returned) => {
+                        shared = Some(returned);
+                        true
+                    }
+                    None => false,
                 }
+            } else {
+                let arc = shared
+                    .as_ref()
+                    .expect("shared envelope retained until final sink");
+                sink.try_send_shared_and_update_report(arc, &self.token, &mut report)?
+            };
+            if full {
                 waiting.push(sink);
             }
         }
         let Some((last_waiting, earlier_waiting)) = waiting.split_last() else {
             return Ok(report);
         };
-        let Some(envelope) = envelope else {
+        let Some(shared) = shared else {
             return Ok(report);
         };
         for sink in earlier_waiting {
-            sink.send_and_update_report(envelope.clone(), &self.token, &mut report)?;
+            sink.send_queued_and_update_report(
+                QueuedEnvelope::Shared {
+                    event: Arc::clone(&shared),
+                    input: sink.input.clone(),
+                },
+                &self.token,
+                &mut report,
+            )?;
         }
-        last_waiting.send_and_update_report(envelope, &self.token, &mut report)?;
+        last_waiting.send_queued_and_update_report(
+            QueuedEnvelope::Shared {
+                event: shared,
+                input: last_waiting.input.clone(),
+            },
+            &self.token,
+            &mut report,
+        )?;
         Ok(report)
     }
 
@@ -2409,13 +2657,10 @@ impl GraphSession {
             // A terminal queue closes when its producer finishes, so closed
             // terminals alone do not mean the graph is done: an internal sink
             // may still be draining its queue. Wait for every worker too.
-            let terminals_closed = self
-                .terminals
-                .iter()
-                .map(|(_, queue)| queue.is_closed_and_empty())
-                .collect::<Result<Vec<_>>>()?
-                .iter()
-                .all(|closed| *closed);
+            let mut terminals_closed = true;
+            for (_, queue) in &self.terminals {
+                terminals_closed &= queue.is_closed_and_empty()?;
+            }
             if terminals_closed && !self.workers_active() {
                 // A worker may have failed after the poll above but before
                 // its queues closed (failure-at-EOF). Re-poll and drain once
@@ -3042,6 +3287,37 @@ mod payload_size_tests {
         assert!(std::io::Write::write(&mut counter, &[0]).is_err());
         assert_eq!(counter.bytes, usize::MAX);
     }
+
+    #[test]
+    fn streamed_graph_event_line_json_matches_dom_encoding_and_enforces_limit() {
+        let mut payloads: Vec<PortValue> =
+            value_cases().into_iter().map(PortValue::Value).collect();
+        payloads.push(PortValue::Bytes(vec![0, 1, 127, 255, b'"', b'\\']));
+        for (index, payload) in payloads.into_iter().enumerate() {
+            let event = EventEnvelope {
+                port: PortRef::new("source", "out"),
+                input: None,
+                generation: 2,
+                revision: 5,
+                sequence: index as u64 + 1,
+                sensitivity: SensitivitySet::from_labels([
+                    Sensitivity::Internal,
+                    Sensitivity::Confidential,
+                ]),
+                remote: None,
+                payload,
+                encoded_bytes: None,
+            };
+            let expected = serde_json::to_string(&graph_event_line("demo", 2, 5, &event)).unwrap();
+            let actual = graph_event_line_json("demo", 2, 5, &event, expected.len()).unwrap();
+            assert_eq!(actual, expected, "event {index}");
+            let error = graph_event_line_json("demo", 2, 5, &event, expected.len() - 1)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("source.out"), "{error}");
+            assert!(error.contains("exceeds stream limit"), "{error}");
+        }
+    }
 }
 
 fn next_sequence(sequence: &AtomicU64) -> Result<u64> {
@@ -3060,12 +3336,15 @@ fn next_sequence(sequence: &AtomicU64) -> Result<u64> {
 }
 
 /// Values one node activation needs for every event it handles: the call's
-/// manifest and the canonical working directory. Each is filled on first use,
-/// so a resolution error still surfaces at the same event as before.
+/// manifest, its static input/output sensitivity labels, and the canonical
+/// working directory (filled lazily only for pooled worker backends). Each
+/// field is filled on first use, so a resolution error still surfaces at the
+/// same event as before (#563).
 #[derive(Default)]
 struct ActivationCache<'a> {
     manifest: Option<&'a Manifest>,
     working_directory: Option<PathBuf>,
+    static_sensitivities: Option<(SensitivitySet, SensitivitySet)>,
 }
 
 /// Default backend-neutral executor for applet, timer, listener, and native
@@ -3173,34 +3452,44 @@ impl RuntimeGraphExecutor {
         let mut emitted = BTreeMap::<String, usize>::new();
         let mut received = 0usize;
         let mut activation = ActivationCache::default();
+        let mut options = self.options.clone();
         io.use_explicit_persistent_commits();
         loop {
             let Some(event) = io.recv_any()? else {
                 break;
             };
-            let Some(input) = event.input.as_ref().map(|reference| reference.port.clone()) else {
-                bail!("graph input message has no destination port");
-            };
-            if !streams.contains(&input) {
+            let input = event
+                .input
+                .as_ref()
+                .map(|reference| reference.port.as_str())
+                .ok_or_else(|| anyhow!("graph input message has no destination port"))?;
+            if !streams.iter().any(|name| name == input) {
                 continue;
             }
-            let event_cursor = event.remote.as_ref().and_then(|r| r.cursor.clone());
-            if io.has_persistent_checkpoint()
-                && event_cursor
-                    .as_deref()
+            let has_checkpoint = io.has_persistent_checkpoint();
+            if has_checkpoint
+                && event
+                    .remote
+                    .as_ref()
+                    .and_then(|r| r.cursor.as_deref())
                     .is_some_and(|cursor| io.should_skip_persistent_cursor(cursor))
             {
                 received = received.saturating_add(1);
                 continue;
             }
-            let schema = node.inputs.get(&input).expect("stream input declared");
-            apply_input(&mut parameters, &mut stdin, &input, schema, event.payload)?;
+            let event_cursor = if has_checkpoint {
+                event.remote.as_ref().and_then(|r| r.cursor.clone())
+            } else {
+                None
+            };
+            let schema = node.inputs.get(input).expect("stream input declared");
+            apply_input(&mut parameters, &mut stdin, input, schema, event.payload)?;
             received = received.saturating_add(1);
             let (input_sensitivities, invocation_sensitivities) =
                 self.invocation_sensitivity_sets(node, call, io, &mut activation)?;
             self.authorize_remote_input(call, &input_sensitivities, &mut activation)?;
             io.mark_effects_started()?;
-            let options = self.invocation_options(context)?;
+            refresh_invocation_deadline(&mut options, context.deadline)?;
             let result = account_invocation_processes(
                 invoke_for_graph(
                     &self.registry,
@@ -3216,8 +3505,15 @@ impl RuntimeGraphExecutor {
                 ),
                 &context.metrics,
             )?;
-            emit_applet_result_counted(node, &result, io, &mut emitted, &self.registry)?;
-            if io.has_persistent_checkpoint() {
+            emit_applet_result_counted_with_manifest(
+                node,
+                &result,
+                io,
+                &mut emitted,
+                &self.registry,
+                activation.manifest,
+            )?;
+            if has_checkpoint {
                 let seq = io.next_local_persistent_sequence();
                 io.commit_persistent_event(seq, event_cursor)?;
             }
@@ -3428,6 +3724,48 @@ impl RuntimeGraphExecutor {
             .ok_or_else(|| anyhow!("canonical working directory was not cached"))
     }
 
+    /// Static sensitivity labels derived from `call.parameters`,
+    /// `node.outputs`, `node.events`, and `manifest` port declarations,
+    /// computed once per activation (#563).
+    fn activation_static_sensitivities<'c, 'a>(
+        node: &GraphNode,
+        call: &Invocation,
+        manifest: &Manifest,
+        cache: &'c mut ActivationCache<'a>,
+    ) -> &'c (SensitivitySet, SensitivitySet) {
+        cache.static_sensitivities.get_or_insert_with(|| {
+            let ports = manifest
+                .execution_contract()
+                .and_then(|contract| contract.ports.as_ref());
+            let mut input = SensitivitySet::empty();
+            // Include literal parameters even for older applet contracts that do
+            // not declare graph ports. Such values remain Unknown until labeled.
+            for name in call.parameters.keys() {
+                let sensitivity = node
+                    .inputs
+                    .get(name)
+                    .map(|port| port.sensitivity)
+                    .or_else(|| {
+                        ports
+                            .and_then(|ports| ports.inputs.get(name))
+                            .map(|port| port.sensitivity)
+                    })
+                    .unwrap_or(Sensitivity::Unknown);
+                input.insert(sensitivity);
+            }
+            let mut output = SensitivitySet::empty();
+            for port in node.outputs.values().chain(node.events.values()) {
+                output.insert(port.sensitivity);
+            }
+            if let Some(outputs) = ports.map(|ports| &ports.outputs) {
+                for port in outputs.values() {
+                    output.insert(port.sensitivity);
+                }
+            }
+            (input, output)
+        })
+    }
+
     fn invocation_sensitivity_sets<'a>(
         &'a self,
         node: &GraphNode,
@@ -3436,43 +3774,29 @@ impl RuntimeGraphExecutor {
         cache: &mut ActivationCache<'a>,
     ) -> Result<(SensitivitySet, SensitivitySet)> {
         let manifest = self.activation_manifest(call, cache)?;
-        let ports = manifest
-            .execution_contract()
-            .and_then(|contract| contract.ports.as_ref());
         let mut sensitivities = io
             .input_sensitivity()
             .cloned()
             .unwrap_or_else(SensitivitySet::empty);
 
-        // A pooled JSON-lines worker can return process-local state from an
-        // earlier runtime or graph session. Include matching launch
-        // metadata's retained labels in both the invocation floor and the
-        // NodeIo provenance before dispatch, so downstream graph edges and
-        // remote authorization see the same history as the worker request.
-        let cwd = self.activation_working_directory(cache)?;
-        let worker_history = crate::runtime::worker_sensitivity_history_for_call(
-            call,
-            manifest,
-            &self.registry,
-            cwd,
-        )?;
-        sensitivities.extend(&worker_history);
-
-        // Include literal parameters even for older applet contracts that do
-        // not declare graph ports. Such values remain Unknown until labeled.
-        for name in call.parameters.keys() {
-            let sensitivity = node
-                .inputs
-                .get(name)
-                .map(|port| port.sensitivity)
-                .or_else(|| {
-                    ports
-                        .and_then(|ports| ports.inputs.get(name))
-                        .map(|port| port.sensitivity)
-                })
-                .unwrap_or(Sensitivity::Unknown);
-            sensitivities.insert(sensitivity);
+        // Only a pooled JSON-lines worker can retain process-local state from
+        // an earlier runtime or graph session. Skip canonicalizing the working
+        // directory and querying worker history for in-process, command,
+        // program-module, and remote backends (#563).
+        if manifest.execution_backend() == crate::contracts::AppletBackend::JsonLinesWorker {
+            let cwd = self.activation_working_directory(cache)?;
+            let worker_history = crate::runtime::worker_sensitivity_history_for_call(
+                call,
+                manifest,
+                &self.registry,
+                cwd,
+            )?;
+            sensitivities.extend(&worker_history);
         }
+
+        let (static_input, static_output) =
+            Self::activation_static_sensitivities(node, call, manifest, cache);
+        sensitivities.extend(static_input);
         if crate::security::applet_has_declared_secret_environment(&self.registry, &manifest.name) {
             sensitivities.insert(Sensitivity::Secret);
         }
@@ -3481,14 +3805,7 @@ impl RuntimeGraphExecutor {
         }
         let input_sensitivities = sensitivities;
         let mut invocation_sensitivities = input_sensitivities.clone();
-        for port in node.outputs.values().chain(node.events.values()) {
-            invocation_sensitivities.insert(port.sensitivity);
-        }
-        if let Some(outputs) = ports.map(|ports| &ports.outputs) {
-            for port in outputs.values() {
-                invocation_sensitivities.insert(port.sensitivity);
-            }
-        }
+        invocation_sensitivities.extend(static_output);
         io.include_sensitivity_provenance(&input_sensitivities);
         Ok((input_sensitivities, invocation_sensitivities))
     }
@@ -3529,13 +3846,7 @@ impl RuntimeGraphExecutor {
 
     fn invocation_options(&self, context: &GraphContext) -> Result<RunOptions> {
         let mut options = self.options.clone();
-        if let Some(deadline) = context.deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                bail!("graph execution deadline exceeded");
-            }
-            options.total_timeout = Some(remaining);
-        }
+        refresh_invocation_deadline(&mut options, context.deadline)?;
         Ok(options)
     }
 
@@ -3552,10 +3863,18 @@ impl RuntimeGraphExecutor {
         // A native stream is one graph node but may invoke several applets.
         // Preserve every declared stage label in graph events emitted from
         // the stream, including applet-scoped secret environment inputs.
+        // Share the canonical working directory across stages while keeping
+        // each stage's manifest and static sensitivities scoped to its call.
         let mut sensitivity_floor = SensitivitySet::empty();
+        let mut working_directory = None;
         for call in node.invocations() {
+            let mut stage_cache = ActivationCache {
+                working_directory: working_directory.take(),
+                ..ActivationCache::default()
+            };
             let (_, sensitivities) =
-                self.invocation_sensitivity_sets(node, call, io, &mut ActivationCache::default())?;
+                self.invocation_sensitivity_sets(node, call, io, &mut stage_cache)?;
+            working_directory = stage_cache.working_directory;
             sensitivity_floor.extend(&sensitivities);
             io.include_sensitivity_provenance(&sensitivities);
         }
@@ -4410,20 +4729,20 @@ fn run_zip(io: &mut NodeIo) -> Result<()> {
         let port = event
             .input
             .as_ref()
-            .map(|input| input.port.clone())
+            .map(|input| input.port.as_str())
             .ok_or_else(|| anyhow!("zip node {:?} received an unrouted event", io.node))?;
         let PortValue::Value(value) = event.payload else {
             bail!("zip node {:?} pairs record values, not bytes", io.node);
         };
-        match port.as_str() {
+        match port {
             "left" => left.push_back(value),
             "right" => right.push_back(value),
             other => bail!("zip node {:?} has no input {other:?}", io.node),
         }
-        while let (Some(l), Some(r)) = (left.front(), right.front()) {
-            let pair = Value::List(vec![l.clone(), r.clone()]);
-            left.pop_front();
-            right.pop_front();
+        while !left.is_empty() && !right.is_empty() {
+            let l = left.pop_front().expect("checked non-empty");
+            let r = right.pop_front().expect("checked non-empty");
+            let pair = Value::List(vec![l, r]);
             io.emit("pairs", PortValue::Value(pair))?;
         }
     }
@@ -4453,9 +4772,9 @@ fn run_latest_of(node: &GraphNode, io: &mut NodeIo) -> Result<()> {
         let port = event
             .input
             .as_ref()
-            .map(|input| input.port.clone())
+            .map(|input| input.port.as_str())
             .ok_or_else(|| anyhow!("latest_of node {:?} received an unrouted event", io.node))?;
-        let Some(port_schema) = declared_inputs.get(&port) else {
+        let Some(port_schema) = declared_inputs.get(port) else {
             bail!("latest_of node {:?} has no input {port:?}", io.node);
         };
         let PortValue::Value(value) = event.payload else {
@@ -4464,10 +4783,17 @@ fn run_latest_of(node: &GraphNode, io: &mut NodeIo) -> Result<()> {
                 io.node
             );
         };
-        if !has_explicit_required || port_schema.required {
-            required_seen.insert(port.clone());
+        if required_seen.len() < required_count
+            && (!has_explicit_required || port_schema.required)
+            && !required_seen.contains(port)
+        {
+            required_seen.insert(port.to_owned());
         }
-        latest.insert(port, value);
+        if let Some(slot) = latest.get_mut(port) {
+            *slot = value;
+        } else {
+            latest.insert(port.to_owned(), value);
+        }
         if required_seen.len() >= required_count {
             let combined = Value::Record(latest.clone());
             io.emit("latest", PortValue::Value(combined))?;
@@ -4522,7 +4848,7 @@ fn run_keyed_join(io: &mut NodeIo, key_pointer: &str, max_pending_per_side: usiz
         let port = event
             .input
             .as_ref()
-            .map(|input| input.port.clone())
+            .map(|input| input.port.as_str())
             .ok_or_else(|| anyhow!("keyed_join node {:?} received an unrouted event", io.node))?;
         let PortValue::Value(value) = event.payload else {
             bail!(
@@ -4530,23 +4856,21 @@ fn run_keyed_join(io: &mut NodeIo, key_pointer: &str, max_pending_per_side: usiz
                 io.node
             );
         };
-        let key_value = lookup_json_pointer_segments(&value, &segments)
-            .with_context(|| {
-                format!(
-                    "keyed_join node {:?} input {port:?} failed to extract key_pointer {key_pointer:?}",
-                    io.node
-                )
-            })?
-            .clone();
-        let canonical_key = serde_json::to_string(&value_to_json(key_value.clone())?)
-            .with_context(|| {
+        let key_value = lookup_json_pointer_segments(&value, &segments).with_context(|| {
+            format!(
+                "keyed_join node {:?} input {port:?} failed to extract key_pointer {key_pointer:?}",
+                io.node
+            )
+        })?;
+        let canonical_key =
+            serde_json::to_string(&NaturalValueRef(key_value)).with_context(|| {
                 format!(
                     "keyed_join node {:?} failed to canonicalize join key",
                     io.node
                 )
             })?;
 
-        match port.as_str() {
+        match port {
             "left" => {
                 let matched = if let Some(queue) = pending_right.get_mut(&canonical_key) {
                     let right = queue.pop_front();
@@ -4559,8 +4883,9 @@ fn run_keyed_join(io: &mut NodeIo, key_pointer: &str, max_pending_per_side: usiz
                 };
                 if let Some(right) = matched {
                     right_count -= 1;
+                    let key_owned = key_value.clone();
                     let joined = Value::Record(BTreeMap::from([
-                        ("key".into(), key_value),
+                        ("key".into(), key_owned),
                         ("left".into(), value),
                         ("right".into(), right),
                     ]));
@@ -4591,8 +4916,9 @@ fn run_keyed_join(io: &mut NodeIo, key_pointer: &str, max_pending_per_side: usiz
                 };
                 if let Some(left) = matched {
                     left_count -= 1;
+                    let key_owned = key_value.clone();
                     let joined = Value::Record(BTreeMap::from([
-                        ("key".into(), key_value),
+                        ("key".into(), key_owned),
                         ("left".into(), left),
                         ("right".into(), value),
                     ]));
@@ -4678,37 +5004,74 @@ fn apply_input(
     Ok(())
 }
 
+fn refresh_invocation_deadline(options: &mut RunOptions, deadline: Option<Instant>) -> Result<()> {
+    if let Some(deadline) = deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("graph execution deadline exceeded");
+        }
+        options.total_timeout = Some(remaining);
+    }
+    Ok(())
+}
+
 fn encode_stdin_value(value: Value, encoding: OutputEncoding) -> Result<Vec<u8>> {
     match encoding {
         OutputEncoding::Raw => match value {
             Value::String(text) => Ok(text.into_bytes()),
             _ => bail!("raw stdin encoding accepts only text or bytes"),
         },
-        OutputEncoding::Json => Ok(serde_json::to_vec(&value_to_json(value)?)?),
+        OutputEncoding::Json => Ok(serde_json::to_vec(&NaturalValueRef(&value))?),
     }
 }
 
-fn value_to_json(value: Value) -> Result<serde_json::Value> {
-    Ok(match value {
-        Value::String(value) => value.into(),
-        Value::Integer(value) => value.into(),
-        Value::Bool(value) => value.into(),
-        Value::Number(value) => value.into(),
-        Value::List(values) => serde_json::Value::Array(
-            values
-                .into_iter()
-                .map(value_to_json)
-                .collect::<Result<_>>()?,
-        ),
-        Value::Record(fields) => serde_json::Value::Object(
-            fields
-                .into_iter()
-                .map(|(name, value)| Ok((name, value_to_json(value)?)))
-                .collect::<Result<_>>()?,
-        ),
-        Value::Null => serde_json::Value::Null,
-        Value::Reference(_) => bail!("unresolved graph references cannot be encoded"),
-    })
+/// Borrowed JSON serializer for [`Value`] matching `value_to_json` /
+/// `crate::structured::to_json` without cloning or allocating a
+/// `serde_json::Value` tree (#563).
+struct NaturalValueRef<'a>(&'a Value);
+
+impl Serialize for NaturalValueRef<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            Value::String(value) => serializer.serialize_str(value),
+            Value::Integer(value) => serializer.serialize_i64(*value),
+            Value::Bool(value) => serializer.serialize_bool(*value),
+            Value::Number(value) => value.serialize(serializer),
+            Value::List(values) => {
+                let mut seq = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    seq.serialize_element(&NaturalValueRef(value))?;
+                }
+                seq.end()
+            }
+            Value::Record(fields) => {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (name, value) in fields {
+                    map.serialize_entry(name, &NaturalValueRef(value))?;
+                }
+                map.end()
+            }
+            Value::Null => serializer.serialize_none(),
+            Value::Reference(_) => Err(serde::ser::Error::custom(
+                "unresolved graph references cannot be encoded",
+            )),
+        }
+    }
+}
+
+fn contains_unresolved_reference(value: &Value) -> bool {
+    match value {
+        Value::Reference(_) => true,
+        Value::List(values) => values.iter().any(contains_unresolved_reference),
+        Value::Record(fields) => fields.values().any(contains_unresolved_reference),
+        Value::String(_) | Value::Integer(_) | Value::Bool(_) | Value::Number(_) | Value::Null => {
+            false
+        }
+    }
 }
 
 fn emit_applet_result(
@@ -4717,18 +5080,22 @@ fn emit_applet_result(
     io: &mut NodeIo,
     registry: &Registry,
 ) -> Result<()> {
-    emit_applet_result_counted(node, result, io, &mut BTreeMap::new(), registry)
+    emit_applet_result_counted_with_manifest(node, result, io, &mut BTreeMap::new(), registry, None)
 }
 
-fn emit_applet_result_counted(
+fn emit_applet_result_counted_with_manifest(
     node: &GraphNode,
     result: &AppletInvocationResult,
     io: &mut NodeIo,
     emitted: &mut BTreeMap<String, usize>,
     registry: &Registry,
+    cached_manifest: Option<&Manifest>,
 ) -> Result<()> {
     if let GraphNodeKind::AppletResultEvent { call, event_port } = &node.kind {
-        let manifest = registry.resolve_call(call)?;
+        let manifest = match cached_manifest {
+            Some(manifest) => manifest,
+            None => registry.resolve_call(call)?,
+        };
         let contract = manifest.execution_contract().ok_or_else(|| {
             anyhow!(
                 "result projection for node {:?} lost its applet contract",
@@ -4954,6 +5321,51 @@ pub fn stream_event_byte_limit(max_message_bytes: usize) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// Borrowed serializer mirroring [`graph_event_payload_json`] without
+/// allocating a `serde_json::Value` DOM (#563).
+struct GraphEventPayloadRef<'a>(&'a PortValue);
+
+impl Serialize for GraphEventPayloadRef<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(2))?;
+        match self.0 {
+            PortValue::Bytes(bytes) => {
+                // Alphabetical key order matches `serde_json::json!` (`BTreeMap`).
+                map.serialize_entry("kind", "bytes")?;
+                map.serialize_entry("value", bytes)?;
+            }
+            PortValue::Value(value) => {
+                map.serialize_entry("kind", "value")?;
+                if contains_unresolved_reference(value) {
+                    map.serialize_entry("value", value)?;
+                } else {
+                    map.serialize_entry("value", &NaturalValueRef(value))?;
+                }
+            }
+        }
+        map.end()
+    }
+}
+
+/// Borrowed serializer mirroring [`graph_event_line`] with keys in exact
+/// alphabetical order matching `serde_json::json!` (`BTreeMap`), avoiding any
+/// intermediate `serde_json::Value` allocation when streaming (#563).
+#[derive(Serialize)]
+struct GraphEventLineRef<'a> {
+    generation: u64,
+    graph: &'a str,
+    payload: GraphEventPayloadRef<'a>,
+    port: &'a PortRef,
+    protocol: &'static str,
+    revision: u64,
+    sensitivity: &'a SensitivitySet,
+    sequence: u64,
+}
+
 /// Render [`graph_event_line`] as compact JSON without allocating past
 /// `max_bytes`. A single huge bytes event must not serialize unbounded
 /// JSON on the streaming path, which holds no collected outputs and so has
@@ -4966,13 +5378,22 @@ pub fn graph_event_line_json(
     event: &EventEnvelope,
     max_bytes: usize,
 ) -> Result<String> {
-    let line = graph_event_line(graph_name, generation, revision, event);
+    let line = GraphEventLineRef {
+        generation,
+        graph: graph_name,
+        payload: GraphEventPayloadRef(&event.payload),
+        port: &event.port,
+        protocol: "execute.graph-event/1",
+        revision,
+        sensitivity: &event.sensitivity,
+        sequence: event.sequence,
+    };
     let mut buffer = Vec::new();
     {
         let mut bounded = BoundedJsonWriter {
             inner: &mut buffer,
             limit: max_bytes,
-            port: event.port.clone(),
+            port: &event.port,
         };
         serde_json::to_writer(&mut bounded, &line)?;
     }
@@ -4982,7 +5403,7 @@ pub fn graph_event_line_json(
 struct BoundedJsonWriter<'a> {
     inner: &'a mut Vec<u8>,
     limit: usize,
-    port: PortRef,
+    port: &'a PortRef,
 }
 
 impl std::io::Write for BoundedJsonWriter<'_> {
@@ -6400,6 +6821,60 @@ mod emit_fanout_tests {
         assert!(queues[2].try_recv().unwrap().is_none());
         assert_eq!(io.next_sequence.load(Ordering::Relaxed), 42);
     }
+
+    #[test]
+    fn fanout_shares_envelope_via_arc_and_single_sink_stays_owned() {
+        let (_single_scope, mut single_io, single_queues) = test_io(
+            &[(BufferPolicy::Lossless, 2)],
+            value_schema(OutputType::Text),
+            1024,
+        );
+        single_io
+            .emit("out", PortValue::Value(Value::String("single".into())))
+            .unwrap();
+        {
+            let state = single_queues[0].state.lock().unwrap();
+            assert!(
+                matches!(state.items.front(), Some(QueuedEnvelope::Owned(_))),
+                "single-sink emit should stay inline without Arc allocation"
+            );
+        }
+
+        let policies = vec![(BufferPolicy::Lossless, 2); 3];
+        let (_scope, mut io, queues) = test_io(&policies, value_schema(OutputType::Text), 1024);
+        io.emit("out", PortValue::Value(Value::String("fanout".into())))
+            .unwrap();
+
+        let mut ptrs = Vec::with_capacity(queues.len());
+        for (index, queue) in queues.iter().enumerate() {
+            let state = queue.state.lock().unwrap();
+            match state.items.front() {
+                Some(QueuedEnvelope::Shared { event, input }) => {
+                    assert_eq!(
+                        input.as_ref(),
+                        Some(&PortRef::new(format!("sink_{index:02}"), "in"))
+                    );
+                    assert_eq!(Arc::strong_count(event), 3);
+                    ptrs.push(Arc::as_ptr(event));
+                }
+                _ => panic!("fan-out sink {index} must store a shared Arc envelope"),
+            }
+        }
+        assert!(ptrs.windows(2).all(|pair| pair[0] == pair[1]));
+
+        for (index, queue) in queues.iter().enumerate() {
+            let event = queue.try_recv().unwrap().unwrap();
+            assert_eq!(
+                event.input.as_ref(),
+                Some(&PortRef::new(format!("sink_{index:02}"), "in"))
+            );
+            assert_eq!(
+                event.payload,
+                PortValue::Value(Value::String("fanout".into()))
+            );
+            assert!(event.encoded_bytes.is_some());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6524,6 +6999,95 @@ mod activation_cache_tests {
         // A fresh activation canonicalizes again and therefore sees the deletion.
         let mut fresh = ActivationCache::default();
         assert!(executor.activation_working_directory(&mut fresh).is_err());
+    }
+
+    #[test]
+    fn in_process_sensitivity_sets_skip_canonicalize_and_cache_static_labels() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = serde_json::json!({
+            "name": "json.get",
+            "binary": "@execute-applet",
+            "accepts_stdin": true,
+            "parameters": {
+                "document": {"type": "json"},
+                "pointer": {"type": "string"}
+            },
+            "arguments": [{"literal": "json.get"}, {"literal": "--args"}, {"json_arguments": true}],
+            "contract": {
+                "version": 1,
+                "backend": "in_process",
+                "lifecycle": {"kind": "oneshot"},
+                "output": {"type": "json", "encoding": "json"}
+            }
+        });
+        let registry = Registry::from_sources(&[manifest.to_string()]).unwrap();
+        let executor =
+            RuntimeGraphExecutor::new(registry, RunOptions::new(directory.path().to_path_buf()));
+        let call = Invocation {
+            operation: "json.get".into(),
+            direct: false,
+            discard_stderr: false,
+            parameters: BTreeMap::from([("pointer".into(), Value::String("/x".into()))]),
+            binding: None,
+            cache: false,
+            sensitive_binding: false,
+            status_binding: None,
+            result_binding: None,
+            retry: None,
+            timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
+        };
+        let mut input_port = PortSchema::events(crate::contracts::ValueSchema {
+            min_items: None,
+            scalar_only: false,
+            additional_properties: None,
+            min_properties: None,
+            max_properties: None,
+            nonempty: false,
+            kind: OutputType::Json,
+            nullable: false,
+            items: None,
+            fields: BTreeMap::new(),
+            required: Vec::new(),
+            enum_values: None,
+            single_line: false,
+            minimum: None,
+            pattern: None,
+        });
+        input_port.sensitivity = Sensitivity::Internal;
+        let node = GraphNode::applet(
+            "transform",
+            call.clone(),
+            BTreeMap::from([("pointer".into(), input_port)]),
+            BTreeMap::new(),
+        );
+        let scope = TaskScope::new(1, None).unwrap();
+        let mut io = input_cursor_tests::node_io(BTreeMap::new(), scope.cancellation_token());
+        let mut activation = ActivationCache::default();
+
+        // Remove the directory before the very first sensitivity computation:
+        // an in-process node must never canonicalize its working directory.
+        drop(directory);
+        for _ in 0..100 {
+            let (input_labels, invocation_labels) = executor
+                .invocation_sensitivity_sets(&node, &call, &mut io, &mut activation)
+                .unwrap();
+            assert!(input_labels.contains(&Sensitivity::Internal));
+            assert!(invocation_labels.contains(&Sensitivity::Internal));
+            assert!(activation.working_directory.is_none());
+            assert!(activation.static_sensitivities.is_some());
+        }
+
+        // Dynamic provenance added later must still merge with cached static labels.
+        io.include_sensitivity_provenance(&SensitivitySet::from_label(Sensitivity::Confidential));
+        let (input_labels, invocation_labels) = executor
+            .invocation_sensitivity_sets(&node, &call, &mut io, &mut activation)
+            .unwrap();
+        assert!(input_labels.contains(&Sensitivity::Internal));
+        assert!(input_labels.contains(&Sensitivity::Confidential));
+        assert!(invocation_labels.contains(&Sensitivity::Confidential));
+        assert!(activation.working_directory.is_none());
     }
 }
 

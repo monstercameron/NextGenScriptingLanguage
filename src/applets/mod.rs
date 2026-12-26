@@ -406,6 +406,10 @@ pub fn execute_with_context(
         "fs.move" => filesystem::move_file(args, cwd, context),
         "sys.facts" => sys_facts::facts(args, context),
         "system.restart_required" => system_restart::assess(args, context),
+        "sudo.authorize" => sudo_authorize(args),
+        "sudo.revoke" => sudo_revoke(),
+        "sudo.withhold" => sudo_withhold(),
+        "sudo.status" => sudo_status(),
         "state.flag_set" | "state.flag_clear" | "state.flag_is_set" | "state.toggle"
         | "state.value_load" | "state.value_store" | "state.debounce" => {
             state::run(operation, args, context)
@@ -621,6 +625,58 @@ pub(crate) fn absence(code: &'static str, message: impl Into<String>) -> AppletE
 /// The construction functions are a standalone file with their own error type.
 fn construct_error(error: construct::ConstructError) -> AppletError {
     AppletError::invalid(error.message)
+}
+
+fn sudo_authorize(args: &Map<String, Value>) -> Result<Value, AppletError> {
+    use crate::privilege::sudo_session::{global_session, SudoError, SudoMode};
+    let mode_text = optional_string(args, "mode", "cached")?;
+    let mode = SudoMode::parse(mode_text)
+        .ok_or_else(|| invalid("args.mode must be \"cached\" or \"per_command\""))?;
+    let mut manager = global_session()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    manager
+        .authorize(mode)
+        .map(|report| report.to_json())
+        .map_err(|error| match error {
+            SudoError::AuthorizeFailed { .. } => failed("sudo_authorize_failed", error.to_string()),
+            SudoError::NotUnauthorized => failed("sudo_session_state", error.to_string()),
+        })
+}
+
+fn sudo_revoke() -> Result<Value, AppletError> {
+    let mut manager = crate::privilege::sudo_session::global_session()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let report = manager.revoke();
+    if !report.ok {
+        return Err(failed(
+            "sudo_revoke_failed",
+            "sudo credential revocation failed",
+        ));
+    }
+    Ok(report.to_json())
+}
+
+fn sudo_withhold() -> Result<Value, AppletError> {
+    let mut manager = crate::privilege::sudo_session::global_session()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let report = manager.withhold();
+    if !report.ok {
+        return Err(failed(
+            "sudo_revoke_failed",
+            "sudo credential revocation failed while withholding session",
+        ));
+    }
+    Ok(report.to_json())
+}
+
+fn sudo_status() -> Result<Value, AppletError> {
+    let mut manager = crate::privilege::sudo_session::global_session()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Ok(manager.status().to_json())
 }
 
 #[cfg(test)]

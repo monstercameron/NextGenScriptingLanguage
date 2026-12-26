@@ -1,0 +1,50 @@
+{
+  "name": "sudo.status",
+  "description": "Probes sudo session status without prompting or modifying cached credentials. Returns status (passwordless, cached, needs_password, or unavailable) along with active, authorized, withheld, mode, and keepalive state.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {},
+  "arguments": [
+    {
+      "literal": "sudo.status"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "json",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "privilege.status"
+    ],
+    "effects": [
+      "privilege.status"
+    ],
+    "ports": {
+      "inputs": {},
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "sudo session status",
+    "check sudo status"
+  ]
+}

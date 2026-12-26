@@ -1,0 +1,50 @@
+{
+  "name": "sudo.withhold",
+  "description": "Stops the sudo keepalive process, revokes any cached credential, and marks the session withheld so later untrusted phases cannot reuse cached sudo credentials and must authenticate with sudo -N.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {},
+  "arguments": [
+    {
+      "literal": "sudo.withhold"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "json",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "privilege.session"
+    ],
+    "effects": [
+      "privilege.session"
+    ],
+    "ports": {
+      "inputs": {},
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "withhold sudo session",
+    "withhold sudo credentials"
+  ]
+}

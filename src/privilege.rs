@@ -596,9 +596,16 @@ pub mod dropin {
 /// runtime must stop the keepalive with the run and must revoke through a helper that
 /// outlives a killed run (issue #320). This module cannot do that alone.
 pub mod sudo_session {
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
+    use std::fmt;
     use std::io;
+    use std::process::{Command, Stdio};
+    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
+
+    /// Optional environment override for the `sudo` executable path, primarily for
+    /// deterministic tests with a fake `sudo` script. Empty values are ignored.
+    pub const SUDO_BIN_ENV: &str = "EXECUTE_SUDO_BIN";
 
     /// How long after a successful authorize or refresh `tick` waits before refreshing.
     /// Omarchy refreshes every 60 seconds.
@@ -694,6 +701,20 @@ pub mod sudo_session {
         RevokeFailed,
     }
 
+    impl SudoEvent {
+        /// Stable lowercase label used in JSON reports and logs.
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Authorized => "authorized",
+                Self::Refreshed => "refreshed",
+                Self::RefreshFailed => "refresh_failed",
+                Self::Withheld => "withheld",
+                Self::Revoked => "revoked",
+                Self::RevokeFailed => "revoke_failed",
+            }
+        }
+    }
+
     /// A refused or failed transition.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum SudoError {
@@ -702,6 +723,129 @@ pub mod sudo_session {
         AuthorizeFailed { code: Option<i32> },
         /// `authorize` was called on a session that is not Unauthorized. No sudo ran.
         NotUnauthorized,
+    }
+
+    impl fmt::Display for SudoError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::AuthorizeFailed { code: Some(code) } => {
+                    write!(formatter, "sudo authorization failed with exit code {code}")
+                }
+                Self::AuthorizeFailed { code: None } => {
+                    write!(formatter, "sudo authorization failed")
+                }
+                Self::NotUnauthorized => {
+                    write!(
+                        formatter,
+                        "sudo session is already active, withheld, or ended"
+                    )
+                }
+            }
+        }
+    }
+
+    impl std::error::Error for SudoError {}
+
+    /// Requested sudo session caching mode.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum SudoMode {
+        /// Prompt once via `sudo true` and refresh in a keepalive child until revoked,
+        /// withheld, or the process exits.
+        #[default]
+        Cached,
+        /// Do not keep cached credentials alive; later elevated calls must authenticate
+        /// individually using `sudo -N`.
+        PerCommand,
+    }
+
+    impl SudoMode {
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Cached => "cached",
+                Self::PerCommand => "per_command",
+            }
+        }
+
+        pub fn parse(value: &str) -> Option<Self> {
+            match value {
+                "cached" => Some(Self::Cached),
+                "per_command" => Some(Self::PerCommand),
+                _ => None,
+            }
+        }
+    }
+
+    /// Result of probing sudo credential state without prompting or altering credentials.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SudoProbeStatus {
+        Passwordless,
+        Cached,
+        NeedsPassword,
+        Unavailable,
+    }
+
+    impl SudoProbeStatus {
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Passwordless => "passwordless",
+                Self::Cached => "cached",
+                Self::NeedsPassword => "needs_password",
+                Self::Unavailable => "unavailable",
+            }
+        }
+    }
+
+    /// Snapshot returned by `sudo.status`. Carries no password or user input.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SudoStatusSnapshot {
+        pub status: SudoProbeStatus,
+        pub authorized: bool,
+        pub active: bool,
+        pub withheld: bool,
+        pub mode: Option<SudoMode>,
+        pub keepalive_running: bool,
+        pub keepalive_pid: Option<u32>,
+    }
+
+    impl SudoStatusSnapshot {
+        pub fn to_json(&self) -> serde_json::Value {
+            serde_json::json!({
+                "status": self.status.label(),
+                "authorized": self.authorized,
+                "active": self.active,
+                "withheld": self.withheld,
+                "mode": self.mode.map(SudoMode::label),
+                "keepalive_running": self.keepalive_running,
+                "keepalive_pid": self.keepalive_pid,
+            })
+        }
+    }
+
+    /// Outcome returned by `sudo.authorize`, `sudo.withhold`, and `sudo.revoke`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SudoTransitionReport {
+        pub ok: bool,
+        pub events: Vec<SudoEvent>,
+        pub active: bool,
+        pub withheld: bool,
+        pub mode: Option<SudoMode>,
+        pub keepalive_running: bool,
+        pub keepalive_pid: Option<u32>,
+    }
+
+    impl SudoTransitionReport {
+        pub fn to_json(&self) -> serde_json::Value {
+            let events: Vec<&str> = self.events.iter().copied().map(SudoEvent::label).collect();
+            serde_json::json!({
+                "ok": self.ok,
+                "events": events,
+                "active": self.active,
+                "withheld": self.withheld,
+                "mode": self.mode.map(SudoMode::label),
+                "keepalive_running": self.keepalive_running,
+                "keepalive_pid": self.keepalive_pid,
+            })
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -746,6 +890,16 @@ pub mod sudo_session {
         /// True while `tick` will refresh the credential.
         pub fn is_active(&self) -> bool {
             matches!(self.state, State::Active { .. })
+        }
+
+        /// True once the session has been withheld for untrusted phases.
+        pub fn is_withheld(&self) -> bool {
+            self.state == State::Withheld
+        }
+
+        /// True when a credential was authorized and has not yet been revoked successfully.
+        pub fn credential_may_be_live(&self) -> bool {
+            self.credential_may_be_live
         }
 
         /// Ask for the password with `sudo true`. Moves Unauthorized to Active.
@@ -839,6 +993,484 @@ pub mod sudo_session {
         fn drop(&mut self) {
             let _ = self.revoke();
         }
+    }
+
+    /// Resolve the `sudo` executable to run: explicit override first, then
+    /// `EXECUTE_SUDO_BIN` (if set and non-empty), otherwise `"sudo"`.
+    pub fn resolve_sudo_program(override_bin: Option<&OsStr>) -> OsString {
+        if let Some(bin) = override_bin {
+            if !bin.is_empty() {
+                return bin.to_os_string();
+            }
+        }
+        if let Some(env_bin) = std::env::var_os(SUDO_BIN_ENV) {
+            if !env_bin.is_empty() {
+                return env_bin;
+            }
+        }
+        OsString::from("sudo")
+    }
+
+    fn execute_sudo_call(
+        call: &SudoCall,
+        override_bin: Option<&OsStr>,
+        inherit_stdio: bool,
+    ) -> io::Result<Exit> {
+        let program = resolve_sudo_program(override_bin);
+        let mut command = Command::new(&program);
+        if let Some(args) = call.argv.get(1..) {
+            command.args(args);
+        }
+        command.env_clear();
+        command.envs(call.env.iter().copied());
+        if !inherit_stdio {
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+        }
+        let status = command.status()?;
+        Ok(Exit {
+            success: status.success(),
+            code: status.code(),
+        })
+    }
+
+    struct ProcessSudoRunner {
+        override_bin: Option<OsString>,
+    }
+
+    impl ProcessSudoRunner {
+        fn run(&mut self, call: &SudoCall) -> io::Result<Exit> {
+            // Only the prompting `sudo true` authorization call inherits stdio so
+            // sudo can read the password directly from the terminal. All refresh,
+            // revoke, and probe calls run detached from stdio and never prompt.
+            let is_authorize = call.argv.len() == 2 && call.argv[1] == OsStr::new("true");
+            execute_sudo_call(call, self.override_bin.as_deref(), is_authorize)
+        }
+    }
+
+    #[cfg(unix)]
+    const KEEPALIVE_SCRIPT: &str = "\
+parent_pid=\"$1\"\n\
+interval=\"$2\"\n\
+sudo_bin=\"$3\"\n\
+sleep_pid=\"\"\n\
+cleanup() {\n\
+    if [ -n \"$sleep_pid\" ]; then\n\
+        kill \"$sleep_pid\" 2>/dev/null || true\n\
+    fi\n\
+    exit 0\n\
+}\n\
+trap cleanup TERM INT HUP\n\
+while kill -0 \"$parent_pid\" 2>/dev/null; do\n\
+    sleep \"$interval\" &\n\
+    sleep_pid=$!\n\
+    wait \"$sleep_pid\" 2>/dev/null || exit 0\n\
+    sleep_pid=\"\"\n\
+    \"$sudo_bin\" -n true >/dev/null 2>&1 || exit 0\n\
+done\n";
+
+    #[cfg(unix)]
+    fn format_sleep_interval(interval: Duration) -> String {
+        let effective = if interval < Duration::from_millis(10) {
+            Duration::from_millis(10)
+        } else {
+            interval
+        };
+        if effective.subsec_nanos() == 0 {
+            effective.as_secs().to_string()
+        } else {
+            format!("{}.{:03}", effective.as_secs(), effective.subsec_millis())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bind_keepalive_pdeathsig(command: &mut Command) {
+        use std::os::unix::process::CommandExt;
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: runs in the forked child before exec; calls only async-signal-safe prctl and getppid.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                // If the parent died between fork and prctl, refuse to start orphaned.
+                if libc::getppid() != parent {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn bind_keepalive_pdeathsig(_command: &mut Command) {}
+
+    #[cfg(unix)]
+    fn stop_keepalive_child(child: &mut std::process::Child) {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: `try_wait` returned `Ok(None)` above, so `child` is unreaped and `pid` cannot be recycled.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if Instant::now() >= deadline => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    struct KeepaliveHandle {
+        stop_tx: std::sync::mpsc::SyncSender<()>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[cfg(unix)]
+    impl KeepaliveHandle {
+        fn spawn(sudo_program: OsString, interval: Duration) -> io::Result<Self> {
+            use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+            use std::sync::{mpsc, Arc};
+
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<u32>>(1);
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+            let pid_slot = Arc::new(AtomicU32::new(0));
+            let running = Arc::new(AtomicBool::new(false));
+            let pid_for_thread = Arc::clone(&pid_slot);
+            let running_for_thread = Arc::clone(&running);
+            let parent_pid = std::process::id().to_string();
+            let sleep_arg = format_sleep_interval(interval);
+
+            // Spawn the keepalive from a dedicated owner thread that lives until `stop()`
+            // is called. On Linux `PR_SET_PDEATHSIG` tracks the spawning OS thread, so this
+            // prevents a short-lived applet worker thread from terminating the keepalive early.
+            let thread = std::thread::Builder::new()
+                .name("execute-sudo-keepalive".to_string())
+                .spawn(move || {
+                    let mut command = Command::new("/bin/sh");
+                    command
+                        .args([
+                            OsStr::new("-c"),
+                            OsStr::new(KEEPALIVE_SCRIPT),
+                            OsStr::new("execute-sudo-keepalive"),
+                            OsStr::new(&parent_pid),
+                            OsStr::new(&sleep_arg),
+                            sudo_program.as_os_str(),
+                        ])
+                        .env_clear()
+                        .envs(SUDO_ENV.iter().copied())
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    bind_keepalive_pdeathsig(&mut command);
+
+                    let mut child = match command.spawn() {
+                        Ok(child) => child,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error));
+                            return;
+                        }
+                    };
+                    let child_pid = child.id();
+                    pid_for_thread.store(child_pid, Ordering::Release);
+                    running_for_thread.store(true, Ordering::Release);
+                    let _ = ready_tx.send(Ok(child_pid));
+
+                    loop {
+                        match stop_rx.recv_timeout(Duration::from_millis(20)) {
+                            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                stop_keepalive_child(&mut child);
+                                break;
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if !matches!(child.try_wait(), Ok(None)) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    running_for_thread.store(false, Ordering::Release);
+                    pid_for_thread.store(0, Ordering::Release);
+                })?;
+
+            match ready_rx.recv() {
+                Ok(Ok(_pid)) => Ok(Self {
+                    stop_tx,
+                    thread: Some(thread),
+                    pid: pid_slot,
+                    running,
+                }),
+                Ok(Err(error)) => {
+                    let _ = thread.join();
+                    Err(error)
+                }
+                Err(_) => {
+                    let _ = thread.join();
+                    Err(io::Error::other("keepalive owner thread exited early"))
+                }
+            }
+        }
+
+        fn is_running(&self) -> bool {
+            self.running.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn pid(&self) -> Option<u32> {
+            let pid = self.pid.load(std::sync::atomic::Ordering::Acquire);
+            (pid != 0).then_some(pid)
+        }
+
+        fn stop(&mut self) {
+            let _ = self.stop_tx.try_send(());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            self.running
+                .store(false, std::sync::atomic::Ordering::Release);
+            self.pid.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for KeepaliveHandle {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    #[cfg(not(unix))]
+    struct KeepaliveHandle;
+
+    #[cfg(not(unix))]
+    impl KeepaliveHandle {
+        fn spawn(_sudo_program: OsString, _interval: Duration) -> io::Result<Self> {
+            Ok(Self)
+        }
+
+        fn is_running(&self) -> bool {
+            false
+        }
+
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+
+        fn stop(&mut self) {}
+    }
+
+    /// Runtime-owned sudo session manager backed by real (or injected fake) `sudo`
+    /// invocations and a parent-death-contained keepalive child process.
+    ///
+    /// Field drop order is significant: `keepalive` is declared before `session` so the
+    /// keepalive child is always stopped and reaped before `session` drops and runs
+    /// `sudo -k`.
+    pub struct SudoSessionManager {
+        override_bin: Option<OsString>,
+        interval: Duration,
+        mode: Option<SudoMode>,
+        keepalive: Option<KeepaliveHandle>,
+        session: SudoSession<Box<dyn FnMut(&SudoCall) -> io::Result<Exit> + Send>>,
+    }
+
+    impl SudoSessionManager {
+        /// Create a session manager. When `override_bin` is `None`, each call resolves
+        /// `EXECUTE_SUDO_BIN` dynamically and falls back to `"sudo"`.
+        pub fn new(override_bin: Option<OsString>, interval: Duration) -> Self {
+            let mut runner = ProcessSudoRunner {
+                override_bin: override_bin.clone(),
+            };
+            let boxed: Box<dyn FnMut(&SudoCall) -> io::Result<Exit> + Send> =
+                Box::new(move |call| runner.run(call));
+            Self {
+                override_bin,
+                interval,
+                mode: None,
+                keepalive: None,
+                session: SudoSession::new(boxed, interval),
+            }
+        }
+
+        /// The `sudo` binary path this manager will invoke.
+        pub fn sudo_program(&self) -> OsString {
+            resolve_sudo_program(self.override_bin.as_deref())
+        }
+
+        pub fn mode(&self) -> Option<SudoMode> {
+            self.mode
+        }
+
+        pub fn is_active(&self) -> bool {
+            self.session.is_active()
+        }
+
+        pub fn is_withheld(&self) -> bool {
+            self.session.is_withheld()
+        }
+
+        pub fn credential_may_be_live(&self) -> bool {
+            self.session.credential_may_be_live()
+        }
+
+        pub fn keepalive_running(&self) -> bool {
+            self.keepalive
+                .as_ref()
+                .is_some_and(KeepaliveHandle::is_running)
+        }
+
+        pub fn keepalive_pid(&self) -> Option<u32> {
+            self.keepalive.as_ref().and_then(KeepaliveHandle::pid)
+        }
+
+        fn stop_keepalive(&mut self) {
+            if let Some(mut handle) = self.keepalive.take() {
+                handle.stop();
+            }
+        }
+
+        fn report(&self, ok: bool, events: Vec<SudoEvent>) -> SudoTransitionReport {
+            SudoTransitionReport {
+                ok,
+                events,
+                active: self.is_active(),
+                withheld: self.is_withheld(),
+                mode: self.mode,
+                keepalive_running: self.keepalive_running(),
+                keepalive_pid: self.keepalive_pid(),
+            }
+        }
+
+        /// Start the session in `mode`.
+        ///
+        /// - `SudoMode::Cached` runs `sudo true` and starts the parent-death-contained
+        ///   keepalive process. If spawning the keepalive fails after authorization, the
+        ///   credential is revoked immediately and an error is returned.
+        /// - `SudoMode::PerCommand` withholds cached credentials without starting a
+        ///   keepalive so later calls authenticate individually with `sudo -N`.
+        pub fn authorize(&mut self, mode: SudoMode) -> Result<SudoTransitionReport, SudoError> {
+            match mode {
+                SudoMode::Cached => {
+                    let event = self.session.authorize(Instant::now())?;
+                    self.mode = Some(SudoMode::Cached);
+                    let program = self.sudo_program();
+                    match KeepaliveHandle::spawn(program, self.interval) {
+                        Ok(handle) => {
+                            self.keepalive = Some(handle);
+                            Ok(self.report(true, vec![event]))
+                        }
+                        Err(_) => {
+                            let _ = self.session.end();
+                            Err(SudoError::AuthorizeFailed { code: None })
+                        }
+                    }
+                }
+                SudoMode::PerCommand => {
+                    if self.session.state != State::Unauthorized {
+                        return Err(SudoError::NotUnauthorized);
+                    }
+                    let events = self.session.withhold();
+                    self.mode = Some(SudoMode::PerCommand);
+                    Ok(self.report(true, events))
+                }
+            }
+        }
+
+        /// Stop the keepalive, revoke any cached credential, and withhold the session so
+        /// subsequent untrusted phases cannot ride cached credentials.
+        pub fn withhold(&mut self) -> SudoTransitionReport {
+            // Stop keepalive before `sudo -k` so no refresh races with revocation.
+            self.stop_keepalive();
+            let events = self.session.withhold();
+            let ok = !events.contains(&SudoEvent::RevokeFailed);
+            self.report(ok, events)
+        }
+
+        /// Stop the keepalive, revoke any cached credential with `sudo -k`, and end the
+        /// session. Idempotent once revoked.
+        pub fn revoke(&mut self) -> SudoTransitionReport {
+            // Stop keepalive before `sudo -k` so no refresh races with revocation.
+            self.stop_keepalive();
+            let event = self.session.end();
+            let ok = event != Some(SudoEvent::RevokeFailed);
+            self.report(ok, event.into_iter().collect())
+        }
+
+        /// Probe sudo credential state without prompting or modifying cached timestamps.
+        pub fn status(&mut self) -> SudoStatusSnapshot {
+            let probe_call =
+                if self.session.is_withheld() || self.mode == Some(SudoMode::PerCommand) {
+                    no_update_call(&[OsString::from("-n"), OsString::from("true")])
+                } else {
+                    refresh_call()
+                };
+            let status = match execute_sudo_call(&probe_call, self.override_bin.as_deref(), false) {
+                Ok(exit) if exit.success => {
+                    if self.session.is_active() {
+                        SudoProbeStatus::Cached
+                    } else {
+                        SudoProbeStatus::Passwordless
+                    }
+                }
+                Ok(_) => SudoProbeStatus::NeedsPassword,
+                Err(_) => SudoProbeStatus::Unavailable,
+            };
+            SudoStatusSnapshot {
+                status,
+                authorized: self.session.credential_may_be_live(),
+                active: self.session.is_active(),
+                withheld: self.session.is_withheld(),
+                mode: self.mode,
+                keepalive_running: self.keepalive_running(),
+                keepalive_pid: self.keepalive_pid(),
+            }
+        }
+
+        /// Build the appropriate sudo invocation for a command in the current session
+        /// state: `sudo -N <command...>` when withheld or in `per_command` mode, or
+        /// `sudo -n -- <command...>` otherwise.
+        pub fn sudo_call_for_command(&self, command: &[OsString]) -> SudoCall {
+            if self.session.is_withheld() || self.mode == Some(SudoMode::PerCommand) {
+                no_update_call(command)
+            } else {
+                non_interactive_call(command)
+            }
+        }
+    }
+
+    impl Drop for SudoSessionManager {
+        fn drop(&mut self) {
+            // Stop the keepalive before `self.session` drops and calls `sudo -k`.
+            self.stop_keepalive();
+        }
+    }
+
+    static GLOBAL_SESSION: OnceLock<Mutex<SudoSessionManager>> = OnceLock::new();
+
+    /// Return the process-local runtime-owned sudo session manager used by in-process
+    /// applets (`sudo.authorize`, `sudo.revoke`, `sudo.withhold`, `sudo.status`).
+    pub fn global_session() -> &'static Mutex<SudoSessionManager> {
+        GLOBAL_SESSION.get_or_init(|| Mutex::new(SudoSessionManager::new(None, REFRESH_INTERVAL)))
+    }
+
+    /// Best-effort revocation of the process-local sudo session on exit. Does not
+    /// initialize the session if it was never used.
+    pub fn revoke_global() -> Option<SudoTransitionReport> {
+        let manager = GLOBAL_SESSION.get()?;
+        let mut guard = manager
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some(guard.revoke())
     }
 }
 

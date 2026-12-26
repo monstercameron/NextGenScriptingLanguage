@@ -121,6 +121,11 @@ struct Row {
     escapes_cwd: bool,
     resolved: Option<bool>,
     undeclared: bool,
+    /// True when the row invokes a `sudo.*` session-management applet.
+    /// Value is one of `"authorize"`, `"revoke"`, `"withhold"`, or `"status"`.
+    /// Omitted from JSON when absent so plans without sudo session steps stay
+    /// compatible with strict `explain.v1`/`explain.v2` schemas.
+    sudo_session: Option<&'static str>,
     /// True when the row invokes an elevated applet helper or requires root elevation.
     /// Omitted from JSON when false so plans without elevated calls stay compatible with
     /// strict `explain.v1`/`explain.v2` schemas.
@@ -211,6 +216,9 @@ impl Row {
         }
         if !self.irreversible_effects.is_empty() {
             row["irreversible_effects"] = json!(self.irreversible_effects);
+        }
+        if let Some(action) = self.sudo_session {
+            row["sudo_session"] = json!(action);
         }
         if self.elevated {
             row["elevated"] = json!(true);
@@ -1356,6 +1364,7 @@ impl Walker<'_> {
                 json!({"unresolved_applet": call.operation, "parameters": parameters}),
             ]);
             row.applet = Some(call.operation.clone());
+            row.sudo_session = sudo_session_action(&call.operation);
             row.resolved = Some(false);
             row.undeclared = true;
             self.rows.push(row);
@@ -1368,6 +1377,7 @@ impl Walker<'_> {
         };
         row.resolved = Some(true);
         row.applet = Some(manifest.name_for(call).to_owned());
+        row.sudo_session = sudo_session_action(manifest.name_for(call));
         row.binary = Some(manifest.binary_for(call).to_owned());
         row.builtin = Some(manifest.builtin.is_some());
         row.process = Some(
@@ -1988,14 +1998,25 @@ fn is_write_effect(effect: &str) -> bool {
     effect.starts_with("fs.write") || effect.starts_with("file.write") || effect.contains(".write")
 }
 
-/// Whether a row is a privileged step: an elevated applet call, an elevator,
-/// or a wrapper that can run another program. An invocation whose binary is
-/// unknown is privileged, so an unclassified step cannot pass as harmless. Both
-/// the written binary and the canonical resolved path are checked, so an
-/// absolute path, symlink, or alias to a listed launcher stays privileged,
+fn sudo_session_action(applet: &str) -> Option<&'static str> {
+    match applet {
+        "sudo.authorize" => Some("authorize"),
+        "sudo.revoke" => Some("revoke"),
+        "sudo.withhold" => Some("withhold"),
+        "sudo.status" => Some("status"),
+        _ => None,
+    }
+}
+
+/// Whether a row is a privileged step: an elevated applet call, `sudo.authorize`,
+/// an elevator, or a wrapper that can run another program. An invocation whose
+/// binary is unknown is privileged, so an unclassified step cannot pass as
+/// harmless. Both the written binary and the canonical resolved path are checked,
+/// so an absolute path, symlink, or alias to a listed launcher stays privileged,
 /// matching `check_privileged_launch`.
 fn row_privileged(row: &Row) -> bool {
     row.elevated
+        || row.sudo_session == Some("authorize")
         || (row.invocation
             && is_privileged_step(row.binary.as_deref(), row.resolved_path.as_deref()))
 }
@@ -2125,6 +2146,7 @@ fn summary_object(program_path: &str, rows: &[Row], legacy: bool) -> Json {
     let mut write_effects = BTreeSet::new();
     let mut irreversible_effects = BTreeSet::new();
     let mut elevated_entries = Vec::new();
+    let mut sudo_entries = Vec::new();
     let mut write_paths = Vec::new();
     let mut runtime_write_paths = 0usize;
     let mut escaping_write_paths = 0usize;
@@ -2158,6 +2180,30 @@ fn summary_object(program_path: &str, rows: &[Row], legacy: bool) -> Json {
                 entry["audit"] = audit.clone();
             }
             elevated_entries.push(entry);
+        }
+        if let Some(action) = row.sudo_session {
+            let mut entry = json!({
+                "step_id": row.id,
+                "line": row.line,
+                "applet": row.applet,
+                "action": action,
+            });
+            if action == "authorize" {
+                let mode = match row
+                    .parameters
+                    .as_ref()
+                    .and_then(|params| params.get("mode"))
+                {
+                    None => Some("cached"),
+                    Some(Json::String(value)) if value == "cached" => Some("cached"),
+                    Some(Json::String(value)) if value == "per_command" => Some("per_command"),
+                    _ => None,
+                };
+                if let Some(mode) = mode {
+                    entry["mode"] = json!(mode);
+                }
+            }
+            sudo_entries.push(entry);
         }
         if row.undeclared {
             undeclared += 1;
@@ -2233,6 +2279,13 @@ fn summary_object(program_path: &str, rows: &[Row], legacy: bool) -> Json {
         plan["summary"]["elevated"] = json!(true);
         plan["summary"]["elevated_invocations"] = json!(elevated_entries.len());
         plan["elevated"] = Json::Array(elevated_entries);
+    }
+    // Published only when at least one step invokes a `sudo.*` session applet, so
+    // non-sudo plans remain valid under strict explain.v1/explain.v2 schemas.
+    if !sudo_entries.is_empty() {
+        plan["summary"]["sudo_session"] = json!(true);
+        plan["summary"]["sudo_session_events"] = json!(sudo_entries.len());
+        plan["sudo_session"] = Json::Array(sudo_entries);
     }
     plan
 }

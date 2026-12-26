@@ -157,86 +157,90 @@ core.state_flag_set.json	1265	state.flag_set	set state flag	97592	508
 core.state_toggle.json	1304	state.toggle	toggle state flag	98100	522
 core.state_value_load.json	1280	state.value_load	load state value	98622	517
 core.state_value_store.json	1556	state.value_store	store state value	99139	558
-core.sys_facts.json	1410	sys.facts	system factsmachine facts	99697	586
-core.system_restart_required.json	1551	system.restart_required	restart requiredreboot required	100283	614
-core.systemd_user_disable.json	1129	systemd.user.disable		100897	447
-core.systemd_user_enable.json	1110	systemd.user.enable		101344	432
-core.systemd_user_is_active.json	1403	systemd.user.is_active		101776	510
-core.systemd_user_restart.json	1058	systemd.user.restart		102286	404
-core.systemd_user_start.json	1052	systemd.user.start		102690	402
-core.systemd_user_stop.json	1049	systemd.user.stop		103092	402
-core.terminal_info.json	2643	terminal.info	terminal info	103494	667
-core.text_concat.json	1636	text.concat	text concat	104161	559
-core.text_contains_any.json	1701	text.contains_any	find any text	104720	619
-core.text_count_lines_by.json	2750	text.count_lines_by	count lines by fieldgroup lines by key	105339	861
-core.text_default_if_empty.json	1778	text.default_if_empty	text default_if_emptydefault empty text	106200	587
-core.text_ends_with.json	1518	text.ends_with	check text ending	106787	547
-core.text_format.json	2576	text.format	format templateescape textbuild safe text	107334	807
-core.text_join.json	1673	text.join	text joinjoin textconcatenate text	108141	582
-core.text_length.json	1727	text.length	count text characters	108723	627
-core.text_lines.json	1575	text.lines	text lines	109350	555
-core.text_lower.json	1384	text.lower	text lowerlowercase text	109905	504
-core.text_matches.json	2535	text.matches	text matches	110409	721
-core.text_pad.json	3225	text.pad	pad text to width	111130	967
-core.text_render.json	2800	text.render	text renderrender templatefill template	112097	824
-core.text_repeat.json	1752	text.repeat	repeat text	112921	617
-core.text_replace.json	2243	text.replace	text replacereplace text	113538	677
-core.text_split.json	2962	text.split	text split	114215	791
-core.text_starts_with.json	1535	text.starts_with	check text prefix	115006	555
-core.text_strip_prefix.json	1708	text.strip_prefix	text strip_prefixremove text prefix	115561	563
-core.text_strip_suffix.json	1715	text.strip_suffix	text strip_suffixremove text suffix	116124	561
-core.text_substring.json	2946	text.substring	take text substring	116685	857
-core.text_trim.json	2040	text.trim	text trimtrim whitespacetrim surrounding whitespace	117542	662
-core.text_trim_final_lf.json	1463	text.trim_final_lf	text trim_final_lf	118204	530
-core.text_truncate.json	2101	text.truncate	shorten text	118734	724
-core.text_upper.json	1380	text.upper	text upperuppercase text	119458	501
-core.time_add.json	2068	time.add	time add	119959	642
-core.time_diff.json	2122	time.diff	time diff	120601	657
-core.time_format.json	1941	time.format	time format	121258	666
-core.time_now.json	1487	time.now	time now	121924	584
-core.time_parse.json	1665	time.parse	time parse	122508	627
-core.time_parts.json	1885	time.parts	time parts	123135	673
-core.time_sleep.json	3763	time.sleep	time sleep	123808	892
-core.toml_parse.json	1526	toml.parse	toml parse	124700	580
-core.toml_stringify.json	1574	toml.stringify	toml stringify	125280	596
-core.wait_until.json	7550	wait.until	wait until	125876	1377
-core.yaml_parse.json	1562	yaml.parse	yaml parseparse yamlread yaml	127253	591
-core.yaml_stringify.json	1342	yaml.stringify	yaml stringify	127844	536
-count.lines.json	533	count.lines	count lines	128380	282
-cut.json	769	cut		128662	317
-desktop.clock_format.json	1458	desktop.clock_format		128979	497
-desktop.clock_local.json	1191	desktop.clock_local		129476	450
-desktop.clock_remote.json	1219	desktop.clock_remote		129926	449
-desktop.fixture_sync.json	1807	desktop.fixture_sync		130375	551
-desktop.quickshell.json	621	desktop.quickshell		130926	293
-false.json	469	false	fail	131219	254
-gh.repo.json	1040	gh.repo		131473	461
-git.commit.json	1571	git.commit	commit changes	131934	640
-grep.json	924	grep		132574	402
-head.json	613	head		132976	299
-jev.ask.json	2373	jev.ask		133275	676
-jev.classify.json	5755	jev.classify		133951	1267
-jev.judge.json	4514	jev.judge		135218	1065
-jev.score.json	4752	jev.score		136283	1124
-join.json	876	join		137407	367
-jq.json	990	jq		137774	451
-jq.ps.json	1335	jq.ps		138225	645
-llm.ask.json	8890	llm.ask		138870	1323
-llm.extract.json	9230	llm.extract		140193	1369
-ls.json	902	ls		141562	360
-mkdir.json	874	mkdir		141922	362
-omarchy.browser-refresh.json	1067	omarchy.browser-refresh		142284	433
-omarchy.editor-install.json	1107	omarchy.editor-install		142717	411
-omarchy.editor-list.json	1083	omarchy.editor-list		143128	443
-paste.json	867	paste		143571	360
-printf.json	613	printf	print	143931	299
-ps.json	718	ps		144230	352
-pwd.json	437	pwd		144582	249
-sed.json	1579	sed		144831	668
-sort.json	847	sort		145499	373
-tail.follow.json	825	tail.follow	follow file	145872	357
-tail.json	968	tail		146229	396
-tr.json	928	tr		146625	374
-uniq.json	874	uniq		146999	393
-upper.json	579	upper	uppercase	147392	292
-wc.json	801	wc		147684	377
+core.sudo_authorize.json	1671	sudo.authorize	authorize sudo sessionstart sudo session	99697	621
+core.sudo_revoke.json	968	sudo.revoke	revoke sudo sessionend sudo session	100318	413
+core.sudo_status.json	1039	sudo.status	sudo session statuscheck sudo status	100731	456
+core.sudo_withhold.json	1034	sudo.withhold	withhold sudo sessionwithhold sudo credentials	101187	439
+core.sys_facts.json	1410	sys.facts	system factsmachine facts	101626	586
+core.system_restart_required.json	1551	system.restart_required	restart requiredreboot required	102212	614
+core.systemd_user_disable.json	1129	systemd.user.disable		102826	447
+core.systemd_user_enable.json	1110	systemd.user.enable		103273	432
+core.systemd_user_is_active.json	1403	systemd.user.is_active		103705	510
+core.systemd_user_restart.json	1058	systemd.user.restart		104215	404
+core.systemd_user_start.json	1052	systemd.user.start		104619	402
+core.systemd_user_stop.json	1049	systemd.user.stop		105021	402
+core.terminal_info.json	2643	terminal.info	terminal info	105423	667
+core.text_concat.json	1636	text.concat	text concat	106090	559
+core.text_contains_any.json	1701	text.contains_any	find any text	106649	619
+core.text_count_lines_by.json	2750	text.count_lines_by	count lines by fieldgroup lines by key	107268	861
+core.text_default_if_empty.json	1778	text.default_if_empty	text default_if_emptydefault empty text	108129	587
+core.text_ends_with.json	1518	text.ends_with	check text ending	108716	547
+core.text_format.json	2576	text.format	format templateescape textbuild safe text	109263	807
+core.text_join.json	1673	text.join	text joinjoin textconcatenate text	110070	582
+core.text_length.json	1727	text.length	count text characters	110652	627
+core.text_lines.json	1575	text.lines	text lines	111279	555
+core.text_lower.json	1384	text.lower	text lowerlowercase text	111834	504
+core.text_matches.json	2535	text.matches	text matches	112338	721
+core.text_pad.json	3225	text.pad	pad text to width	113059	967
+core.text_render.json	2800	text.render	text renderrender templatefill template	114026	824
+core.text_repeat.json	1752	text.repeat	repeat text	114850	617
+core.text_replace.json	2243	text.replace	text replacereplace text	115467	677
+core.text_split.json	2962	text.split	text split	116144	791
+core.text_starts_with.json	1535	text.starts_with	check text prefix	116935	555
+core.text_strip_prefix.json	1708	text.strip_prefix	text strip_prefixremove text prefix	117490	563
+core.text_strip_suffix.json	1715	text.strip_suffix	text strip_suffixremove text suffix	118053	561
+core.text_substring.json	2946	text.substring	take text substring	118614	857
+core.text_trim.json	2040	text.trim	text trimtrim whitespacetrim surrounding whitespace	119471	662
+core.text_trim_final_lf.json	1463	text.trim_final_lf	text trim_final_lf	120133	530
+core.text_truncate.json	2101	text.truncate	shorten text	120663	724
+core.text_upper.json	1380	text.upper	text upperuppercase text	121387	501
+core.time_add.json	2068	time.add	time add	121888	642
+core.time_diff.json	2122	time.diff	time diff	122530	657
+core.time_format.json	1941	time.format	time format	123187	666
+core.time_now.json	1487	time.now	time now	123853	584
+core.time_parse.json	1665	time.parse	time parse	124437	627
+core.time_parts.json	1885	time.parts	time parts	125064	673
+core.time_sleep.json	3763	time.sleep	time sleep	125737	892
+core.toml_parse.json	1526	toml.parse	toml parse	126629	580
+core.toml_stringify.json	1574	toml.stringify	toml stringify	127209	596
+core.wait_until.json	7550	wait.until	wait until	127805	1377
+core.yaml_parse.json	1562	yaml.parse	yaml parseparse yamlread yaml	129182	591
+core.yaml_stringify.json	1342	yaml.stringify	yaml stringify	129773	536
+count.lines.json	533	count.lines	count lines	130309	282
+cut.json	769	cut		130591	317
+desktop.clock_format.json	1458	desktop.clock_format		130908	497
+desktop.clock_local.json	1191	desktop.clock_local		131405	450
+desktop.clock_remote.json	1219	desktop.clock_remote		131855	449
+desktop.fixture_sync.json	1807	desktop.fixture_sync		132304	551
+desktop.quickshell.json	621	desktop.quickshell		132855	293
+false.json	469	false	fail	133148	254
+gh.repo.json	1040	gh.repo		133402	461
+git.commit.json	1571	git.commit	commit changes	133863	640
+grep.json	924	grep		134503	402
+head.json	613	head		134905	299
+jev.ask.json	2373	jev.ask		135204	676
+jev.classify.json	5755	jev.classify		135880	1267
+jev.judge.json	4514	jev.judge		137147	1065
+jev.score.json	4752	jev.score		138212	1124
+join.json	876	join		139336	367
+jq.json	990	jq		139703	451
+jq.ps.json	1335	jq.ps		140154	645
+llm.ask.json	8890	llm.ask		140799	1323
+llm.extract.json	9230	llm.extract		142122	1369
+ls.json	902	ls		143491	360
+mkdir.json	874	mkdir		143851	362
+omarchy.browser-refresh.json	1067	omarchy.browser-refresh		144213	433
+omarchy.editor-install.json	1107	omarchy.editor-install		144646	411
+omarchy.editor-list.json	1083	omarchy.editor-list		145057	443
+paste.json	867	paste		145500	360
+printf.json	613	printf	print	145860	299
+ps.json	718	ps		146159	352
+pwd.json	437	pwd		146511	249
+sed.json	1579	sed		146760	668
+sort.json	847	sort		147428	373
+tail.follow.json	825	tail.follow	follow file	147801	357
+tail.json	968	tail		148158	396
+tr.json	928	tr		148554	374
+uniq.json	874	uniq		148928	393
+upper.json	579	upper	uppercase	149321	292
+wc.json	801	wc		149613	377

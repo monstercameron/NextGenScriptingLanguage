@@ -1,0 +1,50 @@
+{
+  "name": "sudo.revoke",
+  "description": "Stops the runtime-owned sudo keepalive process, revokes any cached sudo credential with sudo -k, and ends the session. Idempotent once revoked.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {},
+  "arguments": [
+    {
+      "literal": "sudo.revoke"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "json",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "privilege.session"
+    ],
+    "effects": [
+      "privilege.session"
+    ],
+    "ports": {
+      "inputs": {},
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "revoke sudo session",
+    "end sudo session"
+  ]
+}

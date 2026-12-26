@@ -831,6 +831,12 @@
     "name": "string",
     "value": "string"
   },
+  "sudo.authorize": {
+    "mode": "string"
+  },
+  "sudo.revoke": {},
+  "sudo.status": {},
+  "sudo.withhold": {},
   "sys.facts": {
     "root": "path"
   },

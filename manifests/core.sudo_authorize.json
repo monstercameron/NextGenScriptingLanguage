@@ -1,0 +1,70 @@
+{
+  "name": "sudo.authorize",
+  "description": "Starts the runtime-owned sudo session. In cached mode, prompts once via sudo true and keeps the credential alive with a parent-death-contained keepalive process until revoked, withheld, or the process exits. In per_command mode, withholds cached credentials so later calls authenticate individually with sudo -N.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "mode": {
+      "type": "string",
+      "enum": [
+        "cached",
+        "per_command"
+      ],
+      "description": "Session mode: cached (default) keeps the credential alive until revoke, withhold, or exit; per_command disables caching and requires non-updating authentication per call."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "sudo.authorize"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "json",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "privilege.elevate"
+    ],
+    "effects": [
+      "privilege.elevate"
+    ],
+    "ports": {
+      "inputs": {
+        "mode": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "cached",
+              "per_command"
+            ]
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "authorize sudo session",
+    "start sudo session"
+  ]
+}

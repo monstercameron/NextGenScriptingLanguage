@@ -1,8 +1,8 @@
 # Maintainer: Execute maintainers <noreply@github.com>
-# Prebuilt release binaries. tools/aur.py renders _tag and the checksums for each release.
+# Prebuilt release binaries. tools/aur.py renders _tag, pkgver, and the checksums for each release.
 pkgname=execute-bin
-_tag=0.9.0-rc.4
-pkgver=${_tag//-/_}
+_tag=0.9.0-rc.5
+pkgver=0.9.0rc5
 pkgrel=1
 pkgdesc='Readable native command workflows (prebuilt release binaries)'
 arch=('x86_64' 'aarch64')
@@ -20,6 +20,11 @@ package() {
   install -Dm755 bin/execute "$pkgdir/usr/bin/execute"
   install -Dm755 bin/execute-model "$pkgdir/usr/bin/execute-model"
   install -Dm755 bin/execute-applet "$pkgdir/usr/bin/execute-applet"
+  for helper in execute-model execute-applet; do
+    if [[ -f "bin/${helper}.sha256" ]]; then
+      install -Dm644 "bin/${helper}.sha256" "$pkgdir/usr/bin/${helper}.sha256"
+    fi
+  done
   install -dm755 "$pkgdir/usr/share/execute"
   cp -a manifests "$pkgdir/usr/share/execute/manifests"
   cp -a docs "$pkgdir/usr/share/execute/docs"

@@ -1,0 +1,46 @@
+#!/usr/bin/make -f
+
+export DH_VERBOSE = 0
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	@if [ -z "$(EXECUTE_DEB_STAGE)" ]; then \
+		cargo build --locked --profile dist --features full --bins; \
+	fi
+
+override_dh_auto_test:
+	@true
+
+override_dh_auto_install:
+	@true
+
+override_dh_install:
+	@mkdir -p debian/tmp; \
+	stage="$(EXECUTE_DEB_STAGE)"; \
+	if [ -n "$$stage" ]; then \
+		cp -a "$$stage/." debian/tmp/; \
+	else \
+		mkdir -p debian/tmp/bin debian/tmp/man; \
+		cp target/dist/execute target/dist/execute-model target/dist/execute-applet debian/tmp/bin/; \
+		cp -a manifests completions editors docs README.md LICENSE debian/tmp/; \
+		cp docs/man/execute.1 debian/tmp/man/execute.1; \
+	fi
+	dh_install --sourcedir=debian/tmp
+	install -Dm644 debian/tmp/completions/execute.bash debian/execute/usr/share/bash-completion/completions/execute
+	for helper in execute-model execute-applet; do \
+		if [ -f "debian/tmp/bin/$$helper.sha256" ]; then \
+			install -Dm644 "debian/tmp/bin/$$helper.sha256" "debian/execute/usr/bin/$$helper.sha256"; \
+		fi; \
+	done
+
+override_dh_strip:
+	@if [ -z "$(EXECUTE_DEB_STAGE)" ]; then \
+		dh_strip; \
+	fi
+
+override_dh_shlibdeps:
+	@if [ -z "$(EXECUTE_DEB_STAGE)" ]; then \
+		dh_shlibdeps; \
+	fi

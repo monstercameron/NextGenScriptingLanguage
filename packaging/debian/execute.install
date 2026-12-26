@@ -1,0 +1,15 @@
+bin/execute usr/bin
+bin/execute-model usr/bin
+bin/execute-applet usr/bin
+manifests usr/share/execute
+docs/language.md usr/share/execute/docs
+docs/grammar.md usr/share/execute/docs
+docs/windows.md usr/share/execute/docs
+docs/releases.md usr/share/execute/docs
+editors/vscode/syntaxes/execute.tmLanguage.json usr/share/execute/editors/vscode/syntaxes
+editors/vscode/language-configuration.json usr/share/execute/editors/vscode
+README.md usr/share/execute
+LICENSE usr/share/execute
+completions/_execute usr/share/zsh/site-functions
+completions/execute.fish usr/share/fish/vendor_completions.d
+man/execute.1 usr/share/man/man1

@@ -19,7 +19,7 @@ build() {
     mkdir /home/builder/build
     cp -r "/work/pkgs/$1/." /home/builder/build/
     chown -R builder: /home/builder/build
-    su - builder -c 'cd /home/builder/build && makepkg --printsrcinfo > .SRCINFO && makepkg -f --noconfirm'
+    su - builder -c "cd /home/builder/build && python3 /work/tools/aur.py verify-srcinfo --pkgdir . --pkgname '$1' --version '$want' --arch x86_64 --require-checksums --write .SRCINFO && makepkg -f --noconfirm"
 }
 
 smoke() {

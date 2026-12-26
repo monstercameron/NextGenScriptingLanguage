@@ -154,12 +154,81 @@ jobs:
           path: dist/*.flatpak
           if-no-files-found: error
           retention-days: 14
+  debian:
+    name: Debian packages (${{ matrix.deb_arch }})
+    needs: packages
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            label: linux-x64
+            deb_arch: amd64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            label: linux-arm64
+            deb_arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages-${{ matrix.target }}
+          path: dist
+      - name: Install Debian packaging and lint tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y debhelper dpkg-dev lintian
+      - name: Build and lint Debian package from packaging/debian
+        env:
+          LABEL: ${{ matrix.label }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+        run: |
+          version=$(python3 tools/release.py version)
+          expected_deb_version=$(python3 -c 'import sys; core, sep, pre = sys.argv[1].partition("-"); print(core + ("~" + pre.replace(".", "") if sep else ""))' "$version")
+          changelog_version=$(dpkg-parsechangelog -l packaging/debian/changelog -S Version)
+          test "$changelog_version" = "${expected_deb_version}-1"
+          work=$(mktemp -d)
+          tar -xzf "dist/execute-${version}-${LABEL}.tar.gz" -C "$work"
+          stage="$work/execute-${version}"
+          pkgsrc="$work/src"
+          mkdir -p "$pkgsrc"
+          cp -a packaging/debian "$pkgsrc/debian"
+          chmod +x "$pkgsrc/debian/rules"
+          (
+            cd "$pkgsrc"
+            EXECUTE_DEB_STAGE="$stage" dpkg-buildpackage -us -uc -b -a"$DEB_ARCH"
+          )
+          deb=$(ls "$work"/execute_*_"${DEB_ARCH}".deb)
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+          lintian --no-tag-display-limit --fail-on error --suppress-tags statically-linked-binary "$deb"
+          sudo dpkg -i "$deb"
+          test "$(execute --version)" = "execute $version"
+          test -f /usr/share/execute/manifests/printf.json
+          test -f /usr/share/bash-completion/completions/execute
+          test -f /usr/share/zsh/site-functions/_execute
+          test -f /usr/share/fish/vendor_completions.d/execute.fish
+          test -f /usr/share/man/man1/execute.1.gz
+          test -f /usr/share/doc/execute/copyright
+          test -f /usr/share/doc/execute/changelog.Debian.gz
+          sudo dpkg -r execute
+          rm -rf "$work"
+      - name: Inspect and lint release DEB artifact
+        run: |
+          dpkg-deb --info dist/*.deb
+          dpkg-deb --contents dist/*.deb
+          sudo dpkg -i dist/*.deb
+          python3 tools/package_smoke.py --root / --system
+          sudo dpkg -r execute
   arch:
     name: Arch packages (x86_64)
     # Match pacman to the Arch archive snapshot dated 2026-11-01, the date of
-    # the pinned base image below. Stays non-blocking until a CI run has
-    # passed this job on the snapshot.
-    continue-on-error: true
+    # the pinned base image below. Blocking release and packaging gate.
     needs: packages
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -177,7 +246,11 @@ jobs:
           mkdir -p stage
           git archive --format=tar.gz --prefix="NextGenScriptingLanguage-$version/" \
             -o "stage/NextGenScriptingLanguage-$version.tar.gz" HEAD
-          python3 tools/aur.py render --out pkgs \
+          extra=()
+          if ! git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            extra+=(--allow-untagged)
+          fi
+          python3 tools/aur.py render --out pkgs "${extra[@]}" \
             --linux-x64 "dist/execute-$version-linux-x64.tar.gz" \
             --source "stage/NextGenScriptingLanguage-$version.tar.gz"
       - name: Build, install, and smoke-test both packages in Arch (snapshot 2026-11-01)

@@ -1,0 +1,19 @@
+Source: execute
+Section: devel
+Priority: optional
+Maintainer: Execute maintainers <noreply@github.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Homepage: https://github.com/monstercameron/NextGenScriptingLanguage
+Vcs-Browser: https://github.com/monstercameron/NextGenScriptingLanguage
+Vcs-Git: https://github.com/monstercameron/NextGenScriptingLanguage.git
+Rules-Requires-Root: no
+
+Package: execute
+Architecture: amd64 arm64
+Depends: ${misc:Depends}
+Description: Readable native command workflows
+ Typed .program glue, direct pipes, services, cache and live state.
+ Execute installs the execute, execute-model, and execute-applet binaries
+ together with bundled applet manifests, shell completions, editor grammar,
+ documentation, and man page.

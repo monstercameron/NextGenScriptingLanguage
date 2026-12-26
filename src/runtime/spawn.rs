@@ -272,6 +272,97 @@ mod poll_timeout_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod pipe_capacity_tests {
+    use super::{
+        configured_pipe_capacity_from, parse_pipe_capacity_bytes, tune_native_pipe_capacity,
+        DEFAULT_PIPE_CAPACITY_BYTES,
+    };
+    use std::ffi::OsStr;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn parse_pipe_capacity_handles_defaults_disable_and_invalid_values() {
+        let default = Some(DEFAULT_PIPE_CAPACITY_BYTES);
+        assert_eq!(parse_pipe_capacity_bytes(""), default);
+        assert_eq!(parse_pipe_capacity_bytes("   "), default);
+        assert_eq!(parse_pipe_capacity_bytes("0"), None);
+        assert_eq!(parse_pipe_capacity_bytes("65536"), Some(65_536));
+        assert_eq!(parse_pipe_capacity_bytes(" 262144 "), Some(262_144));
+        assert_eq!(parse_pipe_capacity_bytes("-1"), None);
+        assert_eq!(parse_pipe_capacity_bytes("abc"), None);
+        assert_eq!(parse_pipe_capacity_bytes("999999999999999999999"), None);
+        let overflow = (libc::c_int::MAX as u64 + 1).to_string();
+        assert_eq!(parse_pipe_capacity_bytes(&overflow), None);
+    }
+
+    #[test]
+    fn configured_pipe_capacity_from_env_value_handles_unset_and_override() {
+        let default = Some(DEFAULT_PIPE_CAPACITY_BYTES);
+        assert_eq!(configured_pipe_capacity_from(None), default);
+        assert_eq!(
+            configured_pipe_capacity_from(Some(OsStr::new("131072"))),
+            Some(131_072)
+        );
+        assert_eq!(configured_pipe_capacity_from(Some(OsStr::new("0"))), None);
+        assert_eq!(
+            configured_pipe_capacity_from(Some(OsStr::new("invalid"))),
+            None
+        );
+    }
+
+    #[test]
+    fn tune_native_pipe_capacity_rejects_invalid_fd_and_zero_or_overflow() {
+        assert_eq!(
+            tune_native_pipe_capacity(-1, DEFAULT_PIPE_CAPACITY_BYTES),
+            None
+        );
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        assert_eq!(tune_native_pipe_capacity(reader.as_raw_fd(), 0), None);
+        assert_eq!(
+            tune_native_pipe_capacity(reader.as_raw_fd(), usize::MAX),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tune_native_pipe_capacity_applies_and_falls_back_cleanly() {
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        let fd = reader.as_raw_fd();
+        // SAFETY: F_GETPIPE_SZ takes no pointer and queries only this live pipe fd.
+        let initial = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+        assert!(initial > 0, "expected positive default pipe size");
+
+        if let Some(bytes) = tune_native_pipe_capacity(fd, DEFAULT_PIPE_CAPACITY_BYTES) {
+            assert!(bytes >= DEFAULT_PIPE_CAPACITY_BYTES);
+            // SAFETY: F_GETPIPE_SZ takes no pointer and queries only this live pipe fd.
+            let observed = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+            assert_eq!(observed as usize, bytes);
+        }
+
+        // SAFETY: F_GETPIPE_SZ takes no pointer and queries only this live pipe fd.
+        let before_invalid = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+        assert_eq!(
+            tune_native_pipe_capacity(fd, libc::c_int::MAX as usize),
+            None
+        );
+        // SAFETY: F_GETPIPE_SZ takes no pointer and queries only this live pipe fd.
+        let after_invalid = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+        assert_eq!(after_invalid, before_invalid);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn non_linux_tune_native_pipe_capacity_is_a_safe_noop() {
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        assert_eq!(
+            tune_native_pipe_capacity(reader.as_raw_fd(), DEFAULT_PIPE_CAPACITY_BYTES),
+            None
+        );
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct GroupOutput {
     pub(super) bytes: Vec<u8>,
@@ -948,6 +1039,74 @@ fn poll_maximum_wait_ms(
     }
 }
 
+/// Environment variable overriding the requested Linux pipe capacity (in bytes)
+/// for native stage pipes. Setting `0` keeps the kernel default.
+#[cfg(unix)]
+pub(super) const PIPE_CAPACITY_ENV: &str = "EXECUTE_PIPE_CAPACITY_BYTES";
+
+/// Default tuned capacity for native stage pipes on Linux (256 KiB).
+/// Larger than the typical 64 KiB Linux default to reduce context switches on
+/// streaming multi-stage pipelines without over-committing kernel pipe memory.
+#[cfg(unix)]
+pub(super) const DEFAULT_PIPE_CAPACITY_BYTES: usize = 256 * 1024;
+
+#[cfg(unix)]
+pub(super) fn parse_pipe_capacity_bytes(raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(DEFAULT_PIPE_CAPACITY_BYTES);
+    }
+    match trimmed.parse::<usize>() {
+        Ok(0) => None,
+        Ok(bytes) => libc::c_int::try_from(bytes).ok().map(|_| bytes),
+        Err(_) => None,
+    }
+}
+
+#[cfg(unix)]
+fn configured_pipe_capacity_from(value: Option<&OsStr>) -> Option<usize> {
+    match value {
+        None => Some(DEFAULT_PIPE_CAPACITY_BYTES),
+        Some(raw) => raw.to_str().and_then(parse_pipe_capacity_bytes),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn configured_pipe_capacity_bytes() -> Option<usize> {
+    let value = std::env::var_os(PIPE_CAPACITY_ENV);
+    configured_pipe_capacity_from(value.as_deref())
+}
+
+/// Best-effort tuning of a native pipe's kernel buffer capacity on Linux via
+/// `F_SETPIPE_SZ`. Returns the applied capacity in bytes on success, or `None`
+/// when unsupported (non-Linux) or when the kernel rejects the resize. Never
+/// fails a pipeline launch: callers keep the kernel default on `None`.
+#[cfg(unix)]
+pub(super) fn tune_native_pipe_capacity(
+    fd: std::os::fd::RawFd,
+    requested_bytes: usize,
+) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let size = libc::c_int::try_from(requested_bytes).ok()?;
+        if size <= 0 {
+            return None;
+        }
+        // SAFETY: F_SETPIPE_SZ takes an int and touches no memory; bad fd or size returns -1.
+        let applied = unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, size) };
+        if applied > 0 {
+            Some(applied as usize)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, requested_bytes);
+        None
+    }
+}
+
 #[cfg(unix)]
 pub(super) fn execute_group_with_sink(
     request: GroupRequest<'_>,
@@ -1123,6 +1282,7 @@ fn execute_group_from(
     );
     let mut model_leases = Vec::new();
     let stage_idempotency_keys = super::resume::next_group_idempotency_keys(calls.len());
+    let pipe_capacity_bytes = configured_pipe_capacity_bytes();
     // Assigned for each command before its first use, so it needs no initial value.
     let mut terminal_foreground: Option<TerminalForeground>;
     for (index, (call, manifest, line)) in calls.iter().enumerate() {
@@ -1346,7 +1506,13 @@ fn execute_group_from(
         let child_stdin = bytes
             .as_ref()
             .map(|_| child.stdin.take().expect("piped child stdin"));
+        if let (Some(target_bytes), Some(pipe)) = (pipe_capacity_bytes, child_stdin.as_ref()) {
+            tune_native_pipe_capacity(pipe.as_raw_fd(), target_bytes);
+        }
         previous = child.stdout.take();
+        if let (Some(target_bytes), Some(pipe)) = (pipe_capacity_bytes, previous.as_ref()) {
+            tune_native_pipe_capacity(pipe.as_raw_fd(), target_bytes);
+        }
         let stderr = child.stderr.take();
         children.0.push(ManagedChild {
             child,

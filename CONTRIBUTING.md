@@ -98,6 +98,9 @@ unreleased features from immutable published versions.
 ## Continuous integration and nightly checks
 
 Every workflow is in `.github/workflows/`, and every action is pinned by commit SHA.
+See [platform support tiers](docs/platforms.md) for Tier 1 (Linux), Tier 2 (macOS),
+and Tier 3 (Windows) support expectations, Linux-only applet families, and how
+current workflow triggers compare to the target CI cadence.
 
 | Workflow | Runs | What it does |
 | --- | --- | --- |

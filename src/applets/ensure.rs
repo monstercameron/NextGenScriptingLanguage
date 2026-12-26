@@ -22,7 +22,7 @@
 use super::filesystem::{
     atomic_replace_locked, default_lock_path, hash, resolve_path, with_path_lock,
 };
-use super::transaction::WriteJournal;
+use super::transaction::{missing_dirs_canonical, optional_journal_path, WriteJournal};
 use super::{
     invalid, io_error, optional_bool, optional_string, required_string, AppletError,
     ExecutionContext,
@@ -58,6 +58,7 @@ pub(super) fn ensure_file(
     let mode = parse_mode(args)?;
     let owner = parse_owner(args)?;
     let group = parse_group(args)?;
+    let journal_path = optional_journal_path(args, cwd)?;
     let current = read_current(&path, context)?;
     let content_matches = current
         .as_ref()
@@ -80,7 +81,14 @@ pub(super) fn ensure_file(
     let changed = needs_write || needs_owner || needs_group;
     if needs_write {
         let expected = expected_hash(current.as_ref());
-        write_locked(&path, content.as_bytes(), &expected, mode, None, context)?;
+        write_locked(
+            &path,
+            content.as_bytes(),
+            &expected,
+            mode,
+            journal_path.as_deref(),
+            context,
+        )?;
     }
     if (needs_write && (owner.is_some() || group.is_some())) || needs_owner || needs_group {
         let chown_uid = if needs_write || needs_owner {
@@ -131,6 +139,11 @@ pub(super) fn ensure_line(
         Some(_) => return Err(invalid("args.state must be \"present\" or \"absent\"")),
     };
     let preview = optional_bool(args, "preview", false)?;
+    let journal_path = if preview {
+        None
+    } else {
+        optional_journal_path(args, cwd)?
+    };
     let current = read_current(&path, context)?;
     let existing = match &current {
         Some(current) => Some(
@@ -155,7 +168,14 @@ pub(super) fn ensure_line(
     }
     if let Some(content) = &updated {
         let expected = expected_hash(current.as_ref());
-        write_locked(&path, content.as_bytes(), &expected, None, None, context)?;
+        write_locked(
+            &path,
+            content.as_bytes(),
+            &expected,
+            None,
+            journal_path.as_deref(),
+            context,
+        )?;
     }
     Ok(json!({"changed": updated.is_some(), "path": text}))
 }
@@ -270,6 +290,7 @@ pub(super) fn conf_set(
     let value = required_string(args, "value")?;
     let style = conf_style(args)?;
     let section = optional_section(args)?;
+    let journal_path = optional_journal_path(args, cwd)?;
     let current = read_current(&path, context)?;
     let existing = match &current {
         Some(current) => std::str::from_utf8(&current.bytes)
@@ -280,7 +301,14 @@ pub(super) fn conf_set(
         .map_err(invalid)?;
     if let Some(content) = &updated {
         let expected = expected_hash(current.as_ref());
-        write_locked(&path, content.as_bytes(), &expected, None, None, context)?;
+        write_locked(
+            &path,
+            content.as_bytes(),
+            &expected,
+            None,
+            journal_path.as_deref(),
+            context,
+        )?;
     }
     Ok(json!({"changed": updated.is_some(), "path": text}))
 }
@@ -300,6 +328,7 @@ pub(super) fn conf_ensure_block(
     let id = required_string(args, "id")?;
     let content = required_string(args, "content")?;
     let comment = conf_comment(args)?;
+    let journal_path = optional_journal_path(args, cwd)?;
     let current = read_current(&path, context)?;
     let existing = match &current {
         Some(current) => std::str::from_utf8(&current.bytes)
@@ -309,7 +338,14 @@ pub(super) fn conf_ensure_block(
     let updated = ensure_block_text(existing, id, content, comment).map_err(invalid)?;
     if let Some(new_text) = &updated {
         let expected = expected_hash(current.as_ref());
-        write_locked(&path, new_text.as_bytes(), &expected, None, None, context)?;
+        write_locked(
+            &path,
+            new_text.as_bytes(),
+            &expected,
+            None,
+            journal_path.as_deref(),
+            context,
+        )?;
     }
     Ok(json!({"changed": updated.is_some(), "path": text}))
 }
@@ -327,6 +363,7 @@ pub(super) fn conf_remove_block(
     let path = resolve_path(text, cwd);
     let id = required_string(args, "id")?;
     let comment = conf_comment(args)?;
+    let journal_path = optional_journal_path(args, cwd)?;
     let current = read_current(&path, context)?;
     let existing = match &current {
         Some(current) => std::str::from_utf8(&current.bytes)
@@ -336,7 +373,14 @@ pub(super) fn conf_remove_block(
     let updated = remove_block_text(existing, id, comment).map_err(invalid)?;
     if let Some(new_text) = &updated {
         let expected = expected_hash(current.as_ref());
-        write_locked(&path, new_text.as_bytes(), &expected, None, None, context)?;
+        write_locked(
+            &path,
+            new_text.as_bytes(),
+            &expected,
+            None,
+            journal_path.as_deref(),
+            context,
+        )?;
     }
     Ok(json!({"changed": updated.is_some(), "path": text}))
 }
@@ -360,6 +404,7 @@ pub(super) fn conf_ensure_line_near(
         "after" => Placement::After,
         _ => return Err(invalid("args.position must be \"before\" or \"after\"")),
     };
+    let journal_path = optional_journal_path(args, cwd)?;
     let current = read_current(&path, context)?;
     let existing = match &current {
         Some(current) => std::str::from_utf8(&current.bytes)
@@ -369,7 +414,14 @@ pub(super) fn conf_ensure_line_near(
     let updated = ensure_line_near_text(existing, line, anchor, placement).map_err(invalid)?;
     if let Some(new_text) = &updated {
         let expected = expected_hash(current.as_ref());
-        write_locked(&path, new_text.as_bytes(), &expected, None, None, context)?;
+        write_locked(
+            &path,
+            new_text.as_bytes(),
+            &expected,
+            None,
+            journal_path.as_deref(),
+            context,
+        )?;
     }
     Ok(json!({"changed": updated.is_some(), "path": text}))
 }
@@ -392,6 +444,7 @@ pub(super) fn conf_remove_matching(
         "prefix" => MatchMode::Prefix,
         _ => return Err(invalid("args.match must be \"line\" or \"prefix\"")),
     };
+    let journal_path = optional_journal_path(args, cwd)?;
     let current = read_current(&path, context)?;
     let existing = match &current {
         Some(current) => std::str::from_utf8(&current.bytes)
@@ -401,7 +454,14 @@ pub(super) fn conf_remove_matching(
     let updated = remove_matching_text(existing, line, mode).map_err(invalid)?;
     if let Some(new_text) = &updated {
         let expected = expected_hash(current.as_ref());
-        write_locked(&path, new_text.as_bytes(), &expected, None, None, context)?;
+        write_locked(
+            &path,
+            new_text.as_bytes(),
+            &expected,
+            None,
+            journal_path.as_deref(),
+            context,
+        )?;
     }
     Ok(json!({"changed": updated.is_some(), "path": text}))
 }
@@ -506,6 +566,7 @@ pub(super) fn ensure_symlink(
     if target.is_empty() || target.contains('\0') {
         return Err(invalid("args.target must be nonempty and contain no NUL"));
     }
+    let journal_path = optional_journal_path(args, cwd)?;
     let existing = match fs::symlink_metadata(&link) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
@@ -566,9 +627,22 @@ pub(super) fn ensure_symlink(
                             ));
                         }
                     }
+                    let mut journal_entry = match journal_path.as_deref() {
+                        Some(dir) => {
+                            let mut journal = WriteJournal::open_or_create(dir, context)?;
+                            let index =
+                                journal.record_symlink(&link, Some(&previous), target, context)?;
+                            Some((journal, index))
+                        }
+                        None => None,
+                    };
                     fs::rename(&temp, &link).map_err(|error| {
                         io_error(error, format!("replacing link {}", link.display()))
-                    })
+                    })?;
+                    if let Some((mut journal, index)) = journal_entry.take() {
+                        journal.commit(index, context)?;
+                    }
+                    Ok(())
                 })?;
                 temp_cleanup.done();
                 context.checkpoint()?;
@@ -583,7 +657,18 @@ pub(super) fn ensure_symlink(
         }
         None => {
             context.checkpoint()?;
+            let mut journal_entry = match journal_path.as_deref() {
+                Some(dir) => {
+                    let mut journal = WriteJournal::open_or_create(dir, context)?;
+                    let index = journal.record_symlink(&link, None, target, context)?;
+                    Some((journal, index))
+                }
+                None => None,
+            };
             make_link(target, &link, &link)?;
+            if let Some((mut journal, index)) = journal_entry.take() {
+                journal.commit(index, context)?;
+            }
             context.checkpoint()?;
             (true, String::new())
         }
@@ -607,6 +692,7 @@ pub(super) fn ensure_dir(
     let mode = parse_mode(args)?;
     let owner = parse_owner(args)?;
     let group = parse_group(args)?;
+    let journal_path = optional_journal_path(args, cwd)?;
     let metadata = match fs::metadata(&path) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
@@ -632,7 +718,25 @@ pub(super) fn ensure_dir(
             if mode_changed || ((owner_changed || group_changed) && mode.is_some()) {
                 if let Some(wanted) = mode {
                     context.checkpoint()?;
+                    let mut journal_entry = match (mode_changed, journal_path.as_deref()) {
+                        (true, Some(dir)) => {
+                            let mut journal = WriteJournal::open_or_create(dir, context)?;
+                            let before_mode = file_mode(&metadata);
+                            let index = journal.record_dir(
+                                &path,
+                                &[],
+                                before_mode,
+                                Some(wanted),
+                                context,
+                            )?;
+                            Some((journal, index))
+                        }
+                        _ => None,
+                    };
                     set_mode(&path, wanted)?;
+                    if let Some((mut journal, index)) = journal_entry.take() {
+                        journal.commit(index, context)?;
+                    }
                     context.checkpoint()?;
                 }
             }
@@ -646,6 +750,15 @@ pub(super) fn ensure_dir(
         }
         None => {
             context.checkpoint()?;
+            let mut journal_entry = match journal_path.as_deref() {
+                Some(dir) => {
+                    let created_dirs = missing_dirs_canonical(&path)?;
+                    let mut journal = WriteJournal::open_or_create(dir, context)?;
+                    let index = journal.record_dir(&path, &created_dirs, None, mode, context)?;
+                    Some((journal, index))
+                }
+                None => None,
+            };
             fs::create_dir_all(&path)
                 .map_err(|error| io_error(error, format!("creating {}", path.display())))?;
             context.checkpoint()?;
@@ -655,6 +768,9 @@ pub(super) fn ensure_dir(
             }
             if let Some(wanted) = mode {
                 set_mode(&path, wanted)?;
+            }
+            if let Some((mut journal, index)) = journal_entry.take() {
+                journal.commit(index, context)?;
             }
             context.checkpoint()?;
             true
@@ -748,7 +864,7 @@ fn write_locked(
     content: &[u8],
     expected: &str,
     mode: Option<u32>,
-    journal: Option<&mut WriteJournal>,
+    journal_path: Option<&Path>,
     context: &ExecutionContext<'_>,
 ) -> Result<(), AppletError> {
     let lock = default_lock_path(path)?;
@@ -757,8 +873,11 @@ fn write_locked(
             Some(mode) if cfg!(unix) => ("exact", Some(mode)),
             _ => ("preserve", None),
         };
-        match journal {
-            Some(journal) => journal.replace(path, content, expected, policy, mode, context),
+        match journal_path {
+            Some(dir) => {
+                let mut journal = WriteJournal::open_or_create(dir, context)?;
+                journal.replace(path, content, expected, policy, mode, context)
+            }
             None => {
                 atomic_replace_locked(path, content, expected, "preserve", policy, mode, context)
                     .map(|_| ())

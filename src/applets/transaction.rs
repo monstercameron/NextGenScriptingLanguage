@@ -215,6 +215,7 @@ fn apply_with_fault(
     context.checkpoint()?;
     let timeout = lock_timeout(args)?;
     let journal = journal_path(required_string(args, "journal")?, cwd)?;
+    let write_journal_dir = optional_journal_path(args, cwd)?;
     let operations = parse_operations(args, cwd, context)?;
     if operations.is_empty() || operations.len() > MAX_FILES {
         return Err(invalid(format!(
@@ -223,6 +224,12 @@ fn apply_with_fault(
     }
 
     reject_path_collisions(&journal, &operations)?;
+    if let Some(wj_dir) = write_journal_dir.as_deref() {
+        if wj_dir == journal {
+            return Err(invalid("args.journal_path must differ from args.journal"));
+        }
+        reject_path_collisions(wj_dir, &operations)?;
+    }
     #[cfg(not(windows))]
     let _target_locks = lock_targets(
         operations.iter().map(|operation| operation.path.as_path()),
@@ -397,6 +404,10 @@ fn apply_with_fault(
         locks
     };
 
+    let mut write_journal = match write_journal_dir.as_deref() {
+        Some(dir) => Some(WriteJournal::open_or_create(dir, context)?),
+        None => None,
+    };
     data.state = TransactionState::Applying;
     persist_journal(&published, &data, context)?;
     #[allow(unused_mut)]
@@ -414,6 +425,13 @@ fn apply_with_fault(
             .before_mode
             .map(|mode| ("exact", Some(mode)))
             .unwrap_or(("preserve", None));
+        let write_journal_index = match write_journal.as_mut() {
+            Some(wj) if data.entries[index].after_exists => {
+                Some(wj.record_with_mode(&path, after, &before_hash, mode, context)?)
+            }
+            Some(wj) => Some(wj.record_removal(&path, &before_hash, context)?),
+            None => None,
+        };
         let outcome = if data.entries[index].after_exists {
             filesystem::atomic_replace_locked(
                 &path,
@@ -439,6 +457,9 @@ fn apply_with_fault(
                             format!("simulated crash after applying {}", path.display()),
                         ));
                     }
+                }
+                if let (Some(wj), Some(wj_index)) = (write_journal.as_mut(), write_journal_index) {
+                    wj.commit(wj_index, context)?;
                 }
                 data.entries[index].state = EntryState::Applied;
                 persist_journal(&published, &data, context)?;
@@ -494,9 +515,28 @@ pub(super) fn recover(
     };
     validate_journal_directory(&journal)?;
     let journal_file = journal.join("journal.json");
+    let write_journal_file = journal.join(WRITE_JOURNAL_FILE);
     match fs::symlink_metadata(&journal_file) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(&write_journal_file).is_ok() {
+                let data = read_write_journal(&journal, context)?;
+                if matches!(decision, Decision::Complete) {
+                    if data.rollback_in_progress || data.rolled_back {
+                        return Err(failed(
+                            "rollback_pending",
+                            format!(
+                                "write journal {} has a pending or completed rollback; forward completion is refused",
+                                journal.display()
+                            ),
+                        ));
+                    }
+                    return Err(invalid("write journals only support decision \"rollback\""));
+                }
+                let force = super::optional_bool(args, "force", false)?;
+                let report = rollback_journal(&journal, force, context)?;
+                return Ok(write_rollback_receipt(&journal, &report));
+            }
             return Err(failed(
                 "journal_corrupt",
                 format!("transaction journal is missing: {}", journal_file.display()),
@@ -1702,6 +1742,13 @@ fn read_current_target(
     path: &Path,
     context: &ExecutionContext<'_>,
 ) -> Result<Option<Vec<u8>>, AppletError> {
+    read_current_target_with_mode(path, context).map(|entry| entry.map(|(bytes, _)| bytes))
+}
+
+fn read_current_target_with_mode(
+    path: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Option<(Vec<u8>, Option<u32>)>, AppletError> {
     context.checkpoint()?;
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => Err(failed(
@@ -1711,7 +1758,7 @@ fn read_current_target(
                 path.display()
             ),
         )),
-        Ok(_) => read_existing_regular(path, context).map(Some),
+        Ok(_) => read_existing_regular_with_mode(path, context).map(Some),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(super::io_error(
             error,
@@ -2049,40 +2096,97 @@ fn receipt(directory: &Path, data: &JournalData, status: &str) -> Value {
     })
 }
 
-// Single-file write journal (#393). `fs.ensure_file` and `fs.ensure_line`
-// replace one file at a time. Without a journal, a workflow that fails later
-// cannot put that file back. Before each replacement the journal records the
-// target, the digest of the previous content and a saved copy of it. The
-// entry is marked committed only after the replacement has returned. Recovery
-// restores each entry that was recorded but not committed, and only where the
-// current content is still the recorded replacement. Committed entries and
-// targets that match neither recorded state are left alone and reported.
+// Single-file write journal (#393). `fs.ensure_file`, `fs.ensure_line`,
+// `conf.*`, `fs.ensure_symlink`, `fs.ensure_dir`, and `fs.transaction` can
+// opt into recording their mutations into a shared write journal directory
+// via `journal_path`. Before each mutation the journal records the target,
+// pre-image digest (or symlink target / created-directory markers), Unix mode,
+// and saved pre-image bytes for replaced regular files. Entries are marked
+// committed only after the mutation returns. `recover_writes` handles
+// uncommitted-only crash recovery, while `rollback_journal` rolls back an
+// entire workflow in reverse order with conflict checks and per-entry
+// persisted rollback progress so recovery itself is crash-resumable.
 
 const WRITE_JOURNAL_VERSION: u32 = 1;
 const WRITE_JOURNAL_FILE: &str = "writes.json";
+const WRITE_JOURNAL_LOCK: &str = "writes.lock";
 const MAX_WRITE_JOURNAL_ENTRIES: usize = 4096;
 const MAX_WRITE_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
 /// Digest recorded for a target that did not exist before the write.
 const MISSING_HASH: &str = "missing";
+/// Marker hash recorded for an existing directory target.
+const DIR_HASH: &str = "dir";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum WriteEntryKind {
+    #[default]
+    File,
+    Symlink,
+    Dir,
+}
+
+impl WriteEntryKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Symlink => "symlink",
+            Self::Dir => "dir",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RollbackState {
+    #[default]
+    Pending,
+    RollingBack,
+    RolledBack,
+    NotReplaced,
+    Conflict,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WriteJournalData {
     version: u32,
     entries: Vec<WriteJournalEntry>,
+    #[serde(default)]
+    rollback_in_progress: bool,
+    #[serde(default)]
+    rolled_back: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WriteJournalEntry {
+    #[serde(default)]
+    kind: WriteEntryKind,
     path: EncodedPath,
     /// `missing` when the target did not exist before the write; the saved copy
-    /// is then absent and recovery removes the created file.
+    /// is then absent and recovery removes the created file. For symlinks,
+    /// stores `symlink:<sha256>` or `missing`. For directories, stores `dir` or
+    /// `missing`.
     before_hash: String,
     after_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     before_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_symlink_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after_symlink_target: Option<String>,
+    /// Directories created by `fs.ensure_dir` in creation order (parent to
+    /// child). Rollback removes them in reverse order only when still empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    created_dirs: Vec<EncodedPath>,
     committed: bool,
+    #[serde(default)]
+    rollback_state: RollbackState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rollback_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2099,14 +2203,14 @@ struct WriteJournalEnvelopeRef<'a> {
 }
 
 /// A private directory holding `writes.json` and one saved copy per replaced
-/// existing file. The journal is updated before and after each replacement, so
+/// existing file. The journal is updated before and after each mutation, so
 /// recovery sees the state the last successful update recorded.
 pub(super) struct WriteJournal {
     directory: PathBuf,
     data: WriteJournalData,
 }
 
-/// What recovery did with one journaled target.
+/// What uncommitted-only crash recovery (`recover_writes`) did with one target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum WriteRecovery {
     /// The recorded replacement was on disk without its commit mark, and the
@@ -2122,12 +2226,56 @@ pub(super) enum WriteRecovery {
     Conflict(String),
 }
 
+/// What full workflow rollback (`rollback_journal`) did with one entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WriteRollbackOutcome {
+    /// The target was restored to its pre-image (or created file/link/dir removed).
+    RolledBack,
+    /// The target already held its pre-image and was never replaced.
+    NotReplaced,
+    /// The entry had already been rolled back on an earlier recovery pass.
+    AlreadyRolledBack,
+    /// The target diverged externally or could not be restored safely.
+    Conflict(String),
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct WriteRollbackEntryReport {
+    pub(super) index: usize,
+    pub(super) kind: WriteEntryKind,
+    pub(super) path: PathBuf,
+    pub(super) outcome: WriteRollbackOutcome,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct WriteRollbackReport {
+    pub(super) status: &'static str,
+    pub(super) force: bool,
+    pub(super) entries: Vec<WriteRollbackEntryReport>,
+}
+
+/// Parse an optional `journal_path` string argument and resolve it against `cwd`.
+pub(super) fn optional_journal_path(
+    args: &Map<String, Value>,
+    cwd: &Path,
+) -> Result<Option<PathBuf>, AppletError> {
+    let Some(value) = args.get("journal_path") else {
+        return Ok(None);
+    };
+    let text = value
+        .as_str()
+        .ok_or_else(|| invalid("args.journal_path must be a string"))?;
+    if text.is_empty() || text.contains('\0') {
+        return Err(invalid(
+            "args.journal_path must be nonempty and contain no NUL",
+        ));
+    }
+    journal_path(text, cwd).map(Some)
+}
+
 impl WriteJournal {
     /// Creates a new private journal directory. An existing directory is
     /// refused, so a stale journal is never overwritten.
-    // Start-up wiring of the journal and recovery is NEEDS under #393; until
-    // then only the tests and the explicit callers use these.
-    #[allow(dead_code)]
     pub(super) fn create(
         directory: &Path,
         context: &ExecutionContext<'_>,
@@ -2155,10 +2303,56 @@ impl WriteJournal {
             data: WriteJournalData {
                 version: WRITE_JOURNAL_VERSION,
                 entries: Vec::new(),
+                rollback_in_progress: false,
+                rolled_back: false,
             },
         };
         journal.persist(context)?;
         Ok(journal)
+    }
+
+    /// Opens an existing write journal for appending new forward entries.
+    /// Refuses while a rollback is in progress or has already completed.
+    pub(super) fn open(
+        directory: &Path,
+        context: &ExecutionContext<'_>,
+    ) -> Result<Self, AppletError> {
+        validate_journal_directory(directory)?;
+        let data = read_write_journal(directory, context)?;
+        if data.rollback_in_progress || data.rolled_back {
+            return Err(failed(
+                "rollback_pending",
+                format!(
+                    "write journal {} has a pending or completed rollback; forward writes are refused",
+                    directory.display()
+                ),
+            ));
+        }
+        Ok(Self {
+            directory: directory.to_path_buf(),
+            data,
+        })
+    }
+
+    /// Opens an existing write journal or creates a new private one if absent.
+    pub(super) fn open_or_create(
+        directory: &Path,
+        context: &ExecutionContext<'_>,
+    ) -> Result<Self, AppletError> {
+        match fs::symlink_metadata(directory) {
+            Ok(_) => Self::open(directory, context),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match Self::create(directory, context) {
+                    Ok(journal) => Ok(journal),
+                    Err(error) if error.code == "journal_exists" => Self::open(directory, context),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(super::io_error(
+                error,
+                format!("checking write journal {}", directory.display()),
+            )),
+        }
     }
 
     /// Replaces `path` with `content` through the journal. The caller holds the
@@ -2173,7 +2367,8 @@ impl WriteJournal {
         mode: Option<u32>,
         context: &ExecutionContext<'_>,
     ) -> Result<(), AppletError> {
-        let index = self.record(path, content, expected_hash, context)?;
+        let after_mode = (permission_policy == "exact").then_some(mode).flatten();
+        let index = self.record_with_mode(path, content, expected_hash, after_mode, context)?;
         filesystem::atomic_replace_locked(
             path,
             content,
@@ -2189,11 +2384,48 @@ impl WriteJournal {
     /// Records the target, its previous digest and a saved copy of its previous
     /// content, and publishes the entry before the replacement starts. Returns
     /// the entry index for `commit`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn record(
         &mut self,
         path: &Path,
         after: &[u8],
         expected_hash: &str,
+        context: &ExecutionContext<'_>,
+    ) -> Result<usize, AppletError> {
+        self.record_with_mode(path, after, expected_hash, None, context)
+    }
+
+    /// Records a regular file replacement along with its requested post-image
+    /// Unix mode, publishing the entry and pre-image blob before mutation.
+    pub(super) fn record_with_mode(
+        &mut self,
+        path: &Path,
+        after: &[u8],
+        expected_hash: &str,
+        after_mode: Option<u32>,
+        context: &ExecutionContext<'_>,
+    ) -> Result<usize, AppletError> {
+        let after_hash = digest_with_context(after, context)?;
+        self.record_file_entry(path, &after_hash, expected_hash, after_mode, context)
+    }
+
+    /// Records a regular file removal, saving the pre-image blob and mode with
+    /// `after_hash = "missing"`.
+    pub(super) fn record_removal(
+        &mut self,
+        path: &Path,
+        expected_hash: &str,
+        context: &ExecutionContext<'_>,
+    ) -> Result<usize, AppletError> {
+        self.record_file_entry(path, MISSING_HASH, expected_hash, None, context)
+    }
+
+    fn record_file_entry(
+        &mut self,
+        path: &Path,
+        after_hash: &str,
+        expected_hash: &str,
+        after_mode: Option<u32>,
         context: &ExecutionContext<'_>,
     ) -> Result<usize, AppletError> {
         context.checkpoint()?;
@@ -2224,13 +2456,108 @@ impl WriteJournal {
         if let Some((bytes, _)) = &before {
             write_private_new(&self.directory.join(blob_name(index)), bytes, context)?;
         }
-        let after_hash = digest_with_context(after, context)?;
         self.data.entries.push(WriteJournalEntry {
+            kind: WriteEntryKind::File,
             path: EncodedPath::from_path(&target),
             before_hash,
-            after_hash,
+            after_hash: after_hash.to_owned(),
             before_mode,
+            after_mode,
+            before_symlink_target: None,
+            after_symlink_target: None,
+            created_dirs: Vec::new(),
             committed: false,
+            rollback_state: RollbackState::Pending,
+            rollback_error: None,
+        });
+        self.persist(context)?;
+        Ok(index)
+    }
+
+    /// Records a symlink creation or replacement before mutating the link path.
+    /// Does not follow the symlink itself.
+    pub(super) fn record_symlink(
+        &mut self,
+        link: &Path,
+        before_target: Option<&str>,
+        after_target: &str,
+        context: &ExecutionContext<'_>,
+    ) -> Result<usize, AppletError> {
+        context.checkpoint()?;
+        let target_path = journal_link_or_dir_path(link)?;
+        let index = self.data.entries.len();
+        if index >= MAX_WRITE_JOURNAL_ENTRIES {
+            return Err(invalid(format!(
+                "write journal is limited to {MAX_WRITE_JOURNAL_ENTRIES} entries"
+            )));
+        }
+        let before_hash = match before_target {
+            Some(prev) => symlink_target_hash(Path::new(prev), context)?,
+            None => MISSING_HASH.to_owned(),
+        };
+        let after_hash = symlink_target_hash(Path::new(after_target), context)?;
+        self.data.entries.push(WriteJournalEntry {
+            kind: WriteEntryKind::Symlink,
+            path: EncodedPath::from_path(&target_path),
+            before_hash,
+            after_hash,
+            before_mode: None,
+            after_mode: None,
+            before_symlink_target: before_target.map(str::to_owned),
+            after_symlink_target: Some(after_target.to_owned()),
+            created_dirs: Vec::new(),
+            committed: false,
+            rollback_state: RollbackState::Pending,
+            rollback_error: None,
+        });
+        self.persist(context)?;
+        Ok(index)
+    }
+
+    /// Records a directory creation or permission update before mutating disk.
+    /// `created_dirs` lists newly created directories in creation order
+    /// (parent to child).
+    pub(super) fn record_dir(
+        &mut self,
+        dir: &Path,
+        created_dirs: &[PathBuf],
+        before_mode: Option<u32>,
+        after_mode: Option<u32>,
+        context: &ExecutionContext<'_>,
+    ) -> Result<usize, AppletError> {
+        context.checkpoint()?;
+        let target_path = match created_dirs.last() {
+            Some(deepest) => deepest.clone(),
+            None => journal_link_or_dir_path(dir)?,
+        };
+        let index = self.data.entries.len();
+        if index >= MAX_WRITE_JOURNAL_ENTRIES {
+            return Err(invalid(format!(
+                "write journal is limited to {MAX_WRITE_JOURNAL_ENTRIES} entries"
+            )));
+        }
+        let before_hash = if created_dirs.is_empty() {
+            DIR_HASH.to_owned()
+        } else {
+            MISSING_HASH.to_owned()
+        };
+        let encoded_dirs = created_dirs
+            .iter()
+            .map(|p| EncodedPath::from_path(p))
+            .collect();
+        self.data.entries.push(WriteJournalEntry {
+            kind: WriteEntryKind::Dir,
+            path: EncodedPath::from_path(&target_path),
+            before_hash,
+            after_hash: DIR_HASH.to_owned(),
+            before_mode,
+            after_mode,
+            before_symlink_target: None,
+            after_symlink_target: None,
+            created_dirs: encoded_dirs,
+            committed: false,
+            rollback_state: RollbackState::Pending,
+            rollback_error: None,
         });
         self.persist(context)?;
         Ok(index)
@@ -2254,61 +2581,811 @@ impl WriteJournal {
     /// Publishes the journal with the same temporary, rename and directory-sync
     /// sequence as the multi-file journal.
     fn persist(&self, context: &ExecutionContext<'_>) -> Result<(), AppletError> {
-        context.checkpoint()?;
-        let data_bytes = serde_json::to_vec(&self.data)
-            .map_err(|error| failed("journal_error", format!("encoding write journal: {error}")))?;
-        let checksum = digest_with_context(&data_bytes, context)?;
-        let bytes = serde_json::to_vec(&WriteJournalEnvelopeRef {
-            checksum,
-            data: &self.data,
-        })
+        let lock = self.directory.join(WRITE_JOURNAL_LOCK);
+        filesystem::with_path_lock(
+            &lock,
+            Duration::from_millis(DEFAULT_LOCK_TIMEOUT_MS),
+            context,
+            || persist_write_journal(&self.directory, &self.data, context),
+        )
+    }
+}
+
+fn persist_write_journal(
+    directory: &Path,
+    data: &WriteJournalData,
+    context: &ExecutionContext<'_>,
+) -> Result<(), AppletError> {
+    context.checkpoint()?;
+    let data_bytes = serde_json::to_vec(data)
         .map_err(|error| failed("journal_error", format!("encoding write journal: {error}")))?;
-        if bytes.len() > MAX_WRITE_JOURNAL_BYTES {
-            return Err(failed(
-                "journal_error",
-                "write journal exceeds its size limit",
-            ));
-        }
-        let final_path = self.directory.join(WRITE_JOURNAL_FILE);
-        let temporary = self.directory.join(format!(
-            ".writes.{}.{}.tmp",
-            std::process::id(),
-            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    let checksum = digest_with_context(&data_bytes, context)?;
+    let bytes = serde_json::to_vec(&WriteJournalEnvelopeRef { checksum, data })
+        .map_err(|error| failed("journal_error", format!("encoding write journal: {error}")))?;
+    if bytes.len() > MAX_WRITE_JOURNAL_BYTES {
+        return Err(failed(
+            "journal_error",
+            "write journal exceeds its size limit",
         ));
-        write_private_new(&temporary, &bytes, context).inspect_err(|_error| {
-            let _ = fs::remove_file(&temporary);
-        })?;
-        context.checkpoint()?;
-        if let Err(error) = crate::platform::replace_file(&temporary, &final_path) {
-            if error.published {
-                return Err(failed(
-                    "uncertain_effect",
-                    format!(
-                        "write journal {} was published but its directory entry may not be on disk: {}",
-                        final_path.display(),
-                        error.error
-                    ),
-                ));
-            }
-            let _ = fs::remove_file(&temporary);
+    }
+    let final_path = directory.join(WRITE_JOURNAL_FILE);
+    let temporary = directory.join(format!(
+        ".writes.{}.{}.tmp",
+        std::process::id(),
+        TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    write_private_new(&temporary, &bytes, context).inspect_err(|_error| {
+        let _ = fs::remove_file(&temporary);
+    })?;
+    context.checkpoint()?;
+    if let Err(error) = crate::platform::replace_file(&temporary, &final_path) {
+        if error.published {
             return Err(failed(
                 "uncertain_effect",
                 format!(
-                    "could not publish write journal {}: {}",
+                    "write journal {} was published but its directory entry may not be on disk: {}",
                     final_path.display(),
                     error.error
                 ),
             ));
         }
+        let _ = fs::remove_file(&temporary);
+        return Err(failed(
+            "uncertain_effect",
+            format!(
+                "could not publish write journal {}: {}",
+                final_path.display(),
+                error.error
+            ),
+        ));
+    }
+    context.checkpoint()?;
+    sync_directory(directory).map_err(|error| {
+        failed(
+            "uncertain_effect",
+            format!("write journal update was published but directory sync failed: {error}"),
+        )
+    })?;
+    context.checkpoint()?;
+    Ok(())
+}
+
+fn persist_entry_rollback_state(
+    directory: &Path,
+    data: &mut WriteJournalData,
+    index: usize,
+    state: RollbackState,
+    error: Option<String>,
+    context: &ExecutionContext<'_>,
+) -> Result<(), AppletError> {
+    let lock = directory.join(WRITE_JOURNAL_LOCK);
+    filesystem::with_path_lock(
+        &lock,
+        Duration::from_millis(DEFAULT_LOCK_TIMEOUT_MS),
+        context,
+        || {
+            data.entries[index].rollback_state = state;
+            data.entries[index].rollback_error = error;
+            persist_write_journal(directory, data, context)
+        },
+    )
+}
+
+/// Computes the missing directories that `fs::create_dir_all(path)` will
+/// create, in creation order (parent to child), anchored at the canonical
+/// deepest existing ancestor.
+pub(super) fn missing_dirs_canonical(path: &Path) -> Result<Vec<PathBuf>, AppletError> {
+    let mut missing_names = Vec::new();
+    let mut cursor = path;
+    loop {
+        if cursor.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(cursor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = cursor.file_name() {
+                    missing_names.push(name.to_os_string());
+                }
+                match cursor.parent() {
+                    Some(parent) if parent != cursor => cursor = parent,
+                    _ => break,
+                }
+            }
+            Err(error) => {
+                return Err(super::io_error(
+                    error,
+                    format!("checking {}", cursor.display()),
+                ));
+            }
+        }
+    }
+    if missing_names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let anchor = if cursor.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        cursor
+    };
+    let mut current = fs::canonicalize(anchor)
+        .map_err(|error| super::io_error(error, format!("resolving {}", anchor.display())))?;
+    let mut result = Vec::with_capacity(missing_names.len());
+    for name in missing_names.into_iter().rev() {
+        current = current.join(name);
+        result.push(current.clone());
+    }
+    Ok(result)
+}
+
+/// Rolls back all recorded entries (both committed and uncommitted) in strict
+/// reverse order, persisting per-entry progress so rollback itself is
+/// crash-resumable and never repeats a completed restore.
+///
+/// Unless `force` is `true`, entries whose current on-disk state matches
+/// neither the recorded post-image nor pre-image are left untouched and
+/// reported as conflicts. Non-empty directories are never recursively deleted.
+pub(super) fn rollback_journal(
+    directory: &Path,
+    force: bool,
+    context: &ExecutionContext<'_>,
+) -> Result<WriteRollbackReport, AppletError> {
+    context.checkpoint()?;
+    validate_journal_directory(directory)?;
+    let mut data = read_write_journal(directory, context)?;
+    let lock = directory.join(WRITE_JOURNAL_LOCK);
+    filesystem::with_path_lock(
+        &lock,
+        Duration::from_millis(DEFAULT_LOCK_TIMEOUT_MS),
+        context,
+        || {
+            data.rollback_in_progress = true;
+            data.rolled_back = false;
+            persist_write_journal(directory, &data, context)
+        },
+    )?;
+
+    let mut report_entries = Vec::with_capacity(data.entries.len());
+    let mut conflict_count = 0usize;
+
+    for index in (0..data.entries.len()).rev() {
         context.checkpoint()?;
-        sync_directory(&self.directory).map_err(|error| {
-            failed(
-                "uncertain_effect",
-                format!("write journal update was published but directory sync failed: {error}"),
-            )
-        })?;
-        context.checkpoint()?;
-        Ok(())
+        let entry = data.entries[index].clone();
+        let path = entry.path.to_path()?;
+        if matches!(
+            entry.rollback_state,
+            RollbackState::RolledBack | RollbackState::NotReplaced
+        ) {
+            report_entries.push(WriteRollbackEntryReport {
+                index,
+                kind: entry.kind,
+                path,
+                outcome: WriteRollbackOutcome::AlreadyRolledBack,
+            });
+            continue;
+        }
+
+        let outcome = match entry.kind {
+            WriteEntryKind::File => {
+                let target_lock = filesystem::default_lock_path(&path)?;
+                let result = filesystem::with_path_lock(
+                    &target_lock,
+                    Duration::from_millis(DEFAULT_LOCK_TIMEOUT_MS),
+                    context,
+                    || {
+                        rollback_file_entry(
+                            directory, &mut data, index, &entry, &path, force, context,
+                        )
+                    },
+                );
+                match result {
+                    Ok(outcome) => outcome,
+                    Err(error) => WriteRollbackOutcome::Conflict(format!(
+                        "could not roll back {}: {}",
+                        path.display(),
+                        error.message
+                    )),
+                }
+            }
+            WriteEntryKind::Symlink => {
+                let target_lock = filesystem::default_lock_path(&path)?;
+                let result = filesystem::with_path_lock(
+                    &target_lock,
+                    Duration::from_millis(DEFAULT_LOCK_TIMEOUT_MS),
+                    context,
+                    || {
+                        rollback_symlink_entry(
+                            directory, &mut data, index, &entry, &path, force, context,
+                        )
+                    },
+                );
+                match result {
+                    Ok(outcome) => outcome,
+                    Err(error) => WriteRollbackOutcome::Conflict(format!(
+                        "could not roll back symlink {}: {}",
+                        path.display(),
+                        error.message
+                    )),
+                }
+            }
+            WriteEntryKind::Dir => {
+                match rollback_dir_entry(directory, &mut data, index, &entry, &path, force, context)
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => WriteRollbackOutcome::Conflict(format!(
+                        "could not roll back directory {}: {}",
+                        path.display(),
+                        error.message
+                    )),
+                }
+            }
+        };
+
+        match &outcome {
+            WriteRollbackOutcome::RolledBack => {
+                persist_entry_rollback_state(
+                    directory,
+                    &mut data,
+                    index,
+                    RollbackState::RolledBack,
+                    None,
+                    context,
+                )?;
+            }
+            WriteRollbackOutcome::NotReplaced => {
+                persist_entry_rollback_state(
+                    directory,
+                    &mut data,
+                    index,
+                    RollbackState::NotReplaced,
+                    None,
+                    context,
+                )?;
+            }
+            WriteRollbackOutcome::Conflict(message) => {
+                conflict_count += 1;
+                persist_entry_rollback_state(
+                    directory,
+                    &mut data,
+                    index,
+                    RollbackState::Conflict,
+                    Some(message.clone()),
+                    context,
+                )?;
+            }
+            WriteRollbackOutcome::AlreadyRolledBack => {}
+        }
+
+        report_entries.push(WriteRollbackEntryReport {
+            index,
+            kind: entry.kind,
+            path,
+            outcome,
+        });
+    }
+
+    filesystem::with_path_lock(
+        &lock,
+        Duration::from_millis(DEFAULT_LOCK_TIMEOUT_MS),
+        context,
+        || {
+            if conflict_count == 0 {
+                data.rollback_in_progress = false;
+                data.rolled_back = true;
+            } else {
+                data.rollback_in_progress = true;
+                data.rolled_back = false;
+            }
+            persist_write_journal(directory, &data, context)
+        },
+    )?;
+
+    Ok(WriteRollbackReport {
+        status: if conflict_count == 0 {
+            "rolled_back"
+        } else {
+            "partial"
+        },
+        force,
+        entries: report_entries,
+    })
+}
+
+fn write_rollback_receipt(directory: &Path, report: &WriteRollbackReport) -> Value {
+    let mut rolled_back_count = 0usize;
+    let mut not_replaced_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut conflict_count = 0usize;
+    let entries: Vec<Value> = report
+        .entries
+        .iter()
+        .map(|entry| {
+            let (status, error) = match &entry.outcome {
+                WriteRollbackOutcome::RolledBack => {
+                    rolled_back_count += 1;
+                    ("rolled_back", Value::Null)
+                }
+                WriteRollbackOutcome::NotReplaced => {
+                    not_replaced_count += 1;
+                    ("not_replaced", Value::Null)
+                }
+                WriteRollbackOutcome::AlreadyRolledBack => {
+                    skipped_count += 1;
+                    ("skipped", Value::Null)
+                }
+                WriteRollbackOutcome::Conflict(message) => {
+                    conflict_count += 1;
+                    ("conflict", Value::String(message.clone()))
+                }
+            };
+            serde_json::json!({
+                "index": entry.index,
+                "kind": entry.kind.as_str(),
+                "path": entry.path.to_string_lossy(),
+                "status": status,
+                "error": error,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "status": report.status,
+        "journal": directory.to_string_lossy(),
+        "force": report.force,
+        "rolled_back_count": rolled_back_count,
+        "not_replaced_count": not_replaced_count,
+        "skipped_count": skipped_count,
+        "conflict_count": conflict_count,
+        "entries": entries,
+    })
+}
+
+fn rollback_file_entry(
+    directory: &Path,
+    data: &mut WriteJournalData,
+    index: usize,
+    entry: &WriteJournalEntry,
+    path: &Path,
+    force: bool,
+    context: &ExecutionContext<'_>,
+) -> Result<WriteRollbackOutcome, AppletError> {
+    context.checkpoint()?;
+    let current = match read_current_target_with_mode(path, context) {
+        Ok(current) => current,
+        Err(error) => {
+            return Ok(WriteRollbackOutcome::Conflict(format!(
+                "cannot classify {}: {}",
+                path.display(),
+                error.message
+            )));
+        }
+    };
+    let observed_hash = match &current {
+        Some((bytes, _)) => digest_with_context(bytes, context)?,
+        None => MISSING_HASH.to_owned(),
+    };
+    let observed_mode = current.as_ref().and_then(|(_, mode)| *mode);
+
+    // Mode-only update where content before and after are identical.
+    if entry.before_hash == entry.after_hash {
+        if observed_hash != entry.before_hash && !force {
+            return Ok(WriteRollbackOutcome::Conflict(format!(
+                "{} content changed externally; left in place",
+                path.display()
+            )));
+        }
+        if observed_hash == MISSING_HASH {
+            return Ok(WriteRollbackOutcome::Conflict(format!(
+                "{} is missing; cannot restore permissions",
+                path.display()
+            )));
+        }
+        if observed_mode == entry.before_mode {
+            return Ok(if entry.rollback_state == RollbackState::RollingBack {
+                WriteRollbackOutcome::RolledBack
+            } else {
+                WriteRollbackOutcome::NotReplaced
+            });
+        }
+        if !force && entry.after_mode.is_some() && observed_mode != entry.after_mode {
+            return Ok(WriteRollbackOutcome::Conflict(format!(
+                "{} permissions changed externally; left in place",
+                path.display()
+            )));
+        }
+        persist_entry_rollback_state(
+            directory,
+            data,
+            index,
+            RollbackState::RollingBack,
+            None,
+            context,
+        )?;
+        if observed_hash != entry.before_hash {
+            let before = read_write_blob(directory, index, &entry.before_hash, context)?;
+            let (policy, mode) = entry
+                .before_mode
+                .map(|mode| ("exact", Some(mode)))
+                .unwrap_or(("preserve", None));
+            filesystem::atomic_replace_locked(
+                path,
+                &before,
+                &observed_hash,
+                "preserve",
+                policy,
+                mode,
+                context,
+            )?;
+        } else {
+            restore_journaled_mode(path, entry.before_mode, context)?;
+        }
+        return Ok(WriteRollbackOutcome::RolledBack);
+    }
+
+    if observed_hash == entry.before_hash {
+        if entry.rollback_state == RollbackState::RollingBack {
+            if entry.before_hash != MISSING_HASH
+                && entry.before_mode.is_some()
+                && observed_mode != entry.before_mode
+            {
+                restore_journaled_mode(path, entry.before_mode, context)?;
+            }
+            return Ok(WriteRollbackOutcome::RolledBack);
+        }
+        return Ok(WriteRollbackOutcome::NotReplaced);
+    }
+    if observed_hash != entry.after_hash && !force {
+        return Ok(WriteRollbackOutcome::Conflict(format!(
+            "{} matches neither the journaled previous nor replacement content; left in place",
+            path.display()
+        )));
+    }
+    persist_entry_rollback_state(
+        directory,
+        data,
+        index,
+        RollbackState::RollingBack,
+        None,
+        context,
+    )?;
+    if entry.before_hash == MISSING_HASH {
+        remove_locked(path, &observed_hash, context)?;
+    } else {
+        let before = read_write_blob(directory, index, &entry.before_hash, context)?;
+        let (policy, mode) = entry
+            .before_mode
+            .map(|mode| ("exact", Some(mode)))
+            .unwrap_or(("preserve", None));
+        filesystem::atomic_replace_locked(
+            path,
+            &before,
+            &observed_hash,
+            "preserve",
+            policy,
+            mode,
+            context,
+        )?;
+    }
+    let restored = match read_current_target_with_mode(path, context)? {
+        Some((bytes, mode)) => (digest_with_context(&bytes, context)?, mode),
+        None => (MISSING_HASH.to_owned(), None),
+    };
+    if restored.0 != entry.before_hash {
+        return Ok(WriteRollbackOutcome::Conflict(format!(
+            "{} did not return to its journaled previous content after restore",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if entry.before_hash != MISSING_HASH
+        && entry.before_mode.is_some()
+        && restored.1 != entry.before_mode
+    {
+        restore_journaled_mode(path, entry.before_mode, context)?;
+    }
+    Ok(WriteRollbackOutcome::RolledBack)
+}
+
+fn rollback_symlink_entry(
+    directory: &Path,
+    data: &mut WriteJournalData,
+    index: usize,
+    entry: &WriteJournalEntry,
+    path: &Path,
+    force: bool,
+    context: &ExecutionContext<'_>,
+) -> Result<WriteRollbackOutcome, AppletError> {
+    context.checkpoint()?;
+    let observed_hash = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let current_target = fs::read_link(path).map_err(|error| {
+                super::io_error(error, format!("reading symlink {}", path.display()))
+            })?;
+            symlink_target_hash(&current_target, context)?
+        }
+        Ok(_) => {
+            return Ok(WriteRollbackOutcome::Conflict(format!(
+                "{} is no longer a symbolic link; left in place",
+                path.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => MISSING_HASH.to_owned(),
+        Err(error) => {
+            return Err(super::io_error(
+                error,
+                format!("checking symlink {}", path.display()),
+            ));
+        }
+    };
+
+    if observed_hash == entry.before_hash {
+        return Ok(if entry.rollback_state == RollbackState::RollingBack {
+            WriteRollbackOutcome::RolledBack
+        } else {
+            WriteRollbackOutcome::NotReplaced
+        });
+    }
+    if observed_hash != entry.after_hash && !force {
+        return Ok(WriteRollbackOutcome::Conflict(format!(
+            "symlink {} target changed externally; left in place",
+            path.display()
+        )));
+    }
+
+    persist_entry_rollback_state(
+        directory,
+        data,
+        index,
+        RollbackState::RollingBack,
+        None,
+        context,
+    )?;
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    match entry.before_symlink_target.as_deref() {
+        None => {
+            if observed_hash != MISSING_HASH {
+                remove_symlink_for_rollback(path)?;
+                sync_directory(parent).map_err(|error| {
+                    failed(
+                        "uncertain_effect",
+                        format!("symlink was removed but its parent could not be synced: {error}"),
+                    )
+                })?;
+            }
+            if fs::symlink_metadata(path).is_ok() {
+                return Ok(WriteRollbackOutcome::Conflict(format!(
+                    "symlink {} still exists after rollback removal",
+                    path.display()
+                )));
+            }
+        }
+        Some(prev_target) => {
+            let temp = temporary_symlink_path(path);
+            let mut cleanup = TempSymlinkCleanup(Some(temp.clone()));
+            create_symlink_for_rollback(prev_target, &temp, path)?;
+            fs::rename(&temp, path).map_err(|error| {
+                super::io_error(error, format!("restoring symlink {}", path.display()))
+            })?;
+            cleanup.0 = None;
+            sync_directory(parent).map_err(|error| {
+                failed(
+                    "uncertain_effect",
+                    format!("symlink was restored but its parent could not be synced: {error}"),
+                )
+            })?;
+            let restored = fs::read_link(path).map_err(|error| {
+                super::io_error(error, format!("verifying symlink {}", path.display()))
+            })?;
+            if symlink_target_hash(&restored, context)? != entry.before_hash {
+                return Ok(WriteRollbackOutcome::Conflict(format!(
+                    "symlink {} did not return to its recorded target after restore",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(WriteRollbackOutcome::RolledBack)
+}
+
+fn rollback_dir_entry(
+    directory: &Path,
+    data: &mut WriteJournalData,
+    index: usize,
+    entry: &WriteJournalEntry,
+    path: &Path,
+    force: bool,
+    context: &ExecutionContext<'_>,
+) -> Result<WriteRollbackOutcome, AppletError> {
+    context.checkpoint()?;
+    if entry.before_hash == MISSING_HASH {
+        if entry.created_dirs.is_empty() {
+            return Ok(WriteRollbackOutcome::NotReplaced);
+        }
+        let mut dirs = Vec::with_capacity(entry.created_dirs.len());
+        for encoded in &entry.created_dirs {
+            dirs.push(encoded.to_path()?);
+        }
+        let mut any_exists = false;
+        for dir in &dirs {
+            match fs::symlink_metadata(dir) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    any_exists = true;
+                }
+                Ok(_) => {
+                    return Ok(WriteRollbackOutcome::Conflict(format!(
+                        "{} is no longer a real directory; left in place",
+                        dir.display()
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(super::io_error(
+                        error,
+                        format!("checking directory {}", dir.display()),
+                    ));
+                }
+            }
+        }
+        if !any_exists {
+            return Ok(if entry.rollback_state == RollbackState::RollingBack {
+                WriteRollbackOutcome::RolledBack
+            } else {
+                WriteRollbackOutcome::NotReplaced
+            });
+        }
+
+        persist_entry_rollback_state(
+            directory,
+            data,
+            index,
+            RollbackState::RollingBack,
+            None,
+            context,
+        )?;
+        for dir in dirs.into_iter().rev() {
+            context.checkpoint()?;
+            match fs::symlink_metadata(&dir) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Ok(WriteRollbackOutcome::Conflict(format!(
+                        "{} is no longer a real directory; left in place",
+                        dir.display()
+                    )));
+                }
+                Err(error) => {
+                    return Err(super::io_error(
+                        error,
+                        format!("checking directory {}", dir.display()),
+                    ));
+                }
+            }
+            if let Err(error) = fs::remove_dir(&dir) {
+                if is_dir_not_empty(&error) {
+                    // Clean up Execute's own advisory sibling lock files
+                    // (`.*.execute-applet.lock`) left by atomic writes inside a
+                    // directory created during this run, only if nothing else remains.
+                    let mut lock_files = Vec::new();
+                    let mut has_other = false;
+                    if let Ok(entries) = fs::read_dir(&dir) {
+                        for item in entries.flatten() {
+                            let name = item.file_name();
+                            let name_str = name.to_string_lossy();
+                            let is_internal_lock = name_str.starts_with('.')
+                                && name_str.ends_with(".execute-applet.lock")
+                                && item
+                                    .file_type()
+                                    .is_ok_and(|ft| ft.is_file() && !ft.is_symlink());
+                            if is_internal_lock {
+                                lock_files.push(item.path());
+                            } else {
+                                has_other = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !has_other && !lock_files.is_empty() {
+                        for lock_file in lock_files {
+                            let _ = fs::remove_file(lock_file);
+                        }
+                        if fs::remove_dir(&dir).is_ok() {
+                            let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+                            let _ = sync_directory(parent);
+                            continue;
+                        }
+                    }
+                    return Ok(WriteRollbackOutcome::Conflict(format!(
+                        "created directory {} is not empty; left in place",
+                        dir.display()
+                    )));
+                }
+                return Err(super::io_error(
+                    error,
+                    format!("removing created directory {}", dir.display()),
+                ));
+            }
+            let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+            sync_directory(parent).map_err(|error| {
+                failed(
+                    "uncertain_effect",
+                    format!("directory was removed but its parent could not be synced: {error}"),
+                )
+            })?;
+        }
+        return Ok(WriteRollbackOutcome::RolledBack);
+    }
+
+    // Existing directory whose permissions were updated.
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => metadata,
+        Ok(_) => {
+            return Ok(WriteRollbackOutcome::Conflict(format!(
+                "{} is no longer a real directory; left in place",
+                path.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WriteRollbackOutcome::Conflict(format!(
+                "directory {} is missing; cannot restore permissions",
+                path.display()
+            )));
+        }
+        Err(error) => {
+            return Err(super::io_error(
+                error,
+                format!("checking directory {}", path.display()),
+            ));
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        let current_mode = Some(metadata.mode() & 0o7777);
+        if current_mode == entry.before_mode {
+            return Ok(if entry.rollback_state == RollbackState::RollingBack {
+                WriteRollbackOutcome::RolledBack
+            } else {
+                WriteRollbackOutcome::NotReplaced
+            });
+        }
+        if !force && entry.after_mode.is_some() && current_mode != entry.after_mode {
+            return Ok(WriteRollbackOutcome::Conflict(format!(
+                "directory {} permissions changed externally; left in place",
+                path.display()
+            )));
+        }
+        if let Some(mode) = entry.before_mode {
+            persist_entry_rollback_state(
+                directory,
+                data,
+                index,
+                RollbackState::RollingBack,
+                None,
+                context,
+            )?;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|error| {
+                super::io_error(
+                    error,
+                    format!("restoring directory permissions {}", path.display()),
+                )
+            })?;
+            let restored = fs::symlink_metadata(path).map_err(|error| {
+                super::io_error(error, format!("verifying directory {}", path.display()))
+            })?;
+            if (restored.mode() & 0o7777) != mode {
+                return Ok(WriteRollbackOutcome::Conflict(format!(
+                    "directory {} permissions differ from recorded mode after restore",
+                    path.display()
+                )));
+            }
+            return Ok(WriteRollbackOutcome::RolledBack);
+        }
+        Ok(WriteRollbackOutcome::NotReplaced)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (metadata, force, directory, data, index);
+        Ok(WriteRollbackOutcome::NotReplaced)
     }
 }
 
@@ -2317,30 +3394,51 @@ impl WriteJournal {
 /// restore runs under the target's advisory lock and only when the current
 /// content is still the recorded replacement, so re-running recovery after a
 /// partial pass changes nothing that was already put back.
-// Start-up wiring is NEEDS under #393; see `WriteJournal::create`.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn recover_writes(
     directory: &Path,
     context: &ExecutionContext<'_>,
 ) -> Result<Vec<(PathBuf, WriteRecovery)>, AppletError> {
     context.checkpoint()?;
     validate_journal_directory(directory)?;
-    let data = read_write_journal(directory, context)?;
+    let mut data = read_write_journal(directory, context)?;
     let mut report = Vec::with_capacity(data.entries.len());
     for index in (0..data.entries.len()).rev() {
         context.checkpoint()?;
-        let entry = &data.entries[index];
+        let entry = data.entries[index].clone();
         let path = entry.path.to_path()?;
         let outcome = if entry.committed {
             WriteRecovery::Committed
         } else {
-            let lock = filesystem::default_lock_path(&path)?;
-            let locked = filesystem::with_path_lock(
-                &lock,
-                Duration::from_millis(DEFAULT_LOCK_TIMEOUT_MS),
-                context,
-                || restore_entry(directory, index, entry, &path, context),
-            );
+            let locked = match entry.kind {
+                WriteEntryKind::File => {
+                    let lock = filesystem::default_lock_path(&path)?;
+                    filesystem::with_path_lock(
+                        &lock,
+                        Duration::from_millis(DEFAULT_LOCK_TIMEOUT_MS),
+                        context,
+                        || restore_entry(directory, index, &entry, &path, context),
+                    )
+                }
+                WriteEntryKind::Symlink => {
+                    let lock = filesystem::default_lock_path(&path)?;
+                    filesystem::with_path_lock(
+                        &lock,
+                        Duration::from_millis(DEFAULT_LOCK_TIMEOUT_MS),
+                        context,
+                        || {
+                            rollback_symlink_entry(
+                                directory, &mut data, index, &entry, &path, false, context,
+                            )
+                            .map(rollback_to_write_recovery)
+                        },
+                    )
+                }
+                WriteEntryKind::Dir => {
+                    rollback_dir_entry(directory, &mut data, index, &entry, &path, false, context)
+                        .map(rollback_to_write_recovery)
+                }
+            };
             match locked {
                 Ok(outcome) => outcome,
                 Err(error) => WriteRecovery::Conflict(format!(
@@ -2354,6 +3452,17 @@ pub(super) fn recover_writes(
     }
     report.reverse();
     Ok(report)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn rollback_to_write_recovery(outcome: WriteRollbackOutcome) -> WriteRecovery {
+    match outcome {
+        WriteRollbackOutcome::RolledBack => WriteRecovery::Restored,
+        WriteRollbackOutcome::NotReplaced | WriteRollbackOutcome::AlreadyRolledBack => {
+            WriteRecovery::NotReplaced
+        }
+        WriteRollbackOutcome::Conflict(msg) => WriteRecovery::Conflict(msg),
+    }
 }
 
 fn restore_entry(
@@ -2459,6 +3568,16 @@ fn read_write_journal(
             "write journal has an unsupported version or entry count",
         ));
     }
+    for entry in &envelope.data.entries {
+        if entry.before_mode.is_some_and(|mode| mode > 0o7777)
+            || entry.after_mode.is_some_and(|mode| mode > 0o7777)
+        {
+            return Err(failed(
+                "journal_corrupt",
+                "write journal contains an invalid permission mode",
+            ));
+        }
+    }
     Ok(envelope.data)
 }
 
@@ -2487,6 +3606,130 @@ fn read_write_blob(
 
 fn blob_name(index: usize) -> String {
     format!("{index:04}.before")
+}
+
+fn symlink_target_hash(
+    target: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<String, AppletError> {
+    let bytes = os_str_bytes(target.as_os_str());
+    Ok(format!("symlink:{}", digest_with_context(&bytes, context)?))
+}
+
+fn os_str_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        value.as_bytes().to_vec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        value.encode_wide().flat_map(u16::to_le_bytes).collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        value.to_string_lossy().as_bytes().to_vec()
+    }
+}
+
+fn is_dir_not_empty(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::DirectoryNotEmpty {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(error.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST))
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn temporary_symlink_path(link: &Path) -> PathBuf {
+    let sequence = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let mut name = filesystem::sibling_prefix(link.file_name().unwrap_or_default());
+    name.push(format!(".{}.{sequence}.rb.tmp", std::process::id()));
+    link.with_file_name(name)
+}
+
+struct TempSymlinkCleanup(Option<PathBuf>);
+impl Drop for TempSymlinkCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn create_symlink_for_rollback(target: &str, at: &Path, link: &Path) -> Result<(), AppletError> {
+    #[cfg(unix)]
+    {
+        let _ = link;
+        std::os::unix::fs::symlink(target, at)
+            .map_err(|error| super::io_error(error, format!("creating symlink {}", at.display())))
+    }
+    #[cfg(windows)]
+    {
+        let resolved = if Path::new(target).is_absolute() {
+            PathBuf::from(target)
+        } else {
+            link.parent().unwrap_or(Path::new(".")).join(target)
+        };
+        let result = if resolved.is_dir() {
+            std::os::windows::fs::symlink_dir(target, at)
+        } else {
+            std::os::windows::fs::symlink_file(target, at)
+        };
+        result.map_err(|error| super::io_error(error, format!("creating symlink {}", at.display())))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, at, link);
+        Err(invalid("symbolic links are not supported on this platform"))
+    }
+}
+
+fn remove_symlink_for_rollback(path: &Path) -> Result<(), AppletError> {
+    #[cfg(windows)]
+    let result = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        let is_dir_link = fs::symlink_metadata(path)
+            .map(|m| m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0)
+            .unwrap_or(false);
+        if is_dir_link {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        }
+    };
+    #[cfg(not(windows))]
+    let result = fs::remove_file(path);
+    result.map_err(|error| super::io_error(error, format!("removing symlink {}", path.display())))
+}
+
+/// Canonical path of a symlink or directory entry without following the leaf
+/// symlink itself.
+fn journal_link_or_dir_path(path: &Path) -> Result<PathBuf, AppletError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| super::io_error(error, "getting current directory"))?
+            .join(path)
+    };
+    let Some(name) = abs.file_name() else {
+        return Ok(abs);
+    };
+    let parent = abs
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = fs::canonicalize(parent)
+        .map_err(|error| super::io_error(error, format!("resolving {}", parent.display())))?;
+    Ok(parent.join(name))
 }
 
 /// Canonical path of the target, so recovery addresses the same file the

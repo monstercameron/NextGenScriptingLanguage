@@ -315,3 +315,57 @@ jobs:
             target/cpu-variants-${{ matrix.arch }}/size-*.txt
           if-no-files-found: warn
           retention-days: 30
+
+  static-pie-cold-start:
+    name: Static-PIE cold-start comparison (#267)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install GNU time for per-child RSS measurement
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends time
+      - name: Build dynamic-glibc and static-PIE, verify ELF headers, and benchmark cold start
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="target/static-pie-bench"
+          mkdir -p "$OUT_DIR"
+
+          cargo build --locked --release --bin execute
+          cp target/release/execute "$OUT_DIR/execute-dynamic"
+
+          RUSTFLAGS='-C target-feature=+crt-static -C relocation-model=pie' \
+            cargo build --locked --release --bin execute
+          cp target/release/execute "$OUT_DIR/execute-static-pie"
+
+          python3 tools/static_pie_bench.py \
+            --dynamic "$OUT_DIR/execute-dynamic" \
+            --static-pie "$OUT_DIR/execute-static-pie" \
+            --manifest-dir manifests \
+            --runs 15 \
+            --warmup 2 \
+            --check \
+            --json-out "$OUT_DIR/static-pie-cold-start.json" \
+            --markdown-out "$OUT_DIR/static-pie-cold-start.md"
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "$OUT_DIR/static-pie-cold-start.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: codegen-static-pie-cold-start-${{ github.sha }}
+          path: |
+            target/static-pie-bench/*.json
+            target/static-pie-bench/*.md
+          if-no-files-found: warn
+          retention-days: 30

@@ -1,0 +1,210 @@
+name: Nightly build (unsigned)
+# Builds unsigned pre-release tarballs from green `main` on a daily schedule
+# (and on manual dispatch). Artifacts are workflow downloads only — they are
+# NOT signed with cosign, NOT OS code-signed or notarized, NOT published as
+# immutable `v*` GitHub Releases, and NOT intended for production use.
+on:
+  schedule:
+    - cron: '27 6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  verify-main:
+    name: Require green main CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      should_build: ${{ steps.gate.outputs.should_build }}
+      build_date: ${{ steps.gate.outputs.build_date }}
+      short_sha: ${{ steps.gate.outputs.short_sha }}
+    steps:
+      - name: Check native CI status for target commit
+        id: gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          build_date="$(date -u +%Y%m%d)"
+          short_sha="${TARGET_SHA:0:7}"
+          echo "build_date=${build_date}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            conclusion="$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${TARGET_SHA}&status=completed&per_page=20" \
+              --jq '[.workflow_runs[] | select(.conclusion != null)] | sort_by(.created_at) | last | .conclusion // "none"')"
+            if [[ "${conclusion}" != "success" ]]; then
+              echo "::warning::workflow_dispatch proceeding for ${short_sha} even though latest completed ci.yml conclusion is '${conclusion}'"
+              echo "Nightly build dispatched manually on \`${short_sha}\` (latest completed \`ci.yml\`: \`${conclusion}\`). Artifacts remain **unsigned and not for production**." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Nightly build dispatched manually on green \`${short_sha}\` (\`ci.yml\`: \`success\`)." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          conclusion="$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${TARGET_SHA}&branch=main&status=completed&per_page=20" \
+            --jq '[.workflow_runs[] | select(.event == "push" and .conclusion != null)] | sort_by(.created_at) | last | .conclusion // "none"')"
+          if [[ "${conclusion}" == "success" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "Green \`main\` commit \`${short_sha}\` passed \`ci.yml\`; proceeding with unsigned nightly build." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping scheduled nightly build: latest completed ci.yml push run on main for ${short_sha} is '${conclusion}' (expected 'success')"
+            echo "Skipped scheduled nightly build for \`${short_sha}\`: latest completed \`ci.yml\` push run on \`main\` is \`${conclusion}\` (requires \`success\`)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+  build:
+    name: Unsigned nightly (${{ matrix.label }})
+    needs: verify-main
+    if: needs.verify-main.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            label: linux-x64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            label: linux-arm64
+          - os: macos-15
+            target: aarch64-apple-darwin
+            label: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: 1.99.1
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: nightly-${{ matrix.target }}
+      - name: Install Linux static build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+      - name: Build nightly binaries with reproducible path settings
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          export RUSTFLAGS="--remap-path-prefix=$PWD=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup"
+          cargo build --locked --profile dist --features full --target "${BUILD_TARGET}" --bins
+      - name: Verify detached release manifest discovery
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        run: python3 tools/check_release_manifest_path.py "target/${BUILD_TARGET}/dist/execute"
+      - name: Package tarball archive
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        run: python3 tools/package.py --target "${BUILD_TARGET}" --binaries "target/${BUILD_TARGET}/dist"
+      - name: Smoke-test packaged archive
+        env:
+          BUILD_DATE: ${{ needs.verify-main.outputs.build_date }}
+          SHORT_SHA: ${{ needs.verify-main.outputs.short_sha }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(dist/*.tar.gz)
+          test "${#archives[@]}" -eq 1 || { echo "expected one .tar.gz archive, found ${#archives[@]}"; exit 1; }
+          archive="${archives[0]}"
+          python3 tools/package_smoke.py --archive "${archive}"
+          version="$(python3 tools/release.py version)"
+          mkdir -p nightly-out
+          cp "${archive}" "nightly-out/execute-${version}-nightly-${BUILD_DATE}-${SHORT_SHA}-${LABEL}.tar.gz"
+      - name: Upload per-target unsigned nightly tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-target-${{ matrix.label }}
+          path: nightly-out/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+  bundle:
+    name: Bundle unsigned nightly tarballs and SHA256SUMS
+    needs: [verify-main, build]
+    if: needs.verify-main.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nightly-target-*
+          path: nightly-dist
+          merge-multiple: true
+      - name: Label unsigned pre-release artifacts and write SHA256SUMS
+        env:
+          BUILD_DATE: ${{ needs.verify-main.outputs.build_date }}
+          SHORT_SHA: ${{ needs.verify-main.outputs.short_sha }}
+          FULL_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          version="$(python3 tools/release.py version)"
+          cat > nightly-dist/UNSIGNED-NIGHTLY-NOT-FOR-PRODUCTION.txt <<EOF
+          Execute unsigned nightly pre-release artifacts — NOT FOR PRODUCTION
+
+          Base Cargo.toml version: ${version}
+          Build date (UTC): ${BUILD_DATE}
+          Source commit: ${FULL_SHA}
+          Workflow run: ${RUN_URL}
+
+          These tarballs are automated nightly snapshots from main for early testing.
+          They are UNSIGNED and NOT FOR PRODUCTION:
+          - No Sigstore bundle (SHA256SUMS.sigstore.json) is produced.
+          - No Sigstore signature or GitHub Release attestation is attached.
+          - Binaries are not OS code-signed or notarized.
+          - SHA256SUMS provides integrity checking only, not authenticity.
+
+          For verified release candidates and releases, see docs/releases.md#cadence-and-channels.
+          EOF
+          cd nightly-dist
+          shopt -s nullglob
+          tarballs=(*.tar.gz)
+          test "${#tarballs[@]}" -eq 3 || { echo "expected 3 nightly tarballs, found ${#tarballs[@]}"; exit 1; }
+          sha256sum -- "${tarballs[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          {
+            echo "### Unsigned nightly build (${BUILD_DATE}, \`${SHORT_SHA}\`)"
+            echo ""
+            echo "**Warning:** These pre-release artifacts are **unsigned and not for production**."
+            echo "No Sigstore bundle, attestation, or OS code signature is attached."
+            echo ""
+            echo "\`SHA256SUMS\` (integrity only):"
+            echo '```text'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload unsigned nightly bundle (tarballs + SHA256SUMS)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-nightly-pre-release-${{ needs.verify-main.outputs.build_date }}-${{ needs.verify-main.outputs.short_sha }}
+          path: |
+            nightly-dist/*.tar.gz
+            nightly-dist/SHA256SUMS
+            nightly-dist/UNSIGNED-NIGHTLY-NOT-FOR-PRODUCTION.txt
+          if-no-files-found: error
+          retention-days: 14

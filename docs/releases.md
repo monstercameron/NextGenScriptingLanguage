@@ -193,11 +193,6 @@ Upgrades and compatibility:
 
 ## Cadence and channels
 
-No release cadence is stated. The repository sets no schedule and no rule for
-how often release candidates are cut. Tags are the only release trigger:
-`.github/workflows/release.yml` runs on a pushed `v*` tag and on manual
-dispatch, and a manual dispatch must select an existing tag.
-
 Current state, as of this section's last edit:
 
 - `main` is `0.9.0-rc.5` (`Cargo.toml`) and has no tag.
@@ -207,33 +202,100 @@ Current state, as of this section's last edit:
 - About 1,556 commits lie between `v0.9.0-rc.4` and `main`, and the
   `Unreleased` section of [CHANGELOG.md](../CHANGELOG.md) has 74 entries.
 
-Channels that exist today:
+### Release cadence
 
-- **Tagged releases.** Published on GitHub Releases after the workflow's
-  checks, package builds and signing steps pass (see
-  [Maintainer workflow](#maintainer-workflow)).
-- **Package validation.** The `packages.yml` workflow can be started by hand to
-  build the packages for a chosen ref. Its output is workflow run artifacts,
-  not a release.
+- **Bi-weekly release candidates (pre-1.0).** While Execute is pre-1.0, the
+  target cadence is a release candidate (`v0.X.Y-rc.N`) cut every two weeks from
+  green `main`. Candidates are built and verified through
+  [release.yml](../.github/workflows/release.yml) on pushed `v*` tags (manual
+  dispatch must also select an existing tag).
+- **On-demand patch releases.** Critical security fixes, data-loss or
+  checkpoint-recovery defects, and Tier 1 packaging regressions may be cut on
+  demand outside the bi-weekly schedule using `tools/release.py bump patch` or
+  an explicit candidate tag. Published versions are immutable; tags are never
+  moved or overwritten.
+- **Release gate.** In [release.yml](../.github/workflows/release.yml), the
+  `checks` job calls the reusable native checks in
+  [ci.yml](../.github/workflows/ci.yml), `build` needs `checks` and calls
+  [packages.yml](../.github/workflows/packages.yml), and `publish` needs
+  `build`. A failing check stops publication. The AUR templates under
+  `packaging/aur/` point at the existing tag `v0.9.0-rc.4`; `tools/aur.py`
+  renders their version and checksums.
+
+### Channels
+
+- **Tagged releases.** Immutable SemVer releases published on GitHub Releases
+  after the workflow's checks, package builds, SBOM generation, Sigstore
+  signing of `SHA256SUMS`, and build provenance pass (see
+  [Maintainer workflow](#maintainer-workflow) and
+  [Verifying a release](#verifying-a-release)).
+- **Automated nightly build channel (unsigned, not for production).**
+  [nightly.yml](../.github/workflows/nightly.yml) runs daily (`27 6 * * *` UTC)
+  and on `workflow_dispatch`. Scheduled runs proceed only when the latest
+  completed [ci.yml](../.github/workflows/ci.yml) push run on `main` for the
+  target commit succeeded (red or incomplete commits are skipped). It builds
+  static Linux musl x64/arm64 and macOS arm64 tarballs, verifies each archive
+  with `tools/package_smoke.py --archive`, generates integrity-only
+  `SHA256SUMS`, includes `UNSIGNED-NIGHTLY-NOT-FOR-PRODUCTION.txt`, and uploads
+  the bundle as **unsigned, not-for-production pre-release workflow
+  artifacts** (retained for 14 days). Nightly builds do **not** run `cosign`,
+  do **not** produce `SHA256SUMS.sigstore.json`, do **not** create an immutable
+  `v*` GitHub Release, and are **not** OS code-signed or notarized.
+- **Package validation.** The [packages.yml](../.github/workflows/packages.yml)
+  workflow can be started by hand to build the full multi-platform package
+  matrix for a chosen ref. Its output is workflow run artifacts, not a release.
 - **Nightly checks.** Several workflows run on a schedule (fuzzing, sanitizers,
   crash consistency, soak, flaky-test detection). They test the code and publish
   no installable build. [CONTRIBUTING.md](../CONTRIBUTING.md#continuous-integration-and-nightly-checks)
   lists them.
 
-No nightly build channel exists. A proposal to publish unsigned nightly builds
-from a green `main`, and to cut a release candidate every two weeks while the
-project is pre-1.0, has not been adopted. Treat it as a proposal only.
+### Exit criteria
 
-Gate: in `release.yml`, the `checks` job calls the reusable native checks in
-`ci.yml`, `build` needs `checks` and calls `packages.yml`, and `publish` needs
-`build`. A failing check stops publication. The AUR templates under
-`packaging/aur/` point at the existing tag `v0.9.0-rc.4`; `tools/aur.py`
-renders their version and checksums.
+#### From `rc` to `0.9.0`
 
-Exit criteria: none are stated. The move from release candidate to `0.9.0`,
-and from `0.9.0` to `1.0`, has no written criteria in the repository.
-[docs/stability.md](stability.md) records which compatibility decisions are
-still open before 1.0. It does not set release criteria.
+- All Tier 1 (Linux) checks in [ci.yml](../.github/workflows/ci.yml) pass on the
+  release commit, including `make check`, security checks, and release-contract
+  and workflow lint ([platforms.md](platforms.md)).
+- No open release-blocking regressions remain in Tier 1 core execution,
+  checkpoint recovery, or security boundaries tracked in
+  [production-readiness.md](production-readiness.md).
+- Full multi-platform package validation
+  ([packages.yml](../.github/workflows/packages.yml)) passes, including the
+  reproducible `x86_64` musl binary comparison, and the release attaches the
+  verified asset set (`SHA256SUMS`, `SHA256SUMS.sigstore.json`, and
+  `execute-0.9.0.cdx.json`) described in
+  [Verifying a release](#verifying-a-release).
+- [CHANGELOG.md](../CHANGELOG.md) and the release notes move shipped changes
+  out of `Unreleased`, call out known limits (including unsigned macOS/Windows
+  binaries and the Flatpak sandbox boundary), and match the versioned surfaces
+  in [stability.md](stability.md).
+- At least one bi-weekly release candidate cycle completes with no unresolved
+  regressions in the nightly checks that have passed on the candidate line (see
+  [production-readiness.md](production-readiness.md#ci-evidence-and-its-status)).
+
+#### From `0.9.0` to `1.0.0`
+
+- Every open compatibility decision in
+  [stability.md](stability.md#open-decisions-before-10) is resolved and
+  enforced, including deprecation notice windows, `Breaking` changelog
+  headings, `experimental` surface labeling, a published schema for
+  `execute.plan_diff/1`, and `$id` alignment for `execute.check/1`.
+- All acceptance gates for the declared 1.0 scope in
+  [production-readiness.md](production-readiness.md#ordered-acceptance-gates)
+  pass with retained evidence (command contracts, shell control, jobs and
+  terminal ownership, reuse and data, real Omarchy ports, live desktop
+  acceptance, safety/recovery, distribution, performance, and readability),
+  with any intentionally out-of-scope items stated explicitly.
+- Automated upgrade and downgrade tests covering checkpoints and `what-if.key`
+  across published releases run in CI (closing the gap noted in
+  [Uninstall and per-user state](#uninstall-and-per-user-state) and
+  [stability.md](stability.md#open-decisions-before-10)).
+- The versioned language, applet surface snapshot
+  (`tests/fixtures/applet-surface.json`), diagnostic codes, CLI flags, and
+  published JSON schemas satisfy the 1.0 guarantees in
+  [stability.md](stability.md#pre-10-vs-10-compatibility).
+- Scheduled nightly quality checks and the automated nightly build channel run
+  reliably with no open release-blocking failures.
 
 ## Maintainer workflow
 

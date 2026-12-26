@@ -225,6 +225,65 @@ pub(super) fn bind(
         .collect()
 }
 
+/// Compile a program's binding slot table and per-step slot annotations once
+/// before entering the execution loop.
+#[allow(dead_code)]
+pub(super) fn compile_program_slots(
+    program: &Program,
+) -> (std::sync::Arc<SlotTable>, Vec<StepSlots>) {
+    let table = std::sync::Arc::new(SlotTable::for_program(program));
+    let steps = table.compile_steps(&program.steps);
+    (table, steps)
+}
+
+/// Resolve and validate reusable-program arguments into a dense indexed
+/// [`BindingSlots`] frame using precomputed slot lookups against `parent`.
+#[allow(dead_code)]
+pub(super) fn bind_slots(
+    call: &Invocation,
+    inputs: &[InputDeclaration],
+    parent: &BindingSlots,
+    child_table: std::sync::Arc<SlotTable>,
+) -> Result<BindingSlots> {
+    let mut child = BindingSlots::with_table(child_table);
+    for input in inputs {
+        let value = match call.parameters.get(&input.name) {
+            Some(value) => parent.resolve(value)?,
+            None => input
+                .default
+                .clone()
+                .ok_or_else(|| anyhow!("missing program input {:?}", input.name))?,
+        };
+        input.validate_value(&value)?;
+        child.insert(&input.name, value);
+    }
+    Ok(child)
+}
+
+/// Resolve and validate reusable-program arguments from a `BTreeMap` parent
+/// frame into a dense indexed [`BindingSlots`] child frame.
+#[allow(dead_code)]
+pub(super) fn bind_slots_from_map(
+    call: &Invocation,
+    inputs: &[InputDeclaration],
+    parent: &BTreeMap<String, Value>,
+    child_table: std::sync::Arc<SlotTable>,
+) -> Result<BindingSlots> {
+    let mut child = BindingSlots::with_table(child_table);
+    for input in inputs {
+        let value = match call.parameters.get(&input.name) {
+            Some(value) => resolve(value, parent)?,
+            None => input
+                .default
+                .clone()
+                .ok_or_else(|| anyhow!("missing program input {:?}", input.name))?,
+        };
+        input.validate_value(&value)?;
+        child.insert(&input.name, value);
+    }
+    Ok(child)
+}
+
 pub(super) fn preflight(
     program: &Program,
     registry: &Registry,
@@ -909,6 +968,48 @@ mod tests {
                 candidate.as_ref().err().map(|error| format!("{error:#}"))
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bind_slots_matches_bind_for_references_defaults_and_errors() -> Result<()> {
+        let program = crate::parser::parse(
+            "define a program named greet\n  accept who as text\n  accept greeting as text with default \"hi\"\n  run \"printf\" with arguments [\"%s %s\", greeting, who]\nrun program greet with who name\n",
+        )?;
+        let (table, steps) = compile_program_slots(&program);
+        assert_eq!(steps.len(), program.steps.len());
+        let StepKind::CallProgram { call, inputs, .. } = &program.steps[0].kind else {
+            panic!("expected reusable program call");
+        };
+        let parent_map = BTreeMap::from([("name".to_owned(), Value::String("Ada".to_owned()))]);
+        let parent_slots =
+            BindingSlots::from_table_and_map(std::sync::Arc::clone(&table), parent_map.clone());
+        let child_table = std::sync::Arc::new(SlotTable::for_inputs_and_steps(inputs, &[]));
+        let expected = bind(call, inputs, &parent_map)?;
+        let from_slots = bind_slots(
+            call,
+            inputs,
+            &parent_slots,
+            std::sync::Arc::clone(&child_table),
+        )?;
+        let from_map = bind_slots_from_map(call, inputs, &parent_map, child_table)?;
+        assert_eq!(from_slots.to_btree_map(), expected);
+        assert_eq!(from_map.to_btree_map(), expected);
+        assert_eq!(from_slots, from_map);
+
+        let empty_slots = BindingSlots::with_table(table);
+        let empty_map = BTreeMap::new();
+        assert_eq!(
+            bind_slots(
+                call,
+                inputs,
+                &empty_slots,
+                std::sync::Arc::new(SlotTable::new())
+            )
+            .unwrap_err()
+            .to_string(),
+            bind(call, inputs, &empty_map).unwrap_err().to_string()
+        );
         Ok(())
     }
 

@@ -505,6 +505,56 @@ fn program_exit(
     })
 }
 
+/// Evaluate an exit or fail step's operands using precompiled dense slots,
+/// avoiding cloning text/scalar bindings on the hot path.
+#[allow(dead_code)]
+fn program_exit_slots(
+    kind: &StepKind,
+    slots: &BindingSlots,
+    step_slots: &StepSlots,
+) -> Result<Option<ProgramExit>> {
+    fn status(
+        value: &Value,
+        slots: &BindingSlots,
+        compiled: Option<CompiledSlot>,
+        minimum: i64,
+    ) -> Result<u8> {
+        let resolved = slots.resolve_borrowed_with_slot(value, compiled)?;
+        let Value::Integer(code) = resolved.as_ref() else {
+            bail!("exit status must be an integer");
+        };
+        u8::try_from(*code)
+            .ok()
+            .filter(|code| i64::from(*code) >= minimum)
+            .with_context(|| {
+                format!("exit status must be between {minimum} and 255, received {code}")
+            })
+    }
+    Ok(match kind {
+        StepKind::Exit { status: code } => Some(ProgramExit {
+            status: status(code, slots, step_slots.source, 0)?,
+            message: None,
+        }),
+        StepKind::Fail {
+            message,
+            status: code,
+        } => {
+            let resolved = slots.resolve_borrowed_with_slot(message, step_slots.source)?;
+            let Value::String(text) = resolved.as_ref() else {
+                bail!("fail message must be text");
+            };
+            Some(ProgramExit {
+                status: match code {
+                    Some(code) => status(code, slots, step_slots.status_source, 1)?,
+                    None => 1,
+                },
+                message: Some(crate::terminal_text::escape_controls(text)),
+            })
+        }
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod program_exit_tests {
     use super::program_exit;

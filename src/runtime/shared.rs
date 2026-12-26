@@ -3811,6 +3811,1161 @@ impl SharedBindings {
         })
     }
 }
+
+/// Dense, zero-based index referencing a binding inside a [`BindingSlots`] frame
+/// governed by a [`SlotTable`].
+///
+/// Using `CompiledSlot` turns hot-loop binding reads, writes, and removals into
+/// direct `Vec` indexing (`O(1)`) instead of repeated string-keyed `BTreeMap`
+/// traversal.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct CompiledSlot(pub usize);
+
+impl CompiledSlot {
+    /// Construct a slot handle from a raw dense `usize` index.
+    #[inline]
+    pub const fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    /// Return the underlying dense `usize` slot index.
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+impl std::fmt::Display for CompiledSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "@slot({})", self.0)
+    }
+}
+
+/// Pre-resolved dense slot indices for the binding targets and bare-reference
+/// operands of one compiled [`crate::ast::Step`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StepSlots {
+    /// Primary binding slot written by this step (e.g. `BindValue.binding`,
+    /// `Read.binding`, `ParseJson.binding`, `TakeJson.binding`,
+    /// `TempScope.binding`, `Catch.binding`, `TaskGroup.binding`,
+    /// `InspectJob.binding`, `Loop::ForEach.binding`, `Invoke.binding`,
+    /// `CallProgram.binding`).
+    pub target: Option<CompiledSlot>,
+    /// Secondary status slot written by this step (`Invoke.status_binding`,
+    /// `CallProgram.status_binding`, `AwaitJob.status_binding`).
+    pub status_target: Option<CompiledSlot>,
+    /// Tertiary result slot written by this step (`Invoke.result_binding`,
+    /// `AwaitJob.result_binding`).
+    pub result_target: Option<CompiledSlot>,
+    /// Direct source operand slot when the step's primary operand is a bare
+    /// [`Value::Reference`].
+    pub source: Option<CompiledSlot>,
+    /// Optional status operand slot for `Fail.status` when it is a bare
+    /// [`Value::Reference`].
+    pub status_source: Option<CompiledSlot>,
+    /// Dynamic JSON pointer operand slot for `TakeJsonDynamic.pointer` when it
+    /// is a bare [`Value::Reference`].
+    pub pointer: Option<CompiledSlot>,
+    /// Left operand slot for `If.condition` or `Loop::While.condition` when it
+    /// is a bare [`Value::Reference`].
+    pub cond_left: Option<CompiledSlot>,
+    /// Right operand slot for `If.condition` or `Loop::While.condition` when it
+    /// is a bare [`Value::Reference`].
+    pub cond_right: Option<CompiledSlot>,
+}
+
+/// Compiled mapping between binding names and dense `usize` [`CompiledSlot`]
+/// indices.
+///
+/// Indices are assigned monotonically in intern order and are never recycled,
+/// so appending dynamic names at runtime never invalidates previously compiled
+/// [`CompiledSlot`] handles.
+#[derive(Debug, Clone, Default)]
+pub struct SlotTable {
+    names: Vec<String>,
+    slots: std::collections::HashMap<String, CompiledSlot>,
+}
+
+impl PartialEq for SlotTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.names == other.names
+    }
+}
+
+impl Eq for SlotTable {}
+
+impl SlotTable {
+    /// Create an empty slot table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create an empty slot table with pre-reserved capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            names: Vec::with_capacity(capacity),
+            slots: std::collections::HashMap::with_capacity(capacity),
+        }
+    }
+
+    /// Compile a slot table covering every input, trigger binding, step
+    /// reference/target, and reusable-program definition in `program`.
+    pub fn for_program(program: &Program) -> Self {
+        let mut table = Self::new();
+        for input in &program.inputs {
+            table.intern(&input.name);
+            if let Some(default) = &input.default {
+                table.intern_value(default);
+            }
+        }
+        if let Some(Trigger::Listen {
+            source, binding, ..
+        }) = &program.trigger
+        {
+            table.intern(binding);
+            if let ListenSource::Applet(call) = source {
+                table.intern_invocation(call);
+            }
+        }
+        for step in &program.steps {
+            table.intern_step(step);
+        }
+        for definition in program.definitions.values() {
+            for input in &definition.inputs {
+                table.intern(&input.name);
+                if let Some(default) = &input.default {
+                    table.intern_value(default);
+                }
+            }
+            for step in &definition.steps {
+                table.intern_step(step);
+            }
+        }
+        table
+    }
+
+    /// Compile a slot table scoped to one set of inputs and steps (for example,
+    /// a reusable program frame).
+    pub fn for_inputs_and_steps(
+        inputs: &[crate::ast::InputDeclaration],
+        steps: &[crate::ast::Step],
+    ) -> Self {
+        let mut table = Self::with_capacity(inputs.len());
+        for input in inputs {
+            table.intern(&input.name);
+            if let Some(default) = &input.default {
+                table.intern_value(default);
+            }
+        }
+        for step in steps {
+            table.intern_step(step);
+        }
+        table
+    }
+
+    /// Build a slot table seeded with all keys present in `bindings` in sorted
+    /// map order.
+    pub fn for_bindings(bindings: &BTreeMap<String, Value>) -> Self {
+        let mut table = Self::with_capacity(bindings.len());
+        for name in bindings.keys() {
+            table.intern(name);
+        }
+        table
+    }
+
+    /// Return the slot index for `name`, allocating the next dense index if
+    /// `name` has not been seen yet.
+    pub fn intern(&mut self, name: &str) -> CompiledSlot {
+        if let Some(&slot) = self.slots.get(name) {
+            return slot;
+        }
+        let slot = CompiledSlot::new(self.names.len());
+        let owned = name.to_owned();
+        self.names.push(owned.clone());
+        self.slots.insert(owned, slot);
+        slot
+    }
+
+    /// Look up the compiled slot for `name` without allocating.
+    #[inline]
+    pub fn get(&self, name: &str) -> Option<CompiledSlot> {
+        self.slots.get(name).copied()
+    }
+
+    /// Resolve the binding name assigned to `slot` in O(1) time.
+    #[inline]
+    pub fn name(&self, slot: CompiledSlot) -> Option<&str> {
+        self.names.get(slot.0).map(String::as_str)
+    }
+
+    /// Number of interned binding slots.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Whether no binding names have been interned.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// All interned binding names in dense slot order.
+    #[inline]
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Iterate over `(slot, name)` pairs in dense slot order.
+    pub fn iter(&self) -> impl Iterator<Item = (CompiledSlot, &str)> {
+        self.names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (CompiledSlot::new(index), name.as_str()))
+    }
+
+    /// Return the compiled slot when `value` is a bare [`Value::Reference`]
+    /// already present in this table.
+    #[inline]
+    pub fn compile_reference(&self, value: &Value) -> Option<CompiledSlot> {
+        match value {
+            Value::Reference(name) => self.get(name),
+            _ => None,
+        }
+    }
+
+    /// Recursively intern every [`Value::Reference`] inside `value`.
+    pub fn intern_value(&mut self, value: &Value) {
+        match value {
+            Value::Reference(name) => {
+                self.intern(name);
+            }
+            Value::List(values) => {
+                for item in values {
+                    self.intern_value(item);
+                }
+            }
+            Value::Record(values) => {
+                for field in values.values() {
+                    self.intern_value(field);
+                }
+            }
+            Value::String(_)
+            | Value::Integer(_)
+            | Value::Bool(_)
+            | Value::Null
+            | Value::Number(_) => {}
+        }
+    }
+
+    /// Intern all binding references and output targets of `call`.
+    pub fn intern_invocation(&mut self, call: &Invocation) {
+        for value in call.parameters.values() {
+            self.intern_value(value);
+        }
+        if let Some(binding) = &call.binding {
+            self.intern(binding);
+        }
+        if let Some(binding) = &call.status_binding {
+            self.intern(binding);
+        }
+        if let Some(binding) = &call.result_binding {
+            self.intern(binding);
+        }
+    }
+
+    /// Intern all binding references and targets appearing in `step`.
+    pub fn intern_step(&mut self, step: &crate::ast::Step) {
+        match &step.kind {
+            StepKind::TaskGroup {
+                binding,
+                tasks,
+                each,
+                ..
+            } => {
+                self.intern(binding);
+                for task in tasks {
+                    self.intern_invocation(task);
+                }
+                if let Some(each) = each {
+                    self.intern(&each.binding);
+                    self.intern_value(&each.values);
+                }
+            }
+            StepKind::SpawnJob { stages, .. } => {
+                for stage in stages {
+                    self.intern_invocation(&stage.call);
+                }
+            }
+            StepKind::InspectJob { binding, .. } => {
+                self.intern(binding);
+            }
+            StepKind::AwaitJob {
+                status_binding,
+                result_binding,
+                ..
+            } => {
+                if let Some(binding) = status_binding {
+                    self.intern(binding);
+                }
+                if let Some(binding) = result_binding {
+                    self.intern(binding);
+                }
+            }
+            StepKind::Loop { kind, .. } => match kind {
+                crate::ast::LoopKind::Repeat { count } => self.intern_value(count),
+                crate::ast::LoopKind::ForEach { binding, values } => {
+                    self.intern(binding);
+                    self.intern_value(values);
+                }
+                crate::ast::LoopKind::While { condition } => {
+                    self.intern_value(&condition.left);
+                    self.intern_value(&condition.right);
+                }
+                crate::ast::LoopKind::WhileCommand { call, .. } => {
+                    self.intern_invocation(call);
+                }
+            },
+            StepKind::If { condition, .. } => {
+                self.intern_value(&condition.left);
+                self.intern_value(&condition.right);
+            }
+            StepKind::IfCommand { call, .. } => {
+                self.intern_invocation(call);
+            }
+            StepKind::CallProgram { call, inputs, .. } => {
+                self.intern_invocation(call);
+                for input in inputs {
+                    self.intern(&input.name);
+                    if let Some(default) = &input.default {
+                        self.intern_value(default);
+                    }
+                }
+            }
+            StepKind::Exit { status } => self.intern_value(status),
+            StepKind::Fail { message, status } => {
+                self.intern_value(message);
+                if let Some(status) = status {
+                    self.intern_value(status);
+                }
+            }
+            StepKind::Catch { binding, .. }
+            | StepKind::TempScope { binding, .. }
+            | StepKind::ParseJson { binding } => {
+                self.intern(binding);
+            }
+            StepKind::ReadCallInput { binding } | StepKind::ReadStdin { binding } => {
+                if let Some(binding) = binding {
+                    self.intern(binding);
+                }
+            }
+            StepKind::Read { path, binding } => {
+                self.intern_value(path);
+                if let Some(binding) = binding {
+                    self.intern(binding);
+                }
+            }
+            StepKind::UseFolder { path }
+            | StepKind::Save { path, .. }
+            | StepKind::Append { path } => self.intern_value(path),
+            StepKind::UseValue { source } | StepKind::EncodeJson { source } => {
+                self.intern_value(source);
+            }
+            StepKind::BindValue { source, binding } => {
+                self.intern_value(source);
+                self.intern(binding);
+            }
+            StepKind::TakeJson {
+                source, binding, ..
+            } => {
+                self.intern_value(source);
+                self.intern(binding);
+            }
+            StepKind::TakeJsonDynamic {
+                pointer,
+                source,
+                binding,
+                ..
+            } => {
+                self.intern_value(pointer);
+                self.intern_value(source);
+                self.intern(binding);
+            }
+            StepKind::Invoke { call, .. } => self.intern_invocation(call),
+            StepKind::Environment { set, .. } => {
+                for value in set.values() {
+                    self.intern_value(value);
+                }
+            }
+            StepKind::LaunchDetached { output: Some(path) }
+            | StepKind::Redirect {
+                path: Some(path), ..
+            } => self.intern_value(path),
+            StepKind::CancelJob { .. }
+            | StepKind::EndLoop { .. }
+            | StepKind::Otherwise { .. }
+            | StepKind::EndIf
+            | StepKind::EndCall
+            | StepKind::BreakLoop
+            | StepKind::ContinueLoop
+            | StepKind::Return
+            | StepKind::Try { .. }
+            | StepKind::Finally
+            | StepKind::EndTry
+            | StepKind::EndTempScope { .. }
+            | StepKind::CaptureBytes { .. }
+            | StepKind::UseBytes { .. }
+            | StepKind::Interactive
+            | StepKind::HandOver
+            | StepKind::LaunchDetached { output: None }
+            | StepKind::OnInterrupt { .. }
+            | StepKind::Redirect { path: None, .. } => {}
+        }
+    }
+
+    /// Precompile [`StepSlots`] metadata for every step in `steps`.
+    pub fn compile_steps(&self, steps: &[crate::ast::Step]) -> Vec<StepSlots> {
+        steps.iter().map(|step| self.compile_step(step)).collect()
+    }
+
+    /// Precompile [`StepSlots`] metadata for one step against this table.
+    pub fn compile_step(&self, step: &crate::ast::Step) -> StepSlots {
+        let mut out = StepSlots::default();
+        match &step.kind {
+            StepKind::TaskGroup { binding, each, .. } => {
+                out.target = self.get(binding);
+                out.source = each
+                    .as_ref()
+                    .and_then(|each| self.compile_reference(&each.values));
+            }
+            StepKind::InspectJob { binding, .. } => {
+                out.target = self.get(binding);
+            }
+            StepKind::AwaitJob {
+                status_binding,
+                result_binding,
+                ..
+            } => {
+                out.status_target = status_binding.as_deref().and_then(|name| self.get(name));
+                out.result_target = result_binding.as_deref().and_then(|name| self.get(name));
+            }
+            StepKind::Loop { kind, .. } => match kind {
+                crate::ast::LoopKind::Repeat { count } => {
+                    out.source = self.compile_reference(count);
+                }
+                crate::ast::LoopKind::ForEach { binding, values } => {
+                    out.target = self.get(binding);
+                    out.source = self.compile_reference(values);
+                }
+                crate::ast::LoopKind::While { condition } => {
+                    out.cond_left = self.compile_reference(&condition.left);
+                    out.cond_right = self.compile_reference(&condition.right);
+                }
+                crate::ast::LoopKind::WhileCommand { .. } => {}
+            },
+            StepKind::If { condition, .. } => {
+                out.cond_left = self.compile_reference(&condition.left);
+                out.cond_right = self.compile_reference(&condition.right);
+            }
+            StepKind::CallProgram { call, .. } | StepKind::Invoke { call, .. } => {
+                out.target = call.binding.as_deref().and_then(|name| self.get(name));
+                out.status_target = call
+                    .status_binding
+                    .as_deref()
+                    .and_then(|name| self.get(name));
+                out.result_target = call
+                    .result_binding
+                    .as_deref()
+                    .and_then(|name| self.get(name));
+            }
+            StepKind::Exit { status } => {
+                out.source = self.compile_reference(status);
+            }
+            StepKind::Fail { message, status } => {
+                out.source = self.compile_reference(message);
+                out.status_source = status
+                    .as_ref()
+                    .and_then(|status| self.compile_reference(status));
+            }
+            StepKind::Catch { binding, .. }
+            | StepKind::TempScope { binding, .. }
+            | StepKind::ParseJson { binding } => {
+                out.target = self.get(binding);
+            }
+            StepKind::ReadCallInput { binding } | StepKind::ReadStdin { binding } => {
+                out.target = binding.as_deref().and_then(|name| self.get(name));
+            }
+            StepKind::Read { path, binding } => {
+                out.target = binding.as_deref().and_then(|name| self.get(name));
+                out.source = self.compile_reference(path);
+            }
+            StepKind::UseFolder { path }
+            | StepKind::Save { path, .. }
+            | StepKind::Append { path }
+            | StepKind::LaunchDetached { output: Some(path) }
+            | StepKind::Redirect {
+                path: Some(path), ..
+            } => {
+                out.source = self.compile_reference(path);
+            }
+            StepKind::UseValue { source } | StepKind::EncodeJson { source } => {
+                out.source = self.compile_reference(source);
+            }
+            StepKind::BindValue { source, binding } => {
+                out.target = self.get(binding);
+                out.source = self.compile_reference(source);
+            }
+            StepKind::TakeJson {
+                source, binding, ..
+            } => {
+                out.target = self.get(binding);
+                out.source = self.compile_reference(source);
+            }
+            StepKind::TakeJsonDynamic {
+                pointer,
+                source,
+                binding,
+                ..
+            } => {
+                out.target = self.get(binding);
+                out.source = self.compile_reference(source);
+                out.pointer = self.compile_reference(pointer);
+            }
+            StepKind::SpawnJob { .. }
+            | StepKind::CancelJob { .. }
+            | StepKind::EndLoop { .. }
+            | StepKind::IfCommand { .. }
+            | StepKind::Otherwise { .. }
+            | StepKind::EndIf
+            | StepKind::EndCall
+            | StepKind::BreakLoop
+            | StepKind::ContinueLoop
+            | StepKind::Return
+            | StepKind::Try { .. }
+            | StepKind::Finally
+            | StepKind::EndTry
+            | StepKind::EndTempScope { .. }
+            | StepKind::CaptureBytes { .. }
+            | StepKind::UseBytes { .. }
+            | StepKind::Environment { .. }
+            | StepKind::Interactive
+            | StepKind::HandOver
+            | StepKind::LaunchDetached { output: None }
+            | StepKind::OnInterrupt { .. }
+            | StepKind::Redirect { path: None, .. } => {}
+        }
+        out
+    }
+}
+
+/// Dense `Vec`-backed binding environment keyed by [`CompiledSlot`] indices
+/// from a shared [`SlotTable`].
+///
+/// Direct slot reads, writes, removals, and reference resolution operate in
+/// `O(1)` vector indexing, while preserving exact semantic and serialization
+/// parity with `BTreeMap<String, Value>` and Wave 11 [`SharedBindings`].
+#[derive(Debug, Clone)]
+pub struct BindingSlots {
+    table: std::sync::Arc<SlotTable>,
+    values: Vec<Option<Value>>,
+    live_count: usize,
+}
+
+impl Default for BindingSlots {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for BindingSlots {
+    fn eq(&self, other: &Self) -> bool {
+        if self.live_count != other.live_count {
+            return false;
+        }
+        if std::sync::Arc::ptr_eq(&self.table, &other.table)
+            && self.values.len() == other.values.len()
+        {
+            return self.values == other.values;
+        }
+        self.iter()
+            .all(|(name, value)| other.get(name) == Some(value))
+    }
+}
+
+impl From<BTreeMap<String, Value>> for BindingSlots {
+    fn from(bindings: BTreeMap<String, Value>) -> Self {
+        Self::from_btree_map(bindings)
+    }
+}
+
+impl From<SharedBindings> for BindingSlots {
+    fn from(shared: SharedBindings) -> Self {
+        Self::from_shared_bindings(&shared)
+    }
+}
+
+impl serde::Serialize for BindingSlots {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.to_btree_map().serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BindingSlots {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let map = BTreeMap::<String, Value>::deserialize(deserializer)?;
+        Ok(Self::from_btree_map(map))
+    }
+}
+
+impl BindingSlots {
+    /// Create an empty slot environment with an empty [`SlotTable`].
+    pub fn new() -> Self {
+        Self::with_table(std::sync::Arc::new(SlotTable::new()))
+    }
+
+    /// Create an empty slot environment pre-sized to `table`.
+    pub fn with_table(table: std::sync::Arc<SlotTable>) -> Self {
+        let len = table.len();
+        Self {
+            table,
+            values: vec![None; len],
+            live_count: 0,
+        }
+    }
+
+    /// Construct a fresh slot table and populate slots from `bindings`.
+    pub fn from_btree_map(bindings: BTreeMap<String, Value>) -> Self {
+        let table = std::sync::Arc::new(SlotTable::for_bindings(&bindings));
+        Self::from_table_and_map(table, bindings)
+    }
+
+    /// Populate a slot environment governed by `table` from `bindings`,
+    /// interning any dynamic keys absent from `table`.
+    pub fn from_table_and_map(
+        table: std::sync::Arc<SlotTable>,
+        bindings: BTreeMap<String, Value>,
+    ) -> Self {
+        let mut env = Self::with_table(table);
+        for (name, value) in bindings {
+            env.insert(&name, value);
+        }
+        env
+    }
+
+    /// Convert a Wave 11 [`SharedBindings`] snapshot into indexed slots.
+    pub fn from_shared_bindings(shared: &SharedBindings) -> Self {
+        let mut table = SlotTable::with_capacity(shared.len());
+        for name in shared.keys() {
+            table.intern(name);
+        }
+        Self::from_table_and_shared(std::sync::Arc::new(table), shared)
+    }
+
+    /// Populate indexed slots governed by `table` from a Wave 11
+    /// [`SharedBindings`] snapshot.
+    pub fn from_table_and_shared(
+        table: std::sync::Arc<SlotTable>,
+        shared: &SharedBindings,
+    ) -> Self {
+        let mut env = Self::with_table(table);
+        for (name, value) in shared.iter() {
+            env.insert(name, value.as_value().clone());
+        }
+        env
+    }
+
+    /// Materialize a sorted `BTreeMap<String, Value>` with exact parity.
+    pub fn to_btree_map(&self) -> BTreeMap<String, Value> {
+        let mut map = BTreeMap::new();
+        for (name, value) in self.iter() {
+            map.insert(name.to_owned(), value.clone());
+        }
+        map
+    }
+
+    /// Consume this environment and move all live values into a sorted
+    /// `BTreeMap<String, Value>` without cloning value payloads.
+    pub fn into_btree_map(mut self) -> BTreeMap<String, Value> {
+        self.take_into_btree_map()
+    }
+
+    /// Move all live values out into a sorted `BTreeMap<String, Value>`,
+    /// leaving every slot empty while preserving the table and `Vec` capacity.
+    pub fn take_into_btree_map(&mut self) -> BTreeMap<String, Value> {
+        let mut map = BTreeMap::new();
+        for (index, slot) in self.values.iter_mut().enumerate() {
+            if let Some(value) = slot.take() {
+                if let Some(name) = self.table.name(CompiledSlot::new(index)) {
+                    map.insert(name.to_owned(), value);
+                }
+            }
+        }
+        self.live_count = 0;
+        map
+    }
+
+    /// Move all entries from `map` back into dense slots without cloning value
+    /// payloads, reusing existing slot indices and interning new keys.
+    pub fn refill_from_btree_map(&mut self, map: BTreeMap<String, Value>) {
+        for (name, value) in map {
+            self.insert(&name, value);
+        }
+    }
+
+    /// Snapshot live bindings into a Wave 11 [`SharedBindings`] handle.
+    pub fn to_shared_bindings(&self) -> SharedBindings {
+        let mut map = BTreeMap::new();
+        for (name, value) in self.iter() {
+            map.insert(
+                name.to_owned(),
+                crate::ast::SharedValue::from(value.clone()),
+            );
+        }
+        SharedBindings::from_shared(map)
+    }
+
+    /// Replace all live bindings to match `bindings`, reusing existing slot
+    /// indices and capacity.
+    pub fn sync_from_map(&mut self, bindings: &BTreeMap<String, Value>) {
+        self.clear();
+        for (name, value) in bindings {
+            self.insert(name, value.clone());
+        }
+    }
+
+    /// Synchronize live bindings into `map`, matching exact keys and values.
+    pub fn sync_into_map(&self, map: &mut BTreeMap<String, Value>) {
+        map.clear();
+        for (name, value) in self.iter() {
+            map.insert(name.to_owned(), value.clone());
+        }
+    }
+
+    /// Borrow the governing [`SlotTable`].
+    #[inline]
+    pub fn table(&self) -> &std::sync::Arc<SlotTable> {
+        &self.table
+    }
+
+    /// Look up the dense slot index for `name`.
+    #[inline]
+    pub fn slot_of(&self, name: &str) -> Option<CompiledSlot> {
+        self.table.get(name)
+    }
+
+    /// Number of currently live (occupied) bindings in O(1) time.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.live_count
+    }
+
+    /// Whether no bindings are currently live in O(1) time.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.live_count == 0
+    }
+
+    #[inline]
+    fn sync_len(&mut self) {
+        if self.values.len() < self.table.len() {
+            self.values.resize_with(self.table.len(), || None);
+        }
+    }
+
+    /// Whether `slot` currently holds a live binding in O(1) time.
+    #[inline]
+    pub fn contains_slot(&self, slot: CompiledSlot) -> bool {
+        self.values.get(slot.0).is_some_and(Option::is_some)
+    }
+
+    /// Borrow the value stored at `slot` in O(1) time.
+    #[inline]
+    pub fn get_slot(&self, slot: CompiledSlot) -> Option<&Value> {
+        self.values.get(slot.0).and_then(Option::as_ref)
+    }
+
+    /// Mutably borrow the value stored at `slot` in O(1) time.
+    #[inline]
+    pub fn get_slot_mut(&mut self, slot: CompiledSlot) -> Option<&mut Value> {
+        self.values.get_mut(slot.0).and_then(Option::as_mut)
+    }
+
+    /// Store `value` directly at dense `slot` in O(1) time, returning the
+    /// previously bound value when occupied.
+    #[inline]
+    pub fn set_slot(&mut self, slot: CompiledSlot, value: Value) -> Option<Value> {
+        self.sync_len();
+        let entry = &mut self.values[slot.0];
+        let previous = entry.replace(value);
+        if previous.is_none() {
+            self.live_count += 1;
+        }
+        previous
+    }
+
+    /// Remove and return the value stored at dense `slot` in O(1) time.
+    #[inline]
+    pub fn remove_slot(&mut self, slot: CompiledSlot) -> Option<Value> {
+        let entry = self.values.get_mut(slot.0)?;
+        let previous = entry.take();
+        if previous.is_some() {
+            self.live_count = self.live_count.saturating_sub(1);
+        }
+        previous
+    }
+
+    /// Write `value` through a precompiled slot when available, falling back
+    /// to name lookup/interning for dynamic names.
+    #[inline]
+    pub fn write_with_slot(
+        &mut self,
+        name: &str,
+        compiled: Option<CompiledSlot>,
+        value: Value,
+    ) -> Option<Value> {
+        if let Some(slot) = compiled {
+            self.set_slot(slot, value)
+        } else {
+            self.insert(name, value)
+        }
+    }
+
+    /// Borrow the value bound to `name`.
+    #[inline]
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.table.get(name).and_then(|slot| self.get_slot(slot))
+    }
+
+    /// Mutably borrow the value bound to `name`.
+    #[inline]
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut Value> {
+        let slot = self.table.get(name)?;
+        self.get_slot_mut(slot)
+    }
+
+    /// Whether `name` is currently bound.
+    #[inline]
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.table
+            .get(name)
+            .is_some_and(|slot| self.contains_slot(slot))
+    }
+
+    /// Insert or replace `name`, reusing its existing slot in O(1) or interning
+    /// a new dense slot when `name` is dynamically introduced.
+    pub fn insert(&mut self, name: &str, value: Value) -> Option<Value> {
+        let slot = match self.table.get(name) {
+            Some(slot) => slot,
+            None => std::sync::Arc::make_mut(&mut self.table).intern(name),
+        };
+        self.set_slot(slot, value)
+    }
+
+    /// Remove and return the value bound to `name`.
+    pub fn remove(&mut self, name: &str) -> Option<Value> {
+        let slot = self.table.get(name)?;
+        self.remove_slot(slot)
+    }
+
+    /// Clear all live bindings while keeping the compiled table and `Vec`
+    /// capacity intact.
+    pub fn clear(&mut self) {
+        for slot in &mut self.values {
+            *slot = None;
+        }
+        self.live_count = 0;
+    }
+
+    /// Retain only live bindings satisfying `predicate`.
+    pub fn retain(&mut self, mut predicate: impl FnMut(&str, &mut Value) -> bool) {
+        let table = &self.table;
+        for (index, slot) in self.values.iter_mut().enumerate() {
+            if let Some(value) = slot.as_mut() {
+                let name = table.names.get(index).map_or("", String::as_str);
+                if !predicate(name, value) {
+                    *slot = None;
+                    self.live_count = self.live_count.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    /// Iterate over live `(name, value)` pairs in dense slot order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.values.iter().enumerate().filter_map(|(index, value)| {
+            value
+                .as_ref()
+                .and_then(|v| self.table.names.get(index).map(|name| (name.as_str(), v)))
+        })
+    }
+
+    /// Iterate over live `(slot, name, value)` triples in dense slot order.
+    pub fn iter_slots(&self) -> impl Iterator<Item = (CompiledSlot, &str, &Value)> {
+        self.values.iter().enumerate().filter_map(|(index, value)| {
+            value.as_ref().and_then(|v| {
+                self.table
+                    .names
+                    .get(index)
+                    .map(|name| (CompiledSlot::new(index), name.as_str(), v))
+            })
+        })
+    }
+
+    /// Resolve a dense slot directly in O(1), matching `resolve`'s undefined
+    /// binding diagnostic when the slot is empty.
+    #[inline]
+    pub fn resolve_slot(&self, slot: CompiledSlot) -> Result<&Value> {
+        self.get_slot(slot).ok_or_else(|| {
+            let name = self.table.name(slot).unwrap_or("<unknown>");
+            anyhow!("undefined result {name:?}")
+        })
+    }
+
+    /// Resolve `value` against this environment, using direct O(1) slot lookup
+    /// for bare references and recursing into composite lists/records.
+    pub fn resolve(&self, value: &Value) -> Result<Value> {
+        Ok(match value {
+            Value::Reference(name) => self
+                .get(name)
+                .cloned()
+                .ok_or_else(|| anyhow!("undefined result {name:?}"))?,
+            Value::List(values) => Value::List(
+                values
+                    .iter()
+                    .map(|item| self.resolve(item))
+                    .collect::<Result<_>>()?,
+            ),
+            Value::Record(values) => Value::Record(
+                values
+                    .iter()
+                    .map(|(name, item)| Ok((name.clone(), self.resolve(item)?)))
+                    .collect::<Result<_>>()?,
+            ),
+            value => value.clone(),
+        })
+    }
+
+    /// Resolve `value` using `compiled` when `value` is a bare reference.
+    #[inline]
+    pub fn resolve_with_slot(
+        &self,
+        value: &Value,
+        compiled: Option<CompiledSlot>,
+    ) -> Result<Value> {
+        if let (Value::Reference(_), Some(slot)) = (value, compiled) {
+            return self.resolve_slot(slot).cloned();
+        }
+        self.resolve(value)
+    }
+
+    /// Borrow a direct reference or literal without cloning when possible.
+    pub fn resolve_borrowed<'a>(&'a self, value: &'a Value) -> Result<Cow<'a, Value>> {
+        match value {
+            Value::Reference(name) => self
+                .get(name)
+                .map(Cow::Borrowed)
+                .ok_or_else(|| anyhow!("undefined result {name:?}")),
+            value if !contains_reference(value) => Ok(Cow::Borrowed(value)),
+            value => self.resolve(value).map(Cow::Owned),
+        }
+    }
+
+    /// Borrow a bare reference through `compiled` in O(1) without cloning.
+    #[inline]
+    pub fn resolve_borrowed_with_slot<'a>(
+        &'a self,
+        value: &'a Value,
+        compiled: Option<CompiledSlot>,
+    ) -> Result<Cow<'a, Value>> {
+        if let (Value::Reference(_), Some(slot)) = (value, compiled) {
+            return self.resolve_slot(slot).map(Cow::Borrowed);
+        }
+        self.resolve_borrowed(value)
+    }
+
+    /// Evaluate a typed condition using precompiled operand slots when
+    /// available, matching `control::evaluate` semantics.
+    pub fn evaluate_condition(
+        &self,
+        condition: &crate::ast::Condition,
+        left_slot: Option<CompiledSlot>,
+        right_slot: Option<CompiledSlot>,
+    ) -> Result<bool> {
+        use crate::ast::InputType;
+        fn scalar_kind(value: &Value) -> Option<InputType> {
+            match value {
+                Value::String(_) => Some(InputType::Text),
+                Value::Integer(_) => Some(InputType::Integer),
+                Value::Bool(_) => Some(InputType::Boolean),
+                Value::Reference(_) => None,
+                Value::List(values)
+                    if values
+                        .iter()
+                        .all(|item| matches!(item, Value::String(_) | Value::Reference(_))) =>
+                {
+                    Some(InputType::TextList)
+                }
+                Value::List(values)
+                    if values.iter().all(|item| matches!(item, Value::Integer(_))) =>
+                {
+                    Some(InputType::IntegerList)
+                }
+                Value::List(_) | Value::Record(_) | Value::Null | Value::Number(_) => {
+                    Some(InputType::Json)
+                }
+            }
+        }
+        fn equality_kind(value: &Value) -> &'static str {
+            match value {
+                Value::String(_) => "text",
+                Value::Integer(_) => "integer",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::List(_) => "list",
+                Value::Record(_) => "record",
+                Value::Null => "null",
+                Value::Reference(_) => "reference",
+            }
+        }
+        let left = self.resolve_borrowed_with_slot(&condition.left, left_slot)?;
+        let right = self.resolve_borrowed_with_slot(&condition.right, right_slot)?;
+        let matched = match condition.operator {
+            crate::ast::ConditionOperator::Equals => {
+                if let (Some(left_type), Some(right_type)) =
+                    (scalar_kind(left.as_ref()), scalar_kind(right.as_ref()))
+                {
+                    if left_type != right_type
+                        && left_type != InputType::Json
+                        && right_type != InputType::Json
+                        && left_type != InputType::Never
+                        && right_type != InputType::Never
+                    {
+                        bail!(
+                            "condition compares {left_type} with {right_type}; values must have the same type, and implicit conversion is unsupported"
+                        );
+                    }
+                }
+                let (left_kind, right_kind) =
+                    (equality_kind(left.as_ref()), equality_kind(right.as_ref()));
+                if left_kind != right_kind && left_kind != "null" && right_kind != "null" {
+                    bail!(
+                        "condition compares {left_kind} with {right_kind}; values must have the same type, and implicit conversion is unsupported"
+                    );
+                }
+                left.as_ref() == right.as_ref()
+            }
+            crate::ast::ConditionOperator::Contains => match (left.as_ref(), right.as_ref()) {
+                (Value::String(haystack), Value::String(needle)) => haystack.contains(needle),
+                (Value::List(items), needle) => items.iter().any(|item| item == needle),
+                (Value::Record(fields), Value::String(key)) => fields.contains_key(key),
+                _ => bail!(
+                    "contains requires text in text, a value in a list, or a text key in a record"
+                ),
+            },
+        };
+        Ok(matched != condition.negated)
+    }
+
+    /// Snapshot which dense slots are currently occupied, for restoring a loop
+    /// or block scope without cloning binding names.
+    pub fn snapshot_active_slots(&self) -> Vec<bool> {
+        self.values.iter().map(Option::is_some).collect()
+    }
+
+    /// Drop any binding introduced after `outer_slots` was captured, while
+    /// preserving updates made to outer slots that were already active.
+    pub fn restore_scope(&mut self, outer_slots: &[bool]) {
+        for (index, slot) in self.values.iter_mut().enumerate() {
+            let keep = outer_slots.get(index).copied().unwrap_or(false);
+            if !keep && slot.take().is_some() {
+                self.live_count = self.live_count.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Remove a precomputed slice of loop-local slots in O(locals) time.
+    pub fn remove_locals(&mut self, local_slots: &[CompiledSlot]) {
+        for &slot in local_slots {
+            self.remove_slot(slot);
+        }
+    }
+
+    /// Estimate the total heap bytes held by this environment's live entries.
+    pub fn estimated_heap_bytes(&self) -> usize {
+        self.values.iter().fold(0usize, |acc, entry| {
+            acc.saturating_add(std::mem::size_of::<Option<Value>>())
+                .saturating_add(entry.as_ref().map_or(0, Value::estimated_heap_bytes))
+        })
+    }
+}
+
+/// Borrow a structured value directly from a dense slot when `value` is a bare
+/// reference, or resolve composite values against `slots`.
+#[allow(dead_code)]
+pub(crate) fn structured_source_slots<'a>(
+    value: &'a Value,
+    slots: &'a BindingSlots,
+    compiled: Option<CompiledSlot>,
+) -> Result<Cow<'a, Value>> {
+    if let (Value::Reference(_), Some(slot)) = (value, compiled) {
+        return slots.resolve_slot(slot).map(Cow::Borrowed);
+    }
+    slots.resolve_borrowed(value)
+}
+
+/// Resolve UTF-8 bytes for `use value` using a compiled slot when available.
+#[allow(dead_code)]
+pub(crate) fn text_value_bytes_slots(
+    value: &Value,
+    slots: &BindingSlots,
+    compiled: Option<CompiledSlot>,
+    line: usize,
+) -> Result<Vec<u8>> {
+    match structured_source_slots(value, slots, compiled)?.as_ref() {
+        Value::String(text) => Ok(text.as_bytes().to_vec()),
+        _ => bail!(
+            "line {line}: use value requires text; encode structured values first with `then encode ... as json`"
+        ),
+    }
+}
+
+/// Resolve a filesystem path operand using a compiled slot when available.
+#[allow(dead_code)]
+pub(crate) fn path_value_slots(
+    value: &Value,
+    slots: &BindingSlots,
+    compiled: Option<CompiledSlot>,
+    cwd: &Path,
+) -> Result<PathBuf> {
+    let path = match (value, compiled) {
+        (Value::String(path), _) => path.as_str(),
+        (Value::Reference(_), Some(slot)) => match slots.get_slot(slot) {
+            Some(Value::String(path)) => path.as_str(),
+            Some(_) => bail!("path result must contain text"),
+            None => {
+                let name = slots.table().name(slot).unwrap_or("<unknown>");
+                return Err(anyhow!("undefined result {name:?}"));
+            }
+        },
+        (Value::Reference(name), None) => match slots.get(name) {
+            Some(Value::String(path)) => path.as_str(),
+            Some(_) => bail!("path result must contain text"),
+            None => return Err(anyhow!("undefined result {name:?}")),
+        },
+        _ => bail!("path result must contain text"),
+    };
+    Ok(cwd.join(crate::home::expand_home_path(path)?))
+}
+
 fn contains_reference(value: &Value) -> bool {
     match value {
         Value::Reference(_) => true,

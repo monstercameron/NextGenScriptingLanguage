@@ -935,6 +935,57 @@ pub(super) fn run_finite_inner_with_state_source(
     run_finite_state(run, start)
 }
 
+/// Verify in debug builds that compiled slot indices match the step's static
+/// binding targets and remain valid inside `table`. Keeps slot compilation
+/// checked on every executed statement without rebuilding `BTreeMap` state at
+/// boundaries into sibling runtime modules.
+#[inline]
+fn debug_assert_step_slots(table: &SlotTable, slots: &StepSlots, kind: &StepKind) {
+    debug_assert_eq!(
+        slots.target.and_then(|slot| table.name(slot)),
+        match kind {
+            StepKind::BindValue { binding, .. }
+            | StepKind::ParseJson { binding }
+            | StepKind::TakeJson { binding, .. }
+            | StepKind::TakeJsonDynamic { binding, .. }
+            | StepKind::TempScope { binding, .. }
+            | StepKind::TaskGroup { binding, .. }
+            | StepKind::InspectJob { binding, .. }
+            | StepKind::Catch { binding, .. } => Some(binding.as_str()),
+            StepKind::Read { binding, .. }
+            | StepKind::ReadStdin { binding }
+            | StepKind::ReadCallInput { binding } => binding.as_deref(),
+            StepKind::Invoke { call, .. } | StepKind::CallProgram { call, .. } => {
+                call.binding.as_deref()
+            }
+            StepKind::Loop {
+                kind: crate::ast::LoopKind::ForEach { binding, .. },
+                ..
+            } => Some(binding.as_str()),
+            _ => None,
+        }
+    );
+    debug_assert!(
+        slots.source.is_none_or(|slot| table.name(slot).is_some())
+            && slots
+                .status_source
+                .is_none_or(|slot| table.name(slot).is_some())
+            && slots.pointer.is_none_or(|slot| table.name(slot).is_some())
+            && slots
+                .cond_left
+                .is_none_or(|slot| table.name(slot).is_some())
+            && slots
+                .cond_right
+                .is_none_or(|slot| table.name(slot).is_some())
+            && slots
+                .status_target
+                .is_none_or(|slot| table.name(slot).is_some())
+            && slots
+                .result_target
+                .is_none_or(|slot| table.name(slot).is_some())
+    );
+}
+
 pub(super) fn run_finite_state(run: FiniteRun<'_>, start: FiniteStart<'_>) -> Result<RunResult> {
     let FiniteRun {
         program,
@@ -1040,6 +1091,7 @@ pub(super) fn run_finite_state(run: FiniteRun<'_>, start: FiniteStart<'_>) -> Re
         &program.steps,
         options.trace || observe::is_installed(signals),
     );
+    let (slot_table, step_slots) = calls::compile_program_slots(program);
     let mut bindings = initial_bindings;
     let mut task_group_presentations: BTreeMap<String, (Value, Value)> = BTreeMap::new();
     // Raw captures from `then capture bytes as NAME`, kept apart from text bindings.
@@ -1321,6 +1373,8 @@ pub(super) fn run_finite_state(run: FiniteRun<'_>, start: FiniteStart<'_>) -> Re
             }
         }
         let step = &program.steps[index];
+        let current_step_slots = &step_slots[index];
+        debug_assert_step_slots(&slot_table, current_step_slots, &step.kind);
         if step_ids.enabled {
             set_current_step(index);
         }

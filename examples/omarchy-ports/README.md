@@ -72,8 +72,49 @@ equivalence and 100% safety assertions. The count below is taken from the pinned
 
 Upstream Bash sources are present in the repository for the 30 ported commands only, plus
 ten commands under `tests/fixtures/omarchy-rewrites/`, which are already rewritten under
-`examples/omarchy-rewrites/` and tested there, not here. No sample of 150 has been
-pre-registered. The seeded sample required before wave 1 is not yet committed.
+`examples/omarchy-rewrites/` and tested there, not here. A seeded sample is committed at
+[`sample-150.json`](sample-150.json).
+
+## Port report and feature inventory
+
+Generate the deterministic Markdown report (portable percentage, line ratios, recognized
+native applets, helper modules, top external commands and top internal helpers) from the
+project root:
+
+```sh
+python3 tools/omarchy_port_report.py --markdown -
+python3 tools/omarchy_port_report.py --markdown report.md
+python3 tools/omarchy_port_report.py --checkout <omarchy checkout> --markdown report.md
+```
+
+Fixture-only snapshot over `tests/fixtures/omarchy-v4.0.4/bin/` (10 of 444 pinned v4.0.4
+commands; pass `--checkout` for full upstream coverage):
+
+| Metric | Value | Notes |
+| --- | --- | --- |
+| Inventory commands | 444 | Pinned `v4.0.4` (`c668141e9c42`) |
+| In-scope shell scripts | 10 | 0 non-shell out of scope, 434 without local source |
+| Portable scripts | 6 (60.0%) | 6 / 10 in-scope shell scripts |
+| Partial scripts | 4 (40.0%) | Needs applet or rewrite |
+| Blocked scripts | 0 (0.0%) | Contains unsupported Bash constructs |
+| Portable line ratio | 0.5667 (56.7%) | 34 / 60 in-scope shell lines |
+| Non-blocked line ratio | 1.0000 (100.0%) | 60 / 60 in-scope shell lines |
+| Native applets recognized | 128 (128 in manifests) | 256 total `@execute-applet` manifests; 7 `conf.*` dialects, 6 `wait.until` probes |
+| Helper modules | 12 (12 zero-bash) | 12 with cases (52 cases); 0/6 ranking helpers ported; 11 inventory helpers ported |
+
+The 128 recognized port-planning applets cover IPC/D-Bus (`unix.request`, `dbus.*`),
+Hyprland (`hypr.*`), system/hardware (`sys.*`, `system.install_dropin`,
+`system.restart_required`), locking (`lock.*`), desktop entries (`desktop.*`), packages
+(`pkg.*`, `apt.*`, `dpkg.list`, `snap.*`), systemd (`systemd.*`), processes (`proc.*`),
+state (`state.*`), filesystem (`fs.*`), exec (`exec.*`), hashing (`hash.*`), waiting
+(`wait.until`), config editing (`conf.*`), text regex/glob (`text.regex_*`,
+`text.glob_match`), data formats (`jsonl.*`, `tsv.*`, `env.*`), journald logging
+(`log.*`), localization (`i18n.*`), Omarchy shell IPC (`omarchy.shell.*`), GNOME
+(`gsettings.*`, `dconf.*`, `gnome.extensions`), Lua (`lua.*`), and `sudo.*`. See
+[examples/omarchy-rewrites/helpers/README.md](../omarchy-rewrites/helpers/README.md) for
+the 12 zero-bash helper modules and
+[production-readiness.md](../../docs/production-readiness.md#port-report-feature-inventory-and-fixture-snapshot)
+for the external-command table and full acceptance gates.
 
 ## Command metadata
 

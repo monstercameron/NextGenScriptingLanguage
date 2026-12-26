@@ -79,10 +79,14 @@ include strings and comments; they are leads for porting, not readiness scores.
 `tools/omarchy_port_report.py` is a parser-based report of the Execute features each
 command needs. Its external-command ranking counts, for each command, the scripts
 and the call lines that run it; shell functions, `case` labels and non-shell scripts
-are excluded. `python tools/omarchy_port_report.py --checkout <omarchy checkout>
---top-markdown <path>` writes the top 50 as a Markdown table. That table is not yet
-published here: it must be generated from the upstream checkout at commit c668141,
-and the repository-only fixtures would misstate demand. Installers, migrations, sourced shell configuration and QML are
+are excluded. `python3 tools/omarchy_port_report.py --markdown -` prints a
+deterministic Markdown report (portable percentage, line ratios, recognized native
+applets, helper modules, top external commands and top internal helpers) suitable
+for docs and CI, and `python3 tools/omarchy_port_report.py --checkout <omarchy checkout>
+--markdown <path>` (or `--top-markdown <path>`) runs the same report over a full
+upstream checkout. The full 444-command upstream table must still be generated from
+commit c668141, because the repository-only fixtures (10 scripts) would misstate
+upstream demand. Installers, migrations, sourced shell configuration and QML are
 outside that command count and require separate inventories. The ten initial
 ports cover small command interfaces with fake backends. Twenty further scripts
 are ported under `examples/omarchy-ports/<script>/` with the Bash original, the
@@ -90,6 +94,49 @@ port and a `case.json`. `tools/port_compare.py` runs both in sandboxes with logg
 fake binaries first on `PATH` and compares exit status, stdout, stderr, the
 fake-call log and the final file tree over 76 cases, and CI runs it on Linux. None
 is certified for a live Omarchy desktop.
+
+### Port report feature inventory and fixture snapshot
+
+Generated from repository fixtures only (`tests/fixtures/omarchy-v4.0.4/bin/`, 10 of
+444 pinned commands; **not** a full upstream compatibility percentage):
+
+```sh
+python3 tools/omarchy_port_report.py --markdown -
+python3 tools/omarchy_port_report.py --checkout <omarchy checkout> --markdown <path>
+```
+
+| Metric | Value | Notes |
+| --- | --- | --- |
+| Inventory commands | 444 | Pinned `v4.0.4` (`c668141e9c42`) |
+| In-scope shell scripts | 10 | 0 non-shell out of scope, 434 without local source |
+| Portable scripts | 6 (60.0%) | 6 / 10 in-scope shell scripts |
+| Partial scripts | 4 (40.0%) | Needs applet or rewrite |
+| Blocked scripts | 0 (0.0%) | Contains unsupported Bash constructs |
+| Portable line ratio | 0.5667 (56.7%) | 34 / 60 in-scope shell lines |
+| Non-blocked line ratio | 1.0000 (100.0%) | 60 / 60 in-scope shell lines |
+| Native applets recognized | 128 (128 in manifests) | 256 total `@execute-applet` manifests; 7 `conf.*` dialects, 6 `wait.until` probes |
+| Helper modules | 12 (12 zero-bash) | 12 with cases (52 cases); 0/6 ranking helpers ported; 11 inventory helpers ported |
+
+Recognized native port-planning applets include Wave 5–8 additions now in `manifests/`:
+text regex/glob (`text.regex_*`, `text.glob_match`), data formats (`jsonl.*`, `tsv.*`,
+`env.*`), systemd (`systemd.*`, 8 applets), `system.install_dropin`, Ubuntu packages
+(`apt.*`, `dpkg.list`, `snap.*`), typed D-Bus (`dbus.call`, `dbus.wait_name`), journald
+logging (`log.emit`, `log.query`), localization (`i18n.t`, `i18n.number`), Omarchy shell
+IPC (`omarchy.shell.*`), GNOME (`gsettings.*`, `dconf.*`, `gnome.extensions`), Lua
+helpers (`lua.*`, 5 applets), and `sudo.*` session management (4 applets).
+
+Fixture external commands (10 analyzed scripts; regenerate with `--checkout` for the
+upstream top 50):
+
+| Rank | Command | Scripts | Call lines | Manifest |
+| ---: | --- | ---: | ---: | --- |
+| 1 | `omarchy-shell` | 4 | 4 | no |
+| 2 | `omarchy-hyprland-toggle` | 1 | 1 | no |
+| 3 | `omarchy-launch-terminal` | 1 | 1 | no |
+| 4 | `omarchy-powerprofiles-set` | 1 | 1 | no |
+| 5 | `omarchy-restart-app` | 1 | 1 | no |
+| 6 | `omarchy-webapp-remove` | 1 | 1 | no |
+| 7 | `setsid` | 1 | 1 | no |
 
 ## Ordered acceptance gates
 
@@ -99,7 +146,7 @@ is certified for a live Omarchy desktop.
 | Shell control | Compact loops, local bindings, command results, early return/status, environment overrides and unset, append/separate/merged redirection | Typed inputs, scalar conditions and bounded repeat/for-each/while loops exist in current source; the remaining control surface needs proof |
 | Jobs and terminal ownership | Spawn, await, cancel, `exec` identity or a documented alternative, signal propagation, traps/finally and terminal handoff | Finite scopes own bounded named native jobs, also under checkpoints. `on exit` and `on interrupt` handlers drain gracefully, `hand over` replaces the process with `execve` on Unix, `launch detached` starts an untracked child and `interactively` hands the terminal to one command. Persistent-lifetime job handles and Bash terminal/session parity remain missing |
 | Reuse and data | External program modules, typed records and structured streams without generated application helpers | Same-file finite reuse, versioned external modules, scheduled services and bounded native-command listener module nodes (one decoded event per sequential handler, with typed startup inputs), bounded task groups, finite JSON and typed applet records exist; other listener backends, joins and general structured streaming remain missing |
-| Real Omarchy ports | Port every in-scope command; add success, absent dependency, cancellation, failure and side-effect oracles per command | Pinned inventory, ten isolated interface ports and twenty behavior-compared ports (76 cases) out of 444 commands; no complete command or desktop certification |
+| Real Omarchy ports | Port every in-scope command; add success, absent dependency, cancellation, failure and side-effect oracles per command | Pinned inventory, ten isolated interface ports, twenty behavior-compared ports (76 cases), and twelve zero-bash helper modules (52 cases) out of 444 commands; no complete command or desktop certification |
 | Desktop acceptance | Disposable Arch/Omarchy sessions testing Hyprland, Wayland, D-Bus, terminals, services and clean teardown | The disposable Arch VM reached an active seat0/VT1 Wayland session, then Quickshell exited 255 before IPC readiness. Direct renderer and local/remote graph acceptance remain pending; full Omarchy certification remains open |
 | Sourced shell integration | Define how environment/cwd changes reach a caller and which Bash startup hooks stay Bash | External programs cannot mutate their parent shell; no sourced Bash emulation |
 | Safety and recovery | Inspectable effect boundaries, fault injection, checkpoint uncertainty and cleanup under interruption | Strict applet policy and opt-in macOS/Linux sandboxes exist in current source; no-policy commands remain trusted. Nightly crash-consistency, fuzz, sanitizer and soak workflows exist but are new, plus a randomized crash-injection property suite covering committed-effect and uncertain-gate invariants across program shapes; see the [CI notes](#ci-evidence-and-its-status). Broader adversarial/platform coverage remains open |

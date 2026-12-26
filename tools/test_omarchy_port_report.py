@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -326,6 +328,58 @@ class NativeAppletsAndHelperModulesTests(unittest.TestCase):
             "conf.remove_block",
             "conf.ensure_line_near",
             "conf.remove_matching",
+            "text.regex_match",
+            "text.regex_find_all",
+            "text.regex_replace",
+            "text.regex_split",
+            "text.glob_match",
+            "jsonl.parse",
+            "jsonl.stringify",
+            "tsv.parse",
+            "tsv.stringify",
+            "env.load",
+            "env.stringify",
+            "systemd.unit_state",
+            "systemd.ensure",
+            "systemd.reload",
+            "systemd.daemon_reload",
+            "systemd.try_restart",
+            "systemd.list_failed",
+            "systemd.reset_failed",
+            "systemd.list_timers",
+            "system.install_dropin",
+            "apt.ensure",
+            "apt.policy",
+            "apt.autoremove",
+            "dpkg.list",
+            "snap.list",
+            "snap.ensure",
+            "snap.refresh_plan",
+            "dbus.call",
+            "dbus.wait_name",
+            "log.emit",
+            "log.query",
+            "i18n.t",
+            "i18n.number",
+            "omarchy.shell.summon",
+            "omarchy.shell.call",
+            "omarchy.shell.pick_image",
+            "gsettings.get",
+            "gsettings.set",
+            "gsettings.list",
+            "gsettings.reset",
+            "dconf.dump",
+            "dconf.load",
+            "gnome.extensions",
+            "lua.literal",
+            "lua.call_file",
+            "lua.read_simple",
+            "lua.decode",
+            "lua.encode",
+            "sudo.authorize",
+            "sudo.revoke",
+            "sudo.status",
+            "sudo.withhold",
         }
         missing_catalog = expected_applets - set(report.NATIVE_APPLETS.keys())
         self.assertEqual(missing_catalog, set())
@@ -423,6 +477,7 @@ class NativeAppletsAndHelperModulesTests(unittest.TestCase):
 
             self.assertEqual(data["native_applets"]["count"], len(report.NATIVE_APPLETS))
             self.assertEqual(data["native_applets"]["manifest_count"], len(report.NATIVE_APPLETS))
+            self.assertGreaterEqual(data["native_applets"]["total_manifest_applets"], len(report.NATIVE_APPLETS))
             self.assertEqual(data["native_applets"]["conf_dialects"], list(report.CONF_DIALECTS))
             self.assertEqual(data["native_applets"]["wait_until_probes"], list(report.WAIT_UNTIL_PROBES))
 
@@ -450,6 +505,104 @@ class NativeAppletsAndHelperModulesTests(unittest.TestCase):
             self.assertIn("helper modules:", summary)
             self.assertIn("ranking ported: 3/4", summary)
             self.assertIn("[module]", summary)
+
+
+class MarkdownReportTests(unittest.TestCase):
+    def test_compute_metrics_excludes_out_of_scope_and_handles_empty(self):
+        empty = report.compute_metrics({})
+        self.assertEqual(empty["in_scope_scripts"], 0)
+        self.assertEqual(empty["portable_percent"], 0.0)
+        self.assertEqual(empty["portable_line_ratio"], 0.0)
+
+        scripts = {
+            "bin/a": {"verdict": "portable", "lines": 10},
+            "bin/b": {"verdict": "partial", "lines": 20},
+            "bin/c": {"verdict": "blocked", "lines": 10},
+            "bin/py": {"verdict": "out_of_scope", "lines": 100},
+        }
+        metrics = report.compute_metrics(scripts)
+        self.assertEqual(metrics["in_scope_scripts"], 3)
+        self.assertEqual(metrics["out_of_scope_scripts"], 1)
+        self.assertEqual(metrics["portable_percent"], 33.3)
+        self.assertEqual(metrics["non_blocked_percent"], 66.7)
+        self.assertEqual(metrics["in_scope_lines"], 40)
+        self.assertEqual(metrics["portable_lines"], 10)
+        self.assertAlmostEqual(metrics["portable_line_ratio"], 0.25)
+        self.assertAlmostEqual(metrics["non_blocked_line_ratio"], 0.75)
+
+    def test_markdown_report_is_deterministic_and_caps_top_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bin_dir = os.path.join(directory, "bin")
+            os.mkdir(bin_dir)
+            commands = [f"cmd{index:02d}" for index in range(60)]
+            with open(os.path.join(bin_dir, "omarchy-ok"), "wb") as handle:
+                handle.write(b"#!/bin/bash\nomarchy-shell call\necho ok\n")
+            with open(os.path.join(bin_dir, "omarchy-many"), "wb") as handle:
+                body = "#!/bin/bash\ncat <<EOF\nhi\nEOF\n" + "".join(f"{name} x\n" for name in commands)
+                handle.write(body.encode("utf-8"))
+            with open(os.path.join(bin_dir, "omarchy-py"), "wb") as handle:
+                handle.write(b"#!/usr/bin/python3\nprint('ok')\n")
+            inventory = {
+                "release_tag": "test-tag",
+                "commit": "a" * 40,
+                "command_count": 3,
+                "commands": [
+                    {"path": "bin/omarchy-ok"},
+                    {"path": "bin/omarchy-many"},
+                    {"path": "bin/omarchy-py"},
+                ],
+            }
+            inv_path = os.path.join(directory, "inventory.json")
+            with open(inv_path, "w", encoding="utf-8") as handle:
+                json.dump(inventory, handle)
+            out_md = os.path.join(directory, "report.md")
+            out_json = os.path.join(directory, "report.json")
+            code = report.main([
+                "--inventory", inv_path,
+                "--fixtures", bin_dir,
+                "--manifests", report.DEFAULT_MANIFESTS,
+                "--helpers", report.DEFAULT_HELPERS,
+                "--json", out_json,
+                "--markdown", out_md,
+            ])
+            self.assertEqual(code, 0)
+            with open(out_md, encoding="utf-8") as handle:
+                md_file = handle.read()
+            with open(out_json, encoding="utf-8") as handle:
+                data = json.load(handle)
+
+            self.assertEqual(md_file, report.markdown_report(data) + "\n")
+            self.assertEqual(report.markdown_report(data), report.markdown_report(data))
+            self.assertIn("# Omarchy port report", md_file)
+            self.assertIn("| Portable scripts | 1 (50.0%) |", md_file)
+            self.assertIn("| Portable line ratio |", md_file)
+            self.assertIn("| Non-blocked line ratio |", md_file)
+            self.assertIn(f"| Native applets recognized | {len(report.NATIVE_APPLETS)} ({len(report.NATIVE_APPLETS)} in manifests) |", md_file)
+            self.assertIn("total `@execute-applet` manifests", md_file)
+            self.assertIn("| Helper modules |", md_file)
+            self.assertIn("## Native applets by category", md_file)
+            self.assertIn("## Top 50 external commands", md_file)
+            self.assertIn("## Reproducing", md_file)
+
+            ext_by_name = {item["name"]: item for item in data["external_command_ranking"]}
+            self.assertTrue(ext_by_name["omarchy-shell"]["applet_available"])
+            self.assertIn("omarchy.shell.summon", ext_by_name["omarchy-shell"]["native_applets"])
+
+            top_section = md_file.split("## Top 50 external commands", 1)[1].split("## ", 1)[0]
+            top_rows = [line for line in top_section.splitlines() if line.startswith("| ")][2:]
+            self.assertEqual(len(top_rows), 50)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                stdout_code = report.main([
+                    "--inventory", inv_path,
+                    "--fixtures", bin_dir,
+                    "--manifests", report.DEFAULT_MANIFESTS,
+                    "--helpers", report.DEFAULT_HELPERS,
+                    "--markdown", "-",
+                ])
+            self.assertEqual(stdout_code, 0)
+            self.assertEqual(buf.getvalue(), md_file)
 
 
 if __name__ == "__main__":

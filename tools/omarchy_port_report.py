@@ -133,6 +133,58 @@ NATIVE_APPLETS: dict[str, dict] = {
     "conf.remove_block": {"category": "config", "replaces": ["awk", "sed"], "dialects": list(CONF_DIALECTS)},
     "conf.ensure_line_near": {"category": "config", "replaces": ["awk", "sed"], "dialects": list(CONF_DIALECTS)},
     "conf.remove_matching": {"category": "config", "replaces": ["awk", "sed"], "dialects": list(CONF_DIALECTS)},
+    "text.regex_match": {"category": "text", "replaces": ["grep"]},
+    "text.regex_find_all": {"category": "text", "replaces": ["grep"]},
+    "text.regex_replace": {"category": "text", "replaces": ["sed"]},
+    "text.regex_split": {"category": "text", "replaces": ["awk", "cut"]},
+    "text.glob_match": {"category": "text", "replaces": []},
+    "jsonl.parse": {"category": "data", "replaces": ["jq"]},
+    "jsonl.stringify": {"category": "data", "replaces": ["jq"]},
+    "tsv.parse": {"category": "data", "replaces": ["awk", "cut"]},
+    "tsv.stringify": {"category": "data", "replaces": []},
+    "env.load": {"category": "data", "replaces": []},
+    "env.stringify": {"category": "data", "replaces": []},
+    "systemd.unit_state": {"category": "systemd", "replaces": ["systemctl"]},
+    "systemd.ensure": {"category": "systemd", "replaces": ["systemctl"]},
+    "systemd.reload": {"category": "systemd", "replaces": ["systemctl"]},
+    "systemd.daemon_reload": {"category": "systemd", "replaces": ["systemctl"]},
+    "systemd.try_restart": {"category": "systemd", "replaces": ["systemctl"]},
+    "systemd.list_failed": {"category": "systemd", "replaces": ["systemctl"]},
+    "systemd.reset_failed": {"category": "systemd", "replaces": ["systemctl"]},
+    "systemd.list_timers": {"category": "systemd", "replaces": ["systemctl"]},
+    "system.install_dropin": {"category": "system", "replaces": ["install", "tee"]},
+    "apt.ensure": {"category": "packages", "replaces": ["apt", "apt-get"]},
+    "apt.policy": {"category": "packages", "replaces": ["apt-cache"]},
+    "apt.autoremove": {"category": "packages", "replaces": ["apt-get"]},
+    "dpkg.list": {"category": "packages", "replaces": ["dpkg", "dpkg-query"]},
+    "snap.list": {"category": "packages", "replaces": ["snap"]},
+    "snap.ensure": {"category": "packages", "replaces": ["snap"]},
+    "snap.refresh_plan": {"category": "packages", "replaces": ["snap"]},
+    "dbus.call": {"category": "ipc", "replaces": ["busctl", "dbus-send", "gdbus"]},
+    "dbus.wait_name": {"category": "ipc", "replaces": ["busctl", "gdbus"]},
+    "log.emit": {"category": "logging", "replaces": ["logger", "systemd-cat"]},
+    "log.query": {"category": "logging", "replaces": ["journalctl"]},
+    "i18n.t": {"category": "i18n", "replaces": ["gettext"]},
+    "i18n.number": {"category": "i18n", "replaces": []},
+    "omarchy.shell.summon": {"category": "omarchy", "replaces": ["omarchy-shell"]},
+    "omarchy.shell.call": {"category": "omarchy", "replaces": ["omarchy-shell"]},
+    "omarchy.shell.pick_image": {"category": "omarchy", "replaces": ["omarchy-shell"]},
+    "gsettings.get": {"category": "gnome", "replaces": ["gsettings"]},
+    "gsettings.set": {"category": "gnome", "replaces": ["gsettings"]},
+    "gsettings.list": {"category": "gnome", "replaces": ["gsettings"]},
+    "gsettings.reset": {"category": "gnome", "replaces": ["gsettings"]},
+    "dconf.dump": {"category": "gnome", "replaces": ["dconf"]},
+    "dconf.load": {"category": "gnome", "replaces": ["dconf"]},
+    "gnome.extensions": {"category": "gnome", "replaces": ["gnome-extensions"]},
+    "lua.literal": {"category": "lua", "replaces": []},
+    "lua.call_file": {"category": "lua", "replaces": []},
+    "lua.read_simple": {"category": "lua", "replaces": []},
+    "lua.decode": {"category": "lua", "replaces": []},
+    "lua.encode": {"category": "lua", "replaces": []},
+    "sudo.authorize": {"category": "sudo", "replaces": ["sudo"]},
+    "sudo.revoke": {"category": "sudo", "replaces": ["sudo"]},
+    "sudo.status": {"category": "sudo", "replaces": ["sudo"]},
+    "sudo.withhold": {"category": "sudo", "replaces": ["sudo"]},
 }
 
 _RUN_APPLET_RE = re.compile(r"^\s*(?:if\s+)?run\s+([a-z][a-z0-9_]*\.[a-z][a-z0-9_.]*)\b")
@@ -978,6 +1030,7 @@ def build_report(args: argparse.Namespace) -> dict:
     if rel_helpers_dir and rel_helpers_dir.startswith(".."):
         rel_helpers_dir = helpers_dir
 
+    metrics = compute_metrics(scripts, verdicts)
     analyzed_inventory = sum(1 for row in rows if row["status"] == "analyzed")
     return {
         "tool": "tools/omarchy_port_report.py",
@@ -994,9 +1047,11 @@ def build_report(args: argparse.Namespace) -> dict:
             "extra_sources": sum(1 for item in scripts.values() if not item["in_inventory"]),
         },
         "verdicts": verdicts,
+        "metrics": metrics,
         "native_applets": {
             "count": len(native_catalog),
             "manifest_count": sum(1 for meta in native_catalog.values() if meta["in_manifest"]),
+            "total_manifest_applets": len(available_applets),
             "conf_dialects": list(CONF_DIALECTS),
             "wait_until_probes": list(WAIT_UNTIL_PROBES),
             "catalog": native_catalog,
@@ -1073,6 +1128,62 @@ def summary_table(report: dict) -> str:
     return "\n".join(lines)
 
 
+def compute_metrics(scripts: dict[str, dict], verdicts: dict[str, int] | None = None) -> dict:
+    """Compute script-level and line-weighted portability metrics for in-scope shell scripts."""
+    if verdicts is None:
+        verdicts = {"portable": 0, "partial": 0, "blocked": 0}
+        for item in scripts.values():
+            v = item.get("verdict", "blocked")
+            verdicts[v] = verdicts.get(v, 0) + 1
+    portable = verdicts.get("portable", 0)
+    partial = verdicts.get("partial", 0)
+    blocked = verdicts.get("blocked", 0)
+    out_of_scope = verdicts.get("out_of_scope", 0)
+    in_scope = portable + partial + blocked
+
+    total_lines = 0
+    in_scope_lines = 0
+    portable_lines = 0
+    partial_lines = 0
+    blocked_lines = 0
+    for item in scripts.values():
+        line_count = int(item.get("lines", 0) or 0)
+        total_lines += line_count
+        verdict = item.get("verdict")
+        if verdict == "out_of_scope":
+            continue
+        in_scope_lines += line_count
+        if verdict == "portable":
+            portable_lines += line_count
+        elif verdict == "partial":
+            partial_lines += line_count
+        elif verdict == "blocked":
+            blocked_lines += line_count
+
+    non_blocked = portable + partial
+    non_blocked_lines = portable_lines + partial_lines
+    return {
+        "in_scope_scripts": in_scope,
+        "out_of_scope_scripts": out_of_scope,
+        "portable_scripts": portable,
+        "partial_scripts": partial,
+        "blocked_scripts": blocked,
+        "portable_share": (portable / in_scope) if in_scope else 0.0,
+        "portable_percent": round((portable / in_scope) * 100.0, 1) if in_scope else 0.0,
+        "non_blocked_share": (non_blocked / in_scope) if in_scope else 0.0,
+        "non_blocked_percent": round((non_blocked / in_scope) * 100.0, 1) if in_scope else 0.0,
+        "total_lines": total_lines,
+        "in_scope_lines": in_scope_lines,
+        "portable_lines": portable_lines,
+        "partial_lines": partial_lines,
+        "blocked_lines": blocked_lines,
+        "portable_line_ratio": round(portable_lines / in_scope_lines, 4) if in_scope_lines else 0.0,
+        "portable_line_percent": round((portable_lines / in_scope_lines) * 100.0, 1) if in_scope_lines else 0.0,
+        "non_blocked_line_ratio": round(non_blocked_lines / in_scope_lines, 4) if in_scope_lines else 0.0,
+        "non_blocked_line_percent": round((non_blocked_lines / in_scope_lines) * 100.0, 1) if in_scope_lines else 0.0,
+    }
+
+
 def top_commands_markdown(report: dict, limit: int = TOP_COMMANDS) -> str:
     """The first `limit` external commands of the applet-demand ranking as a Markdown table."""
     lines = [
@@ -1083,6 +1194,108 @@ def top_commands_markdown(report: dict, limit: int = TOP_COMMANDS) -> str:
         name = item["name"].replace("|", "\\|")
         manifest = "yes" if item["manifest"] else "no"
         lines.append(f"| {rank} | `{name}` | {item['scripts']} | {item['call_lines']} | {manifest} |")
+    return "\n".join(lines)
+
+
+def markdown_report(report: dict, limit: int = TOP_COMMANDS) -> str:
+    """Render a deterministic Markdown report suitable for docs and CI output."""
+    inv = report["inventory"]
+    cov = report["coverage"]
+    metrics = report.get("metrics") or compute_metrics(report.get("scripts", {}), report.get("verdicts"))
+    native = report.get("native_applets", {})
+    hm_cov = report.get("helper_module_coverage", {})
+
+    in_scope = metrics["in_scope_scripts"]
+    in_scope_lines = metrics["in_scope_lines"]
+    portable_pct = metrics["portable_percent"]
+    partial_pct = round((metrics["partial_scripts"] / in_scope) * 100.0, 1) if in_scope else 0.0
+    blocked_pct = round((metrics["blocked_scripts"] / in_scope) * 100.0, 1) if in_scope else 0.0
+
+    native_count = native.get("count", 0)
+    native_manifest_count = native.get("manifest_count", 0)
+    total_manifest_applets = native.get("total_manifest_applets", native_manifest_count)
+    conf_count = len(native.get("conf_dialects", []))
+    probe_count = len(native.get("wait_until_probes", []))
+
+    helpers_available = hm_cov.get("helpers_available", 0)
+    helpers_zero_bash = hm_cov.get("helpers_zero_bash", 0)
+    helpers_with_cases = hm_cov.get("helpers_with_cases", 0)
+    total_cases = hm_cov.get("total_cases", 0)
+    ranking_ported = hm_cov.get("ranking_helpers_ported", 0)
+    ranking_total = hm_cov.get("ranking_helpers_total", 0)
+    inventory_helpers_ported = hm_cov.get("inventory_helpers_ported", 0)
+
+    lines = [
+        "# Omarchy port report",
+        "",
+        f"Inventory: `{inv['release_tag']}` (`{inv['commit'][:12]}`), "
+        f"{cov['inventory_commands']} commands ({cov['analyzed']} analyzed, "
+        f"{metrics['out_of_scope_scripts']} out of scope, "
+        f"{cov['no_source_available']} without local source).",
+        "",
+        "## Coverage summary",
+        "",
+        "| Metric | Value | Notes |",
+        "| --- | --- | --- |",
+        f"| Inventory commands | {cov['inventory_commands']} | Pinned `{inv['release_tag']}` (`{inv['commit'][:12]}`) |",
+        f"| In-scope shell scripts | {in_scope} | {metrics['out_of_scope_scripts']} non-shell out of scope, {cov['no_source_available']} without local source |",
+        f"| Portable scripts | {metrics['portable_scripts']} ({portable_pct:.1f}%) | {metrics['portable_scripts']} / {in_scope} in-scope shell scripts |",
+        f"| Partial scripts | {metrics['partial_scripts']} ({partial_pct:.1f}%) | Needs applet or rewrite |",
+        f"| Blocked scripts | {metrics['blocked_scripts']} ({blocked_pct:.1f}%) | Contains unsupported Bash constructs |",
+        f"| Portable line ratio | {metrics['portable_line_ratio']:.4f} ({metrics['portable_line_percent']:.1f}%) | {metrics['portable_lines']} / {in_scope_lines} in-scope shell lines |",
+        f"| Non-blocked line ratio | {metrics['non_blocked_line_ratio']:.4f} ({metrics['non_blocked_line_percent']:.1f}%) | {metrics['portable_lines'] + metrics['partial_lines']} / {in_scope_lines} in-scope shell lines |",
+        f"| Native applets recognized | {native_count} ({native_manifest_count} in manifests) | {total_manifest_applets} total `@execute-applet` manifests; {conf_count} `conf.*` dialects, {probe_count} `wait.until` probes |",
+        f"| Helper modules | {helpers_available} ({helpers_zero_bash} zero-bash) | {helpers_with_cases} with cases ({total_cases} cases); {ranking_ported}/{ranking_total} ranking helpers ported; {inventory_helpers_ported} inventory helpers ported |",
+    ]
+
+    catalog = native.get("catalog", {})
+    if catalog:
+        by_category: dict[str, list[str]] = {}
+        for applet_name, meta in sorted(catalog.items()):
+            cat = meta.get("category", "other")
+            by_category.setdefault(cat, []).append(applet_name)
+        lines.extend([
+            "",
+            "## Native applets by category",
+            "",
+            "| Category | Count | Applets |",
+            "| --- | ---: | --- |",
+        ])
+        for cat in sorted(by_category):
+            names = ", ".join(f"`{name}`" for name in sorted(by_category[cat]))
+            lines.append(f"| {cat} | {len(by_category[cat])} | {names} |")
+
+    lines.extend([
+        "",
+        f"## Top {limit} external commands",
+        "",
+        top_commands_markdown(report, limit=limit),
+    ])
+
+    helpers = report.get("internal_helper_ranking", [])
+    if helpers:
+        lines.extend([
+            "",
+            f"## Most-called internal helpers (top {TOP_HELPERS})",
+            "",
+            "| Rank | Helper | Calling scripts | Manifest | Helper module |",
+            "| ---: | --- | ---: | --- | --- |",
+        ])
+        for rank, item in enumerate(helpers[:TOP_HELPERS], 1):
+            name = item["name"].replace("|", "\\|")
+            manifest = "yes" if item["manifest"] else "no"
+            module = "yes" if item.get("helper_module") else "no"
+            lines.append(f"| {rank} | `{name}` | {item['scripts']} | {manifest} | {module} |")
+
+    lines.extend([
+        "",
+        "## Reproducing",
+        "",
+        "```sh",
+        "python3 tools/omarchy_port_report.py --markdown -",
+        "python3 tools/omarchy_port_report.py --checkout <omarchy checkout> --markdown <path>",
+        "```",
+    ])
     return "\n".join(lines)
 
 
@@ -1102,6 +1315,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifests", default=DEFAULT_MANIFESTS)
     parser.add_argument("--helpers", default=DEFAULT_HELPERS)
     parser.add_argument("--json", default=None, help="write the full JSON report to this path")
+    parser.add_argument(
+        "--markdown",
+        default=None,
+        help="write the full deterministic Markdown report (metrics, applets, helpers, top commands) to this path (use '-' for stdout)",
+    )
     parser.add_argument(
         "--top-markdown",
         default=None,
@@ -1126,6 +1344,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.top_markdown:
         with open(args.top_markdown, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(top_commands_markdown(report) + "\n")
+    if args.markdown == "-":
+        print(markdown_report(report))
+        return 0
+    if args.markdown:
+        with open(args.markdown, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(markdown_report(report) + "\n")
     print(summary_table(report))
     return 0
 

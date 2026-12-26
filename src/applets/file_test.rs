@@ -15,7 +15,7 @@
 
 use super::filesystem::resolve_path;
 use super::{invalid, io_error, required_string, AppletError, ExecutionContext};
-use crate::terminal_text::{stream_facts, StreamFacts};
+use crate::terminal_text::{detect_color_level, stream_facts, StreamFacts};
 use serde_json::{json, Map, Value};
 use std::fs::{self, Metadata};
 use std::io;
@@ -81,7 +81,8 @@ pub(super) fn test(
 }
 
 /// `terminal.info`: whether the standard streams are terminals, the terminal size when the
-/// OS reports one, and the `NO_COLOR` and `TERM` environment values, as one JSON record.
+/// OS reports one, colour support level, interactiveness, and the `NO_COLOR`, `FORCE_COLOR`,
+/// `COLORTERM`, and `TERM` environment values, as one JSON record.
 pub(super) fn terminal_info(
     _args: &Map<String, Value>,
     context: &ExecutionContext<'_>,
@@ -96,14 +97,29 @@ pub(super) fn terminal_info(
 /// lookup, so the result does not depend on the real terminal. `NO_COLOR` counts as set only
 /// when non-empty, as the no-color.org convention states. Unknown size reports `null`.
 fn terminal_record(streams: &StreamFacts, environment: &dyn Fn(&str) -> Option<String>) -> Value {
+    let no_color_raw = environment("NO_COLOR");
+    let force_color = environment("FORCE_COLOR");
+    let colorterm = environment("COLORTERM");
+    let term = environment("TERM");
+    let color_level = detect_color_level(
+        streams.stdout_tty,
+        no_color_raw.as_deref(),
+        force_color.as_deref(),
+        colorterm.as_deref(),
+        term.as_deref(),
+    );
     json!({
         "stdin_tty": streams.stdin_tty,
         "stdout_tty": streams.stdout_tty,
         "stderr_tty": streams.stderr_tty,
         "columns": streams.size.map(|(columns, _)| columns),
         "rows": streams.size.map(|(_, rows)| rows),
-        "no_color": environment("NO_COLOR").is_some_and(|value| !value.is_empty()),
-        "term": environment("TERM"),
+        "no_color": no_color_raw.is_some_and(|value| !value.is_empty()),
+        "term": term,
+        "color_level": color_level.as_str(),
+        "force_color": force_color,
+        "colorterm": colorterm,
+        "interactive": streams.stdin_tty && streams.stdout_tty,
     })
 }
 
@@ -281,6 +297,10 @@ mod tests {
         assert_eq!(record["rows"], Value::Null);
         assert_eq!(record["no_color"], json!(false));
         assert_eq!(record["term"], Value::Null);
+        assert_eq!(record["color_level"], json!("none"));
+        assert_eq!(record["force_color"], Value::Null);
+        assert_eq!(record["colorterm"], Value::Null);
+        assert_eq!(record["interactive"], json!(false));
     }
 
     #[test]
@@ -292,9 +312,14 @@ mod tests {
             size: Some((120, 40)),
         };
         let set = |name: &str| (name == "NO_COLOR").then(|| "1".to_string());
-        assert_eq!(terminal_record(&streams, &set)["no_color"], json!(true));
+        let set_record = terminal_record(&streams, &set);
+        assert_eq!(set_record["no_color"], json!(true));
+        assert_eq!(set_record["color_level"], json!("none"));
+        assert_eq!(set_record["interactive"], json!(true));
         let empty = |name: &str| (name == "NO_COLOR").then(String::new);
-        assert_eq!(terminal_record(&streams, &empty)["no_color"], json!(false));
+        let empty_record = terminal_record(&streams, &empty);
+        assert_eq!(empty_record["no_color"], json!(false));
+        assert_eq!(empty_record["color_level"], json!("ansi16"));
         assert_eq!(
             terminal_record(&streams, &no_environment)["no_color"],
             json!(false)
@@ -309,11 +334,20 @@ mod tests {
             stderr_tty: true,
             size: Some((120, 40)),
         };
-        let term = |name: &str| (name == "TERM").then(|| "xterm-256color".to_string());
+        let term = |name: &str| match name {
+            "TERM" => Some("xterm-256color".to_string()),
+            "COLORTERM" => Some("truecolor".to_string()),
+            "FORCE_COLOR" => Some("3".to_string()),
+            _ => None,
+        };
         let record = terminal_record(&streams, &term);
         assert_eq!(record["columns"], json!(120));
         assert_eq!(record["rows"], json!(40));
         assert_eq!(record["term"], json!("xterm-256color"));
+        assert_eq!(record["colorterm"], json!("truecolor"));
+        assert_eq!(record["force_color"], json!("3"));
+        assert_eq!(record["color_level"], json!("truecolor"));
+        assert_eq!(record["interactive"], json!(true));
     }
 
     #[test]
@@ -327,6 +361,10 @@ mod tests {
             "rows",
             "no_color",
             "term",
+            "color_level",
+            "force_color",
+            "colorterm",
+            "interactive",
         ] {
             assert!(record.get(field).is_some(), "missing {field}");
         }

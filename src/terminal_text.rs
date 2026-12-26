@@ -197,6 +197,92 @@ pub struct StreamFacts {
     pub size: Option<(u16, u16)>,
 }
 
+/// Detected ANSI colour capability for terminal output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorLevel {
+    /// No colour escape sequences should be emitted.
+    None,
+    /// Basic 16-colour ANSI palette.
+    Ansi16,
+    /// Extended 256-colour xterm palette.
+    Ansi256,
+    /// 24-bit RGB ("truecolour") ANSI sequences.
+    Truecolor,
+}
+
+impl ColorLevel {
+    /// Lowercase wire name matching the `terminal.info` manifest schema.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Ansi16 => "ansi16",
+            Self::Ansi256 => "ansi256",
+            Self::Truecolor => "truecolor",
+        }
+    }
+}
+
+/// Detect the colour support level from stream state and environment variables.
+///
+/// Precedence follows the `no-color.org` and `FORCE_COLOR` conventions:
+/// 1. Non-empty `NO_COLOR` disables colour (`ColorLevel::None`).
+/// 2. Non-empty `FORCE_COLOR` overrides TTY/TERM detection: `"0"` -> `None`,
+///    `"1"` -> `Ansi16`, `"2"` -> `Ansi256`, `"3"` -> `Truecolor`, any other
+///    non-empty value -> `Ansi16`.
+/// 3. If `stdout_tty` is `false` or `TERM` is `"dumb"` (ASCII case-insensitive),
+///    returns `ColorLevel::None`.
+/// 4. If `COLORTERM` contains `truecolor` or `24bit` (ASCII case-insensitive),
+///    returns `ColorLevel::Truecolor`.
+/// 5. If `TERM` contains `direct` (ASCII case-insensitive), returns
+///    `ColorLevel::Truecolor`; if it contains `256color`, `kitty`, `ghostty`,
+///    `alacritty`, or `wezterm` (ASCII case-insensitive), returns
+///    `ColorLevel::Ansi256`.
+/// 6. Otherwise returns `ColorLevel::Ansi16`.
+pub fn detect_color_level(
+    stdout_tty: bool,
+    no_color: Option<&str>,
+    force_color: Option<&str>,
+    colorterm: Option<&str>,
+    term: Option<&str>,
+) -> ColorLevel {
+    if no_color.is_some_and(|value| !value.is_empty()) {
+        return ColorLevel::None;
+    }
+    if let Some(force) = force_color.filter(|value| !value.is_empty()) {
+        return match force {
+            "0" => ColorLevel::None,
+            "1" => ColorLevel::Ansi16,
+            "2" => ColorLevel::Ansi256,
+            "3" => ColorLevel::Truecolor,
+            _ => ColorLevel::Ansi16,
+        };
+    }
+    let term_lower = term.map(str::to_ascii_lowercase);
+    if !stdout_tty || term_lower.as_deref() == Some("dumb") {
+        return ColorLevel::None;
+    }
+    if colorterm.is_some_and(|value| {
+        let lower = value.to_ascii_lowercase();
+        lower.contains("truecolor") || lower.contains("24bit")
+    }) {
+        return ColorLevel::Truecolor;
+    }
+    if let Some(term) = term_lower.as_deref() {
+        if term.contains("direct") {
+            return ColorLevel::Truecolor;
+        }
+        if term.contains("256color")
+            || term.contains("kitty")
+            || term.contains("ghostty")
+            || term.contains("alacritty")
+            || term.contains("wezterm")
+        {
+            return ColorLevel::Ansi256;
+        }
+    }
+    ColorLevel::Ansi16
+}
+
 /// Read the terminal facts of the process's standard streams. The size comes from the
 /// first standard stream that reports one (stdout, then stderr, then stdin).
 pub fn stream_facts() -> StreamFacts {
@@ -459,5 +545,131 @@ mod tests {
         escaper.push(b"a\xf0\x9f", &mut out);
         escaper.finish(&mut out);
         assert_eq!(out, "a\u{fffd}".as_bytes());
+    }
+
+    #[test]
+    fn color_level_as_str_matches_manifest_enum() {
+        use super::ColorLevel;
+        assert_eq!(ColorLevel::None.as_str(), "none");
+        assert_eq!(ColorLevel::Ansi16.as_str(), "ansi16");
+        assert_eq!(ColorLevel::Ansi256.as_str(), "ansi256");
+        assert_eq!(ColorLevel::Truecolor.as_str(), "truecolor");
+    }
+
+    #[test]
+    fn detect_color_level_respects_no_color_and_force_color_precedence() {
+        use super::{detect_color_level, ColorLevel};
+        // Non-empty NO_COLOR disables colour even with FORCE_COLOR=3 and a truecolor TTY.
+        assert_eq!(
+            detect_color_level(
+                true,
+                Some("1"),
+                Some("3"),
+                Some("truecolor"),
+                Some("xterm-256color")
+            ),
+            ColorLevel::None
+        );
+        // Empty NO_COLOR does not disable colour.
+        assert_eq!(
+            detect_color_level(true, Some(""), None, None, Some("xterm-256color")),
+            ColorLevel::Ansi256
+        );
+        // FORCE_COLOR overrides non-TTY and TERM=dumb.
+        for (value, expected) in [
+            ("0", ColorLevel::None),
+            ("1", ColorLevel::Ansi16),
+            ("2", ColorLevel::Ansi256),
+            ("3", ColorLevel::Truecolor),
+            ("yes", ColorLevel::Ansi16),
+            ("true", ColorLevel::Ansi16),
+        ] {
+            assert_eq!(
+                detect_color_level(false, None, Some(value), None, Some("dumb")),
+                expected,
+                "FORCE_COLOR={value}"
+            );
+        }
+        // Empty FORCE_COLOR falls through to TTY/TERM detection.
+        assert_eq!(
+            detect_color_level(
+                false,
+                None,
+                Some(""),
+                Some("truecolor"),
+                Some("xterm-256color")
+            ),
+            ColorLevel::None
+        );
+        assert_eq!(
+            detect_color_level(true, None, Some(""), None, Some("xterm")),
+            ColorLevel::Ansi16
+        );
+    }
+
+    #[test]
+    fn detect_color_level_handles_tty_term_and_colorterm_combinations() {
+        use super::{detect_color_level, ColorLevel};
+        // Non-TTY without FORCE_COLOR is always None.
+        assert_eq!(
+            detect_color_level(false, None, None, Some("truecolor"), Some("xterm-256color")),
+            ColorLevel::None
+        );
+        // TERM=dumb (any case) disables colour even on a TTY with COLORTERM.
+        assert_eq!(
+            detect_color_level(true, None, None, Some("truecolor"), Some("dumb")),
+            ColorLevel::None
+        );
+        assert_eq!(
+            detect_color_level(true, None, None, Some("24bit"), Some("DUMB")),
+            ColorLevel::None
+        );
+        // COLORTERM=truecolor or 24bit selects Truecolor.
+        assert_eq!(
+            detect_color_level(true, None, None, Some("truecolor"), Some("xterm")),
+            ColorLevel::Truecolor
+        );
+        assert_eq!(
+            detect_color_level(true, None, None, Some("24bit"), Some("xterm-256color")),
+            ColorLevel::Truecolor
+        );
+        assert_eq!(
+            detect_color_level(true, None, None, Some("TrueColor"), None),
+            ColorLevel::Truecolor
+        );
+        // TERM containing direct selects Truecolor.
+        assert_eq!(
+            detect_color_level(true, None, None, None, Some("xterm-direct")),
+            ColorLevel::Truecolor
+        );
+        // Known 256-colour terminals select Ansi256.
+        for term in [
+            "xterm-256color",
+            "screen-256color",
+            "xterm-kitty",
+            "xterm-ghostty",
+            "alacritty",
+            "wezterm",
+            "WEZTERM",
+        ] {
+            assert_eq!(
+                detect_color_level(true, None, None, None, Some(term)),
+                ColorLevel::Ansi256,
+                "TERM={term}"
+            );
+        }
+        // Basic or unknown TERM on a TTY defaults to Ansi16.
+        assert_eq!(
+            detect_color_level(true, None, None, None, Some("xterm")),
+            ColorLevel::Ansi16
+        );
+        assert_eq!(
+            detect_color_level(true, None, None, None, Some("vt100")),
+            ColorLevel::Ansi16
+        );
+        assert_eq!(
+            detect_color_level(true, None, None, None, None),
+            ColorLevel::Ansi16
+        );
     }
 }

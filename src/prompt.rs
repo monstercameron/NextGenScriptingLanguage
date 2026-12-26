@@ -30,12 +30,39 @@ fn write_question(output: &mut impl Write, question: &str) -> std::io::Result<()
 /// Ask one question. `Ok(None)` means there is no terminal to ask on.
 pub type Ask<'a> = dyn FnMut(&str, bool) -> Result<Option<String>> + 'a;
 
+/// How a prompt input behaves when no value was supplied and no terminal is available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NonInteractivePolicy {
+    /// Fail immediately with an error explaining which prompt has no answer.
+    #[default]
+    Fail,
+    /// Use the input's declared default value when present; otherwise fail.
+    Default,
+    /// Leave prompts unbound cleanly so optional prompts stay unset.
+    Skip,
+}
+
 /// Fill declared prompt inputs that have no supplied value. An empty answer takes the
 /// input's default when it has one. Answers are checked like command-line values.
+///
+/// When `ask` returns `Ok(None)` (no terminal), the input is left unbound so the run
+/// can refuse missing required inputs when resolving them. Call
+/// [`fill_missing_with_policy`] to enforce a [`NonInteractivePolicy`] directly.
 pub fn fill_missing(
     declarations: &[InputDeclaration],
     values: &mut BTreeMap<String, Value>,
     ask: &mut Ask<'_>,
+) -> Result<()> {
+    fill_missing_with_policy(declarations, values, ask, NonInteractivePolicy::Skip)
+}
+
+/// Fill declared prompt inputs that have no supplied value, applying `policy`
+/// when `ask` reports that no terminal is available (`Ok(None)`).
+pub fn fill_missing_with_policy(
+    declarations: &[InputDeclaration],
+    values: &mut BTreeMap<String, Value>,
+    ask: &mut Ask<'_>,
+    policy: NonInteractivePolicy,
 ) -> Result<()> {
     for declaration in declarations {
         let Some(InputSource::Prompt { question, secret }) = &declaration.source else {
@@ -44,9 +71,28 @@ pub fn fill_missing(
         if values.contains_key(&declaration.name) {
             continue;
         }
-        // No terminal: the missing answer is refused when the run resolves its inputs.
         let Some(answer) = ask(question, *secret)? else {
-            continue;
+            match policy {
+                NonInteractivePolicy::Fail => {
+                    bail!(
+                        "line {}: input {:?} needs an answer to the prompt {question:?}; no terminal is available",
+                        declaration.line,
+                        declaration.name
+                    );
+                }
+                NonInteractivePolicy::Default => {
+                    if let Some(default) = &declaration.default {
+                        values.insert(declaration.name.clone(), default.clone());
+                        continue;
+                    }
+                    bail!(
+                        "line {}: input {:?} needs an answer to the prompt {question:?}; no terminal is available and no default is declared",
+                        declaration.line,
+                        declaration.name
+                    );
+                }
+                NonInteractivePolicy::Skip => continue,
+            }
         };
         if answer.is_empty() {
             if let Some(default) = &declaration.default {
@@ -369,6 +415,91 @@ mod tests {
         let declarations = [prompt("token", InputType::Text, true, None)];
         let mut values = BTreeMap::new();
         fill_missing(&declarations, &mut values, &mut |_, _| Ok(None)).unwrap();
+        assert!(values.is_empty());
+    }
+
+    #[test]
+    fn non_interactive_policy_fail_rejects_missing_answers() {
+        assert_eq!(NonInteractivePolicy::default(), NonInteractivePolicy::Fail);
+        let declarations = [prompt(
+            "mode",
+            InputType::Text,
+            false,
+            Some(Value::String("light".into())),
+        )];
+        let mut values = BTreeMap::new();
+        let error = fill_missing_with_policy(
+            &declarations,
+            &mut values,
+            &mut |_, _| Ok(None),
+            NonInteractivePolicy::Fail,
+        )
+        .expect_err("Fail policy must reject non-interactive missing answers");
+        assert!(format!("{error:#}").contains("no terminal is available"));
+        assert!(format!("{error:#}").contains("\"mode\""));
+
+        // Pre-supplied answers still bypass prompting under Fail.
+        let mut supplied = BTreeMap::from([("mode".to_owned(), Value::String("dark".into()))]);
+        fill_missing_with_policy(
+            &declarations,
+            &mut supplied,
+            &mut |_, _| panic!("supplied input must not prompt"),
+            NonInteractivePolicy::Fail,
+        )
+        .unwrap();
+        assert_eq!(supplied["mode"], Value::String("dark".into()));
+    }
+
+    #[test]
+    fn non_interactive_policy_default_uses_declared_default_or_fails() {
+        let with_default = [prompt(
+            "mode",
+            InputType::Text,
+            false,
+            Some(Value::String("light".into())),
+        )];
+        let mut values = BTreeMap::new();
+        fill_missing_with_policy(
+            &with_default,
+            &mut values,
+            &mut |_, _| Ok(None),
+            NonInteractivePolicy::Default,
+        )
+        .unwrap();
+        assert_eq!(values["mode"], Value::String("light".into()));
+
+        let without_default = [prompt("token", InputType::Text, true, None)];
+        let mut values = BTreeMap::new();
+        let error = fill_missing_with_policy(
+            &without_default,
+            &mut values,
+            &mut |_, _| Ok(None),
+            NonInteractivePolicy::Default,
+        )
+        .expect_err("Default policy must fail when no default is declared");
+        assert!(format!("{error:#}").contains("no default is declared"));
+        assert!(format!("{error:#}").contains("\"token\""));
+    }
+
+    #[test]
+    fn non_interactive_policy_skip_leaves_prompt_unbound() {
+        let declarations = [
+            prompt("optional", InputType::Text, false, None),
+            prompt(
+                "mode",
+                InputType::Text,
+                false,
+                Some(Value::String("light".into())),
+            ),
+        ];
+        let mut values = BTreeMap::new();
+        fill_missing_with_policy(
+            &declarations,
+            &mut values,
+            &mut |_, _| Ok(None),
+            NonInteractivePolicy::Skip,
+        )
+        .unwrap();
         assert!(values.is_empty());
     }
 

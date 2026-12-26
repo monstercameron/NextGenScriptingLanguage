@@ -1,6 +1,6 @@
 {
   "name": "terminal.info",
-  "description": "Reports whether stdin, stdout and stderr are terminals, the terminal columns and rows when the OS reports them, whether NO_COLOR is set to a non-empty value, and the TERM value, as one record. Takes no arguments and reads only the process's standard streams and environment.",
+  "description": "Reports whether stdin, stdout and stderr are terminals, the terminal columns and rows when the OS reports them, detected colour support level, whether the session is interactive, and the NO_COLOR, FORCE_COLOR, COLORTERM and TERM values, as one record. Takes no arguments and reads only the process's standard streams and environment.",
   "binary": "@execute-applet",
   "accepts_stdin": false,
   "parameters": {},
@@ -48,6 +48,26 @@
         "term": {
           "type": "text",
           "nullable": true
+        },
+        "color_level": {
+          "type": "text",
+          "enum": [
+            "none",
+            "ansi16",
+            "ansi256",
+            "truecolor"
+          ]
+        },
+        "force_color": {
+          "type": "text",
+          "nullable": true
+        },
+        "colorterm": {
+          "type": "text",
+          "nullable": true
+        },
+        "interactive": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -57,7 +77,11 @@
         "columns",
         "rows",
         "no_color",
-        "term"
+        "term",
+        "color_level",
+        "force_color",
+        "colorterm",
+        "interactive"
       ]
     },
     "capabilities": [
@@ -94,6 +118,26 @@
               "term": {
                 "type": "text",
                 "nullable": true
+              },
+              "color_level": {
+                "type": "text",
+                "enum": [
+                  "none",
+                  "ansi16",
+                  "ansi256",
+                  "truecolor"
+                ]
+              },
+              "force_color": {
+                "type": "text",
+                "nullable": true
+              },
+              "colorterm": {
+                "type": "text",
+                "nullable": true
+              },
+              "interactive": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -103,7 +147,11 @@
               "columns",
               "rows",
               "no_color",
-              "term"
+              "term",
+              "color_level",
+              "force_color",
+              "colorterm",
+              "interactive"
             ]
           },
           "delivery": "single"

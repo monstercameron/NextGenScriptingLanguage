@@ -134,6 +134,9 @@ pub struct GraphContext {
 #[derive(Debug, Default)]
 pub struct GraphMetrics {
     launched_processes: AtomicUsize,
+    dropped_messages: AtomicUsize,
+    stale_messages: AtomicUsize,
+    stalled_sends: AtomicUsize,
 }
 
 impl GraphMetrics {
@@ -144,8 +147,36 @@ impl GraphMetrics {
         self.launched_processes.load(Ordering::Relaxed)
     }
 
+    /// Total messages dropped or evicted across graph queues (including
+    /// `drop_newest`, `drop_oldest`, and `latest` policies).
+    pub fn dropped_messages(&self) -> usize {
+        self.dropped_messages.load(Ordering::Relaxed)
+    }
+
+    /// Terminal events discarded because their generation or revision was stale (#561).
+    pub fn stale_messages(&self) -> usize {
+        self.stale_messages.load(Ordering::Relaxed)
+    }
+
+    /// Total times a producer waited on a full lossless queue (#561).
+    pub fn stalled_sends(&self) -> usize {
+        self.stalled_sends.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn add_processes(&self, count: usize) {
         self.launched_processes.fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_dropped(&self, count: usize) {
+        self.dropped_messages.fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_stale(&self, count: usize) {
+        self.stale_messages.fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_stalls(&self, count: usize) {
+        self.stalled_sends.fetch_add(count, Ordering::Relaxed);
     }
 }
 
@@ -235,6 +266,12 @@ struct QueueState {
     consumer_detached: bool,
 }
 
+enum TrySendOutcome {
+    Delivered,
+    Dropped,
+    Full(EventEnvelope),
+}
+
 struct BoundedQueue {
     capacity: usize,
     policy: BufferPolicy,
@@ -247,10 +284,14 @@ struct BoundedQueue {
     /// the graph's terminal reader) that consumes this queue, so a waiter over
     /// several queues can block on one signal.
     observer: OnceLock<Arc<ScopeSignal>>,
+    /// Optional session metrics aggregator updated alongside per-queue counters.
+    metrics: OnceLock<Arc<GraphMetrics>>,
     dropped: AtomicUsize,
     /// Events discarded at this terminal because their generation or revision
     /// is no longer current (#561).
     stale: AtomicUsize,
+    /// Times a producer waited on a full lossless queue (#561).
+    stalls: AtomicUsize,
     /// Condition-variable returns from waits on `changed`, for structural tests.
     #[cfg(test)]
     wakeups: AtomicUsize,
@@ -268,11 +309,46 @@ impl BoundedQueue {
             }),
             changed: Condvar::new(),
             observer: OnceLock::new(),
+            metrics: OnceLock::new(),
             dropped: AtomicUsize::new(0),
             stale: AtomicUsize::new(0),
+            stalls: AtomicUsize::new(0),
             #[cfg(test)]
             wakeups: AtomicUsize::new(0),
         })
+    }
+
+    /// Attach the session-wide metrics aggregator so drop, stale, and stall
+    /// counts are visible in real time on `GraphContext::metrics`.
+    fn attach_metrics(&self, metrics: Arc<GraphMetrics>) {
+        let _ = self.metrics.set(metrics);
+    }
+
+    fn record_dropped(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.dropped.fetch_add(count, Ordering::Relaxed);
+        if let Some(metrics) = self.metrics.get() {
+            metrics.add_dropped(count);
+        }
+    }
+
+    fn record_stale(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.stale.fetch_add(count, Ordering::Relaxed);
+        if let Some(metrics) = self.metrics.get() {
+            metrics.add_stale(count);
+        }
+    }
+
+    fn record_stall(&self) {
+        self.stalls.fetch_add(1, Ordering::Relaxed);
+        if let Some(metrics) = self.metrics.get() {
+            metrics.add_stalls(1);
+        }
     }
 
     /// Attach the signal a multi-queue waiter blocks on. Each queue has one
@@ -326,15 +402,60 @@ impl BoundedQueue {
         Ok(state)
     }
 
-    /// True when a send would wait for space: a full lossless queue that still
-    /// has a reader. Producers deliver to every other edge first, so a full
-    /// lossless edge delays only its own delivery (#561).
-    fn lossless_full(&self) -> bool {
-        if !matches!(self.policy, BufferPolicy::Lossless) {
-            return false;
+    /// Attempt to deliver under a single lock acquisition without blocking on a
+    /// full lossless queue. Returns `TrySendOutcome::Full(envelope)` when the
+    /// queue is lossless and currently full with an active consumer, so fan-out
+    /// delivers to every ready or lossy sibling before waiting (#561).
+    fn try_send_if_ready(
+        &self,
+        mut envelope: EventEnvelope,
+        input: Option<PortRef>,
+        token: &CancellationToken,
+    ) -> Result<TrySendOutcome> {
+        envelope.input = input;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("graph queue lock poisoned"))?;
+        // Checked under the queue lock: `check` only reads atomics and never
+        // takes a queue lock, so it cannot deadlock with a cancel hook.
+        token.check()?;
+        if state.consumer_detached {
+            return Ok(TrySendOutcome::Dropped);
         }
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        !state.closed && !state.consumer_detached && state.items.len() >= self.capacity
+        if state.closed {
+            bail!("graph edge was closed while its producer was active");
+        }
+        if state.items.len() < self.capacity {
+            state.items.push_back(envelope);
+            self.changed.notify_all();
+            self.notify_observer();
+            return Ok(TrySendOutcome::Delivered);
+        }
+        match self.policy {
+            BufferPolicy::Lossless => Ok(TrySendOutcome::Full(envelope)),
+            BufferPolicy::DropNewest => {
+                self.record_dropped(1);
+                Ok(TrySendOutcome::Dropped)
+            }
+            BufferPolicy::DropOldest => {
+                state.items.pop_front();
+                self.record_dropped(1);
+                state.items.push_back(envelope);
+                self.changed.notify_all();
+                self.notify_observer();
+                Ok(TrySendOutcome::Delivered)
+            }
+            BufferPolicy::Latest => {
+                let removed = state.items.len();
+                state.items.clear();
+                self.record_dropped(removed);
+                state.items.push_back(envelope);
+                self.changed.notify_all();
+                self.notify_observer();
+                Ok(TrySendOutcome::Delivered)
+            }
+        }
     }
 
     fn send(
@@ -348,6 +469,7 @@ impl BoundedQueue {
             .state
             .lock()
             .map_err(|_| anyhow!("graph queue lock poisoned"))?;
+        let mut stalled = false;
         loop {
             // Checked under the queue lock: `check` only reads atomics and never
             // takes a queue lock, so it cannot deadlock with a cancel hook.
@@ -366,15 +488,19 @@ impl BoundedQueue {
             }
             match self.policy {
                 BufferPolicy::Lossless => {
+                    if !stalled {
+                        self.record_stall();
+                        stalled = true;
+                    }
                     state = self.wait_changed(state, token)?;
                 }
                 BufferPolicy::DropNewest => {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    self.record_dropped(1);
                     return Ok(false);
                 }
                 BufferPolicy::DropOldest => {
                     state.items.pop_front();
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    self.record_dropped(1);
                     state.items.push_back(envelope);
                     self.changed.notify_all();
                     self.notify_observer();
@@ -383,7 +509,7 @@ impl BoundedQueue {
                 BufferPolicy::Latest => {
                     let removed = state.items.len();
                     state.items.clear();
-                    self.dropped.fetch_add(removed, Ordering::Relaxed);
+                    self.record_dropped(removed);
                     state.items.push_back(envelope);
                     self.changed.notify_all();
                     self.notify_observer();
@@ -467,6 +593,39 @@ struct QueueSink {
 }
 
 impl QueueSink {
+    fn try_send_and_update_report(
+        &self,
+        envelope: EventEnvelope,
+        token: &CancellationToken,
+        report: &mut PortEmitReport,
+    ) -> Result<Option<EventEnvelope>> {
+        let before = self.queue.dropped.load(Ordering::Relaxed);
+        match self
+            .queue
+            .try_send_if_ready(envelope, self.input.clone(), token)?
+        {
+            TrySendOutcome::Delivered => {
+                report.delivered += 1;
+                report.dropped += self
+                    .queue
+                    .dropped
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(before);
+                Ok(None)
+            }
+            TrySendOutcome::Dropped => {
+                report.dropped += 1;
+                report.dropped += self
+                    .queue
+                    .dropped
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(before);
+                Ok(None)
+            }
+            TrySendOutcome::Full(returned) => Ok(Some(returned)),
+        }
+    }
+
     fn send_and_update_report(
         &self,
         envelope: EventEnvelope,
@@ -1216,26 +1375,33 @@ impl NodeIo {
             encoded_bytes: Some(encoded_bytes),
         };
         let mut report = PortEmitReport::default();
-        // Deliver to every edge with room before waiting on any full lossless
-        // edge, so a slow subscriber does not hold back its siblings (#561).
-        // The producer still waits on each full edge in turn, so the event is
-        // accepted by every edge before this call returns and per-edge order holds.
-        // The envelope is moved into the last send that needs it, as before.
+        // Deliver to every edge that can accept immediately (ready, drop-oldest,
+        // drop-newest, latest) under a single queue lock before waiting on any
+        // full lossless edge, so a slow subscriber does not hold back or race
+        // with its siblings (#561).
+        // The producer still waits on each full lossless edge in turn, so the
+        // event is accepted by every edge before this call returns and per-edge
+        // order holds.
         let last_index = sinks.len() - 1;
         let mut envelope = Some(envelope);
         let mut waiting = Vec::new();
         for (index, sink) in sinks.iter().enumerate() {
-            if sink.queue.lossless_full() {
-                waiting.push(sink);
-                continue;
-            }
-            let copy = if index == last_index && waiting.is_empty() {
-                envelope.take()
+            let take_owned = index == last_index && waiting.is_empty();
+            let copy = if take_owned {
+                envelope.take().expect("envelope retained for final sink")
             } else {
-                envelope.clone()
+                envelope
+                    .as_ref()
+                    .expect("envelope retained until final sink")
+                    .clone()
             };
-            if let Some(copy) = copy {
-                sink.send_and_update_report(copy, &self.token, &mut report)?;
+            if let Some(returned) =
+                sink.try_send_and_update_report(copy, &self.token, &mut report)?
+            {
+                if take_owned {
+                    envelope = Some(returned);
+                }
+                waiting.push(sink);
             }
         }
         let Some((last_waiting, earlier_waiting)) = waiting.split_last() else {
@@ -1583,6 +1749,8 @@ pub struct GraphRunResult {
     pub dropped_messages: usize,
     /// Terminal events discarded because their generation or revision was stale (#561).
     pub stale_messages: usize,
+    /// Times a producer waited on a full lossless queue (#561).
+    pub stalled_sends: usize,
     pub launched_processes: usize,
 }
 
@@ -1635,8 +1803,8 @@ impl ExternalCancelWatch {
     }
 }
 
-impl Drop for ExternalCancelWatch {
-    fn drop(&mut self) {
+impl ExternalCancelWatch {
+    fn stop(&mut self) {
         {
             let (lock, changed) = &*self.stop;
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -1648,11 +1816,18 @@ impl Drop for ExternalCancelWatch {
     }
 }
 
+impl Drop for ExternalCancelWatch {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 pub struct GraphSession {
     context: GraphContext,
     scope: TaskScope,
     tasks: Vec<Option<TaskHandle<()>>>,
     terminals: Vec<(PortRef, Arc<BoundedQueue>)>,
+    edge_queues: BTreeMap<((String, String), (String, String)), Arc<BoundedQueue>>,
     all_queues: Vec<Arc<BoundedQueue>>,
     cancelled: Arc<AtomicBool>,
     external_cancelled: Arc<AtomicBool>,
@@ -1660,7 +1835,7 @@ pub struct GraphSession {
     exits: Arc<ScopeSignal>,
     /// Carries the external cancel flag into this session's cancellation. Declared
     /// after `scope`, so it is joined after the session has been cancelled.
-    _external_watch: ExternalCancelWatch,
+    external_watch: ExternalCancelWatch,
     worker_error: Arc<Mutex<Option<String>>>,
     node_health: Arc<Mutex<BTreeMap<String, NodeHealthSnapshot>>>,
     options: GraphRunOptions,
@@ -1781,9 +1956,18 @@ impl GraphSession {
 
         let mut incoming: BTreeMap<(String, String), Vec<Arc<BoundedQueue>>> = BTreeMap::new();
         let mut outgoing: BTreeMap<(String, String), Vec<QueueSink>> = BTreeMap::new();
+        let mut edge_queues: BTreeMap<((String, String), (String, String)), Arc<BoundedQueue>> =
+            BTreeMap::new();
         let mut all_queues = Vec::new();
         for edge in plan.edges() {
             let queue = BoundedQueue::new(edge.capacity, edge.policy);
+            edge_queues.insert(
+                (
+                    (edge.from.node.clone(), edge.from.port.clone()),
+                    (edge.to.node.clone(), edge.to.port.clone()),
+                ),
+                Arc::clone(&queue),
+            );
             incoming
                 .entry((edge.to.node.clone(), edge.to.port.clone()))
                 .or_default()
@@ -1852,6 +2036,9 @@ impl GraphSession {
             deadline: options.deadline,
             metrics: Arc::new(GraphMetrics::default()),
         };
+        for queue in &all_queues {
+            queue.attach_metrics(Arc::clone(&context.metrics));
+        }
         let sequence = Arc::new(AtomicU64::new(1));
         let mut tasks = Vec::with_capacity(plan.nodes().len());
         for node in plan.nodes() {
@@ -2092,11 +2279,12 @@ impl GraphSession {
             scope,
             tasks,
             terminals,
+            edge_queues,
             all_queues,
             cancelled,
             external_cancelled,
             exits,
-            _external_watch: external_watch,
+            external_watch,
             worker_error,
             node_health,
             options,
@@ -2105,6 +2293,50 @@ impl GraphSession {
 
     pub fn context(&self) -> &GraphContext {
         &self.context
+    }
+
+    /// Total messages dropped or evicted across all queues in this session.
+    pub fn dropped_messages(&self) -> usize {
+        self.all_queues
+            .iter()
+            .map(|queue| queue.dropped.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// Total terminal events discarded because their generation or revision was stale (#561).
+    pub fn stale_messages(&self) -> usize {
+        self.terminals
+            .iter()
+            .map(|(_, queue)| queue.stale.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// Total times a producer waited on a full lossless queue in this session (#561).
+    pub fn stalled_sends(&self) -> usize {
+        self.all_queues
+            .iter()
+            .map(|queue| queue.stalls.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// Messages dropped or evicted on a single edge, if the edge exists.
+    pub fn edge_dropped_messages(&self, from: &PortRef, to: &PortRef) -> Option<usize> {
+        self.edge_queues
+            .get(&(
+                (from.node.clone(), from.port.clone()),
+                (to.node.clone(), to.port.clone()),
+            ))
+            .map(|queue| queue.dropped.load(Ordering::Relaxed))
+    }
+
+    /// Times a producer waited on a single lossless edge, if the edge exists (#561).
+    pub fn edge_stalled_sends(&self, from: &PortRef, to: &PortRef) -> Option<usize> {
+        self.edge_queues
+            .get(&(
+                (from.node.clone(), from.port.clone()),
+                (to.node.clone(), to.port.clone()),
+            ))
+            .map(|queue| queue.stalls.load(Ordering::Relaxed))
     }
 
     /// Snapshot of one node's supervision health state.
@@ -2258,6 +2490,7 @@ impl GraphSession {
         }
         self.cancel();
         let _ = self.scope.cancel_and_join();
+        self.external_watch.stop();
         for slot in &mut self.tasks {
             // Remaining workers were cancelled above; their results are
             // cancellation fallout and are discarded here on purpose.
@@ -2382,7 +2615,7 @@ impl GraphSession {
                         collected_bytes = collected_bytes.saturating_add(event_bytes);
                         outputs.push(event);
                     } else {
-                        queue.stale.fetch_add(1, Ordering::Relaxed);
+                        queue.record_stale(1);
                     }
                 }
             }
@@ -2434,20 +2667,13 @@ impl GraphSession {
                     collected_bytes = collected_bytes.saturating_add(event_bytes);
                     outputs.push(event);
                 } else {
-                    queue.stale.fetch_add(1, Ordering::Relaxed);
+                    queue.record_stale(1);
                 }
             }
         }
-        let dropped_messages = self
-            .all_queues
-            .iter()
-            .map(|queue| queue.dropped.load(Ordering::Relaxed))
-            .sum();
-        let stale_messages = self
-            .terminals
-            .iter()
-            .map(|(_, queue)| queue.stale.load(Ordering::Relaxed))
-            .sum();
+        let dropped_messages = self.dropped_messages();
+        let stale_messages = self.stale_messages();
+        let stalled_sends = self.stalled_sends();
         if let Some(error) = first_error {
             let _ = self.scope.cancel_and_join();
             return Err(error);
@@ -2472,6 +2698,7 @@ impl GraphSession {
             outputs,
             dropped_messages,
             stale_messages,
+            stalled_sends,
             launched_processes: self.context.metrics.launched_processes(),
         })
     }
@@ -2589,7 +2816,7 @@ fn next_terminal_event(
         if event.generation == generation && event.revision == revision {
             return Ok(Some(event));
         }
-        terminals[index].1.stale.fetch_add(1, Ordering::Relaxed);
+        terminals[index].1.record_stale(1);
     }
 }
 

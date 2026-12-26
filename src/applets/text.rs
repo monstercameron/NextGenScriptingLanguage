@@ -578,7 +578,7 @@ pub(super) fn strip_suffix(args: &Map<String, Value>, input: &[u8]) -> Result<Va
 /// dotted and dotless i are not special-cased.
 pub(super) fn lower(args: &Map<String, Value>, input: &[u8]) -> Result<Value, AppletError> {
     let text = text_input(args, input)?;
-    if text.is_ascii() {
+    if crate::bytes::is_ascii_fast(text.as_bytes()) {
         text_output(crate::bytes::ascii_case_string(text, false))
     } else {
         text_output(text.to_lowercase())
@@ -591,7 +591,7 @@ pub(super) fn lower(args: &Map<String, Value>, input: &[u8]) -> Result<Value, Ap
 /// string keeps the Unicode mapping (including expanding mappings).
 pub(super) fn upper(args: &Map<String, Value>, input: &[u8]) -> Result<Value, AppletError> {
     let text = text_input(args, input)?;
-    if text.is_ascii() {
+    if crate::bytes::is_ascii_fast(text.as_bytes()) {
         text_output(crate::bytes::ascii_case_string(text, true))
     } else {
         text_output(text.to_uppercase())
@@ -676,7 +676,7 @@ pub(crate) fn lower_stream(
 ) -> Result<(), AppletError> {
     if args.contains_key("text") {
         let text = text_input(args, &[])?;
-        let mapped = if text.is_ascii() {
+        let mapped = if crate::bytes::is_ascii_fast(text.as_bytes()) {
             crate::bytes::ascii_case_string(text, false)
         } else {
             text.to_lowercase()
@@ -736,10 +736,10 @@ impl LowerState {
         if text.is_empty() {
             return;
         }
-        if self.pending_sigma.is_none() && text.is_ascii() {
+        if self.pending_sigma.is_none() && crate::bytes::is_ascii_fast(text.as_bytes()) {
             let start = out.len();
             out.extend_from_slice(text.as_bytes());
-            out[start..].make_ascii_lowercase();
+            crate::bytes::to_ascii_lower_bytes(&mut out[start..]);
             for byte in text.bytes().rev() {
                 if byte.is_ascii_alphabetic() {
                     self.prev_cased = true;
@@ -1000,6 +1000,12 @@ pub(crate) fn trim_final_lf_stream(
 /// mapping, which may change the byte length.
 #[cfg_attr(not(test), allow(dead_code))]
 fn push_upper(text: &str, out: &mut Vec<u8>) {
+    if crate::bytes::is_ascii_fast(text.as_bytes()) {
+        let start = out.len();
+        out.extend_from_slice(text.as_bytes());
+        crate::bytes::to_ascii_upper_bytes(&mut out[start..]);
+        return;
+    }
     let mut encoded = [0u8; 4];
     for character in text.chars() {
         if character.is_ascii() {
@@ -1088,7 +1094,7 @@ pub(crate) fn lines_stream(
             Err(error) => return Err(io_error(error, "reading applet input")),
         };
         let mut chunk = &buf[..read];
-        while let Some(position) = chunk.iter().position(|&byte| byte == b'\n') {
+        while let Some(position) = crate::bytes::find_any(chunk, b"\n") {
             line.extend_from_slice(&chunk[..=position]);
             emit_line(&line, line_start, on_line)?;
             line_start += line.len();

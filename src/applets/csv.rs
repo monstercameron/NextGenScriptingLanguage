@@ -195,7 +195,8 @@ fn read_records(
             // rescan every later record for each field in the input.
             let end = index.saturating_add(256).min(text.len());
             let remaining = &text[index..end];
-            let span_len = crate::bytes::find_any(remaining, b",\"\r\n").unwrap_or(remaining.len());
+            let span_len =
+                crate::bytes::find_csv_special(remaining, b',').unwrap_or(remaining.len());
             if span_len > 0 {
                 let span = &remaining[..span_len];
                 // Same cooperative cadence as the per-byte path: one checkpoint
@@ -508,7 +509,7 @@ fn write_field(
     work: &mut usize,
     context: &ExecutionContext<'_>,
 ) -> Result<(), AppletError> {
-    let quoted = crate::bytes::find_any(field.as_bytes(), b",\"\r\n").is_some();
+    let quoted = crate::bytes::find_csv_special(field.as_bytes(), b',').is_some();
     for character in field.chars() {
         checkpoint_work(context, *work)?;
         *work = work.saturating_add(1);

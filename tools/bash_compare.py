@@ -24,6 +24,7 @@ Python 3.9+, standard library only.
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import random
@@ -854,6 +855,247 @@ def losses(results, sizes):
     if sizes.get("execute") and sizes.get("bash") and sizes["execute"] > sizes["bash"]:
         lost.append("binary_size")
     return lost
+
+
+def percentile_nearest_rank(samples, percentile):
+    """Return the nearest-rank percentile of a non-empty numeric sequence."""
+    if not samples:
+        raise ValueError("percentile requires at least one sample")
+    if not 0 < percentile <= 1:
+        raise ValueError("percentile must be in (0, 1]")
+    ordered = sorted(samples)
+    index = math.ceil(percentile * len(ordered)) - 1
+    return ordered[min(len(ordered) - 1, max(0, index))]
+
+
+def latency_summary(samples_ms, *, ci_resamples=BOOTSTRAP_RESAMPLES, ci_seed=BOOTSTRAP_SEED):
+    """Compute latency percentiles, mean, min/max, and deterministic 95% median CI."""
+    if not samples_ms:
+        raise ValueError("latency summary requires at least one sample")
+    values = [float(sample) for sample in samples_ms]
+    ci_low, ci_high = median_confidence_interval(values, resamples=ci_resamples, seed=ci_seed)
+    return {
+        "sample_count": len(values),
+        "min_ms": min(values),
+        "p50_ms": float(statistics.median(values)),
+        "p95_ms": float(percentile_nearest_rank(values, 0.95)),
+        "p99_ms": float(percentile_nearest_rank(values, 0.99)),
+        "max_ms": max(values),
+        "mean_ms": float(statistics.fmean(values)),
+        "ci95_low_ms": float(ci_low),
+        "ci95_high_ms": float(ci_high),
+    }
+
+
+def _average_ranks(values):
+    """Assign 1-based average ranks for tied positive magnitudes."""
+    order = sorted(range(len(values)), key=lambda idx: values[idx])
+    ranks = [0.0] * len(values)
+    tie_sizes = []
+    pos = 0
+    while pos < len(order):
+        end = pos + 1
+        while end < len(order) and values[order[end]] == values[order[pos]]:
+            end += 1
+        avg_rank = (pos + 1 + end) / 2.0
+        for idx in order[pos:end]:
+            ranks[idx] = avg_rank
+        tie_size = end - pos
+        if tie_size > 1:
+            tie_sizes.append(tie_size)
+        pos = end
+    return ranks, tie_sizes
+
+
+def wilcoxon_signed_rank_summary(baseline_samples, candidate_samples):
+    """Paired Wilcoxon signed-rank and exact two-sided sign test summary.
+
+    Differences are defined as ``candidate - baseline`` so negative values
+    indicate the candidate is faster. Uses a tie- and continuity-corrected
+    normal approximation for the Wilcoxon p-value (pure standard library).
+    """
+    if len(baseline_samples) != len(candidate_samples):
+        raise ValueError("baseline and candidate sample counts must match")
+    if not baseline_samples:
+        raise ValueError("paired comparison requires at least one sample pair")
+
+    diffs = [float(cand) - float(base) for base, cand in zip(baseline_samples, candidate_samples)]
+    positive = sum(1 for diff in diffs if diff > 0.0)
+    negative = sum(1 for diff in diffs if diff < 0.0)
+    zeros = len(diffs) - positive - negative
+
+    nonzero = [diff for diff in diffs if diff != 0.0]
+    n_sign = positive + negative
+    if n_sign == 0:
+        sign_p_value = 1.0
+    else:
+        tail = min(positive, negative)
+        cumulative = sum(math.comb(n_sign, k) for k in range(tail + 1))
+        sign_p_value = min(1.0, (2.0 * cumulative) / float(2 ** n_sign))
+
+    n_nonzero = len(nonzero)
+    if n_nonzero == 0:
+        return {
+            "wilcoxon": {
+                "n_nonzero": 0,
+                "zeros": zeros,
+                "w_plus": 0.0,
+                "w_minus": 0.0,
+                "w_stat": 0.0,
+                "p_value_approx": None,
+                "direction": "tie",
+                "method": "no_nonzero_pairs",
+            },
+            "sign_test": {
+                "positive": 0,
+                "negative": 0,
+                "zero": zeros,
+                "p_value_exact": sign_p_value,
+            },
+        }
+
+    abs_diffs = [abs(diff) for diff in nonzero]
+    ranks, tie_sizes = _average_ranks(abs_diffs)
+    w_plus = sum(rank for rank, diff in zip(ranks, nonzero) if diff > 0.0)
+    w_minus = sum(rank for rank, diff in zip(ranks, nonzero) if diff < 0.0)
+    w_stat = min(w_plus, w_minus)
+
+    mean_w = n_nonzero * (n_nonzero + 1) / 4.0
+    tie_correction = sum(t * t * t - t for t in tie_sizes)
+    var_w = (n_nonzero * (n_nonzero + 1) * (2 * n_nonzero + 1) - 0.5 * tie_correction) / 24.0
+    if var_w > 0.0:
+        z_score = max(0.0, abs(w_stat - mean_w) - 0.5) / math.sqrt(var_w)
+        p_value = min(1.0, math.erfc(z_score / math.sqrt(2.0)))
+    else:
+        p_value = 1.0
+
+    if w_minus > w_plus:
+        direction = "candidate_faster"
+    elif w_plus > w_minus:
+        direction = "candidate_slower"
+    else:
+        direction = "tie"
+
+    return {
+        "wilcoxon": {
+            "n_nonzero": n_nonzero,
+            "zeros": zeros,
+            "w_plus": float(w_plus),
+            "w_minus": float(w_minus),
+            "w_stat": float(w_stat),
+            "p_value_approx": float(p_value),
+            "direction": direction,
+            "method": "normal_approx_tie_corrected",
+        },
+        "sign_test": {
+            "positive": positive,
+            "negative": negative,
+            "zero": zeros,
+            "p_value_exact": float(sign_p_value),
+        },
+    }
+
+
+def paired_comparison_summary(baseline_samples_ms, candidate_samples_ms):
+    """Summarize paired latency differences (candidate - baseline) with non-parametric tests."""
+    if len(baseline_samples_ms) != len(candidate_samples_ms):
+        raise ValueError("baseline and candidate sample counts must match")
+    if not baseline_samples_ms:
+        raise ValueError("paired comparison requires at least one sample pair")
+
+    base_vals = [float(sample) for sample in baseline_samples_ms]
+    cand_vals = [float(sample) for sample in candidate_samples_ms]
+    deltas_ms = [cand - base for base, cand in zip(base_vals, cand_vals)]
+    delta_pct = [
+        ((cand - base) / base) * 100.0
+        for base, cand in zip(base_vals, cand_vals)
+        if base > 0.0
+    ]
+    wins = sum(1 for delta in deltas_ms if delta < 0.0)
+    losses_count = sum(1 for delta in deltas_ms if delta > 0.0)
+    ties = len(deltas_ms) - wins - losses_count
+    median_delta_ms = float(statistics.median(deltas_ms))
+    if median_delta_ms < 0.0:
+        outcome = "win"
+    elif median_delta_ms > 0.0:
+        outcome = "loss"
+    else:
+        outcome = "tie"
+
+    tests = wilcoxon_signed_rank_summary(base_vals, cand_vals)
+    return {
+        "pair_count": len(deltas_ms),
+        "deltas_ms": deltas_ms,
+        "delta_pct": delta_pct,
+        "median_delta_ms": median_delta_ms,
+        "mean_delta_ms": float(statistics.fmean(deltas_ms)),
+        "median_delta_pct": float(statistics.median(delta_pct)) if delta_pct else None,
+        "wins": wins,
+        "losses": losses_count,
+        "ties": ties,
+        "outcome": outcome,
+        "wilcoxon": tests["wilcoxon"],
+        "sign_test": tests["sign_test"],
+    }
+
+
+def hardware_metadata():
+    """Collect read-only host, CPU governor, power state, and desktop session metadata."""
+    governor = None
+    governor_path = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+    try:
+        if governor_path.is_file():
+            governor = governor_path.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        governor = None
+
+    power_state = None
+    power_root = Path("/sys/class/power_supply")
+    try:
+        if power_root.is_dir():
+            supplies = {}
+            for entry in sorted(power_root.iterdir()):
+                if not entry.is_dir():
+                    continue
+                info = {}
+                for attr in ("type", "online", "status", "capacity"):
+                    attr_path = entry / attr
+                    try:
+                        if attr_path.is_file():
+                            info[attr] = attr_path.read_text(encoding="utf-8").strip()
+                    except OSError:
+                        continue
+                if info:
+                    supplies[entry.name] = info
+            if supplies:
+                power_state = supplies
+    except OSError:
+        power_state = None
+
+    wayland_display = bool(os.environ.get("WAYLAND_DISPLAY"))
+    hyprland_signature = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
+    omarchy_path_present = bool(os.environ.get("OMARCHY_PATH")) or Path("/usr/share/omarchy").is_dir()
+
+    return {
+        "os": platform.system(),
+        "os_release": platform.release(),
+        "platform": platform.platform(),
+        "architecture": platform.machine(),
+        "processor": platform.processor() or None,
+        "logical_cpu_count": os.cpu_count(),
+        "cpu_governor": governor,
+        "power_state": power_state,
+        "python": sys.version.splitlines()[0],
+        "bash": shutil.which("bash"),
+        "locale": {name: os.environ.get(name) for name in ("LANG", "LC_ALL", "TZ")},
+        "path_sha256": hashlib.sha256(os.environ.get("PATH", "").encode()).hexdigest(),
+        "desktop_session": {
+            "wayland_display_present": wayland_display,
+            "hyprland_signature_present": hyprland_signature,
+            "omarchy_path_present": omarchy_path_present,
+            "real_omarchy_session": sys.platform == "linux" and hyprland_signature and omarchy_path_present,
+        },
+    }
 
 
 def main(argv=None):

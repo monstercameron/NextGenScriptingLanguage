@@ -18,13 +18,14 @@ import math
 import os
 from pathlib import Path
 import platform
+import random
 import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -127,12 +128,24 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def load_bash_compare() -> Any:
+    """Load shared timing, percentile, paired-stats, and host helpers from tools/bash_compare.py."""
+    module_name = "execute_tools_bash_compare"
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        return existing
+    module_path = ROOT / "tools" / "bash_compare.py"
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot import shared helpers from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def percentile_nearest_rank(samples: list[int], percentile: float) -> int:
-    if not samples:
-        raise ValueError("percentile requires at least one sample")
-    if not 0 < percentile <= 1:
-        raise ValueError("percentile must be in (0, 1]")
-    return sorted(samples)[math.ceil(percentile * len(samples)) - 1]
+    return int(load_bash_compare().percentile_nearest_rank(samples, percentile))
 
 
 def summarize(samples: list[int]) -> dict[str, int | float]:
@@ -600,25 +613,815 @@ def _git_status() -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def main() -> int:
+DESKTOP_LATENCY_SCHEMA = "execute.omarchy-desktop-latency/1"
+DEFAULT_DRY_RUN_SEED = 0x0438
+
+PERCEPTUAL_BUDGETS_MS: dict[str, float] = {
+    "single_frame_ideal": 16.0,
+    "imperceptible": 50.0,
+    "interactive_ceiling": 100.0,
+}
+
+KEYBINDING_SCENARIOS: list[dict[str, Any]] = [
+    {
+        "id": "kb-01-launch-or-focus",
+        "category": "launcher",
+        "description": "omarchy-launch-or-focus client lookup and compositor dispatch",
+        "default_budget_tier": "single_frame_ideal",
+        "default_cold_budget_tier": "imperceptible",
+        "linked_fixture": None,
+        "mock_cold_ms": 22.0,
+        "mock_warm_ms": 6.5,
+        "mock_bash_ms": 68.0,
+    },
+    {
+        "id": "kb-02-workspace-layout-toggle",
+        "category": "toggle",
+        "description": "Toggle workspace layout between dwindle and scrolling",
+        "default_budget_tier": "single_frame_ideal",
+        "default_cold_budget_tier": "imperceptible",
+        "linked_fixture": "07-workspace-layout-toggle",
+        "mock_cold_ms": 18.0,
+        "mock_warm_ms": 4.2,
+        "mock_bash_ms": 34.0,
+    },
+    {
+        "id": "kb-03-audio-volume-step",
+        "category": "toggle",
+        "description": "Raise output audio volume step and trigger OSD feedback",
+        "default_budget_tier": "single_frame_ideal",
+        "default_cold_budget_tier": "imperceptible",
+        "linked_fixture": "09-audio-output-volume",
+        "mock_cold_ms": 19.5,
+        "mock_warm_ms": 5.0,
+        "mock_bash_ms": 42.0,
+    },
+    {
+        "id": "kb-04-notification-time",
+        "category": "notification",
+        "description": "Display current date/time desktop notification",
+        "default_budget_tier": "imperceptible",
+        "default_cold_budget_tier": "imperceptible",
+        "linked_fixture": "01-notification-time",
+        "mock_cold_ms": 17.5,
+        "mock_warm_ms": 6.0,
+        "mock_bash_ms": 29.0,
+    },
+    {
+        "id": "kb-05-theme-current",
+        "category": "theme_switch",
+        "description": "Query active Omarchy theme name",
+        "default_budget_tier": "imperceptible",
+        "default_cold_budget_tier": "imperceptible",
+        "linked_fixture": "02-theme-current",
+        "mock_cold_ms": 15.0,
+        "mock_warm_ms": 4.8,
+        "mock_bash_ms": 26.0,
+    },
+    {
+        "id": "kb-06-theme-set-browser",
+        "category": "theme_switch",
+        "description": "Apply theme color policy to browser configuration",
+        "default_budget_tier": "interactive_ceiling",
+        "default_cold_budget_tier": "interactive_ceiling",
+        "linked_fixture": "05-theme-set-browser",
+        "mock_cold_ms": 46.0,
+        "mock_warm_ms": 18.0,
+        "mock_bash_ms": 94.0,
+    },
+    {
+        "id": "kb-07-theme-set-vscode",
+        "category": "theme_switch",
+        "description": "Apply theme update across installed code editors",
+        "default_budget_tier": "interactive_ceiling",
+        "default_cold_budget_tier": "interactive_ceiling",
+        "linked_fixture": "10-theme-set-vscode",
+        "mock_cold_ms": 52.0,
+        "mock_warm_ms": 21.0,
+        "mock_bash_ms": 112.0,
+    },
+    {
+        "id": "kb-08-launcher-menu",
+        "category": "launcher",
+        "description": "Application launcher / menu open and selection dispatch",
+        "default_budget_tier": "imperceptible",
+        "default_cold_budget_tier": "interactive_ceiling",
+        "linked_fixture": "08-webapp-remove",
+        "mock_cold_ms": 34.0,
+        "mock_warm_ms": 11.5,
+        "mock_bash_ms": 74.0,
+    },
+    {
+        "id": "kb-09-default-browser-toggle",
+        "category": "toggle",
+        "description": "Query or toggle default browser XDG handler with notification",
+        "default_budget_tier": "imperceptible",
+        "default_cold_budget_tier": "imperceptible",
+        "linked_fixture": "06-default-browser",
+        "mock_cold_ms": 26.0,
+        "mock_warm_ms": 9.0,
+        "mock_bash_ms": 58.0,
+    },
+    {
+        "id": "kb-10-power-present-notify",
+        "category": "notification",
+        "description": "Check AC power supply presence and surface notification",
+        "default_budget_tier": "imperceptible",
+        "default_cold_budget_tier": "imperceptible",
+        "linked_fixture": "04-power-present",
+        "mock_cold_ms": 16.5,
+        "mock_warm_ms": 4.5,
+        "mock_bash_ms": 24.0,
+    },
+]
+
+HARDWARE_ONLY_SCENARIOS: list[dict[str, Any]] = [
+    {
+        "id": "hw-01-monitor-hotplug",
+        "category": "hotplug",
+        "description": "Monitor hot-plug event to applied Hyprland layout (issue #335)",
+        "metrics": ["event_to_layout_ms"],
+        "budget_ms": PERCEPTUAL_BUDGETS_MS["interactive_ceiling"],
+        "requires": ["real_omarchy_session", "physical_display_hotplug"],
+    },
+    {
+        "id": "hw-02-idle-listener-10m",
+        "category": "idle_cost",
+        "description": "Resident listener idle CPU% and RSS over 10 minutes vs Bash+socat",
+        "duration_seconds": 600,
+        "metrics": ["idle_cpu_pct", "idle_rss_kb"],
+        "requires": ["real_omarchy_session", "dedicated_hardware_window"],
+    },
+]
+
+_VALID_BUDGET_METRICS = {
+    "p50_ms": "p50_ms",
+    "p95_ms": "p95_ms",
+    "p99_ms": "p99_ms",
+    "max_ms": "max_ms",
+}
+
+
+def classify_perceptual_tier(latency_ms: float) -> str:
+    """Classify a latency measurement against perceptual responsiveness thresholds."""
+    if latency_ms < PERCEPTUAL_BUDGETS_MS["single_frame_ideal"]:
+        return "single_frame_ideal"
+    if latency_ms < PERCEPTUAL_BUDGETS_MS["imperceptible"]:
+        return "imperceptible"
+    if latency_ms < PERCEPTUAL_BUDGETS_MS["interactive_ceiling"]:
+        return "interactive_ceiling"
+    return "over_ceiling"
+
+
+def _validate_positive_ms(value: float, label: str) -> float:
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise ValueError(f"{label} must be a positive finite number of milliseconds")
+    return numeric
+
+
+def resolve_scenario_budgets(
+    tier: str = "imperceptible",
+    *,
+    p50_ms: float | None = None,
+    p95_ms: float | None = None,
+    p99_ms: float | None = None,
+    max_ms: float | None = None,
+) -> dict[str, float]:
+    """Build strict upper-bound latency budgets (< limit_ms) for a scenario arm."""
+    if tier not in PERCEPTUAL_BUDGETS_MS:
+        raise ValueError(
+            f"unknown budget tier {tier!r}; expected one of {sorted(PERCEPTUAL_BUDGETS_MS)}"
+        )
+    explicit: dict[str, float] = {}
+    for metric, raw in (
+        ("p50_ms", p50_ms),
+        ("p95_ms", p95_ms),
+        ("p99_ms", p99_ms),
+        ("max_ms", max_ms),
+    ):
+        if raw is not None:
+            explicit[metric] = _validate_positive_ms(raw, f"budget {metric}")
+    if explicit:
+        return explicit
+    return {"p95_ms": PERCEPTUAL_BUDGETS_MS[tier]}
+
+
+def evaluate_latency_budget(summary: dict[str, Any], budgets: dict[str, float]) -> dict[str, Any]:
+    """Evaluate a latency summary strictly (< limit_ms) against configured budgets."""
+    if not budgets:
+        raise ValueError("budget evaluation requires at least one metric limit")
+    checks: dict[str, dict[str, Any]] = {}
+    failures: list[str] = []
+    for metric, limit_raw in sorted(budgets.items()):
+        if metric not in _VALID_BUDGET_METRICS:
+            raise ValueError(f"unsupported budget metric: {metric!r}")
+        limit_ms = _validate_positive_ms(limit_raw, f"budget {metric}")
+        actual_raw = summary.get(metric)
+        if actual_raw is None:
+            raise ValueError(f"latency summary is missing required metric: {metric!r}")
+        actual_ms = float(actual_raw)
+        passed = actual_ms < limit_ms
+        checks[metric] = {
+            "actual_ms": actual_ms,
+            "limit_ms": limit_ms,
+            "passed": passed,
+            "margin_ms": limit_ms - actual_ms,
+        }
+        if not passed:
+            failures.append(f"{metric}={actual_ms:.3f}ms >= budget {limit_ms:.3f}ms")
+    reference_ms = float(summary.get("p95_ms", summary.get("p50_ms", 0.0)))
+    return {
+        "tier": classify_perceptual_tier(reference_ms),
+        "checks": checks,
+        "passed": len(failures) == 0,
+        "failures": failures,
+    }
+
+
+def make_mock_command_runner(
+    seed: int = DEFAULT_DRY_RUN_SEED,
+    overrides: dict[str, dict[str, float]] | None = None,
+) -> Callable[[dict[str, Any], str, int, bool], float]:
+    """Create a deterministic mock runner returning synthetic elapsed milliseconds."""
+    rng = random.Random(seed)
+
+    def _run(scenario: dict[str, Any], arm: str, round_index: int, is_warmup: bool) -> float:
+        del round_index
+        scenario_overrides = (overrides or {}).get(scenario["id"], {})
+        if arm in scenario_overrides:
+            base = float(scenario_overrides[arm])
+        else:
+            base = float(scenario[f"mock_{arm}_ms"])
+        # Warmup rounds are slightly slower to emulate first-touch cache settling.
+        warmup_factor = 1.08 if is_warmup else 1.0
+        jitter = rng.uniform(-0.08, 0.08)
+        return max(0.05, round(base * warmup_factor * (1.0 + jitter), 4))
+
+    return _run
+
+
+def run_subprocess_timed(
+    command: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = 30.0,
+) -> float:
+    """Execute one command subprocess and return elapsed wall-clock milliseconds."""
+    if not command:
+        raise ValueError("command must be a non-empty argument list")
+    started = time.perf_counter_ns()
+    completed = subprocess.run(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        timeout=timeout,
+        check=False,
+    )
+    elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000.0
+    if completed.returncode != 0:
+        stderr = completed.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(
+            f"command failed with status {completed.returncode}: {command!r}: {stderr}"
+        )
+    return elapsed_ms
+
+
+def _interleaved_arms(arms: tuple[str, ...], round_index: int) -> tuple[str, ...]:
+    shift = round_index % len(arms)
+    return arms[shift:] + arms[:shift]
+
+
+def measure_keybinding_scenario(
+    scenario: dict[str, Any],
+    *,
+    samples: int,
+    warmups: int,
+    runner: Callable[[dict[str, Any], str, int, bool], float],
+    include_bash: bool = False,
+    warm_budgets: dict[str, float] | None = None,
+    cold_budgets: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Measure paired cold/warm (and optional Bash) latencies for one keybinding scenario."""
+    if samples <= 0:
+        raise ValueError("samples must be positive")
+    if warmups < 0:
+        raise ValueError("warmups must not be negative")
+
+    bash_compare = load_bash_compare()
+    arms: tuple[str, ...] = ("cold", "warm", "bash") if include_bash else ("cold", "warm")
+
+    for warmup_index in range(warmups):
+        for arm in _interleaved_arms(arms, warmup_index):
+            runner(scenario, arm, warmup_index, True)
+
+    samples_by_arm: dict[str, list[float]] = {arm: [] for arm in arms}
+    raw_interleaved: list[dict[str, Any]] = []
+    for sample_index in range(samples):
+        for arm in _interleaved_arms(arms, sample_index + warmups):
+            elapsed_ms = float(runner(scenario, arm, sample_index, False))
+            if not math.isfinite(elapsed_ms) or elapsed_ms < 0.0:
+                raise ValueError(
+                    f"invalid elapsed_ms {elapsed_ms!r} for {scenario['id']} arm={arm}"
+                )
+            samples_by_arm[arm].append(elapsed_ms)
+            raw_interleaved.append(
+                {
+                    "sample_index": sample_index,
+                    "arm": arm,
+                    "elapsed_ms": elapsed_ms,
+                }
+            )
+
+    summaries: dict[str, dict[str, Any]] = {
+        arm: bash_compare.latency_summary(values)
+        for arm, values in samples_by_arm.items()
+    }
+    paired: dict[str, dict[str, Any]] = {
+        "warm_vs_cold": bash_compare.paired_comparison_summary(
+            samples_by_arm["cold"], samples_by_arm["warm"]
+        )
+    }
+    if include_bash:
+        paired["warm_vs_bash"] = bash_compare.paired_comparison_summary(
+            samples_by_arm["bash"], samples_by_arm["warm"]
+        )
+        paired["cold_vs_bash"] = bash_compare.paired_comparison_summary(
+            samples_by_arm["bash"], samples_by_arm["cold"]
+        )
+
+    effective_warm_budgets = warm_budgets or resolve_scenario_budgets(
+        scenario["default_budget_tier"]
+    )
+    effective_cold_budgets = cold_budgets or resolve_scenario_budgets(
+        scenario["default_cold_budget_tier"]
+    )
+    budget_results = {
+        "warm": evaluate_latency_budget(summaries["warm"], effective_warm_budgets),
+        "cold": evaluate_latency_budget(summaries["cold"], effective_cold_budgets),
+    }
+
+    return {
+        "id": scenario["id"],
+        "category": scenario["category"],
+        "description": scenario["description"],
+        "linked_fixture": scenario.get("linked_fixture"),
+        "status": "measured",
+        "warmups_per_arm": warmups,
+        "samples_per_arm": samples,
+        "arms": {
+            arm: {
+                "summary_ms": summaries[arm],
+                "samples_ms": samples_by_arm[arm],
+            }
+            for arm in arms
+        },
+        "paired": paired,
+        "budgets": {
+            "warm": effective_warm_budgets,
+            "cold": effective_cold_budgets,
+        },
+        "budget_evaluation": budget_results,
+        "raw_interleaved_samples": raw_interleaved,
+    }
+
+
+def _select_keybinding_scenarios(scenario_ids: list[str] | None) -> list[dict[str, Any]]:
+    if not scenario_ids:
+        return list(KEYBINDING_SCENARIOS)
+    by_id = {entry["id"]: entry for entry in KEYBINDING_SCENARIOS}
+    selected: list[dict[str, Any]] = []
+    for scenario_id in scenario_ids:
+        if scenario_id not in by_id:
+            raise ValueError(f"unknown keybinding scenario: {scenario_id!r}")
+        if by_id[scenario_id] not in selected:
+            selected.append(by_id[scenario_id])
+    return selected
+
+
+def _pending_hardware_entry(entry: dict[str, Any], reason: str) -> dict[str, Any]:
+    return {
+        "id": entry["id"],
+        "category": entry["category"],
+        "description": entry["description"],
+        "status": "pending_hardware",
+        "measured": False,
+        "pending_reason": reason,
+        "requires": list(entry.get("requires", ["real_omarchy_session"])),
+        "metrics": list(entry.get("metrics", [])),
+        **({"duration_seconds": entry["duration_seconds"]} if "duration_seconds" in entry else {}),
+        **({"budget_ms": entry["budget_ms"]} if "budget_ms" in entry else {}),
+    }
+
+
+def run_desktop_latency_benchmark(
+    *,
+    samples: int = DEFAULT_SAMPLES,
+    warmups: int = DEFAULT_WARMUPS,
+    dry_run: bool = False,
+    runner: Callable[[dict[str, Any], str, int, bool], float] | None = None,
+    command_map: dict[str, dict[str, list[str]]] | None = None,
+    scenario_ids: list[str] | None = None,
+    include_bash: bool = False,
+    budget_tier: str | None = None,
+    budget_p50_ms: float | None = None,
+    budget_p95_ms: float | None = None,
+    budget_p99_ms: float | None = None,
+    budget_max_ms: float | None = None,
+    seed: int = DEFAULT_DRY_RUN_SEED,
+    check_arm: str = "warm",
+) -> dict[str, Any]:
+    """Run the desktop-perceived keybinding-to-action latency suite (issue #438)."""
+    if samples <= 0:
+        raise ValueError("samples must be positive")
+    if warmups < 0:
+        raise ValueError("warmups must not be negative")
+    if check_arm not in ("warm", "cold", "both"):
+        raise ValueError(f"invalid check_arm: {check_arm!r}")
+
+    bash_compare = load_bash_compare()
+    host = bash_compare.hardware_metadata()
+    real_omarchy = bool(host["desktop_session"]["real_omarchy_session"])
+    selected = _select_keybinding_scenarios(scenario_ids)
+
+    if dry_run:
+        measurement_mode = "dry_run"
+        active_runner: Callable[[dict[str, Any], str, int, bool], float] | None = (
+            make_mock_command_runner(seed=seed)
+        )
+    elif runner is not None:
+        measurement_mode = "mock"
+        active_runner = runner
+    else:
+        measurement_mode = "live"
+        active_runner = None
+
+    has_explicit_budget = any(
+        value is not None for value in (budget_p50_ms, budget_p95_ms, budget_p99_ms, budget_max_ms)
+    )
+    hardware_pending_reasons: list[str] = []
+    if measurement_mode == "dry_run":
+        hardware_pending_reasons.append("dry_run_synthetic_runner")
+    elif measurement_mode == "mock":
+        hardware_pending_reasons.append("custom_mock_runner")
+    if not real_omarchy:
+        hardware_pending_reasons.append("no_real_omarchy_hyprland_session")
+
+    scenarios_out: dict[str, dict[str, Any]] = {}
+    for scenario in selected:
+        scenario_tier = budget_tier or scenario["default_budget_tier"]
+        cold_tier = budget_tier or scenario["default_cold_budget_tier"]
+        warm_budget = resolve_scenario_budgets(
+            scenario_tier,
+            p50_ms=budget_p50_ms,
+            p95_ms=budget_p95_ms,
+            p99_ms=budget_p99_ms,
+            max_ms=budget_max_ms,
+        )
+        cold_budget = (
+            resolve_scenario_budgets(
+                cold_tier,
+                p50_ms=budget_p50_ms,
+                p95_ms=budget_p95_ms,
+                p99_ms=budget_p99_ms,
+                max_ms=budget_max_ms,
+            )
+            if has_explicit_budget or budget_tier is not None
+            else resolve_scenario_budgets(cold_tier)
+        )
+
+        if active_runner is not None:
+            scenarios_out[scenario["id"]] = measure_keybinding_scenario(
+                scenario,
+                samples=samples,
+                warmups=warmups,
+                runner=active_runner,
+                include_bash=include_bash,
+                warm_budgets=warm_budget,
+                cold_budgets=cold_budget,
+            )
+        else:
+            commands = (command_map or {}).get(scenario["id"])
+            if not commands or "cold" not in commands or "warm" not in commands:
+                scenarios_out[scenario["id"]] = _pending_hardware_entry(
+                    {
+                        **scenario,
+                        "metrics": ["p50_ms", "p95_ms", "p99_ms", "max_ms"],
+                        "requires": ["command_map_entry", "real_omarchy_session"],
+                    },
+                    "missing_live_command_mapping",
+                )
+                continue
+
+            def _live_runner(
+                sc: dict[str, Any], arm: str, round_index: int, is_warmup: bool
+            ) -> float:
+                del round_index, is_warmup
+                return run_subprocess_timed((command_map or {})[sc["id"]][arm])
+
+            scenarios_out[scenario["id"]] = measure_keybinding_scenario(
+                scenario,
+                samples=samples,
+                warmups=warmups,
+                runner=_live_runner,
+                include_bash=include_bash and "bash" in commands,
+                warm_budgets=warm_budget,
+                cold_budgets=cold_budget,
+            )
+
+    hw_reason = (
+        hardware_pending_reasons[0]
+        if hardware_pending_reasons
+        else "external_physical_hardware_suite"
+    )
+    hardware_only_out = {
+        entry["id"]: _pending_hardware_entry(entry, hw_reason)
+        for entry in HARDWARE_ONLY_SCENARIOS
+    }
+
+    pending_ids = [
+        sc_id for sc_id, entry in scenarios_out.items() if entry.get("status") == "pending_hardware"
+    ] + [
+        hw_id for hw_id, entry in hardware_only_out.items() if entry.get("status") == "pending_hardware"
+    ]
+
+    report: dict[str, Any] = {
+        "schema": DESKTOP_LATENCY_SCHEMA,
+        "measured_at_utc": datetime.now(timezone.utc).isoformat(),
+        "measurement_mode": measurement_mode,
+        "hardware_validated": measurement_mode == "live" and real_omarchy and not pending_ids,
+        "hardware_pending_reasons": hardware_pending_reasons,
+        "dry_run_seed": seed if measurement_mode == "dry_run" else None,
+        "perceptual_budgets_ms": dict(PERCEPTUAL_BUDGETS_MS),
+        "sample_counts": {"warmups_per_arm": warmups, "samples_per_arm": samples},
+        "source": {
+            "git_revision": _git_revision(),
+            "working_tree_status": "dirty" if _git_status() else "clean",
+        },
+        "environment": host,
+        "scenarios": scenarios_out,
+        "hardware_only_scenarios": hardware_only_out,
+        "pending_hardware_scenarios": pending_ids,
+    }
+    report["budget_summary"] = check_report_budgets(report, arm=check_arm)
+    return report
+
+
+def check_report_budgets(
+    report: dict[str, Any],
+    *,
+    arm: str = "warm",
+    budget_tier: str | None = None,
+    p50_ms: float | None = None,
+    p95_ms: float | None = None,
+    p99_ms: float | None = None,
+    max_ms: float | None = None,
+    fail_on_pending: bool = False,
+) -> dict[str, Any]:
+    """Validate a desktop-latency report against embedded or overridden perceptual budgets."""
+    if not isinstance(report, dict):
+        raise ValueError("report must be a JSON object")
+    if report.get("schema") != DESKTOP_LATENCY_SCHEMA:
+        raise ValueError(
+            f"unsupported report schema {report.get('schema')!r}; expected {DESKTOP_LATENCY_SCHEMA!r}"
+        )
+    scenarios = report.get("scenarios")
+    if not isinstance(scenarios, dict) or not scenarios:
+        raise ValueError("report must contain a non-empty 'scenarios' object")
+    if arm not in ("warm", "cold", "both"):
+        raise ValueError(f"invalid arm {arm!r}; expected 'warm', 'cold', or 'both'")
+
+    has_override = budget_tier is not None or any(
+        value is not None for value in (p50_ms, p95_ms, p99_ms, max_ms)
+    )
+    override_budgets = (
+        resolve_scenario_budgets(
+            budget_tier or "imperceptible",
+            p50_ms=p50_ms,
+            p95_ms=p95_ms,
+            p99_ms=p99_ms,
+            max_ms=max_ms,
+        )
+        if has_override
+        else None
+    )
+
+    arms_to_check = ("warm", "cold") if arm == "both" else (arm,)
+    passed_scenarios: list[str] = []
+    failed_scenarios: dict[str, dict[str, Any]] = {}
+    pending_scenarios: list[str] = []
+    results_by_scenario: dict[str, dict[str, Any]] = {}
+
+    for scenario_id, entry in scenarios.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"scenario entry {scenario_id!r} must be an object")
+        if entry.get("status") == "pending_hardware":
+            pending_scenarios.append(scenario_id)
+            results_by_scenario[scenario_id] = {"status": "pending_hardware", "arms": {}}
+            continue
+        arm_entries = entry.get("arms")
+        if not isinstance(arm_entries, dict):
+            raise ValueError(f"scenario {scenario_id!r} is missing 'arms'")
+        embedded_budgets = entry.get("budgets") if isinstance(entry.get("budgets"), dict) else {}
+        arm_results: dict[str, dict[str, Any]] = {}
+        scenario_failed = False
+        for target_arm in arms_to_check:
+            arm_data = arm_entries.get(target_arm)
+            if not isinstance(arm_data, dict) or not isinstance(arm_data.get("summary_ms"), dict):
+                raise ValueError(f"scenario {scenario_id!r} is missing summary_ms for arm {target_arm!r}")
+            budgets = (
+                override_budgets
+                if override_budgets is not None
+                else embedded_budgets.get(target_arm)
+            )
+            if not isinstance(budgets, dict) or not budgets:
+                budgets = resolve_scenario_budgets("imperceptible")
+            evaluation = evaluate_latency_budget(arm_data["summary_ms"], budgets)
+            arm_results[target_arm] = evaluation
+            if not evaluation["passed"]:
+                scenario_failed = True
+        results_by_scenario[scenario_id] = {
+            "status": "fail" if scenario_failed else "pass",
+            "arms": arm_results,
+        }
+        if scenario_failed:
+            failed_scenarios[scenario_id] = arm_results
+        else:
+            passed_scenarios.append(scenario_id)
+
+    hw_only = report.get("hardware_only_scenarios", {})
+    if isinstance(hw_only, dict):
+        for hw_id, hw_entry in hw_only.items():
+            if isinstance(hw_entry, dict) and hw_entry.get("status") == "pending_hardware":
+                if hw_id not in pending_scenarios:
+                    pending_scenarios.append(hw_id)
+
+    passed = len(failed_scenarios) == 0 and (not fail_on_pending or len(pending_scenarios) == 0)
+    return {
+        "checked_arm": arm,
+        "override_applied": has_override,
+        "passed": passed,
+        "fail_on_pending": fail_on_pending,
+        "passed_scenarios": passed_scenarios,
+        "failed_scenarios": failed_scenarios,
+        "pending_hardware_scenarios": pending_scenarios,
+        "results": results_by_scenario,
+    }
+
+
+def format_desktop_latency_summary(report: dict[str, Any], check_result: dict[str, Any]) -> str:
+    """Format a concise human-readable desktop latency summary table."""
+    lines = [
+        f"Desktop latency report ({report.get('schema')}) "
+        f"mode={report.get('measurement_mode')} "
+        f"hardware_validated={report.get('hardware_validated')}",
+        "| scenario | category | cold p50 | warm p50 | warm p95 | warm p99 | warm max | delta | wilcoxon | budget |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---|---|",
+    ]
+    for scenario_id, entry in report.get("scenarios", {}).items():
+        if entry.get("status") == "pending_hardware":
+            lines.append(
+                f"| {scenario_id} | {entry.get('category', '-')} | - | - | - | - | - | - | - | pending_hardware |"
+            )
+            continue
+        cold = entry["arms"]["cold"]["summary_ms"]
+        warm = entry["arms"]["warm"]["summary_ms"]
+        paired = entry["paired"]["warm_vs_cold"]
+        delta_pct = paired["median_delta_pct"]
+        delta_text = f"{delta_pct:+.1f}%" if delta_pct is not None else "-"
+        wilc = paired["wilcoxon"]
+        p_val = wilc["p_value_approx"]
+        wilc_text = f"{wilc['direction']} (p={p_val:.3g})" if p_val is not None else wilc["direction"]
+        status = check_result["results"][scenario_id]["status"]
+        lines.append(
+            f"| {scenario_id} | {entry['category']} | {cold['p50_ms']:.2f}ms | "
+            f"{warm['p50_ms']:.2f}ms | {warm['p95_ms']:.2f}ms | {warm['p99_ms']:.2f}ms | "
+            f"{warm['max_ms']:.2f}ms | {delta_text} | {wilc_text} | {status} |"
+        )
+    pending = check_result.get("pending_hardware_scenarios", [])
+    if pending:
+        lines.append(f"Pending real Omarchy hardware: {', '.join(pending)}")
+    lines.append(
+        f"Budget check ({check_result['checked_arm']}): "
+        f"{'PASS' if check_result['passed'] else 'FAIL'} "
+        f"({len(check_result['passed_scenarios'])} passed, "
+        f"{len(check_result['failed_scenarios'])} failed, "
+        f"{len(pending)} pending)"
+    )
+    return "\n".join(lines)
+
+
+def _write_json_atomic_new(destination: Path, document: dict[str, Any]) -> None:
+    payload = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as output:
+        output.write(payload)
+        output.flush()
+        os.fsync(output.fileno())
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-dir", type=Path, default=DEFAULT_BASELINE, help="preserved baseline directory with receipt.json, execute and ten programs")
-    parser.add_argument("--candidate-binary", type=Path, required=True, help="final release candidate Execute binary")
-    parser.add_argument("--report", type=Path, required=True, help="fresh benchmarks/omarchy-success-<label>.json output path")
+    parser.add_argument("--candidate-binary", type=Path, default=None, help="final release candidate Execute binary")
+    parser.add_argument("--report", type=Path, default=None, help="fresh benchmarks/omarchy-success-<label>.json output path")
     parser.add_argument("--samples", type=int, default=DEFAULT_SAMPLES)
     parser.add_argument("--warmups", type=int, default=DEFAULT_WARMUPS)
     parser.add_argument("--final-release-build-confirmed", action="store_true", help="root-task release gate: confirm this exact candidate build is ready")
     parser.add_argument("--measurement-window-idle", action="store_true", help="confirm builds, tests and other benchmarks have stopped")
-    args = parser.parse_args()
+    # Desktop-perceived keybinding-to-action latency benchmark flags (issue #438).
+    parser.add_argument("--desktop-latency", action="store_true", help="run the desktop-perceived keybinding-to-action latency benchmark")
+    parser.add_argument("--dry-run", action="store_true", help="use deterministic mock command runner (marks hardware-only measurements pending)")
+    parser.add_argument("--json-out", type=Path, default=None, help="output path for --desktop-latency JSON report")
+    parser.add_argument("--command-map", type=Path, default=None, help="JSON mapping scenario id to {cold, warm, bash?} command arrays for live runs")
+    parser.add_argument("--scenario", dest="scenarios", action="append", default=None, help="filter keybinding scenario id (repeatable)")
+    parser.add_argument("--include-bash", action="store_true", help="also sample a paired bash arm in --desktop-latency mode")
+    parser.add_argument("--budget-tier", choices=sorted(PERCEPTUAL_BUDGETS_MS), default=None, help="perceptual latency budget tier override")
+    parser.add_argument("--budget-p50-ms", type=float, default=None, help="override p50 latency budget in ms (strict <)")
+    parser.add_argument("--budget-p95-ms", type=float, default=None, help="override p95 latency budget in ms (strict <)")
+    parser.add_argument("--budget-p99-ms", type=float, default=None, help="override p99 latency budget in ms (strict <)")
+    parser.add_argument("--budget-max-ms", type=float, default=None, help="override max latency budget in ms (strict <)")
+    parser.add_argument("--check-budget", type=Path, default=None, metavar="REPORT.json", help="evaluate an existing desktop-latency report JSON against perceptual budgets")
+    parser.add_argument("--check-arm", choices=("warm", "cold", "both"), default="warm", help="arm(s) to evaluate against perceptual budgets (default: warm)")
+    parser.add_argument("--require-budget", action="store_true", help="exit 1 if any evaluated scenario violates its perceptual budget")
+    parser.add_argument("--fail-on-pending", action="store_true", help="exit 1 when hardware-only scenarios remain pending_hardware")
+    parser.add_argument("--seed", type=int, default=DEFAULT_DRY_RUN_SEED, help="deterministic seed for --dry-run synthetic runner")
+    args = parser.parse_args(argv)
+
+    if args.check_budget is not None:
+        try:
+            report_data = json.loads(args.check_budget.read_text(encoding="utf-8"))
+            check_result = check_report_budgets(
+                report_data,
+                arm=args.check_arm,
+                budget_tier=args.budget_tier,
+                p50_ms=args.budget_p50_ms,
+                p95_ms=args.budget_p95_ms,
+                p99_ms=args.budget_p99_ms,
+                max_ms=args.budget_max_ms,
+                fail_on_pending=args.fail_on_pending,
+            )
+            print(format_desktop_latency_summary(report_data, check_result))
+            return 0 if check_result["passed"] else 1
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            print(f"Budget check failed: {error}", file=sys.stderr)
+            return 2
+
+    if args.desktop_latency or args.dry_run:
+        try:
+            command_map = None
+            if args.command_map is not None:
+                command_map = json.loads(args.command_map.read_text(encoding="utf-8"))
+            report = run_desktop_latency_benchmark(
+                samples=args.samples,
+                warmups=args.warmups,
+                dry_run=args.dry_run,
+                command_map=command_map,
+                scenario_ids=args.scenarios,
+                include_bash=args.include_bash,
+                budget_tier=args.budget_tier,
+                budget_p50_ms=args.budget_p50_ms,
+                budget_p95_ms=args.budget_p95_ms,
+                budget_p99_ms=args.budget_p99_ms,
+                budget_max_ms=args.budget_max_ms,
+                seed=args.seed,
+                check_arm=args.check_arm,
+            )
+            check_result = check_report_budgets(
+                report,
+                arm=args.check_arm,
+                budget_tier=args.budget_tier,
+                p50_ms=args.budget_p50_ms,
+                p95_ms=args.budget_p95_ms,
+                p99_ms=args.budget_p99_ms,
+                max_ms=args.budget_max_ms,
+                fail_on_pending=args.fail_on_pending,
+            )
+            if args.json_out is not None:
+                destination = args.json_out
+                payload = json.dumps(report, indent=2, sort_keys=True) + "\n"
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(payload, encoding="utf-8")
+                print(f"Wrote {destination}")
+            print(format_desktop_latency_summary(report, check_result))
+            if (args.require_budget or args.fail_on_pending) and not check_result["passed"]:
+                return 1
+            return 0
+        except (AssertionError, OSError, RuntimeError, ValueError, json.JSONDecodeError) as error:
+            print(f"Desktop latency benchmark failed: {error}", file=sys.stderr)
+            return 1
+
+    if args.candidate_binary is None:
+        parser.error("--candidate-binary is required in paired success mode")
+    if args.report is None:
+        parser.error("--report is required in paired success mode")
+
     try:
         report = run_benchmark(args)
         destination = validate_report_path(args.report)
-        payload = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(payload)
-            output.flush()
-            os.fsync(output.fileno())
+        _write_json_atomic_new(destination, report)
         print(f"Wrote {destination}")
         return 0
     except (AssertionError, FileExistsError, OSError, RuntimeError, ValueError, json.JSONDecodeError) as error:

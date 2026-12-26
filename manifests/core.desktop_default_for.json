@@ -1,0 +1,126 @@
+{
+  "name": "desktop.default_for",
+  "description": "Looks up the default .desktop file id and ordered associations for a MIME type across mimeapps_paths or the XDG mimeapps.list precedence hierarchy.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "mime_type": {
+      "type": "string",
+      "required": true,
+      "description": "MIME type such as text/html or x-scheme-handler/https."
+    },
+    "mimeapps_paths": {
+      "type": "list",
+      "items": "string",
+      "description": "Optional mimeapps.list file paths in precedence order (highest first)."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "desktop.default_for"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "mime_type": {
+          "type": "text"
+        },
+        "default": {
+          "type": "text",
+          "nullable": true
+        },
+        "associations": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "source": {
+          "type": "text",
+          "nullable": true
+        }
+      },
+      "required": [
+        "mime_type",
+        "default",
+        "associations",
+        "source"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "mime_type": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "mimeapps_paths": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "mime_type": {
+                "type": "text"
+              },
+              "default": {
+                "type": "text",
+                "nullable": true
+              },
+              "associations": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "source": {
+                "type": "text",
+                "nullable": true
+              }
+            },
+            "required": [
+              "mime_type",
+              "default",
+              "associations",
+              "source"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "desktop default app"
+  ]
+}

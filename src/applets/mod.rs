@@ -325,6 +325,10 @@ pub fn execute_with_context(
         "desktop.entry_get" => desktop_entry::entry_get(args, context),
         "desktop.entry_set" => desktop_entry::entry_set(args, context),
         "desktop.exec_argv" => desktop_entry::exec_argv(args, context),
+        "desktop.entry_read" => desktop_entry::entry_read(args, cwd, context),
+        "desktop.entry_write" => desktop_entry::entry_write(args, cwd, context),
+        "desktop.default_for" => desktop_entry::default_for(args, cwd, context),
+        "desktop.set_default" => desktop_entry::set_default(args, cwd, context),
         "lua.encode" => lua_config::encode(args, context),
         "lua.decode" => lua_config::decode(args, context),
         "fs.ensure_file" => ensure::ensure_file(args, cwd, context),
@@ -1271,8 +1275,17 @@ mod tests {
     fn desktop_entry_get_refuses_other_groups_and_malformed_requests() {
         let dir = tempfile::tempdir().unwrap();
         let refused = |arguments: Value| run("desktop.entry_get", arguments, dir.path()).is_err();
+        assert_eq!(
+            run(
+                "desktop.entry_get",
+                json!({"text": DESKTOP, "key": "Name", "group": "Desktop Action x"}),
+                dir.path(),
+            )
+            .unwrap(),
+            Value::Null
+        );
         assert!(refused(
-            json!({"text": DESKTOP, "key": "Name", "group": "Desktop Action x"})
+            json!({"text": DESKTOP, "key": "Name", "group": "Bad]Group"})
         ));
         assert!(refused(
             json!({"text": DESKTOP, "key": "Name[de]", "locale": "da"})

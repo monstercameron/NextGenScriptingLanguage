@@ -52,8 +52,11 @@
   },
   "conf.set": {
     "comment": "string",
+    "dialect": "string",
     "key": "string",
     "path": "path",
+    "quote": "string",
+    "section": "string",
     "separator": "string",
     "spaced": "boolean",
     "uncomment": "boolean",
@@ -100,19 +103,58 @@
   "desktop.clock_remote": {
     "pulse": "integer"
   },
+  "desktop.default_for": {
+    "mime_type": "string",
+    "mimeapps_paths": "list<string>"
+  },
   "desktop.entry_get": {
     "group": "string",
     "key": "string",
     "locale": "string",
     "text": "string"
   },
+  "desktop.entry_read": {
+    "files": "list<string>",
+    "group": "string",
+    "id": "string",
+    "locale": "string",
+    "path": "path",
+    "search_dirs": "list<string>",
+    "urls": "list<string>"
+  },
   "desktop.entry_set": {
+    "group": "string",
     "key": "string",
     "text": "string",
     "value": "string"
   },
+  "desktop.entry_write": {
+    "categories": "list<string>",
+    "comment": "string",
+    "create_parents": "boolean",
+    "entries": "record",
+    "exec": "list<string>",
+    "executable": "boolean",
+    "group": "string",
+    "icon": "string",
+    "id": "string",
+    "mime_types": "list<string>",
+    "name": "string",
+    "no_display": "boolean",
+    "path": "path",
+    "startup_wm_class": "string",
+    "terminal": "boolean",
+    "try_exec": "string",
+    "type": "string",
+    "validate": "boolean"
+  },
   "desktop.exec_argv": {
     "files": "list<string>",
+    "group": "string",
+    "icon": "string",
+    "locale": "string",
+    "location": "string",
+    "name": "string",
     "text": "string",
     "urls": "list<string>"
   },
@@ -121,6 +163,11 @@
   },
   "desktop.quickshell": {
     "config": "path"
+  },
+  "desktop.set_default": {
+    "desktop_id": "string",
+    "mime_type": "string",
+    "path": "path"
   },
   "encode.base64": {
     "padding": "boolean",
@@ -285,7 +332,39 @@
   "hypr.dispatch_exec": {
     "arguments": "list<string>"
   },
+  "hypr.events": {
+    "coalesce_ms": "integer",
+    "events": "list<string>",
+    "max_events": "integer",
+    "raw": "string",
+    "runtime_dir": "string",
+    "signature": "string",
+    "socket_path": "string",
+    "timeout_ms": "integer"
+  },
   "hypr.monitors": {},
+  "hypr.request": {
+    "action": "string",
+    "args": "list<string>",
+    "batch": "list<json>",
+    "cmd": "string",
+    "device": "string",
+    "dispatcher": "string",
+    "dry_run": "boolean",
+    "json": "boolean",
+    "name": "string",
+    "option": "string",
+    "runtime_dir": "string",
+    "signature": "string",
+    "size": "integer",
+    "socket_path": "string",
+    "target": "string",
+    "theme": "string",
+    "timeout_ms": "integer",
+    "typed": "boolean",
+    "value": "string",
+    "verb": "string"
+  },
   "hypr.socket2": {
     "socket_path": "path"
   },
@@ -613,6 +692,25 @@
     "temperature": "number",
     "timeout_ms": "integer"
   },
+  "lock.acquire": {
+    "dir": "string",
+    "mode": "string",
+    "name": "string",
+    "timeout_ms": "integer"
+  },
+  "lock.held": {
+    "dir": "string",
+    "name": "string"
+  },
+  "lock.release": {
+    "dir": "string",
+    "name": "string"
+  },
+  "lock.try": {
+    "dir": "string",
+    "mode": "string",
+    "name": "string"
+  },
   "ls": {
     "flags": "list<string>",
     "path": "string"
@@ -875,8 +973,38 @@
   "sys.facts": {
     "root": "path"
   },
+  "sys.gpus": {
+    "root": "string"
+  },
+  "sys.input_devices": {
+    "root": "string"
+  },
+  "sys.match": {
+    "arch": "string",
+    "cpu_vendor": "string",
+    "dmi_product": "string",
+    "dmi_vendor": "string",
+    "gpu_vendor": "string",
+    "is_laptop": "boolean",
+    "is_vm": "boolean",
+    "os_id": "string",
+    "pci_device": "string",
+    "pci_vendor": "string",
+    "platform": "string",
+    "root": "string"
+  },
+  "sys.pci": {
+    "class": "string",
+    "root": "string",
+    "vendor": "string"
+  },
   "system.restart_required": {
-    "root": "path"
+    "check_needrestart": "boolean",
+    "include_state_flags": "boolean",
+    "needrestart_output": "string",
+    "root": "path",
+    "running_kernel": "string",
+    "state_dir": "string"
   },
   "systemd.user.disable": {
     "unit": "string"
@@ -1051,6 +1179,18 @@
   },
   "uniq": {
     "flags": "list<string>"
+  },
+  "unix.request": {
+    "check_owner": "boolean",
+    "delimiter": "string",
+    "fixed_len": "integer",
+    "framing": "string",
+    "max_reply_bytes": "integer",
+    "path": "string",
+    "request": "string",
+    "request_bytes": "list<integer>",
+    "request_hex": "string",
+    "timeout_ms": "integer"
   },
   "upper": {},
   "wait.until": {

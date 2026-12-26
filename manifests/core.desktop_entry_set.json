@@ -1,6 +1,6 @@
 {
   "name": "desktop.entry_set",
-  "description": "Sets one key of the Desktop Entry group in .desktop file text and returns changed and the resulting text. Only the named key's lines change; comments, other keys and their order are kept. Reads and writes nothing.",
+  "description": "Sets one key in a group (default Desktop Entry) in .desktop file text and returns changed and the resulting text. Only the named key's lines change; comments, other groups, other keys and their order are kept. A missing named group is created at the end. Reads and writes nothing.",
   "binary": "@execute-applet",
   "accepts_stdin": false,
   "parameters": {
@@ -18,6 +18,10 @@
       "type": "string",
       "required": true,
       "description": "Unescaped value to store. Backslashes, newlines and control characters are escaped as the specification requires."
+    },
+    "group": {
+      "type": "string",
+      "description": "Optional group name such as \"Desktop Action new-window\". Defaults to \"Desktop Entry\"."
     }
   },
   "arguments": [
@@ -72,6 +76,12 @@
           "delivery": "single"
         },
         "value": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "group": {
           "schema": {
             "type": "text"
           },

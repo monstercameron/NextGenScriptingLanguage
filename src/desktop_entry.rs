@@ -14,6 +14,12 @@
 //!   so a file name always becomes exactly one argument.
 
 use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// The group that holds the entry's own keys.
 pub const DESKTOP_ENTRY_GROUP: &str = "Desktop Entry";
@@ -45,6 +51,9 @@ pub enum DesktopError {
     InvalidGroup(String),
     InvalidMimeType(String),
     InvalidDesktopId(String),
+    InvalidEntry(String),
+    NotFound(String),
+    Io(String),
 }
 
 impl fmt::Display for DesktopError {
@@ -70,6 +79,9 @@ impl fmt::Display for DesktopError {
             Self::InvalidGroup(group) => write!(f, "invalid group name: {group:?}"),
             Self::InvalidMimeType(mime) => write!(f, "invalid MIME type: {mime:?}"),
             Self::InvalidDesktopId(id) => write!(f, "invalid desktop file id: {id:?}"),
+            Self::InvalidEntry(reason) => write!(f, "invalid desktop entry: {reason}"),
+            Self::NotFound(what) => write!(f, "not found: {what}"),
+            Self::Io(reason) => write!(f, "I/O error: {reason}"),
         }
     }
 }
@@ -327,6 +339,128 @@ pub fn get_list(text: &str, key: &str) -> Result<Option<Vec<String>>, DesktopErr
 /// Checks the syntax of every line.
 pub fn validate(text: &str) -> Result<(), DesktopError> {
     scan(text).map(|_| ())
+}
+
+/// Returns every group header name in file order.
+pub fn group_names(text: &str) -> Result<Vec<String>, DesktopError> {
+    let kinds = scan(text)?;
+    Ok(kinds
+        .into_iter()
+        .filter_map(|kind| match kind {
+            Kind::Group(name) => Some(name.to_string()),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Reads a list value from the named group.
+pub fn get_list_in(
+    text: &str,
+    group: &str,
+    key: &str,
+) -> Result<Option<Vec<String>>, DesktopError> {
+    check_group(group)?;
+    let kinds = scan(text)?;
+    first_value(&kinds, group, key).map(split_list).transpose()
+}
+
+/// Sets a list value in the named group. A missing group is created at the end of the
+/// text. `None` means nothing changed.
+pub fn set_list_in(
+    text: &str,
+    group: &str,
+    key: &str,
+    items: &[&str],
+) -> Result<Option<String>, DesktopError> {
+    let encoded = join_list(items)?;
+    set_encoded_in(
+        text,
+        group,
+        key,
+        &encoded,
+        |raw| {
+            split_list(raw)
+                .is_ok_and(|values| values.iter().map(String::as_str).eq(items.iter().copied()))
+        },
+        is_valid_key,
+        NewGroup::End,
+    )
+}
+
+/// Checks syntax and core Desktop Entry specification invariants:
+/// - `[Desktop Entry]` group must exist
+/// - `Type` must be `Application`, `Link`, or `Directory`
+/// - `Name` must be present and non-empty
+/// - Boolean keys (`Terminal`, `NoDisplay`, `Hidden`, `StartupNotify`) must be `true` or `false`
+/// - Every `MimeType` item must pass [`is_valid_mime_type`]
+/// - Every `Exec` value in any group must pass [`parse_exec`]
+pub fn validate_entry_semantic(text: &str) -> Result<(), DesktopError> {
+    let kinds = scan(text)?;
+    if group_range(&kinds, DESKTOP_ENTRY_GROUP).is_none() {
+        return Err(DesktopError::InvalidEntry(format!(
+            "missing [{DESKTOP_ENTRY_GROUP}] group"
+        )));
+    }
+    match first_value(&kinds, DESKTOP_ENTRY_GROUP, "Type")
+        .map(unescape_string)
+        .transpose()?
+        .as_deref()
+    {
+        Some("Application" | "Link" | "Directory") => {}
+        Some(other) => {
+            return Err(DesktopError::InvalidEntry(format!(
+                "Type must be Application, Link, or Directory; got {other:?}"
+            )));
+        }
+        None => {
+            return Err(DesktopError::InvalidEntry(
+                "missing required Type key".to_string(),
+            ));
+        }
+    }
+    match first_value(&kinds, DESKTOP_ENTRY_GROUP, "Name")
+        .map(unescape_string)
+        .transpose()?
+        .as_deref()
+    {
+        Some(name) if !name.is_empty() => {}
+        _ => {
+            return Err(DesktopError::InvalidEntry(
+                "missing or empty required Name key".to_string(),
+            ));
+        }
+    }
+    for key in ["Terminal", "NoDisplay", "Hidden", "StartupNotify"] {
+        if let Some(raw) = first_value(&kinds, DESKTOP_ENTRY_GROUP, key) {
+            let value = unescape_string(raw)?;
+            if !matches!(value.as_str(), "true" | "false") {
+                return Err(DesktopError::InvalidEntry(format!(
+                    "{key} must be true or false; got {value:?}"
+                )));
+            }
+        }
+    }
+    if let Some(raw) = first_value(&kinds, DESKTOP_ENTRY_GROUP, "MimeType") {
+        for mime in split_list(raw)? {
+            if !is_valid_mime_type(&mime) {
+                return Err(DesktopError::InvalidMimeType(mime));
+            }
+        }
+    }
+    let groups: Vec<&str> = kinds
+        .iter()
+        .filter_map(|kind| match kind {
+            Kind::Group(name) => Some(*name),
+            _ => None,
+        })
+        .collect();
+    for group in groups {
+        if let Some(raw) = first_value(&kinds, group, "Exec") {
+            let exec = unescape_string(raw)?;
+            let _ = parse_exec(&exec)?;
+        }
+    }
+    Ok(())
 }
 
 /// Sets a key to an already encoded value. Returns `None` when the stored value
@@ -714,9 +848,9 @@ pub fn exec_argv_in_entry(
     expand_exec(&parse_exec(&exec)?, &ctx).map(Some)
 }
 
-/// The localized value of `key` for the first locale candidate that has one, else the
-/// plain value.
-fn localized_string(
+/// Reads a localized string value from `[Desktop Entry]`: tries each POSIX locale
+/// candidate in specification order, then falls back to the plain key.
+pub fn localized_string(
     text: &str,
     key: &str,
     locale: Option<&str>,
@@ -963,6 +1097,306 @@ pub fn set_default_text(
         is_valid_mime_type,
         NewGroup::End,
     )
+}
+
+/// Result of resolving a MIME type across `mimeapps.list` files in precedence order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MimeResolution {
+    /// Winning default desktop file id, if any.
+    pub default: Option<String>,
+    /// All associated desktop file ids in preference order (defaults first, then added).
+    pub associations: Vec<String>,
+    /// Path of the `mimeapps.list` file that supplied `default`, if any.
+    pub source: Option<PathBuf>,
+}
+
+fn xdg_dir_from_env(var: &str, fallback: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os(var) {
+        let path = PathBuf::from(value);
+        if !path.as_os_str().is_empty() && path.is_absolute() {
+            return Some(path);
+        }
+    }
+    fallback()
+}
+
+fn xdg_home_subdir(sub: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let path = PathBuf::from(home);
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return None;
+    }
+    Some(path.join(sub))
+}
+
+fn xdg_dirs_list_from_env(var: &str, default: &str) -> Vec<PathBuf> {
+    let raw = std::env::var_os(var).filter(|v| !v.is_empty());
+    let paths: Vec<PathBuf> = match raw {
+        Some(value) => std::env::split_paths(&value).collect(),
+        None => std::env::split_paths(default).collect(),
+    };
+    paths
+        .into_iter()
+        .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
+        .collect()
+}
+
+/// XDG applications search directories in precedence order:
+/// `$XDG_DATA_HOME/applications` (or `$HOME/.local/share/applications`), followed by
+/// each absolute directory in `$XDG_DATA_DIRS` (default `/usr/local/share:/usr/share`)
+/// with `applications` appended.
+pub fn default_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(data_home) = xdg_dir_from_env("XDG_DATA_HOME", || xdg_home_subdir(".local/share")) {
+        dirs.push(data_home.join("applications"));
+    }
+    for dir in xdg_dirs_list_from_env("XDG_DATA_DIRS", "/usr/local/share:/usr/share") {
+        let apps = dir.join("applications");
+        if !dirs.contains(&apps) {
+            dirs.push(apps);
+        }
+    }
+    dirs
+}
+
+/// The default per-user `mimeapps.list` path: `$XDG_CONFIG_HOME/mimeapps.list` (or
+/// `$HOME/.config/mimeapps.list`).
+pub fn default_user_mimeapps_path() -> Option<PathBuf> {
+    xdg_dir_from_env("XDG_CONFIG_HOME", || xdg_home_subdir(".config"))
+        .map(|dir| dir.join("mimeapps.list"))
+}
+
+/// `mimeapps.list` search paths in freedesktop specification precedence order:
+/// 1. `$XDG_CONFIG_HOME/mimeapps.list` (or `$HOME/.config/mimeapps.list`)
+/// 2. `$XDG_CONFIG_DIRS/mimeapps.list` (default `/etc/xdg`)
+/// 3. `$XDG_DATA_HOME/applications/mimeapps.list` (or `$HOME/.local/share/applications/mimeapps.list`)
+/// 4. `$XDG_DATA_DIRS/applications/mimeapps.list` (default `/usr/local/share:/usr/share`)
+pub fn default_mimeapps_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(user) = default_user_mimeapps_path() {
+        paths.push(user);
+    }
+    for dir in xdg_dirs_list_from_env("XDG_CONFIG_DIRS", "/etc/xdg") {
+        let candidate = dir.join("mimeapps.list");
+        if !paths.contains(&candidate) {
+            paths.push(candidate);
+        }
+    }
+    for dir in default_search_dirs() {
+        let candidate = dir.join("mimeapps.list");
+        if !paths.contains(&candidate) {
+            paths.push(candidate);
+        }
+    }
+    paths
+}
+
+/// Finds a `.desktop` file by valid desktop file id across `search_dirs` in order.
+pub fn find_entry_file(id: &str, search_dirs: &[PathBuf]) -> Result<Option<PathBuf>, DesktopError> {
+    if !is_valid_desktop_id(id) {
+        return Err(DesktopError::InvalidDesktopId(id.to_string()));
+    }
+    for dir in search_dirs {
+        let candidate = dir.join(id);
+        if candidate.is_file() {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+/// Reads and syntax-validates a `.desktop` file from `path`.
+pub fn read_entry_file(path: &Path) -> Result<String, DesktopError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(DesktopError::NotFound(path.display().to_string()));
+        }
+        Err(error) => {
+            return Err(DesktopError::Io(format!("{}: {error}", path.display())));
+        }
+    };
+    validate(&text)?;
+    Ok(text)
+}
+
+struct TempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn atomic_write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), DesktopError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|error| DesktopError::Io(format!("creating {}: {error}", parent.display())))?;
+    let base_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "desktop".to_string());
+    let mut created = None;
+    for _ in 0..100 {
+        let seq = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(".{base_name}.{}.{seq}.tmp", std::process::id()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp_path) {
+            Ok(file) => {
+                created = Some((temp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(DesktopError::Io(format!(
+                    "creating temp {}: {error}",
+                    temp_path.display()
+                )));
+            }
+        }
+    }
+    let (temp_path, mut file) = created
+        .ok_or_else(|| DesktopError::Io("could not allocate temporary file name".to_string()))?;
+    let mut guard = TempGuard {
+        path: temp_path.clone(),
+        armed: true,
+    };
+    file.write_all(bytes)
+        .map_err(|error| DesktopError::Io(format!("writing {}: {error}", temp_path.display())))?;
+    file.sync_all()
+        .map_err(|error| DesktopError::Io(format!("syncing {}: {error}", temp_path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|error| DesktopError::Io(format!("chmod {}: {error}", temp_path.display())))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    drop(file);
+    fs::rename(&temp_path, path)
+        .map_err(|error| DesktopError::Io(format!("renaming {}: {error}", path.display())))?;
+    guard.armed = false;
+    #[cfg(unix)]
+    {
+        let _ = File::open(parent).and_then(|dir| dir.sync_all());
+    }
+    Ok(())
+}
+
+/// Validates `text` syntactically and writes it atomically to `path`. On Unix the file
+/// mode is set to `0o755` when `executable` is true, or `0o644` otherwise. Returns
+/// `Ok(true)` if the file was created or changed (content or mode), `Ok(false)` if it
+/// already matched.
+pub fn write_entry_file(path: &Path, text: &str, executable: bool) -> Result<bool, DesktopError> {
+    validate(text)?;
+    let target_mode = if executable { 0o755 } else { 0o644 };
+    let unchanged = match fs::read(path) {
+        Ok(existing) if existing == text.as_bytes() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::metadata(path)
+                    .map(|meta| meta.permissions().mode() & 0o7777 == target_mode)
+                    .unwrap_or(false)
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        }
+        Ok(_) => false,
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(DesktopError::Io(format!("{}: {error}", path.display())));
+        }
+    };
+    if unchanged {
+        return Ok(false);
+    }
+    atomic_write_file(path, text.as_bytes(), target_mode)?;
+    Ok(true)
+}
+
+/// Resolves the default application and ordered associations for `mime_type` across
+/// `paths` in precedence order (highest first). Missing files are skipped.
+pub fn resolve_default_for(
+    mime_type: &str,
+    paths: &[PathBuf],
+) -> Result<MimeResolution, DesktopError> {
+    if !is_valid_mime_type(mime_type) {
+        return Err(DesktopError::InvalidMimeType(mime_type.to_string()));
+    }
+    let mut loaded: Vec<(PathBuf, MimeApps)> = Vec::new();
+    for path in paths {
+        match fs::read_to_string(path) {
+            Ok(text) => loaded.push((path.clone(), parse_mimeapps(&text)?)),
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(DesktopError::Io(format!("{}: {error}", path.display())));
+            }
+        }
+    }
+    let lists: Vec<MimeApps> = loaded.iter().map(|(_, list)| list.clone()).collect();
+    let mut default = None;
+    let mut source = None;
+    for (index, (path, list)) in loaded.iter().enumerate() {
+        if let Some(id) = ids_in(list, DEFAULT_APPLICATIONS, mime_type)
+            .find(|id| !is_removed(&lists, index, mime_type, id))
+        {
+            default = Some(id.to_string());
+            source = Some(path.clone());
+            break;
+        }
+    }
+    let associations = associations_for(mime_type, &lists);
+    Ok(MimeResolution {
+        default,
+        associations,
+        source,
+    })
+}
+
+/// Atomically updates `[Default Applications]` in `path` so `desktop_id` is the first
+/// default for `mime_type`. Creates the file and parent directories when absent.
+/// Returns `Ok(true)` if the file changed, `Ok(false)` if `desktop_id` was already first.
+pub fn write_default_mimeapps(
+    path: &Path,
+    mime_type: &str,
+    desktop_id: &str,
+) -> Result<bool, DesktopError> {
+    if !is_valid_mime_type(mime_type) {
+        return Err(DesktopError::InvalidMimeType(mime_type.to_string()));
+    }
+    if !is_valid_desktop_id(desktop_id) {
+        return Err(DesktopError::InvalidDesktopId(desktop_id.to_string()));
+    }
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(DesktopError::Io(format!("{}: {error}", path.display())));
+        }
+    };
+    let Some(updated) = set_default_text(&existing, mime_type, desktop_id)? else {
+        return Ok(false);
+    };
+    atomic_write_file(path, updated.as_bytes(), 0o644)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1838,5 +2272,141 @@ text/plain=gedit.desktop;
             associations_for("image/png", &[parse_mimeapps(&front).unwrap()]),
             vec!["gimp.desktop", "eog.desktop"]
         );
+    }
+
+    struct Xorshift64(u64);
+
+    impl Xorshift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn range(&mut self, max: usize) -> usize {
+            (self.next() as usize) % max
+        }
+
+        fn string(&mut self, alphabet: &[char], max_len: usize) -> String {
+            let len = self.range(max_len + 1);
+            (0..len)
+                .map(|_| alphabet[self.range(alphabet.len())])
+                .collect()
+        }
+    }
+
+    #[test]
+    fn property_escape_string_round_trips() {
+        let alphabet: Vec<char> = "abcABC019 \\\"'\n\t\r;$`%()[]=&|*?#~é".chars().collect();
+        let mut rng = Xorshift64(0x352_0001);
+        for _ in 0..500 {
+            let value = rng.string(&alphabet, 32);
+            let encoded = escape_string(&value).unwrap();
+            assert!(!encoded.contains('\n'));
+            assert!(!encoded.contains('\r'));
+            assert!(!encoded.contains('\t'));
+            assert_eq!(unescape_string(&encoded).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn property_list_round_trips() {
+        let alphabet: Vec<char> = "ab ;\\\n\t\r%$=xé".chars().collect();
+        let mut rng = Xorshift64(0x352_0002);
+        for _ in 0..400 {
+            let count = rng.range(8);
+            let items: Vec<String> = (0..count).map(|_| rng.string(&alphabet, 16)).collect();
+            let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+            let joined = join_list(&refs).unwrap();
+            let split = split_list(&joined).unwrap();
+            assert_eq!(split, items, "joined={joined:?}");
+        }
+    }
+
+    #[test]
+    fn property_set_and_get_string_round_trips() {
+        let alphabet: Vec<char> = "ab \\\"'\n\t\r;$`%é[=]".chars().collect();
+        let keys = ["Name", "Comment", "X-Test", "Name[de]", "Exec"];
+        let mut rng = Xorshift64(0x352_0003);
+        let mut doc = EXAMPLE.to_string();
+        for _ in 0..300 {
+            let key = keys[rng.range(keys.len())];
+            let value = rng.string(&alphabet, 24);
+            if let Some(updated) = set_string(&doc, key, &value).unwrap() {
+                doc = updated;
+            }
+            validate(&doc).unwrap();
+            assert_eq!(
+                get_string(&doc, key).unwrap().as_deref(),
+                Some(value.as_str())
+            );
+            // Idempotent re-set must return None.
+            assert_eq!(set_string(&doc, key, &value).unwrap(), None);
+        }
+        // Named group must remain untouched by [Desktop Entry] writes.
+        assert_eq!(
+            get_string_in(&doc, "Desktop Action New", "Exec")
+                .unwrap()
+                .as_deref(),
+            Some("webapp --new")
+        );
+    }
+
+    #[test]
+    fn property_exec_text_and_parse_exec_round_trips() {
+        let alphabet: Vec<char> = "ab \\\"'$`%;|&<>~*?#()\t\n\r".chars().collect();
+        let mut rng = Xorshift64(0x352_0004);
+        for _ in 0..400 {
+            let count = rng.range(8);
+            let argv: Vec<String> = (0..count).map(|_| rng.string(&alphabet, 18)).collect();
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let encoded = exec_text(&refs);
+            let parsed = parse_exec(&encoded).unwrap();
+            let expanded = expand_exec(&parsed, &FieldContext::default()).unwrap();
+            assert_eq!(expanded, argv, "encoded={encoded:?}");
+        }
+    }
+
+    #[test]
+    fn file_helpers_write_read_and_mimeapps_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry_path = dir.path().join("apps/example.desktop");
+        let content = "[Desktop Entry]\nType=Application\nName=Example\nExec=example %U\n";
+        assert!(write_entry_file(&entry_path, content, true).unwrap());
+        assert!(!write_entry_file(&entry_path, content, true).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&entry_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+        assert!(write_entry_file(&entry_path, content, false).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&entry_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+        }
+        assert_eq!(read_entry_file(&entry_path).unwrap(), content);
+        assert_eq!(
+            find_entry_file("example.desktop", &[dir.path().join("apps")]).unwrap(),
+            Some(entry_path)
+        );
+
+        let user_mime = dir.path().join("config/mimeapps.list");
+        let sys_mime = dir.path().join("sys/mimeapps.list");
+        assert!(write_default_mimeapps(&sys_mime, "text/html", "vivaldi.desktop").unwrap());
+        assert!(write_default_mimeapps(&user_mime, "text/html", "firefox.desktop").unwrap());
+        assert!(!write_default_mimeapps(&user_mime, "text/html", "firefox.desktop").unwrap());
+        let resolved = resolve_default_for("text/html", &[user_mime.clone(), sys_mime]).unwrap();
+        assert_eq!(resolved.default.as_deref(), Some("firefox.desktop"));
+        assert_eq!(
+            resolved.associations,
+            vec!["firefox.desktop", "vivaldi.desktop"]
+        );
+        assert_eq!(resolved.source, Some(user_mime));
     }
 }

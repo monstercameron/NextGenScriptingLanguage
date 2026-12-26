@@ -1,0 +1,325 @@
+{
+  "name": "desktop.entry_read",
+  "description": "Reads a .desktop file by path or by desktop file id across search_dirs (or XDG applications directories), validates its syntax, and returns a structured entry record with expanded exec_argv.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "path",
+      "description": "Explicit path to a .desktop file; mutually exclusive with id."
+    },
+    "id": {
+      "type": "string",
+      "description": "Desktop file id such as firefox.desktop, searched in search_dirs or XDG applications directories."
+    },
+    "search_dirs": {
+      "type": "list",
+      "items": "string",
+      "description": "Optional directories to search for id instead of the XDG applications directories."
+    },
+    "locale": {
+      "type": "string",
+      "description": "Optional POSIX locale used for localized Name, Comment, Icon and %c/%i expansion."
+    },
+    "files": {
+      "type": "list",
+      "items": "string",
+      "description": "Local file names for %f and %F when expanding exec_argv."
+    },
+    "urls": {
+      "type": "list",
+      "items": "string",
+      "description": "URLs for %u and %U when expanding exec_argv."
+    },
+    "group": {
+      "type": "string",
+      "description": "Optional group to read Exec from; defaults to \"Desktop Entry\"."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "desktop.entry_read"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "path": {
+          "type": "text"
+        },
+        "id": {
+          "type": "text",
+          "nullable": true
+        },
+        "type": {
+          "type": "text",
+          "nullable": true
+        },
+        "name": {
+          "type": "text",
+          "nullable": true
+        },
+        "comment": {
+          "type": "text",
+          "nullable": true
+        },
+        "icon": {
+          "type": "text",
+          "nullable": true
+        },
+        "exec": {
+          "type": "text",
+          "nullable": true
+        },
+        "exec_argv": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          },
+          "nullable": true
+        },
+        "try_exec": {
+          "type": "text",
+          "nullable": true
+        },
+        "mime_types": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "categories": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "terminal": {
+          "type": "boolean",
+          "nullable": true
+        },
+        "no_display": {
+          "type": "boolean",
+          "nullable": true
+        },
+        "hidden": {
+          "type": "boolean",
+          "nullable": true
+        },
+        "startup_wm_class": {
+          "type": "text",
+          "nullable": true
+        },
+        "groups": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        },
+        "text": {
+          "type": "text"
+        }
+      },
+      "required": [
+        "path",
+        "id",
+        "type",
+        "name",
+        "comment",
+        "icon",
+        "exec",
+        "exec_argv",
+        "try_exec",
+        "mime_types",
+        "categories",
+        "terminal",
+        "no_display",
+        "hidden",
+        "startup_wm_class",
+        "groups",
+        "text"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "id": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "search_dirs": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "locale": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "files": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "urls": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "group": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "path": {
+                "type": "text"
+              },
+              "id": {
+                "type": "text",
+                "nullable": true
+              },
+              "type": {
+                "type": "text",
+                "nullable": true
+              },
+              "name": {
+                "type": "text",
+                "nullable": true
+              },
+              "comment": {
+                "type": "text",
+                "nullable": true
+              },
+              "icon": {
+                "type": "text",
+                "nullable": true
+              },
+              "exec": {
+                "type": "text",
+                "nullable": true
+              },
+              "exec_argv": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                },
+                "nullable": true
+              },
+              "try_exec": {
+                "type": "text",
+                "nullable": true
+              },
+              "mime_types": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "categories": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "terminal": {
+                "type": "boolean",
+                "nullable": true
+              },
+              "no_display": {
+                "type": "boolean",
+                "nullable": true
+              },
+              "hidden": {
+                "type": "boolean",
+                "nullable": true
+              },
+              "startup_wm_class": {
+                "type": "text",
+                "nullable": true
+              },
+              "groups": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              },
+              "text": {
+                "type": "text"
+              }
+            },
+            "required": [
+              "path",
+              "id",
+              "type",
+              "name",
+              "comment",
+              "icon",
+              "exec",
+              "exec_argv",
+              "try_exec",
+              "mime_types",
+              "categories",
+              "terminal",
+              "no_display",
+              "hidden",
+              "startup_wm_class",
+              "groups",
+              "text"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "desktop entry read"
+  ]
+}

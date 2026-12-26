@@ -1,0 +1,302 @@
+{
+  "name": "desktop.entry_write",
+  "description": "Constructs or updates a spec-valid .desktop file from an entries map and/or typed fields, validates it with the built-in freedesktop specification validator, and writes it atomically (mode 0755 on Unix when executable is true, else 0644).",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "path",
+      "description": "Explicit target path for the .desktop file."
+    },
+    "id": {
+      "type": "string",
+      "description": "Desktop file id such as my-app.desktop; writes under XDG_DATA_HOME/applications when path is omitted."
+    },
+    "group": {
+      "type": "string",
+      "description": "Optional group name to update; defaults to \"Desktop Entry\"."
+    },
+    "entries": {
+      "type": "record",
+      "fields": {},
+      "additional_properties": {
+        "type": "json"
+      },
+      "description": "Optional map of Desktop Entry keys to string, boolean, or string-list values."
+    },
+    "type": {
+      "type": "string",
+      "description": "Optional Type key (Application, Link, or Directory). Defaults to Application for new Desktop Entry files."
+    },
+    "name": {
+      "type": "string",
+      "description": "Optional Name key value (escaped per spec)."
+    },
+    "exec": {
+      "type": "list",
+      "items": "string",
+      "description": "Optional Exec argument vector; each argument is quoted and %-escaped per spec."
+    },
+    "icon": {
+      "type": "string",
+      "description": "Optional Icon key value."
+    },
+    "comment": {
+      "type": "string",
+      "description": "Optional Comment key value."
+    },
+    "mime_types": {
+      "type": "list",
+      "items": "string",
+      "description": "Optional MimeType list; each entry is validated as type/subtype."
+    },
+    "categories": {
+      "type": "list",
+      "items": "string",
+      "description": "Optional Categories list."
+    },
+    "terminal": {
+      "type": "boolean",
+      "description": "Optional Terminal boolean key."
+    },
+    "no_display": {
+      "type": "boolean",
+      "description": "Optional NoDisplay boolean key."
+    },
+    "startup_wm_class": {
+      "type": "string",
+      "description": "Optional StartupWMClass key value."
+    },
+    "try_exec": {
+      "type": "string",
+      "description": "Optional TryExec key value."
+    },
+    "executable": {
+      "type": "boolean",
+      "description": "Set true to write with mode 0755 on Unix; false or omitted writes with mode 0644."
+    },
+    "validate": {
+      "type": "boolean",
+      "description": "Run built-in semantic validation before writing; defaults to true."
+    },
+    "create_parents": {
+      "type": "boolean",
+      "description": "Create missing parent directories before writing; defaults to true."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "desktop.entry_write"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "path": {
+          "type": "text"
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "validated": {
+          "type": "boolean"
+        },
+        "mode_applied": {
+          "type": "boolean"
+        },
+        "text": {
+          "type": "text"
+        }
+      },
+      "required": [
+        "path",
+        "changed",
+        "validated",
+        "mode_applied",
+        "text"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "filesystem.write",
+      "filesystem.lock"
+    ],
+    "effects": [
+      "filesystem.write",
+      "filesystem.lock"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "id": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "group": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "entries": {
+          "schema": {
+            "type": "record",
+            "fields": {},
+            "additionalProperties": {
+              "type": "json"
+            }
+          },
+          "delivery": "single"
+        },
+        "type": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "name": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "exec": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "icon": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "comment": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "mime_types": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "categories": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "terminal": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "no_display": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "startup_wm_class": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "try_exec": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "executable": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "validate": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "create_parents": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "path": {
+                "type": "text"
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "validated": {
+                "type": "boolean"
+              },
+              "mode_applied": {
+                "type": "boolean"
+              },
+              "text": {
+                "type": "text"
+              }
+            },
+            "required": [
+              "path",
+              "changed",
+              "validated",
+              "mode_applied",
+              "text"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "desktop entry write"
+  ]
+}

@@ -10,241 +10,256 @@ core.conf_ensure_block.json	3488	conf.ensure_block	conf ensure block	3892	1040
 core.conf_ensure_line_near.json	3141	conf.ensure_line_near	conf ensure line near	4932	887
 core.conf_remove_block.json	3003	conf.remove_block	conf remove block	5819	904
 core.conf_remove_matching.json	2994	conf.remove_matching	conf remove matching	6723	907
-core.conf_set.json	4551	conf.set	conf set	7630	1246
-core.csv_parse.json	2851	csv.parse	csv parse	8876	791
-core.csv_stringify.json	1960	csv.stringify	csv stringify	9667	663
-core.dbus_monitor_system.json	1094	dbus.monitor_system		10330	448
-core.dbus_monitor_user.json	1108	dbus.monitor_user		10778	464
-core.decode_base64.json	2638	decode.base64	decode base64	11242	853
-core.decode_hex.json	1950	decode.hex	decode hex	12095	692
-core.decode_url.json	1582	decode.url	decode url	12787	585
-core.desktop_entry_get.json	2118	desktop.entry_get	desktop entry value	13372	678
-core.desktop_entry_set.json	2314	desktop.entry_set	desktop entry edit	14050	684
-core.desktop_exec_argv.json	1942	desktop.exec_argv	desktop exec arguments	14734	615
-core.encode_base64.json	2055	encode.base64	encode base64	15349	669
-core.encode_form.json	1564	encode.form	encode form	16018	598
-core.encode_hex.json	1439	encode.hex	encode hex	16616	541
-core.encode_url.json	1773	encode.url	encode url	17157	605
-core.env_load.json	2007	env.load	env load	17762	661
-core.exec_require.json	2723	exec.require	require executablescheck required commandsexec require	18423	887
-core.exec_which.json	1642	exec.which	executable lookupwhich executable	19310	648
-core.fs_copy.json	3241	fs.copy	copy file	19958	818
-core.fs_ensure_dir.json	2599	fs.ensure_dir	fs ensure_dir	20776	788
-core.fs_ensure_file.json	2883	fs.ensure_file	fs ensure_file	21564	840
-core.fs_ensure_line.json	3375	fs.ensure_line	fs ensure_line	22404	936
-core.fs_ensure_symlink.json	2760	fs.ensure_symlink	fs ensure_symlink	23340	757
-core.fs_find.json	6705	fs.find	fs find	24097	1375
-core.fs_glob.json	2157	fs.glob	fs glob	25472	768
-core.fs_list.json	4586	fs.list	fs list	26240	995
-core.fs_move.json	3135	fs.move	relocate file	27235	830
-core.fs_read.json	1198	fs.read		28065	457
-core.fs_realpath.json	1580	fs.realpath	fs realpath	28522	546
-core.fs_snapshot.json	1233	fs.snapshot		29068	476
-core.fs_stat.json	5763	fs.stat	fs stat	29544	1156
-core.fs_test.json	2090	fs.test	fs test	30700	690
-core.fs_transaction.json	2894	fs.transaction		31390	800
-core.fs_transaction_recover.json	2061	fs.transaction.recover		32190	678
-core.fs_unlink_checked.json	2052	fs.unlink_checked		32868	658
-core.fs_write_atomic.json	2912	fs.write_atomic		33526	795
-core.hash_hmac_sha256.json	3540	hash.hmac_sha256	hash hmac sha256hmac sha256	34321	999
-core.hash_sha256.json	2316	hash.sha256	hash sha256	35320	802
-core.hash_sha512.json	2381	hash.sha512	hash sha512	36122	851
-core.hypr_activewindow.json	767	hypr.activewindow		36973	355
-core.hypr_clients.json	814	hypr.clients		37328	364
-core.hypr_dispatch.json	1926	hypr.dispatch		37692	682
-core.hypr_dispatch_exec.json	1500	hypr.dispatch_exec		38374	580
-core.hypr_monitors.json	817	hypr.monitors		38954	365
-core.hypr_socket2.json	933	hypr.socket2		39319	409
-core.hypr_workspaces.json	816	hypr.workspaces		39728	362
-core.i18n_t.json	3387	i18n.t	message catalog	40090	987
-core.ini_parse.json	1571	ini.parse	ini parse	41077	585
-core.ini_stringify.json	1637	ini.stringify	ini stringify	41662	619
-core.json_concat.json	1783	json.concat	json concat	42281	555
-core.json_delete.json	1658	json.delete	json delete	42836	595
-core.json_entries.json	1766	json.entries	json entries	43431	629
-core.json_filter.json	4087	json.filter	json filterfilter json records	44060	934
-core.json_first.json	1544	json.first	json first	44994	556
-core.json_get.json	2332	json.get	get JSON valueuse JSON fallback	45550	671
-core.json_group_by.json	2205	json.group_by	json group_by	46221	710
-core.json_has.json	1586	json.has	json has	46931	583
-core.json_keys.json	1619	json.keys	json keys	47514	585
-core.json_last.json	1539	json.last	json last	48099	556
-core.json_length.json	1636	json.length	json length	48655	602
-core.json_map.json	2496	json.map	map JSON valuesselect JSON fields	49257	731
-core.json_merge.json	2050	json.merge	json merge	49988	645
-core.json_omit.json	1877	json.omit	json omit	50633	638
-core.json_parse.json	1436	json.parse	json parse	51271	515
-core.json_pick.json	1932	json.pick	json pick	51786	669
-core.json_rename_keys.json	2133	json.rename_keys	json rename_keys	52455	682
-core.json_set.json	2071	json.set	json set	53137	641
-core.json_sort_by.json	2246	json.sort_by	json sort_by	53778	738
-core.json_stringify.json	1302	json.stringify	json stringify	54516	490
-core.json_sum.json	1338	json.sum	json sum	55006	521
-core.json_unique_by.json	1988	json.unique_by	json unique_by	55527	673
-core.json_values.json	1735	json.values	json values	56200	615
-core.jsonc_edit_content.json	2747	jsonc.edit_content	jsonc edit_content	56815	824
-core.jsonc_remove.json	2818	jsonc.remove		57639	886
-core.jsonc_set.json	2971	jsonc.set		58525	916
-core.list_append.json	1753	list.append	list append	59441	553
-core.list_chunk.json	2101	list.chunk	list chunkitems chunk	59994	665
-core.list_concat.json	1564	list.concat	list concatitems concat	60659	543
-core.list_count.json	2906	list.count	count itemscount valuescount list	61202	720
-core.list_enumerate.json	1632	list.enumerate	list enumerateitems enumerate	61922	564
-core.list_first.json	1339	list.first	list firstitems first	62486	497
-core.list_flatten.json	1841	list.flatten	list flattenitems flatten	62983	620
-core.list_group.json	2626	list.group	group recordscount by key	63603	763
-core.list_last.json	1332	list.last	list lastitems last	64366	503
-core.list_make.json	1239	list.make	list make	64869	475
-core.list_max.json	2837	list.max	maximum valuelargest number	65344	711
-core.list_min.json	2839	list.min	minimum valuesmallest number	66055	711
-core.list_range.json	2351	list.range	list rangestart range	66766	728
-core.list_rest.json	1501	list.rest	list restitems rest	67494	531
-core.list_reverse.json	1440	list.reverse	list reverseitems reverse	68025	497
-core.list_slice.json	2680	list.slice	list sliceitems slice	68522	758
-core.list_sort.json	2563	list.sort	sort listorder records	69280	743
-core.list_sum.json	2776	list.sum	sum valuesadd list numbers	70023	696
-core.list_top.json	2742	list.top	top valueslargest records	70719	804
-core.list_unique.json	3011	list.unique	deduplicate listunique values	71523	736
-core.list_zip.json	1851	list.zip	list zipleft zip	72259	567
-core.lua_decode.json	1330	lua.decode	lua literal value	72826	536
-core.lua_encode.json	1281	lua.encode	lua literal	73362	518
-core.menu_fuzzel.json	1838	menu.fuzzel		73880	569
-core.menu_gum_choose.json	2070	menu.gum_choose		74449	600
-core.menu_gum_confirm.json	1704	menu.gum_confirm		75049	554
-core.menu_gum_input.json	2406	menu.gum_input		75603	607
-core.menu_walker.json	1492	menu.walker		76210	536
-core.notify_dismiss.json	1528	notify.dismiss		76746	491
-core.notify_restore.json	685	notify.restore		77237	309
-core.notify_send.json	5001	notify.send		77546	869
-core.number_abs.json	1245	number.abs	number absvalue abs	78415	471
-core.number_add.json	1469	number.add	number addadd numberssum numbers	78886	484
-core.number_ceil.json	1240	number.ceil	number ceilvalue ceil	79370	467
-core.number_clamp.json	1766	number.clamp	number clampvalue clamp	79837	533
-core.number_compare.json	1490	number.compare	number compare	80370	498
-core.number_divide.json	1464	number.divide	number divide	80868	490
-core.number_divmod.json	1532	number.divmod	number divmodleft divmod	81358	524
-core.number_floor.json	1249	number.floor	number floorvalue floor	81882	472
-core.number_format.json	2564	number.format	number formatvalue format	82354	775
-core.number_format_size.json	2488	number.format_size	number format_sizevalue format_size	83129	811
-core.number_int_divide.json	1492	number.int_divide	number int_divideleft int_divide	83940	507
-core.number_max.json	1380	number.max	number maxvalues max	84447	500
-core.number_min.json	1381	number.min	number minvalues min	84947	499
-core.number_modulo.json	1498	number.modulo	number moduloleft modulo	85446	521
-core.number_multiply.json	1468	number.multiply	number multiply	85967	477
-core.number_parse_integer.json	2385	number.parse_integer	number parse_integer	86444	737
-core.number_parse_integer_result.json	2705	number.parse_integer.result	number parse_integer result	87181	826
-core.number_round.json	2422	number.round	number roundvalue round	88007	748
-core.number_sign.json	1241	number.sign	number signvalue sign	88755	464
-core.number_subtract.json	1449	number.subtract	number subtract	89219	476
-core.number_to_text.json	1270	number.to_text	number to_text	89695	486
-core.number_trunc.json	1236	number.trunc	number truncvalue trunc	90181	465
-core.osd_brightness.json	1153	osd.brightness		90646	446
-core.osd_caps.json	695	osd.caps		91092	326
-core.osd_volume.json	1210	osd.volume		91418	464
-core.package_check_updates.json	915	package.check_updates		91882	393
-core.package_install.json	1314	package.install		92275	488
-core.package_install_aur.json	1248	package.install_aur		92763	479
-core.package_query.json	1269	package.query		93242	477
-core.path_basename.json	1635	path.basename	path basename	93719	596
-core.path_dirname.json	1309	path.dirname	path dirname	94315	518
-core.path_join.json	1461	path.join	path join	94833	550
-core.path_remove_suffix.json	1571	path.remove_suffix	path remove_suffix	95383	533
-core.record_make.json	1374	record.make	record make	95916	534
-core.record_set.json	1860	record.set	record field	96450	607
-core.redact_json.json	8222	redact.json	redact JSON	97057	1736
-core.redact_restore.json	3135	redact.restore	restore redacted textrestore redacted JSON	98793	880
-core.redact_text.json	7257	redact.text	redact text	99673	1627
-core.state_debounce.json	1687	state.debounce	debounce	101300	630
-core.state_flag_clear.json	1271	state.flag_clear	clear state flag	101930	506
-core.state_flag_is_set.json	1259	state.flag_is_set	state flag is set	102436	506
-core.state_flag_set.json	1265	state.flag_set	set state flag	102942	508
-core.state_toggle.json	1304	state.toggle	toggle state flag	103450	522
-core.state_value_load.json	1280	state.value_load	load state value	103972	517
-core.state_value_store.json	1556	state.value_store	store state value	104489	558
-core.sudo_authorize.json	1671	sudo.authorize	authorize sudo sessionstart sudo session	105047	621
-core.sudo_revoke.json	968	sudo.revoke	revoke sudo sessionend sudo session	105668	413
-core.sudo_status.json	1039	sudo.status	sudo session statuscheck sudo status	106081	456
-core.sudo_withhold.json	1034	sudo.withhold	withhold sudo sessionwithhold sudo credentials	106537	439
-core.sys_facts.json	1410	sys.facts	system factsmachine facts	106976	586
-core.system_restart_required.json	1551	system.restart_required	restart requiredreboot required	107562	614
-core.systemd_user_disable.json	1129	systemd.user.disable		108176	447
-core.systemd_user_enable.json	1110	systemd.user.enable		108623	432
-core.systemd_user_is_active.json	1403	systemd.user.is_active		109055	510
-core.systemd_user_restart.json	1058	systemd.user.restart		109565	404
-core.systemd_user_start.json	1052	systemd.user.start		109969	402
-core.systemd_user_stop.json	1049	systemd.user.stop		110371	402
-core.terminal_info.json	2643	terminal.info	terminal info	110773	667
-core.text_concat.json	1636	text.concat	text concat	111440	559
-core.text_contains_any.json	1701	text.contains_any	find any text	111999	619
-core.text_count_lines_by.json	2750	text.count_lines_by	count lines by fieldgroup lines by key	112618	861
-core.text_default_if_empty.json	1778	text.default_if_empty	text default_if_emptydefault empty text	113479	587
-core.text_ends_with.json	1518	text.ends_with	check text ending	114066	547
-core.text_format.json	2576	text.format	format templateescape textbuild safe text	114613	807
-core.text_join.json	1673	text.join	text joinjoin textconcatenate text	115420	582
-core.text_length.json	1727	text.length	count text characters	116002	627
-core.text_lines.json	1575	text.lines	text lines	116629	555
-core.text_lower.json	1384	text.lower	text lowerlowercase text	117184	504
-core.text_matches.json	2535	text.matches	text matches	117688	721
-core.text_pad.json	3225	text.pad	pad text to width	118409	967
-core.text_render.json	2800	text.render	text renderrender templatefill template	119376	824
-core.text_repeat.json	1752	text.repeat	repeat text	120200	617
-core.text_replace.json	2243	text.replace	text replacereplace text	120817	677
-core.text_split.json	2962	text.split	text split	121494	791
-core.text_starts_with.json	1535	text.starts_with	check text prefix	122285	555
-core.text_strip_prefix.json	1708	text.strip_prefix	text strip_prefixremove text prefix	122840	563
-core.text_strip_suffix.json	1715	text.strip_suffix	text strip_suffixremove text suffix	123403	561
-core.text_substring.json	2946	text.substring	take text substring	123964	857
-core.text_trim.json	2040	text.trim	text trimtrim whitespacetrim surrounding whitespace	124821	662
-core.text_trim_final_lf.json	1463	text.trim_final_lf	text trim_final_lf	125483	530
-core.text_truncate.json	2101	text.truncate	shorten text	126013	724
-core.text_upper.json	1380	text.upper	text upperuppercase text	126737	501
-core.time_add.json	2068	time.add	time add	127238	642
-core.time_diff.json	2122	time.diff	time diff	127880	657
-core.time_format.json	1941	time.format	time format	128537	666
-core.time_now.json	1487	time.now	time now	129203	584
-core.time_parse.json	1665	time.parse	time parse	129787	627
-core.time_parts.json	1885	time.parts	time parts	130414	673
-core.time_sleep.json	3763	time.sleep	time sleep	131087	892
-core.toml_parse.json	1526	toml.parse	toml parse	131979	580
-core.toml_stringify.json	1574	toml.stringify	toml stringify	132559	596
-core.wait_until.json	9686	wait.until	wait until	133155	1637
-core.yaml_parse.json	1562	yaml.parse	yaml parseparse yamlread yaml	134792	591
-core.yaml_stringify.json	1342	yaml.stringify	yaml stringify	135383	536
-count.lines.json	533	count.lines	count lines	135919	282
-cut.json	769	cut		136201	317
-desktop.clock_format.json	1458	desktop.clock_format		136518	497
-desktop.clock_local.json	1191	desktop.clock_local		137015	450
-desktop.clock_remote.json	1219	desktop.clock_remote		137465	449
-desktop.fixture_sync.json	1807	desktop.fixture_sync		137914	551
-desktop.quickshell.json	621	desktop.quickshell		138465	293
-false.json	469	false	fail	138758	254
-gh.repo.json	1040	gh.repo		139012	461
-git.commit.json	1571	git.commit	commit changes	139473	640
-grep.json	924	grep		140113	402
-head.json	613	head		140515	299
-jev.ask.json	2373	jev.ask		140814	676
-jev.classify.json	5755	jev.classify		141490	1267
-jev.judge.json	4514	jev.judge		142757	1065
-jev.score.json	4752	jev.score		143822	1124
-join.json	876	join		144946	367
-jq.json	990	jq		145313	451
-jq.ps.json	1335	jq.ps		145764	645
-llm.ask.json	8890	llm.ask		146409	1323
-llm.extract.json	9230	llm.extract		147732	1369
-ls.json	902	ls		149101	360
-mkdir.json	874	mkdir		149461	362
-omarchy.browser-refresh.json	1067	omarchy.browser-refresh		149823	433
-omarchy.editor-install.json	1107	omarchy.editor-install		150256	411
-omarchy.editor-list.json	1083	omarchy.editor-list		150667	443
-paste.json	867	paste		151110	360
-printf.json	613	printf	print	151470	299
-ps.json	718	ps		151769	352
-pwd.json	437	pwd		152121	249
-sed.json	1579	sed		152370	668
-sort.json	847	sort		153038	373
-tail.follow.json	825	tail.follow	follow file	153411	357
-tail.json	968	tail		153768	396
-tr.json	928	tr		154164	374
-uniq.json	874	uniq		154538	393
-upper.json	579	upper	uppercase	154931	292
-wc.json	801	wc		155223	377
+core.conf_set.json	6733	conf.set	conf set	7630	1740
+core.csv_parse.json	2851	csv.parse	csv parse	9370	791
+core.csv_stringify.json	1960	csv.stringify	csv stringify	10161	663
+core.dbus_monitor_system.json	1094	dbus.monitor_system		10824	448
+core.dbus_monitor_user.json	1108	dbus.monitor_user		11272	464
+core.decode_base64.json	2638	decode.base64	decode base64	11736	853
+core.decode_hex.json	1950	decode.hex	decode hex	12589	692
+core.decode_url.json	1582	decode.url	decode url	13281	585
+core.desktop_default_for.json	2746	desktop.default_for	desktop default app	13866	694
+core.desktop_entry_get.json	2179	desktop.entry_get	desktop entry value	14560	710
+core.desktop_entry_read.json	7554	desktop.entry_read	desktop entry read	15270	1177
+core.desktop_entry_set.json	2663	desktop.entry_set	desktop entry edit	16447	777
+core.desktop_entry_write.json	7205	desktop.entry_write	desktop entry write	17224	1352
+core.desktop_exec_argv.json	3418	desktop.exec_argv	desktop exec arguments	18576	873
+core.desktop_set_default.json	2724	desktop.set_default	desktop set default app	19449	700
+core.encode_base64.json	2055	encode.base64	encode base64	20149	669
+core.encode_form.json	1564	encode.form	encode form	20818	598
+core.encode_hex.json	1439	encode.hex	encode hex	21416	541
+core.encode_url.json	1773	encode.url	encode url	21957	605
+core.env_load.json	2007	env.load	env load	22562	661
+core.exec_require.json	2723	exec.require	require executablescheck required commandsexec require	23223	887
+core.exec_which.json	1642	exec.which	executable lookupwhich executable	24110	648
+core.fs_copy.json	3241	fs.copy	copy file	24758	818
+core.fs_ensure_dir.json	2599	fs.ensure_dir	fs ensure_dir	25576	788
+core.fs_ensure_file.json	2883	fs.ensure_file	fs ensure_file	26364	840
+core.fs_ensure_line.json	3375	fs.ensure_line	fs ensure_line	27204	936
+core.fs_ensure_symlink.json	2760	fs.ensure_symlink	fs ensure_symlink	28140	757
+core.fs_find.json	6705	fs.find	fs find	28897	1375
+core.fs_glob.json	2157	fs.glob	fs glob	30272	768
+core.fs_list.json	4586	fs.list	fs list	31040	995
+core.fs_move.json	3135	fs.move	relocate file	32035	830
+core.fs_read.json	1198	fs.read		32865	457
+core.fs_realpath.json	1580	fs.realpath	fs realpath	33322	546
+core.fs_snapshot.json	1233	fs.snapshot		33868	476
+core.fs_stat.json	5763	fs.stat	fs stat	34344	1156
+core.fs_test.json	2090	fs.test	fs test	35500	690
+core.fs_transaction.json	2894	fs.transaction		36190	800
+core.fs_transaction_recover.json	2061	fs.transaction.recover		36990	678
+core.fs_unlink_checked.json	2052	fs.unlink_checked		37668	658
+core.fs_write_atomic.json	2912	fs.write_atomic		38326	795
+core.hash_hmac_sha256.json	3540	hash.hmac_sha256	hash hmac sha256hmac sha256	39121	999
+core.hash_sha256.json	2316	hash.sha256	hash sha256	40120	802
+core.hash_sha512.json	2381	hash.sha512	hash sha512	40922	851
+core.hypr_activewindow.json	767	hypr.activewindow		41773	355
+core.hypr_clients.json	814	hypr.clients		42128	364
+core.hypr_dispatch.json	1926	hypr.dispatch		42492	682
+core.hypr_dispatch_exec.json	1500	hypr.dispatch_exec		43174	580
+core.hypr_events.json	3920	hypr.events	hyprland eventslisten to hyprland socket2	43754	1120
+core.hypr_monitors.json	817	hypr.monitors		44874	365
+core.hypr_request.json	7000	hypr.request	hyprland requesthyprland socket command	45239	1612
+core.hypr_socket2.json	933	hypr.socket2		46851	409
+core.hypr_workspaces.json	816	hypr.workspaces		47260	362
+core.i18n_t.json	3387	i18n.t	message catalog	47622	987
+core.ini_parse.json	1571	ini.parse	ini parse	48609	585
+core.ini_stringify.json	1637	ini.stringify	ini stringify	49194	619
+core.json_concat.json	1783	json.concat	json concat	49813	555
+core.json_delete.json	1658	json.delete	json delete	50368	595
+core.json_entries.json	1766	json.entries	json entries	50963	629
+core.json_filter.json	4087	json.filter	json filterfilter json records	51592	934
+core.json_first.json	1544	json.first	json first	52526	556
+core.json_get.json	2332	json.get	get JSON valueuse JSON fallback	53082	671
+core.json_group_by.json	2205	json.group_by	json group_by	53753	710
+core.json_has.json	1586	json.has	json has	54463	583
+core.json_keys.json	1619	json.keys	json keys	55046	585
+core.json_last.json	1539	json.last	json last	55631	556
+core.json_length.json	1636	json.length	json length	56187	602
+core.json_map.json	2496	json.map	map JSON valuesselect JSON fields	56789	731
+core.json_merge.json	2050	json.merge	json merge	57520	645
+core.json_omit.json	1877	json.omit	json omit	58165	638
+core.json_parse.json	1436	json.parse	json parse	58803	515
+core.json_pick.json	1932	json.pick	json pick	59318	669
+core.json_rename_keys.json	2133	json.rename_keys	json rename_keys	59987	682
+core.json_set.json	2071	json.set	json set	60669	641
+core.json_sort_by.json	2246	json.sort_by	json sort_by	61310	738
+core.json_stringify.json	1302	json.stringify	json stringify	62048	490
+core.json_sum.json	1338	json.sum	json sum	62538	521
+core.json_unique_by.json	1988	json.unique_by	json unique_by	63059	673
+core.json_values.json	1735	json.values	json values	63732	615
+core.jsonc_edit_content.json	2747	jsonc.edit_content	jsonc edit_content	64347	824
+core.jsonc_remove.json	2818	jsonc.remove		65171	886
+core.jsonc_set.json	2971	jsonc.set		66057	916
+core.list_append.json	1753	list.append	list append	66973	553
+core.list_chunk.json	2101	list.chunk	list chunkitems chunk	67526	665
+core.list_concat.json	1564	list.concat	list concatitems concat	68191	543
+core.list_count.json	2906	list.count	count itemscount valuescount list	68734	720
+core.list_enumerate.json	1632	list.enumerate	list enumerateitems enumerate	69454	564
+core.list_first.json	1339	list.first	list firstitems first	70018	497
+core.list_flatten.json	1841	list.flatten	list flattenitems flatten	70515	620
+core.list_group.json	2626	list.group	group recordscount by key	71135	763
+core.list_last.json	1332	list.last	list lastitems last	71898	503
+core.list_make.json	1239	list.make	list make	72401	475
+core.list_max.json	2837	list.max	maximum valuelargest number	72876	711
+core.list_min.json	2839	list.min	minimum valuesmallest number	73587	711
+core.list_range.json	2351	list.range	list rangestart range	74298	728
+core.list_rest.json	1501	list.rest	list restitems rest	75026	531
+core.list_reverse.json	1440	list.reverse	list reverseitems reverse	75557	497
+core.list_slice.json	2680	list.slice	list sliceitems slice	76054	758
+core.list_sort.json	2563	list.sort	sort listorder records	76812	743
+core.list_sum.json	2776	list.sum	sum valuesadd list numbers	77555	696
+core.list_top.json	2742	list.top	top valueslargest records	78251	804
+core.list_unique.json	3011	list.unique	deduplicate listunique values	79055	736
+core.list_zip.json	1851	list.zip	list zipleft zip	79791	567
+core.lock_acquire.json	3468	lock.acquire	acquire named lockwait for lock	80358	958
+core.lock_held.json	1643	lock.held	check named locklock is held	81316	622
+core.lock_release.json	2131	lock.release	release named locklock release	81938	688
+core.lock_try.json	3089	lock.try	try named locklock try	82626	846
+core.lua_decode.json	1330	lua.decode	lua literal value	83472	536
+core.lua_encode.json	1281	lua.encode	lua literal	84008	518
+core.menu_fuzzel.json	1838	menu.fuzzel		84526	569
+core.menu_gum_choose.json	2070	menu.gum_choose		85095	600
+core.menu_gum_confirm.json	1704	menu.gum_confirm		85695	554
+core.menu_gum_input.json	2406	menu.gum_input		86249	607
+core.menu_walker.json	1492	menu.walker		86856	536
+core.notify_dismiss.json	1528	notify.dismiss		87392	491
+core.notify_restore.json	685	notify.restore		87883	309
+core.notify_send.json	5001	notify.send		88192	869
+core.number_abs.json	1245	number.abs	number absvalue abs	89061	471
+core.number_add.json	1469	number.add	number addadd numberssum numbers	89532	484
+core.number_ceil.json	1240	number.ceil	number ceilvalue ceil	90016	467
+core.number_clamp.json	1766	number.clamp	number clampvalue clamp	90483	533
+core.number_compare.json	1490	number.compare	number compare	91016	498
+core.number_divide.json	1464	number.divide	number divide	91514	490
+core.number_divmod.json	1532	number.divmod	number divmodleft divmod	92004	524
+core.number_floor.json	1249	number.floor	number floorvalue floor	92528	472
+core.number_format.json	2564	number.format	number formatvalue format	93000	775
+core.number_format_size.json	2488	number.format_size	number format_sizevalue format_size	93775	811
+core.number_int_divide.json	1492	number.int_divide	number int_divideleft int_divide	94586	507
+core.number_max.json	1380	number.max	number maxvalues max	95093	500
+core.number_min.json	1381	number.min	number minvalues min	95593	499
+core.number_modulo.json	1498	number.modulo	number moduloleft modulo	96092	521
+core.number_multiply.json	1468	number.multiply	number multiply	96613	477
+core.number_parse_integer.json	2385	number.parse_integer	number parse_integer	97090	737
+core.number_parse_integer_result.json	2705	number.parse_integer.result	number parse_integer result	97827	826
+core.number_round.json	2422	number.round	number roundvalue round	98653	748
+core.number_sign.json	1241	number.sign	number signvalue sign	99401	464
+core.number_subtract.json	1449	number.subtract	number subtract	99865	476
+core.number_to_text.json	1270	number.to_text	number to_text	100341	486
+core.number_trunc.json	1236	number.trunc	number truncvalue trunc	100827	465
+core.osd_brightness.json	1153	osd.brightness		101292	446
+core.osd_caps.json	695	osd.caps		101738	326
+core.osd_volume.json	1210	osd.volume		102064	464
+core.package_check_updates.json	915	package.check_updates		102528	393
+core.package_install.json	1314	package.install		102921	488
+core.package_install_aur.json	1248	package.install_aur		103409	479
+core.package_query.json	1269	package.query		103888	477
+core.path_basename.json	1635	path.basename	path basename	104365	596
+core.path_dirname.json	1309	path.dirname	path dirname	104961	518
+core.path_join.json	1461	path.join	path join	105479	550
+core.path_remove_suffix.json	1571	path.remove_suffix	path remove_suffix	106029	533
+core.record_make.json	1374	record.make	record make	106562	534
+core.record_set.json	1860	record.set	record field	107096	607
+core.redact_json.json	8222	redact.json	redact JSON	107703	1736
+core.redact_restore.json	3135	redact.restore	restore redacted textrestore redacted JSON	109439	880
+core.redact_text.json	7257	redact.text	redact text	110319	1627
+core.state_debounce.json	1687	state.debounce	debounce	111946	630
+core.state_flag_clear.json	1271	state.flag_clear	clear state flag	112576	506
+core.state_flag_is_set.json	1259	state.flag_is_set	state flag is set	113082	506
+core.state_flag_set.json	1265	state.flag_set	set state flag	113588	508
+core.state_toggle.json	1304	state.toggle	toggle state flag	114096	522
+core.state_value_load.json	1280	state.value_load	load state value	114618	517
+core.state_value_store.json	1556	state.value_store	store state value	115135	558
+core.sudo_authorize.json	1671	sudo.authorize	authorize sudo sessionstart sudo session	115693	621
+core.sudo_revoke.json	968	sudo.revoke	revoke sudo sessionend sudo session	116314	413
+core.sudo_status.json	1039	sudo.status	sudo session statuscheck sudo status	116727	456
+core.sudo_withhold.json	1034	sudo.withhold	withhold sudo sessionwithhold sudo credentials	117183	439
+core.sys_facts.json	1410	sys.facts	system factsmachine facts	117622	586
+core.sys_gpus.json	1322	sys.gpus	list gpusgpu summary	118208	556
+core.sys_input_devices.json	1417	sys.input_devices	input deviceslist input devices	118764	565
+core.sys_match.json	4550	sys.match	match hardwaresystem match	119329	1023
+core.sys_pci.json	1968	sys.pci	pci deviceslist pci	120352	661
+core.system_restart_required.json	3391	system.restart_required	restart requiredreboot required	121013	981
+core.systemd_user_disable.json	1129	systemd.user.disable		121994	447
+core.systemd_user_enable.json	1110	systemd.user.enable		122441	432
+core.systemd_user_is_active.json	1403	systemd.user.is_active		122873	510
+core.systemd_user_restart.json	1058	systemd.user.restart		123383	404
+core.systemd_user_start.json	1052	systemd.user.start		123787	402
+core.systemd_user_stop.json	1049	systemd.user.stop		124189	402
+core.terminal_info.json	2643	terminal.info	terminal info	124591	667
+core.text_concat.json	1636	text.concat	text concat	125258	559
+core.text_contains_any.json	1701	text.contains_any	find any text	125817	619
+core.text_count_lines_by.json	2750	text.count_lines_by	count lines by fieldgroup lines by key	126436	861
+core.text_default_if_empty.json	1778	text.default_if_empty	text default_if_emptydefault empty text	127297	587
+core.text_ends_with.json	1518	text.ends_with	check text ending	127884	547
+core.text_format.json	2576	text.format	format templateescape textbuild safe text	128431	807
+core.text_join.json	1673	text.join	text joinjoin textconcatenate text	129238	582
+core.text_length.json	1727	text.length	count text characters	129820	627
+core.text_lines.json	1575	text.lines	text lines	130447	555
+core.text_lower.json	1384	text.lower	text lowerlowercase text	131002	504
+core.text_matches.json	2535	text.matches	text matches	131506	721
+core.text_pad.json	3225	text.pad	pad text to width	132227	967
+core.text_render.json	2800	text.render	text renderrender templatefill template	133194	824
+core.text_repeat.json	1752	text.repeat	repeat text	134018	617
+core.text_replace.json	2243	text.replace	text replacereplace text	134635	677
+core.text_split.json	2962	text.split	text split	135312	791
+core.text_starts_with.json	1535	text.starts_with	check text prefix	136103	555
+core.text_strip_prefix.json	1708	text.strip_prefix	text strip_prefixremove text prefix	136658	563
+core.text_strip_suffix.json	1715	text.strip_suffix	text strip_suffixremove text suffix	137221	561
+core.text_substring.json	2946	text.substring	take text substring	137782	857
+core.text_trim.json	2040	text.trim	text trimtrim whitespacetrim surrounding whitespace	138639	662
+core.text_trim_final_lf.json	1463	text.trim_final_lf	text trim_final_lf	139301	530
+core.text_truncate.json	2101	text.truncate	shorten text	139831	724
+core.text_upper.json	1380	text.upper	text upperuppercase text	140555	501
+core.time_add.json	2068	time.add	time add	141056	642
+core.time_diff.json	2122	time.diff	time diff	141698	657
+core.time_format.json	1941	time.format	time format	142355	666
+core.time_now.json	1487	time.now	time now	143021	584
+core.time_parse.json	1665	time.parse	time parse	143605	627
+core.time_parts.json	1885	time.parts	time parts	144232	673
+core.time_sleep.json	3763	time.sleep	time sleep	144905	892
+core.toml_parse.json	1526	toml.parse	toml parse	145797	580
+core.toml_stringify.json	1574	toml.stringify	toml stringify	146377	596
+core.unix_request.json	8867	unix.request	unix request	146973	1752
+core.wait_until.json	9686	wait.until	wait until	148725	1637
+core.yaml_parse.json	1562	yaml.parse	yaml parseparse yamlread yaml	150362	591
+core.yaml_stringify.json	1342	yaml.stringify	yaml stringify	150953	536
+count.lines.json	533	count.lines	count lines	151489	282
+cut.json	769	cut		151771	317
+desktop.clock_format.json	1458	desktop.clock_format		152088	497
+desktop.clock_local.json	1191	desktop.clock_local		152585	450
+desktop.clock_remote.json	1219	desktop.clock_remote		153035	449
+desktop.fixture_sync.json	1807	desktop.fixture_sync		153484	551
+desktop.quickshell.json	621	desktop.quickshell		154035	293
+false.json	469	false	fail	154328	254
+gh.repo.json	1040	gh.repo		154582	461
+git.commit.json	1571	git.commit	commit changes	155043	640
+grep.json	924	grep		155683	402
+head.json	613	head		156085	299
+jev.ask.json	2373	jev.ask		156384	676
+jev.classify.json	5755	jev.classify		157060	1267
+jev.judge.json	4514	jev.judge		158327	1065
+jev.score.json	4752	jev.score		159392	1124
+join.json	876	join		160516	367
+jq.json	990	jq		160883	451
+jq.ps.json	1335	jq.ps		161334	645
+llm.ask.json	8890	llm.ask		161979	1323
+llm.extract.json	9230	llm.extract		163302	1369
+ls.json	902	ls		164671	360
+mkdir.json	874	mkdir		165031	362
+omarchy.browser-refresh.json	1067	omarchy.browser-refresh		165393	433
+omarchy.editor-install.json	1107	omarchy.editor-install		165826	411
+omarchy.editor-list.json	1083	omarchy.editor-list		166237	443
+paste.json	867	paste		166680	360
+printf.json	613	printf	print	167040	299
+ps.json	718	ps		167339	352
+pwd.json	437	pwd		167691	249
+sed.json	1579	sed		167940	668
+sort.json	847	sort		168608	373
+tail.follow.json	825	tail.follow	follow file	168981	357
+tail.json	968	tail		169338	396
+tr.json	928	tr		169734	374
+uniq.json	874	uniq		170108	393
+upper.json	579	upper	uppercase	170501	292
+wc.json	801	wc		170793	377

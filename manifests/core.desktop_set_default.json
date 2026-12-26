@@ -1,0 +1,126 @@
+{
+  "name": "desktop.set_default",
+  "description": "Atomically updates [Default Applications] in a mimeapps.list file (default XDG_CONFIG_HOME/mimeapps.list) so desktop_id is the first default for mime_type.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "mime_type": {
+      "type": "string",
+      "required": true,
+      "description": "MIME type such as text/html or x-scheme-handler/https."
+    },
+    "desktop_id": {
+      "type": "string",
+      "required": true,
+      "description": "Valid .desktop file id such as firefox.desktop."
+    },
+    "path": {
+      "type": "path",
+      "description": "Optional mimeapps.list path; defaults to XDG_CONFIG_HOME/mimeapps.list."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "desktop.set_default"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "path": {
+          "type": "text"
+        },
+        "mime_type": {
+          "type": "text"
+        },
+        "desktop_id": {
+          "type": "text"
+        },
+        "changed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "mime_type",
+        "desktop_id",
+        "changed"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "filesystem.write",
+      "filesystem.lock"
+    ],
+    "effects": [
+      "filesystem.write",
+      "filesystem.lock"
+    ],
+    "ports": {
+      "inputs": {
+        "mime_type": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "desktop_id": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "path": {
+                "type": "text"
+              },
+              "mime_type": {
+                "type": "text"
+              },
+              "desktop_id": {
+                "type": "text"
+              },
+              "changed": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "path",
+              "mime_type",
+              "desktop_id",
+              "changed"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "desktop set default app"
+  ]
+}

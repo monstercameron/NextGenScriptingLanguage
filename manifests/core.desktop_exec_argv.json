@@ -1,13 +1,13 @@
 {
   "name": "desktop.exec_argv",
-  "description": "Parses an unescaped Desktop Entry Exec value into its argument vector and expands field codes: %f and %u take one file or URL, %F and %U take each item as its own argument. Icon, name and desktop-file codes expand to nothing. Reads and writes nothing.",
+  "description": "Parses an unescaped Desktop Entry Exec value into its argument vector and expands field codes: %f and %u take one file or URL, %F and %U take each item as its own argument, %i expands to --icon and icon, %c to name, and %k to location. When group is provided, text is treated as full .desktop file content and Exec is read from that group (defaulting icon and name from Desktop Entry with locale). Reads and writes nothing.",
   "binary": "@execute-applet",
   "accepts_stdin": false,
   "parameters": {
     "text": {
       "type": "string",
       "required": true,
-      "description": "The Exec value after string unescaping, as desktop.entry_get returns it."
+      "description": "The unescaped Exec value, or full .desktop file content when group is provided."
     },
     "files": {
       "type": "list",
@@ -18,6 +18,26 @@
       "type": "list",
       "items": "string",
       "description": "URLs for %u and %U."
+    },
+    "icon": {
+      "type": "string",
+      "description": "Icon value for %i; expands to --icon followed by this value when non-empty."
+    },
+    "name": {
+      "type": "string",
+      "description": "Translated application name for %c."
+    },
+    "location": {
+      "type": "string",
+      "description": "Path or URI of the .desktop file for %k."
+    },
+    "locale": {
+      "type": "string",
+      "description": "Optional POSIX locale used to resolve Icon and Name when group is provided."
+    },
+    "group": {
+      "type": "string",
+      "description": "Optional group name. When provided, text is parsed as a .desktop file and Exec is read from this group."
     }
   },
   "arguments": [
@@ -68,6 +88,36 @@
             "items": {
               "type": "text"
             }
+          },
+          "delivery": "single"
+        },
+        "icon": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "name": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "location": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "locale": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "group": {
+          "schema": {
+            "type": "text"
           },
           "delivery": "single"
         }

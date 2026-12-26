@@ -1,6 +1,6 @@
 {
   "name": "desktop.entry_get",
-  "description": "Reads one key of the Desktop Entry group from .desktop file text and returns its unescaped value, or null when the key is absent. With locale, tries the localized keys first. Reads and writes nothing; the caller supplies the file text.",
+  "description": "Reads one key from a group (default Desktop Entry) in .desktop file text and returns its unescaped value, or null when the key is absent. With locale, tries localized keys in specification order first. Reads and writes nothing; the caller supplies the file text.",
   "binary": "@execute-applet",
   "accepts_stdin": false,
   "parameters": {
@@ -16,11 +16,11 @@
     },
     "group": {
       "type": "string",
-      "description": "Optional group name. Only Desktop Entry is read; any other value is refused."
+      "description": "Optional group name such as \"Desktop Action new-window\". Defaults to \"Desktop Entry\"."
     },
     "locale": {
       "type": "string",
-      "description": "Optional locale such as da_DK.UTF-8. Tries Key[da_DK], then Key[da], then the plain key."
+      "description": "Optional POSIX locale such as da_DK.UTF-8. Tries localized forms in specification order before the plain key."
     }
   },
   "arguments": [

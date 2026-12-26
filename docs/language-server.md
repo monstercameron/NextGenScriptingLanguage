@@ -98,6 +98,7 @@ meaning gets a new code. The family names the stage that finds the problem.
 | `check.value.constraint` | validate | a literal violates a declared value or input constraint |
 | `check.parameter.direct` | validate | a direct executable call uses named applet parameters |
 | `check.bound_output_withheld` | validate | a final bound value is internal; explicitly reuse it to produce program stdout |
+| `check.secret_in_argument` | validate | a secret binding is passed as a native command argument, where process listings can expose it |
 | `parse.lexical` | parse | a line has an unterminated or invalid quoted or bracketed token |
 | `parse.syntax` | parse | a statement does not match the grammar |
 | `parse.suffix_order` | parse | invocation suffixes are out of canonical order |

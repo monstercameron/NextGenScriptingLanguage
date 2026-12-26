@@ -128,6 +128,14 @@ pub const CODES: &[CodeInfo] = &[
         severity: DiagnosticSeverity::Error,
     },
     CodeInfo {
+        code: "check.secret_in_argument",
+        family: "validate",
+        meaning: "a secret binding is passed as a native command argument, where process listings can expose it",
+        example: "run \"printf\" with arguments [\"%s\", token]",
+        typical_fix: "Pass the secret via stdin (`use value token` then the command) or `and environment`.",
+        severity: DiagnosticSeverity::Error,
+    },
+    CodeInfo {
         code: "check.bound_output_withheld",
         family: "validate",
         meaning: "a final bound value is internal; explicitly reuse it to produce program stdout",
@@ -4114,6 +4122,7 @@ fn collect_program_diagnostics(
     collect_job_reference_diagnostics(source, &program.steps, line_starts, diagnostics);
     collect_duplicate_call_bindings(source, &program.steps, line_starts, diagnostics);
     collect_program_input_diagnostics(source, &program.steps, line_starts, diagnostics);
+    collect_secret_argument_diagnostics(source, program, registry, line_starts, diagnostics);
     for definition in program.definitions.values() {
         collect_job_reference_diagnostics(source, &definition.steps, line_starts, diagnostics);
         collect_duplicate_call_bindings(source, &definition.steps, line_starts, diagnostics);
@@ -4451,6 +4460,308 @@ fn collect_program_diagnostics(
         line_starts,
         diagnostics,
     );
+}
+
+fn collect_secret_argument_diagnostics(
+    source: &str,
+    program: &Program,
+    registry: &Registry,
+    line_starts: &LineStarts,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let scopes = std::iter::once((&program.inputs, program.steps.as_slice())).chain(
+        program
+            .definitions
+            .values()
+            .map(|definition| (&definition.inputs, definition.steps.as_slice())),
+    );
+    for (inputs, steps) in scopes {
+        let mut secrets = inputs
+            .iter()
+            .filter(|input| crate::ast::is_sensitive(input))
+            .map(|input| input.name.clone())
+            .collect::<BTreeSet<_>>();
+        let mut pipeline_secret = false;
+        let mut pending_environment_secret = false;
+        let mut workflow_environment_secret = false;
+        let mut workflow_environment_scopes = Vec::new();
+        for step in steps {
+            match &step.kind {
+                StepKind::Invoke { call, connection } => {
+                    check_secret_call(
+                        source,
+                        call,
+                        step.line,
+                        registry,
+                        &secrets,
+                        line_starts,
+                        diagnostics,
+                    );
+                    let consumes_secret_pipeline =
+                        *connection != Connection::Start && pipeline_secret;
+                    let declared_secret_environment =
+                        call_has_declared_secret_environment(registry, call);
+                    let sensitive_output = call.marks_sensitive_output()
+                        || consumes_secret_pipeline
+                        || pending_environment_secret
+                        || workflow_environment_secret
+                        || declared_secret_environment;
+                    if sensitive_output {
+                        pipeline_secret = true;
+                        if let Some(name) = &call.binding {
+                            secrets.insert(name.clone());
+                        }
+                        secrets.extend(call.result_binding.clone());
+                    } else if *connection == Connection::Start {
+                        pipeline_secret = false;
+                    }
+                    pending_environment_secret = false;
+                }
+                StepKind::CallProgram {
+                    call, connection, ..
+                } => {
+                    workflow_environment_scopes.push(workflow_environment_secret);
+                    let consumes_secret_pipeline =
+                        *connection != Connection::Start && pipeline_secret;
+                    if call.marks_sensitive_output()
+                        || consumes_secret_pipeline
+                        || pending_environment_secret
+                        || workflow_environment_secret
+                    {
+                        pipeline_secret = true;
+                        secrets.extend(call.binding.clone());
+                        secrets.extend(call.result_binding.clone());
+                    } else if *connection == Connection::Start {
+                        pipeline_secret = false;
+                    }
+                    pending_environment_secret = false;
+                }
+                StepKind::EndCall => {
+                    workflow_environment_secret =
+                        workflow_environment_scopes.pop().unwrap_or(false);
+                }
+                StepKind::TaskGroup {
+                    tasks,
+                    binding,
+                    each,
+                    ..
+                } => {
+                    let mut sensitive_task =
+                        workflow_environment_secret || pending_environment_secret;
+                    let sensitive_items = each.as_ref().is_some_and(|each| {
+                        first_secret_reference(&each.values, &secrets).is_some()
+                    });
+                    if sensitive_items {
+                        if let Some(each) = each {
+                            secrets.insert(each.binding.clone());
+                        }
+                    }
+                    for call in tasks {
+                        check_secret_call(
+                            source,
+                            call,
+                            step.line,
+                            registry,
+                            &secrets,
+                            line_starts,
+                            diagnostics,
+                        );
+                        let declared_secret_environment =
+                            call_has_declared_secret_environment(registry, call);
+                        if call.marks_sensitive_output() || declared_secret_environment {
+                            sensitive_task = true;
+                            if let Some(name) = &call.binding {
+                                secrets.insert(name.clone());
+                            }
+                        }
+                    }
+                    if sensitive_task || sensitive_items {
+                        secrets.insert(binding.clone());
+                        pipeline_secret = true;
+                    } else {
+                        pipeline_secret = false;
+                    }
+                }
+                StepKind::SpawnJob { stages, .. } => {
+                    for stage in stages {
+                        check_secret_call(
+                            source,
+                            &stage.call,
+                            stage.line,
+                            registry,
+                            &secrets,
+                            line_starts,
+                            diagnostics,
+                        );
+                    }
+                }
+                StepKind::IfCommand { call, .. }
+                | StepKind::Loop {
+                    kind: crate::ast::LoopKind::WhileCommand { call, .. },
+                    ..
+                } => check_secret_call(
+                    source,
+                    call,
+                    step.line,
+                    registry,
+                    &secrets,
+                    line_starts,
+                    diagnostics,
+                ),
+                StepKind::TakeJson {
+                    source: value,
+                    binding,
+                    ..
+                }
+                | StepKind::TakeJsonDynamic {
+                    source: value,
+                    binding,
+                    ..
+                } => {
+                    if first_secret_reference(value, &secrets).is_some() {
+                        secrets.insert(binding.clone());
+                    }
+                }
+                StepKind::UseValue { source: value } | StepKind::EncodeJson { source: value } => {
+                    pipeline_secret = first_secret_reference(value, &secrets).is_some();
+                }
+                StepKind::BindValue {
+                    source: value,
+                    binding,
+                } => {
+                    let secret_source = first_secret_reference(value, &secrets).is_some();
+                    if secret_source {
+                        secrets.insert(binding.clone());
+                    }
+                    pipeline_secret = secret_source;
+                }
+                StepKind::Read { .. } | StepKind::ReadStdin { .. } => {
+                    pipeline_secret = false;
+                }
+                StepKind::UseBytes { binding } => {
+                    pipeline_secret = secrets.contains(binding);
+                }
+                StepKind::Environment {
+                    set,
+                    workflow_scope,
+                    ..
+                } => {
+                    let environment_secret = set
+                        .values()
+                        .any(|value| first_secret_reference(value, &secrets).is_some());
+                    if *workflow_scope {
+                        workflow_environment_secret |= environment_secret;
+                    } else {
+                        pending_environment_secret = environment_secret;
+                    }
+                }
+                StepKind::CaptureBytes { binding } => {
+                    if pipeline_secret {
+                        secrets.insert(binding.clone());
+                    }
+                }
+                StepKind::ReadCallInput { binding } => {
+                    if pipeline_secret {
+                        if let Some(binding) = binding {
+                            secrets.insert(binding.clone());
+                        }
+                    }
+                }
+                StepKind::ParseJson { binding } => {
+                    if pipeline_secret {
+                        secrets.insert(binding.clone());
+                    }
+                }
+                StepKind::Loop {
+                    kind: crate::ast::LoopKind::ForEach { binding, values },
+                    ..
+                } => {
+                    if first_secret_reference(values, &secrets).is_some() {
+                        secrets.insert(binding.clone());
+                    }
+                }
+                StepKind::Catch { binding, .. } if !secrets.is_empty() || pipeline_secret => {
+                    secrets.insert(binding.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn call_has_declared_secret_environment(registry: &Registry, call: &Invocation) -> bool {
+    !call.direct
+        && registry.resolve_call(call).is_ok_and(|manifest| {
+            crate::security::applet_has_declared_secret_environment(registry, &manifest.name)
+        })
+}
+
+fn call_exposes_parameters_in_argv(registry: &Registry, call: &Invocation) -> bool {
+    if call.direct {
+        return true;
+    }
+    registry
+        .resolve_call(call)
+        .is_ok_and(|manifest| manifest.execution_backend() == AppletBackend::Command)
+}
+
+fn first_secret_reference(value: &Value, secrets: &BTreeSet<String>) -> Option<String> {
+    match value {
+        Value::Reference(name) if secrets.contains(name) => Some(name.clone()),
+        Value::List(values) => values
+            .iter()
+            .find_map(|item| first_secret_reference(item, secrets)),
+        Value::Record(values) => values
+            .values()
+            .find_map(|item| first_secret_reference(item, secrets)),
+        _ => None,
+    }
+}
+
+fn check_secret_call(
+    source: &str,
+    call: &Invocation,
+    line: usize,
+    registry: &Registry,
+    secrets: &BTreeSet<String>,
+    line_starts: &LineStarts,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if secrets.is_empty() || !call_exposes_parameters_in_argv(registry, call) {
+        return;
+    }
+    for (parameter, value) in &call.parameters {
+        if let Some(secret_name) = first_secret_reference(value, secrets) {
+            diagnostics.push(Diagnostic::error(
+                "check.secret_in_argument",
+                format!(
+                    "secret binding {secret_name:?} cannot be passed as a command argument ({parameter}) because argv is visible in process listings; pass it via stdin (`use value {secret_name}` then the command) or `and environment`"
+                ),
+                secret_argument_span_at(source, line, parameter, &secret_name, line_starts),
+            ));
+        }
+    }
+}
+
+fn secret_argument_span_at(
+    source: &str,
+    line: usize,
+    parameter: &str,
+    secret_name: &str,
+    line_starts: &LineStarts,
+) -> SourceSpan {
+    let words = line_words_from_start(source, line_starts.start(line));
+    if let Some(parameter_index) = find_parameter_index(&words, parameter) {
+        if let Some(token) = words[parameter_index + 1..]
+            .iter()
+            .take_while(|word| word.3 || word.0 != "as")
+            .find(|word| !word.3 && word.0 == secret_name)
+        {
+            return line_starts.span_at(source, token.1, token.2, SpanPrecision::Token);
+        }
+    }
+    parameter_value_span_at(source, line, parameter, line_starts)
+        .unwrap_or_else(|| line_starts.span(source, line))
 }
 
 fn collect_job_reference_diagnostics(
@@ -9531,5 +9842,203 @@ mod tests {
             issue_470_pairs(&[("check.duplicate_name", 2)]),
             "{diagnostics:#?}"
         );
+    }
+
+    fn secret_command_registry() -> Registry {
+        Registry::from_sources(&[
+            serde_json::json!({
+                "name": "fixture.tool",
+                "binary": "fixture-tool",
+                "accepts_stdin": true,
+                "parameters": {
+                    "flags": { "type": "list", "items": "string" }
+                },
+                "arguments": [{ "when_present": "flags", "append": [{ "spread": "flags" }] }],
+                "contract": {
+                    "version": 1,
+                    "backend": "command",
+                    "lifecycle": { "kind": "oneshot" },
+                    "output": { "type": "text", "encoding": "raw" },
+                    "capabilities": ["process.exec"],
+                    "effects": []
+                }
+            })
+            .to_string(),
+            include_str!("../manifests/core.env_load.json").to_owned(),
+            include_str!("../manifests/core.text_format.json").to_owned(),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn secret_bindings_in_native_command_arguments_emit_check_diagnostic() {
+        let registry = secret_command_registry();
+        for (label, source, expected_line, expected_binding) in [
+            (
+                "secret prompt direct arguments",
+                "accept token as text from secret prompt \"Token?\"\nrun \"printf\" with arguments [\"%s\", token]\n",
+                2,
+                "token",
+            ),
+            (
+                "private env direct arguments",
+                "accept token as text from environment \"API_TOKEN\"\nrun \"printf\" with arguments [\"%s\", token]\n",
+                2,
+                "token",
+            ),
+            (
+                "and keep secret direct arguments",
+                "run \"sh\" with arguments [\"-c\", \"cat secret.txt\"] as token and keep secret\nrun \"printf\" with arguments [\"%s\", token]\n",
+                2,
+                "token",
+            ),
+            (
+                "and keep secret command applet flags",
+                "run \"sh\" with arguments [\"-c\", \"cat secret.txt\"] as token and keep secret\nrun fixture.tool with flags [token]\n",
+                2,
+                "token",
+            ),
+            (
+                "env.load secret true direct arguments",
+                "use value \"API_KEY=value\"\nthen env.load with secret true as secrets\nrun \"printf\" with arguments [\"%s\", secrets]\n",
+                3,
+                "secrets",
+            ),
+            (
+                "env.load secret list direct arguments",
+                "use value \"API_KEY=value\"\nthen env.load with secret [\"API_KEY\"] as secrets\nrun \"printf\" with arguments [\"%s\", secrets]\n",
+                3,
+                "secrets",
+            ),
+            (
+                "pipeline derived secret",
+                "accept token as text from secret prompt \"Token?\"\nuse value token\nthen \"cat\" as echoed\nrun \"printf\" with arguments [\"%s\", echoed]\n",
+                4,
+                "echoed",
+            ),
+            (
+                "environment overlay derived secret",
+                "accept token as text from secret prompt \"Token?\"\nrun \"sh\" with arguments [\"-c\", \"cat\"] and environment {\"TOKEN\": token} as echoed\nrun \"printf\" with arguments [\"%s\", echoed]\n",
+                3,
+                "echoed",
+            ),
+            (
+                "take json derived secret",
+                "run \"sh\" with arguments [\"-c\", \"cat secret.json\"] as raw and keep secret\nuse value raw\nthen parse json as parsed\ntake text at \"/token\" from parsed as extracted\nrun \"printf\" with arguments [\"%s\", extracted]\n",
+                5,
+                "extracted",
+            ),
+            (
+                "foreach derived secret",
+                "accept tokens as json from environment \"TOKENS\"\nfor each item in tokens\n  run \"printf\" with arguments [\"%s\", item]\n",
+                3,
+                "item",
+            ),
+            (
+                "task group aggregate secret",
+                "parallel at most 1 as results\n  run fixture.tool as token and keep secret\nrun \"printf\" with arguments [\"%s\", results]\n",
+                3,
+                "results",
+            ),
+            (
+                "catch binding after secret",
+                "accept token as text from secret prompt \"Token?\"\ntry\n  use value token\n  then \"cat\"\ncatch caught\n  run \"printf\" with arguments [\"%s\", caught]\n",
+                6,
+                "caught",
+            ),
+            (
+                "reusable program body",
+                "define a program named send\n  run \"sh\" with arguments [\"-c\", \"cat secret.txt\"] as token and keep secret\n  run \"printf\" with arguments [\"%s\", token]\nrun \"true\"\n",
+                3,
+                "token",
+            ),
+            (
+                "spawn job stage",
+                "accept token as text from secret prompt \"Token?\"\nspawn as worker\n  run \"printf\" with arguments [\"%s\", token]\nawait worker\n",
+                3,
+                "token",
+            ),
+            (
+                "if run condition",
+                "accept token as text from secret prompt \"Token?\"\nif run \"test\" with arguments [\"-n\", token] succeeds\n  run \"true\"\n",
+                2,
+                "token",
+            ),
+        ] {
+            let diagnostics = analyze_source(source, &registry);
+            let diagnostic = diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.code == "check.secret_in_argument")
+                .unwrap_or_else(|| {
+                    panic!("{label}: expected check.secret_in_argument in {diagnostics:#?}")
+                });
+            assert_eq!(diagnostic.severity, DiagnosticSeverity::Error, "{label}");
+            assert_eq!(diagnostic.span.line, expected_line, "{label}");
+            assert!(
+                diagnostic.message.contains(&format!("secret binding \"{expected_binding}\"")),
+                "{label}: {}",
+                diagnostic.message
+            );
+            assert!(
+                diagnostic.message.contains("use value")
+                    && diagnostic.message.contains("and environment"),
+                "{label}: {}",
+                diagnostic.message
+            );
+            assert_eq!(
+                &source[diagnostic.span.start_byte..diagnostic.span.end_byte],
+                expected_binding,
+                "{label}: unexpected span {:?}",
+                diagnostic.span
+            );
+            assert_eq!(diagnostic.span.precision, SpanPrecision::Token, "{label}");
+        }
+    }
+
+    #[test]
+    fn secret_bindings_via_stdin_environment_or_public_sources_are_allowed() {
+        let registry = secret_command_registry();
+        for (label, source) in [
+            (
+                "secret via stdin",
+                "accept token as text from secret prompt \"Token?\"\nuse value token\nthen \"cat\"\n",
+            ),
+            (
+                "keep secret via stdin",
+                "run \"sh\" with arguments [\"-c\", \"cat secret.txt\"] as token and keep secret\nuse value token\nthen \"cat\"\n",
+            ),
+            (
+                "secret via and environment",
+                "accept token as text from secret prompt \"Token?\"\nrun \"sh\" with arguments [\"-c\", \"printf '%s' \\\"$TOKEN\\\"\"] and environment {\"TOKEN\": token}\n",
+            ),
+            (
+                "keep secret via and environment",
+                "run \"sh\" with arguments [\"-c\", \"cat secret.txt\"] as token and keep secret\nrun \"sh\" with arguments [\"-c\", \"printf '%s' \\\"$TOKEN\\\"\"] and environment {\"TOKEN\": token}\n",
+            ),
+            (
+                "public environment in arguments",
+                "accept home as text from public environment \"HOME\"\nrun \"printf\" with arguments [\"%s\", home]\n",
+            ),
+            (
+                "env.load secret false in arguments",
+                "use value \"MODE=dev\"\nthen env.load with secret false as config\nrun \"printf\" with arguments [\"%s\", config]\n",
+            ),
+            (
+                "env.load secret empty list in arguments",
+                "use value \"MODE=dev\"\nthen env.load with secret [] as config\nrun \"printf\" with arguments [\"%s\", config]\n",
+            ),
+            (
+                "in-process applet parameter",
+                "accept token as text from environment \"API_TOKEN\"\nrun text.format with template \"{{v}}\" and values {\"v\": token} and escape \"plain\" as formatted\nuse value formatted\n",
+            ),
+        ] {
+            let diagnostics = analyze_source(source, &registry);
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|diagnostic| diagnostic.code != "check.secret_in_argument"),
+                "{label}: unexpected diagnostic in {diagnostics:#?}"
+            );
+        }
     }
 }

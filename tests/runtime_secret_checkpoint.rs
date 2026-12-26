@@ -433,3 +433,170 @@ fn check_rejects_secret_inputs_forwarded_to_reusable_program_calls() {
     );
     assert!(!error.contains("private"));
 }
+
+#[test]
+#[cfg(unix)]
+fn checkpoint_refuses_env_load_secret_before_creating_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let canary = "CANARY-ENV-LOAD-CHECKPOINT-315";
+    fs::write(
+        directory.path().join("secret.env"),
+        format!("API_TOKEN={canary}\n"),
+    )
+    .unwrap();
+    fs::write(
+        directory.path().join("secret.program"),
+        "run \"cat\" with arguments [\"secret.env\"]\nthen env.load with secret true as loaded\ntake text at \"/API_TOKEN\" from loaded as token\nuse value token\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_execute"))
+        .args(["run", "secret.program", "--checkpoint", "ck"])
+        .env_remove("GITHUB_ACTIONS")
+        .current_dir(directory.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("cannot be persisted"), "{error}");
+    assert!(!error.contains(canary));
+    assert!(!directory.path().join("ck").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn checkpoint_refuses_private_environment_input_before_creating_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let canary = "CANARY-ENV-INPUT-CHECKPOINT-315";
+    fs::write(
+        directory.path().join("secret.program"),
+        "accept token as text from environment \"PRIVATE_TOKEN_315\"\nuse value token\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_execute"))
+        .args(["run", "secret.program", "--checkpoint", "ck"])
+        .env("PRIVATE_TOKEN_315", canary)
+        .env_remove("GITHUB_ACTIONS")
+        .current_dir(directory.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("sensitive input"), "{error}");
+    assert!(!error.contains(canary));
+    assert!(!directory.path().join("ck").exists());
+}
+
+#[test]
+fn check_json_reports_secret_in_argument_for_keep_secret_and_env_load() {
+    let directory = tempfile::tempdir().unwrap();
+    for (name, source, binding) in [
+        (
+            "keep_secret.program",
+            "run \"sh\" with arguments [\"-c\", \"cat secret.txt\"] as token and keep secret\nrun \"printf\" with arguments [\"%s\", token]\n",
+            "token",
+        ),
+        (
+            "env_load_secret.program",
+            "use value \"TOKEN=secret\"\nthen env.load with secret true as loaded\nrun \"printf\" with arguments [\"%s\", loaded]\n",
+            "loaded",
+        ),
+    ] {
+        fs::write(directory.path().join(name), source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_execute"))
+            .args(["check", name, "--json"])
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{name}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let diagnostic = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["code"] == "check.secret_in_argument")
+            .unwrap_or_else(|| panic!("{name}: missing check.secret_in_argument in {report:#}"));
+        assert_eq!(diagnostic["severity"], "error", "{name}");
+        let message = diagnostic["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&format!("secret binding \"{binding}\""))
+                && message.contains("use value")
+                && message.contains("and environment"),
+            "{name}: {message}"
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn check_allows_keep_secret_via_stdin_and_environment_and_public_env_load() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(
+        directory.path().join("safe.program"),
+        "run \"sh\" with arguments [\"-c\", \"cat secret.txt\"] as token and keep secret\nuse value token\nthen \"cat\"\nrun \"sh\" with arguments [\"-c\", \"printf '%s' \\\"$TOKEN\\\"\"] and environment {\"TOKEN\": token}\nuse value \"MODE=dev\"\nthen env.load with secret false as config\ntake text at \"/MODE\" from config as mode\nrun \"printf\" with arguments [\"%s\", mode]\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_execute"))
+        .args(["check", "safe.program", "--json"])
+        .current_dir(directory.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn record_and_explain_withhold_runtime_secret_read_from_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let canary = "CANARY-FILE-RUNTIME-RECORD-315";
+    fs::write(directory.path().join("credential.txt"), canary).unwrap();
+    fs::write(
+        directory.path().join("secret.program"),
+        "run \"sh\" with arguments [\"-c\", \"cat credential.txt\"] as token and keep secret\nrun \"sh\" with arguments [\"-c\", \"printf '%s' \\\"$TOKEN\\\"\"] and environment {\"TOKEN\": token}\n",
+    )
+    .unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_execute"))
+        .args(["run", "secret.program", "--record", "rec"])
+        .env_remove("GITHUB_ACTIONS")
+        .current_dir(directory.path())
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let mut stack = vec![directory.path().join("rec")];
+    while let Some(path) = stack.pop() {
+        for entry in fs::read_dir(&path).unwrap() {
+            let entry = entry.unwrap();
+            let entry_path = entry.path();
+            if entry_path.is_dir() {
+                stack.push(entry_path);
+            } else {
+                let text = String::from_utf8_lossy(&fs::read(&entry_path).unwrap()).into_owned();
+                assert!(
+                    !text.contains(canary),
+                    "secret leaked into {}: {text}",
+                    entry_path.display()
+                );
+            }
+        }
+    }
+    let explain = Command::new(env!("CARGO_BIN_EXE_execute"))
+        .args(["explain", "secret.program", "--json"])
+        .env_remove("GITHUB_ACTIONS")
+        .current_dir(directory.path())
+        .output()
+        .unwrap();
+    assert!(
+        explain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explain.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&explain.stdout).contains(canary));
+}

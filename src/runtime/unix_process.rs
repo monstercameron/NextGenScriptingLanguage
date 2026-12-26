@@ -1,21 +1,31 @@
 // Unix child-process management, parent-death containment, and terminal handoff.
 // (This file is pulled into `src/runtime.rs` via `include!`, so keep plain comments.)
 //
-// `posix_spawn` vs `pre_exec` (issue #573):
+// `posix_spawn` vs `pre_exec` (issues #272 and #573):
 //
-// `std::process::Command` uses `posix_spawn` only when no `pre_exec` hook is attached:
+// `std::process::Command` uses `posix_spawn` (glibc's `CLONE_VM | CLONE_VFORK | SIGCHLD`
+// helper on Linux) only when no `pre_exec` hook is attached. When eligible, `posix_spawn`
+// handles all of the following without falling back to `fork+exec`:
 //
-// - Working directory (`src/working_dir.rs`): `WorkingDirectory::apply` avoids `pre_exec`
-//   on Linux by passing `/proc/self/fd/{fd}` to `Command::current_dir` when `/proc/self/fd`
-//   is available, preserving inode pinning across renames and symlink swaps while keeping
-//   `Command` eligible for `posix_spawn` (`posix_spawn_file_actions_addchdir_np`). It falls
-//   back to `pre_exec(fchdir)` only when `/proc/self/fd` is absent or on non-Linux Unix
-//   targets.
+// - Process-group isolation (`Command::process_group(0)` -> `POSIX_SPAWN_SETPGROUP`).
+// - Standard descriptor wiring (`Stdio::null`, `piped`, `inherit`, `OwnedFd`/`File` ->
+//   `posix_spawn_file_actions_adddup2` / `addopen` / `addclose`).
+// - Environment inheritance (no `env`/`env_clear`, zero-copy `environ`) and environment
+//   overlays (`env`/`env_clear`/`envs`, including `EXECUTE_IDEMPOTENCY_KEY`, issue #535).
+// - Custom `argv[0]` (`Command::arg0`).
+// - Working directory (`src/working_dir.rs`): `WorkingDirectory::plain` passes a path and
+//   `WorkingDirectory::open` on Linux passes `/proc/self/fd/{fd}` to `Command::current_dir`
+//   when `/proc/self/fd` is available, preserving inode pinning across renames and symlink
+//   swaps via `posix_spawn_file_actions_addchdir_np`. It falls back to `pre_exec(fchdir)`
+//   only when `/proc/self/fd` is absent or on non-Linux Unix targets.
+//
+// Remaining `pre_exec` hooks that force `fork+exec`:
+//
 // - Parent-death signal (`bind_parent_death_signal_with` below): Linux-only `pre_exec`
 //   calling `prctl(PR_SET_PDEATHSIG, signal)` and verifying `getppid() != parent`
-//   (issue #523). `std::process::Command` exposes no parent-death spawn attribute, so this
-//   intentionally forces `fork+exec` where attached (`src/runtime/unix_listener.rs` and
-//   currently also native stages in `src/runtime/spawn.rs`).
+//   (issue #523). `std::process::Command` and `posix_spawn` expose no parent-death
+//   attribute, so this intentionally forces `fork+exec` on Linux where attached
+//   (`src/runtime/unix_listener.rs` and native stages in `src/runtime/spawn.rs`).
 // - Interactive terminal handoff (`TerminalForeground::begin` below): installs `pre_exec`
 //   only when `interactively` is requested AND `isatty(STDIN_FILENO) == 1`. Non-terminal
 //   launches return `None` with no `pre_exec`. For real terminals, `pre_exec` atomically
@@ -24,6 +34,160 @@
 //   require a raw `posix_spawn` path with Linux/glibc 2.35+ `posix_spawnattr_tcsetpgrp_np`
 //   plus `POSIX_SPAWN_SETPGROUP`/`POSIX_SPAWN_SETSIGDEF`; interactive commands run at human
 //   speed and are off the spawn hot path.
+// - Confirmed executable pinning (`src/capabilities.rs`) and policy resource limits
+//   (`setrlimit` in `src/capabilities.rs`).
+
+/// The Unix launch mechanism selected for a `std::process::Command` (issues #272 and #573).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchBackend {
+    /// No `pre_exec` hook is attached; `std::process::Command` uses `posix_spawn`.
+    PosixSpawn,
+    /// At least one `pre_exec` hook is attached, forcing `fork+exec`.
+    ForkExec,
+}
+
+impl LaunchBackend {
+    /// Stable lowercase identifier for diagnostics, traces, and benchmarks.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PosixSpawn => "posix_spawn",
+            Self::ForkExec => "fork_exec",
+        }
+    }
+}
+
+/// Caller-supplied launch requirements that `std::process::Command` cannot introspect.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LaunchFlags {
+    pub process_group_zero: bool,
+    pub interactive_tty: bool,
+    pub fchdir_fallback: bool,
+    pub pinned_executable: bool,
+    pub resource_limits: bool,
+    pub parent_death_signal: bool,
+    pub fd_actions: bool,
+}
+
+impl LaunchFlags {
+    /// Flags for an ordinary non-interactive command with no `pre_exec` hooks.
+    pub const fn ordinary() -> Self {
+        Self {
+            process_group_zero: false,
+            interactive_tty: false,
+            fchdir_fallback: false,
+            pinned_executable: false,
+            resource_limits: false,
+            parent_death_signal: false,
+            fd_actions: false,
+        }
+    }
+}
+
+/// Audited `posix_spawn` eligibility summary for a configured Unix command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchEligibility {
+    pub process_group_zero: bool,
+    pub descriptor_cwd: bool,
+    pub env_overlay: bool,
+    pub fd_actions: bool,
+    pub interactive_tty: bool,
+    pub fchdir_fallback: bool,
+    pub pinned_executable: bool,
+    pub resource_limits: bool,
+    pub parent_death_signal: bool,
+}
+
+impl LaunchEligibility {
+    /// Whether any containment or runtime requirement forces a `pre_exec` hook.
+    pub const fn requires_pre_exec(&self) -> bool {
+        self.interactive_tty
+            || self.fchdir_fallback
+            || self.pinned_executable
+            || self.resource_limits
+            || self.parent_death_signal
+    }
+
+    /// The launch backend expected for a command with these properties.
+    pub const fn backend(&self) -> LaunchBackend {
+        if self.requires_pre_exec() {
+            LaunchBackend::ForkExec
+        } else {
+            LaunchBackend::PosixSpawn
+        }
+    }
+
+    /// Deterministic reason tags explaining why `fork+exec` is required, if it is.
+    pub fn fallback_reasons(&self) -> Vec<&'static str> {
+        let mut reasons = Vec::new();
+        if self.interactive_tty {
+            reasons.push("interactive_tty");
+        }
+        if self.fchdir_fallback {
+            reasons.push("fchdir_fallback");
+        }
+        if self.pinned_executable {
+            reasons.push("pinned_executable");
+        }
+        if self.resource_limits {
+            reasons.push("resource_limits");
+        }
+        if self.parent_death_signal {
+            reasons.push("parent_death_signal");
+        }
+        reasons
+    }
+}
+
+/// Whether `command` sets a Linux `/proc/self/fd/<fd>` working directory path, keeping
+/// inode pinning eligible for `posix_spawn_file_actions_addchdir_np` (issue #573).
+pub fn command_uses_descriptor_cwd(command: &std::process::Command) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        command.get_current_dir().is_some_and(|dir| {
+            dir.strip_prefix("/proc/self/fd")
+                .ok()
+                .and_then(|rest| rest.to_str())
+                .is_some_and(|fd| !fd.is_empty() && fd.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = command;
+        false
+    }
+}
+
+/// Whether a command configured by `WorkingDirectory::apply` fell back to `pre_exec(fchdir)`.
+///
+/// Only meaningful after `WorkingDirectory::apply` has been called, because an unconfigured
+/// `std::process::Command` also reports `get_current_dir() == None` when inheriting cwd.
+pub fn command_uses_fchdir_fallback(command: &std::process::Command) -> bool {
+    command.get_current_dir().is_none()
+}
+
+/// Whether `command` applies explicit environment mutations (`env`, `env_remove`, `env_clear`)
+/// rather than inheriting `environ` directly. Environment mutations remain `posix_spawn`-eligible.
+pub fn command_has_env_changes(command: &std::process::Command) -> bool {
+    command.get_envs().next().is_some()
+}
+
+/// Classify a configured Unix `std::process::Command` as `posix_spawn` or `fork+exec`.
+pub fn classify_command_launch(
+    command: &std::process::Command,
+    flags: LaunchFlags,
+) -> LaunchEligibility {
+    LaunchEligibility {
+        process_group_zero: flags.process_group_zero,
+        descriptor_cwd: command_uses_descriptor_cwd(command),
+        env_overlay: command_has_env_changes(command),
+        fd_actions: flags.fd_actions,
+        interactive_tty: flags.interactive_tty,
+        fchdir_fallback: flags.fchdir_fallback,
+        pinned_executable: flags.pinned_executable,
+        resource_limits: flags.resource_limits,
+        parent_death_signal: flags.parent_death_signal,
+    }
+}
 
 /// Ask the kernel to SIGKILL a long-lived child when this interpreter dies, so a SIGKILLed
 /// or aborted `execute` cannot leave a listener producer running (issue #523). Linux only;
@@ -1195,6 +1359,132 @@ mod parent_death_tests {
             .status()
             .expect("running isolated subreaper helper");
         assert!(status.success(), "subreaper helper failed: {status}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod launch_backend_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_features_remain_posix_spawn_eligible() {
+        let mut command = std::process::Command::new("/bin/true");
+        command
+            .arg0("probe")
+            .process_group(0)
+            .env("EXECUTE_IDEMPOTENCY_KEY", "test-key")
+            .current_dir("/tmp");
+        let eligibility = classify_command_launch(
+            &command,
+            LaunchFlags {
+                process_group_zero: true,
+                fd_actions: true,
+                ..LaunchFlags::ordinary()
+            },
+        );
+        assert_eq!(eligibility.backend(), LaunchBackend::PosixSpawn);
+        assert!(!eligibility.requires_pre_exec());
+        assert!(eligibility.fallback_reasons().is_empty());
+        assert!(eligibility.process_group_zero);
+        assert!(eligibility.env_overlay);
+        assert!(eligibility.fd_actions);
+        assert!(!eligibility.descriptor_cwd);
+        assert!(!command_uses_fchdir_fallback(&command));
+    }
+
+    #[test]
+    fn descriptor_cwd_detection_matches_proc_fd_numbers_only() {
+        let mut descriptor = std::process::Command::new("/bin/true");
+        descriptor.current_dir("/proc/self/fd/7");
+        assert_eq!(
+            command_uses_descriptor_cwd(&descriptor),
+            cfg!(target_os = "linux")
+        );
+        for non_descriptor in [
+            "/proc/self/fd",
+            "/proc/self/fd/7/sub",
+            "/proc/self/fd_other/7",
+            "/tmp",
+        ] {
+            let mut command = std::process::Command::new("/bin/true");
+            command.current_dir(non_descriptor);
+            assert!(
+                !command_uses_descriptor_cwd(&command),
+                "unexpected descriptor match for {non_descriptor}"
+            );
+        }
+        let unconfigured = std::process::Command::new("/bin/true");
+        assert!(command_uses_fchdir_fallback(&unconfigured));
+    }
+
+    #[test]
+    fn each_pre_exec_blocker_reports_fork_exec_and_reason() {
+        let command = std::process::Command::new("/bin/true");
+        let cases = [
+            (
+                LaunchFlags {
+                    interactive_tty: true,
+                    ..LaunchFlags::ordinary()
+                },
+                "interactive_tty",
+            ),
+            (
+                LaunchFlags {
+                    fchdir_fallback: true,
+                    ..LaunchFlags::ordinary()
+                },
+                "fchdir_fallback",
+            ),
+            (
+                LaunchFlags {
+                    pinned_executable: true,
+                    ..LaunchFlags::ordinary()
+                },
+                "pinned_executable",
+            ),
+            (
+                LaunchFlags {
+                    resource_limits: true,
+                    ..LaunchFlags::ordinary()
+                },
+                "resource_limits",
+            ),
+            (
+                LaunchFlags {
+                    parent_death_signal: true,
+                    ..LaunchFlags::ordinary()
+                },
+                "parent_death_signal",
+            ),
+        ];
+        for (flags, expected) in cases {
+            let eligibility = classify_command_launch(&command, flags);
+            assert_eq!(eligibility.backend(), LaunchBackend::ForkExec);
+            assert!(eligibility.requires_pre_exec());
+            assert_eq!(eligibility.fallback_reasons(), vec![expected]);
+        }
+        let combined = classify_command_launch(
+            &command,
+            LaunchFlags {
+                process_group_zero: true,
+                interactive_tty: true,
+                fchdir_fallback: true,
+                pinned_executable: true,
+                resource_limits: true,
+                parent_death_signal: true,
+                fd_actions: true,
+            },
+        );
+        assert_eq!(
+            combined.fallback_reasons(),
+            vec![
+                "interactive_tty",
+                "fchdir_fallback",
+                "pinned_executable",
+                "resource_limits",
+                "parent_death_signal",
+            ]
+        );
     }
 }
 

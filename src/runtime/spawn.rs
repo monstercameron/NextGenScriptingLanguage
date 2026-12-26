@@ -1220,7 +1220,8 @@ fn execute_group_from(
         terminal_foreground = terminal::requested()
             .then(|| TerminalForeground::begin(&mut command))
             .flatten();
-        if terminal_foreground.is_none() {
+        let process_group_zero = terminal_foreground.is_none();
+        if process_group_zero {
             command.process_group(0);
         }
         // Every caller of `execute_group_from` (direct runs, background jobs, and
@@ -1233,6 +1234,20 @@ fn execute_group_from(
         // reaper-helper or cgroup backend replaces it.
         #[cfg(unix)]
         super::bind_parent_death_signal_with(&mut command, libc::SIGTERM);
+        let launch_backend = super::classify_command_launch(
+            &command,
+            super::LaunchFlags {
+                process_group_zero,
+                interactive_tty: terminal_foreground.is_some(),
+                fchdir_fallback: super::command_uses_fchdir_fallback(&command),
+                pinned_executable: false,
+                resource_limits: false,
+                parent_death_signal: cfg!(target_os = "linux"),
+                fd_actions: true,
+            },
+        )
+        .backend()
+        .as_str();
         let mut bytes = None;
         let mut prefilled_input = None;
         let stdin = if index != 0 {
@@ -1378,25 +1393,26 @@ fn execute_group_from(
                     binary,
                     pid,
                     has_idempotency_key,
+                    launch_backend,
                 ));
             }
         } else {
             lazy_event(options.trace, signals, || {
                 if has_idempotency_key {
-                    serde_json::json!({"event":"spawn", "line":line,"applet":manifest.name_for(call),"binary":binary,"pid":pid,"idempotency_key_present":true})
+                    serde_json::json!({"event":"spawn", "line":line,"applet":manifest.name_for(call),"binary":binary,"pid":pid,"idempotency_key_present":true,"launch_backend":launch_backend})
                 } else {
-                    serde_json::json!({"event":"spawn", "line":line,"applet":manifest.name_for(call),"binary":binary,"pid":pid})
+                    serde_json::json!({"event":"spawn", "line":line,"applet":manifest.name_for(call),"binary":binary,"pid":pid,"launch_backend":launch_backend})
                 }
             })?;
         }
     }
     signals.acknowledge_job_launch(calls, &children)?;
-    for (line, applet, binary, pid, has_idempotency_key) in pending_spawn_events {
+    for (line, applet, binary, pid, has_idempotency_key, launch_backend) in pending_spawn_events {
         lazy_event(options.trace, signals, || {
             if has_idempotency_key {
-                serde_json::json!({"event":"spawn", "line":line,"applet":applet,"binary":binary,"pid":pid,"idempotency_key_present":true})
+                serde_json::json!({"event":"spawn", "line":line,"applet":applet,"binary":binary,"pid":pid,"idempotency_key_present":true,"launch_backend":launch_backend})
             } else {
-                serde_json::json!({"event":"spawn", "line":line,"applet":applet,"binary":binary,"pid":pid})
+                serde_json::json!({"event":"spawn", "line":line,"applet":applet,"binary":binary,"pid":pid,"launch_backend":launch_backend})
             }
         })?;
     }
@@ -1419,19 +1435,20 @@ fn execute_group_from(
         .iter()
         .map(|wake| wake.raw_fd())
         .collect::<Vec<_>>();
-    let mut diagnostic_poll_descriptors = Vec::with_capacity(if capture_diagnostics {
-        children.0.len() + 2 + cancellation_fds.len()
-    } else {
-        0
-    });
-    if capture_diagnostics {
-        for _ in 0..children.0.len() + 2 + cancellation_fds.len() {
-            diagnostic_poll_descriptors.push(libc::pollfd {
-                fd: -1,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-        }
+    let poll_descriptor_count = 2
+        + cancellation_fds.len()
+        + if capture_diagnostics {
+            children.0.len()
+        } else {
+            0
+        };
+    let mut poll_descriptors = Vec::with_capacity(poll_descriptor_count);
+    for _ in 0..poll_descriptor_count {
+        poll_descriptors.push(libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        });
     }
     let mut output = Vec::new();
     let mut chunk = [0u8; 32768];
@@ -1666,23 +1683,22 @@ fn execute_group_from(
         } else {
             timeout_ms
         };
-        let observer_notified;
-        let ready = if capture_diagnostics {
-            let descriptors = &mut diagnostic_poll_descriptors;
-            descriptors[0].fd = if eof { -1 } else { fd };
-            descriptors[0].events = libc::POLLIN;
-            descriptors[0].revents = 0;
-            descriptors[1].fd = child_observer.as_ref().map_or(-1, ChildObserver::raw_fd);
-            descriptors[1].events = libc::POLLIN;
-            descriptors[1].revents = 0;
-            for (descriptor, cancellation_fd) in descriptors[2..2 + cancellation_fds.len()]
-                .iter_mut()
-                .zip(&cancellation_fds)
-            {
-                descriptor.fd = *cancellation_fd;
-                descriptor.events = libc::POLLIN;
-                descriptor.revents = 0;
-            }
+        let descriptors = &mut poll_descriptors;
+        descriptors[0].fd = if eof { -1 } else { fd };
+        descriptors[0].events = libc::POLLIN;
+        descriptors[0].revents = 0;
+        descriptors[1].fd = child_observer.as_ref().map_or(-1, ChildObserver::raw_fd);
+        descriptors[1].events = libc::POLLIN;
+        descriptors[1].revents = 0;
+        for (descriptor, cancellation_fd) in descriptors[2..2 + cancellation_fds.len()]
+            .iter_mut()
+            .zip(&cancellation_fds)
+        {
+            descriptor.fd = *cancellation_fd;
+            descriptor.events = libc::POLLIN;
+            descriptor.revents = 0;
+        }
+        if capture_diagnostics {
             for (descriptor, child) in descriptors[2 + cancellation_fds.len()..]
                 .iter_mut()
                 .zip(&children.0)
@@ -1694,38 +1710,14 @@ fn execute_group_from(
                 descriptor.events = libc::POLLIN;
                 descriptor.revents = 0;
             }
-            let ready =
-                // SAFETY: `descriptors` is a Vec of pollfd whose length was set before the loop to
-                // children + 2 + cancellation descriptors, and poll writes only revents within
-                // it. Each fd is -1, which poll ignores, or a pipe/event held open by `stdout`,
-                // `children`, `child_observer` or `signals` for this iteration.
-                unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout_ms) };
-            observer_notified = ready > 0 && descriptors[1].revents != 0;
-            ready
-        } else {
-            let mut descriptors = Vec::with_capacity(2 + cancellation_fds.len());
-            descriptors.push(libc::pollfd {
-                fd: if eof { -1 } else { fd },
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            descriptors.push(libc::pollfd {
-                fd: child_observer.as_ref().map_or(-1, ChildObserver::raw_fd),
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            descriptors.extend(cancellation_fds.iter().map(|fd| libc::pollfd {
-                fd: *fd,
-                events: libc::POLLIN,
-                revents: 0,
-            }));
-            let ready =
-                // SAFETY: `descriptors` is a live vector of pollfd and the count is its length.
-                // Entries are stdout, child observer and cancellation events; negative fds are ignored.
-                unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout_ms) };
-            observer_notified = ready > 0 && descriptors[1].revents != 0;
-            ready
-        };
+        }
+        let ready =
+            // SAFETY: `descriptors` is a Vec of pollfd sized once before the loop to
+            // 2 + cancellation descriptors (+ children when capturing stderr), and poll writes
+            // only revents within it. Each fd is -1, which poll ignores, or a pipe/event held
+            // open by `stdout`, `children`, `child_observer`, or `signals` for this iteration.
+            unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout_ms) };
+        let observer_notified = ready > 0 && descriptors[1].revents != 0;
         observer_ready |= observer_notified;
         if ready == -1 {
             let error = std::io::Error::last_os_error();

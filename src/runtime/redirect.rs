@@ -495,3 +495,915 @@ pub(super) fn append_to_open_file(file: &mut File, destination: &Path, bytes: &[
     file.sync_all()
         .with_context(|| format!("syncing {}", destination.display()))
 }
+
+/// Chunk size for bounded zero-copy transfers so cancellation, deadlines, and
+/// byte limits are checked promptly without sacrificing kernel throughput.
+#[allow(dead_code)]
+pub(super) const ZERO_COPY_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Summary of a bounded file/pipe transfer.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ZeroCopyStats {
+    pub(super) bytes: u64,
+    /// True when at least one byte was moved by `copy_file_range` or `splice`.
+    pub(super) used_zero_copy: bool,
+    /// True when a Linux zero-copy syscall returned a fallback errno and the
+    /// transfer continued through `read`/`write`.
+    pub(super) fell_back: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn is_append_fd(fd: std::os::fd::RawFd) -> bool {
+    // SAFETY: `fd` is a valid open descriptor borrowed for this call, and
+    // `F_GETFL` takes no additional arguments and writes no caller memory.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    flags >= 0 && (flags & libc::O_APPEND) != 0
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn is_zero_copy_fallback_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::EXDEV | libc::ENOSYS | libc::EOPNOTSUPP)
+    )
+}
+
+#[allow(dead_code)]
+pub(super) fn check_transfer_budget(
+    cancelled: &std::sync::atomic::AtomicBool,
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
+    super::check_deadline(deadline)?;
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        bail!("workflow cancelled by signal");
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(super) fn output_limit_error(limit: u64) -> anyhow::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::QuotaExceeded,
+        format!("output exceeds maximum of {limit} bytes"),
+    )
+    .into()
+}
+
+#[cfg(unix)]
+fn poll_wait_ms(deadline: Option<std::time::Instant>) -> libc::c_int {
+    const MAX_SLICE_MS: u128 = 20;
+    let Some(end) = deadline else {
+        return MAX_SLICE_MS as libc::c_int;
+    };
+    let remaining_ms = end
+        .saturating_duration_since(std::time::Instant::now())
+        .as_millis();
+    remaining_ms.min(MAX_SLICE_MS) as libc::c_int
+}
+
+#[cfg(target_os = "linux")]
+fn try_copy_file_range(
+    src_fd: std::os::fd::RawFd,
+    dst_fd: std::os::fd::RawFd,
+    len: usize,
+) -> std::io::Result<usize> {
+    // Use libc::syscall so older glibc and musl targets compile cleanly and
+    // surface ENOSYS on kernels without copy_file_range support.
+    let copied = {
+        // SAFETY: src_fd and dst_fd are valid open descriptors borrowed for this
+        // call. Both offset pointers are null, so the kernel reads and updates
+        // each descriptor's own file offset without touching caller memory.
+        unsafe {
+            libc::syscall(
+                libc::SYS_copy_file_range,
+                src_fd,
+                std::ptr::null_mut::<libc::loff_t>(),
+                dst_fd,
+                std::ptr::null_mut::<libc::loff_t>(),
+                len,
+                0 as libc::c_uint,
+            )
+        }
+    };
+    if copied < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(copied as usize)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn try_splice(
+    src_fd: std::os::fd::RawFd,
+    dst_fd: std::os::fd::RawFd,
+    len: usize,
+) -> std::io::Result<usize> {
+    let flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
+    let moved = {
+        // SAFETY: src_fd and dst_fd are valid open descriptors borrowed for this
+        // call. Both offset pointers are null, so pipes use stream position and
+        // files use/update their current file offset with no caller pointer access.
+        unsafe {
+            libc::splice(
+                src_fd,
+                std::ptr::null_mut(),
+                dst_fd,
+                std::ptr::null_mut(),
+                len,
+                flags,
+            )
+        }
+    };
+    if moved < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(moved as usize)
+    }
+}
+
+#[cfg(unix)]
+fn write_all_fd(
+    dst_fd: std::os::fd::RawFd,
+    buf: &[u8],
+    cancelled: &std::sync::atomic::AtomicBool,
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        check_transfer_budget(cancelled, deadline)?;
+        let written = {
+            // SAFETY: offset < buf.len(), so buf[offset..] is valid readable
+            // storage of length buf.len() - offset. dst_fd is borrowed open.
+            unsafe { libc::write(dst_fd, buf[offset..].as_ptr().cast(), buf.len() - offset) }
+        };
+        if written > 0 {
+            offset += written as usize;
+            continue;
+        }
+        if written == 0 {
+            bail!("writing output made no progress");
+        }
+        let error = std::io::Error::last_os_error();
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+        ) {
+            continue;
+        }
+        return Err(error).context("writing transferred bytes");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn probe_extra_byte_fd(
+    src_fd: std::os::fd::RawFd,
+    limit: u64,
+    cancelled: &std::sync::atomic::AtomicBool,
+    deadline: Option<std::time::Instant>,
+    poll_readable: bool,
+) -> Result<()> {
+    let mut probe = [0u8; 1];
+    loop {
+        check_transfer_budget(cancelled, deadline)?;
+        if poll_readable {
+            let wait = poll_wait_ms(deadline);
+            match crate::platform::unix_ffi::poll_one(src_fd, libc::POLLIN, wait) {
+                Ok((0, _)) => continue,
+                Ok((_, revents)) if revents & libc::POLLNVAL != 0 => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "source descriptor is not open for reading",
+                    )
+                    .into());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error).context("waiting for source EOF"),
+            }
+            check_transfer_budget(cancelled, deadline)?;
+        }
+        let count = {
+            // SAFETY: probe is a live 1-byte buffer and src_fd is borrowed open.
+            unsafe { libc::read(src_fd, probe.as_mut_ptr().cast(), probe.len()) }
+        };
+        if count > 0 {
+            return Err(output_limit_error(limit));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+        ) {
+            continue;
+        }
+        return Err(error).context("probing source EOF");
+    }
+}
+
+/// Copy bytes from `src` to `dst` up to `limit` bytes, failing with
+/// `io::ErrorKind::QuotaExceeded` if `src` contains more than `limit` bytes.
+/// On Linux this tries `copy_file_range` first and falls back automatically to
+/// `read`/`write` on `EINVAL`, `EXDEV`, `ENOSYS`, or `EOPNOTSUPP`.
+#[allow(dead_code)]
+pub(super) fn zero_copy_file_to_file(
+    src: &mut File,
+    dst: &mut File,
+    limit: u64,
+    cancelled: &std::sync::atomic::AtomicBool,
+    deadline: Option<std::time::Instant>,
+) -> Result<ZeroCopyStats> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let src_fd = src.as_raw_fd();
+        let dst_fd = dst.as_raw_fd();
+        let mut stats = ZeroCopyStats::default();
+        #[cfg(target_os = "linux")]
+        let mut use_zero_copy = true;
+        let mut buffer = Vec::<u8>::new();
+
+        loop {
+            check_transfer_budget(cancelled, deadline)?;
+            let remaining = limit.saturating_sub(stats.bytes);
+            if remaining == 0 {
+                probe_extra_byte_fd(src_fd, limit, cancelled, deadline, false)?;
+                return Ok(stats);
+            }
+            let chunk = remaining.min(ZERO_COPY_CHUNK_BYTES as u64) as usize;
+
+            #[cfg(target_os = "linux")]
+            if use_zero_copy {
+                match try_copy_file_range(src_fd, dst_fd, chunk) {
+                    Ok(0) => return Ok(stats),
+                    Ok(count) => {
+                        stats.bytes = stats.bytes.saturating_add(count as u64);
+                        stats.used_zero_copy = true;
+                        continue;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error)
+                        if is_zero_copy_fallback_error(&error)
+                            || (error.raw_os_error() == Some(libc::EBADF)
+                                && is_append_fd(dst_fd)) =>
+                    {
+                        stats.fell_back = true;
+                        use_zero_copy = false;
+                    }
+                    Err(error) => return Err(error).context("copying file with copy_file_range"),
+                }
+            }
+
+            if buffer.is_empty() {
+                buffer.resize(64 * 1024, 0);
+            }
+            let to_read = chunk.min(buffer.len());
+            let count = {
+                // SAFETY: buffer is allocated and initialized for at least to_read
+                // bytes; src_fd is borrowed open from `src`.
+                unsafe { libc::read(src_fd, buffer.as_mut_ptr().cast(), to_read) }
+            };
+            if count == 0 {
+                return Ok(stats);
+            }
+            if count < 0 {
+                let error = std::io::Error::last_os_error();
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) {
+                    continue;
+                }
+                return Err(error).context("reading source file");
+            }
+            let count = count as usize;
+            write_all_fd(dst_fd, &buffer[..count], cancelled, deadline)?;
+            stats.bytes = stats.bytes.saturating_add(count as u64);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read as _, Write as _};
+        let mut stats = ZeroCopyStats::default();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            check_transfer_budget(cancelled, deadline)?;
+            let remaining = limit.saturating_sub(stats.bytes);
+            if remaining == 0 {
+                let mut probe = [0u8; 1];
+                loop {
+                    check_transfer_budget(cancelled, deadline)?;
+                    match src.read(&mut probe) {
+                        Ok(0) => return Ok(stats),
+                        Ok(_) => return Err(output_limit_error(limit)),
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error).context("probing source EOF"),
+                    }
+                }
+            }
+            let to_read = remaining.min(buffer.len() as u64) as usize;
+            let count = match src.read(&mut buffer[..to_read]) {
+                Ok(0) => return Ok(stats),
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error).context("reading source file"),
+            };
+            dst.write_all(&buffer[..count])
+                .context("writing destination file")?;
+            stats.bytes = stats.bytes.saturating_add(count as u64);
+        }
+    }
+}
+
+/// Copy bytes from a pipe descriptor to `dst` up to `limit` bytes, failing with
+/// `io::ErrorKind::QuotaExceeded` if the pipe produces more than `limit` bytes.
+/// On Linux this uses `splice` with `SPLICE_F_MOVE | SPLICE_F_NONBLOCK` after
+/// polling for readability and falls back automatically to `read`/`write` on
+/// `EINVAL`, `EXDEV`, `ENOSYS`, or `EOPNOTSUPP`.
+#[allow(dead_code)]
+#[cfg(unix)]
+pub(super) fn zero_copy_pipe_to_file(
+    pipe_fd: std::os::fd::RawFd,
+    dst: &mut File,
+    limit: u64,
+    cancelled: &std::sync::atomic::AtomicBool,
+    deadline: Option<std::time::Instant>,
+) -> Result<ZeroCopyStats> {
+    use std::os::fd::AsRawFd;
+    let dst_fd = dst.as_raw_fd();
+    let mut stats = ZeroCopyStats::default();
+    #[cfg(target_os = "linux")]
+    let mut use_zero_copy = true;
+    let mut buffer = Vec::<u8>::new();
+
+    loop {
+        check_transfer_budget(cancelled, deadline)?;
+        let remaining = limit.saturating_sub(stats.bytes);
+        if remaining == 0 {
+            probe_extra_byte_fd(pipe_fd, limit, cancelled, deadline, true)?;
+            return Ok(stats);
+        }
+
+        let wait = poll_wait_ms(deadline);
+        match crate::platform::unix_ffi::poll_one(pipe_fd, libc::POLLIN, wait) {
+            Ok((0, _)) => continue,
+            Ok((_, revents)) if revents & libc::POLLNVAL != 0 => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "source pipe descriptor is not open",
+                )
+                .into());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).context("waiting for source pipe"),
+        }
+        check_transfer_budget(cancelled, deadline)?;
+
+        let chunk = remaining.min(ZERO_COPY_CHUNK_BYTES as u64) as usize;
+        #[cfg(target_os = "linux")]
+        if use_zero_copy {
+            match try_splice(pipe_fd, dst_fd, chunk) {
+                Ok(0) => return Ok(stats),
+                Ok(count) => {
+                    stats.bytes = stats.bytes.saturating_add(count as u64);
+                    stats.used_zero_copy = true;
+                    continue;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) if is_zero_copy_fallback_error(&error) => {
+                    stats.fell_back = true;
+                    use_zero_copy = false;
+                }
+                Err(error) => return Err(error).context("splicing pipe to file"),
+            }
+        }
+
+        if buffer.is_empty() {
+            buffer.resize(64 * 1024, 0);
+        }
+        let to_read = chunk.min(buffer.len());
+        let count = {
+            // SAFETY: buffer is allocated and initialized for at least to_read
+            // bytes; pipe_fd is borrowed open and poll just reported readiness.
+            unsafe { libc::read(pipe_fd, buffer.as_mut_ptr().cast(), to_read) }
+        };
+        if count == 0 {
+            return Ok(stats);
+        }
+        if count < 0 {
+            let error = std::io::Error::last_os_error();
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            ) {
+                continue;
+            }
+            return Err(error).context("reading source pipe");
+        }
+        let count = count as usize;
+        write_all_fd(dst_fd, &buffer[..count], cancelled, deadline)?;
+        stats.bytes = stats.bytes.saturating_add(count as u64);
+    }
+}
+
+struct TempSaveGuard {
+    path: Option<PathBuf>,
+}
+
+impl Drop for TempSaveGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn create_atomic_temp_file(destination: &Path) -> Result<(File, PathBuf, PathBuf)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = match destination.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("output");
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(".{name}.{pid}.{sequence}.tmp"));
+        let mut options = crate::platform::private_options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        match options.open(&temp_path) {
+            Ok(file) => return Ok((file, temp_path, parent)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "creating temporary file for atomic save to {}",
+                        destination.display()
+                    )
+                });
+            }
+        }
+    }
+    bail!(
+        "could not create a unique temporary file for {}",
+        destination.display()
+    )
+}
+
+fn commit_atomic_temp_file(
+    temp_file: File,
+    temp_path: &Path,
+    parent: &Path,
+    destination: &Path,
+    guard: &mut TempSaveGuard,
+    cancelled: &std::sync::atomic::AtomicBool,
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
+    temp_file
+        .sync_all()
+        .with_context(|| format!("syncing temporary file {}", temp_path.display()))?;
+    drop(temp_file);
+    check_transfer_budget(cancelled, deadline)?;
+    std::fs::rename(temp_path, destination).with_context(|| {
+        format!(
+            "renaming temporary file {} to {}",
+            temp_path.display(),
+            destination.display()
+        )
+    })?;
+    guard.path = None;
+    #[cfg(unix)]
+    if let Ok(directory) = File::open(parent) {
+        let _ = directory.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = parent;
+    Ok(())
+}
+
+/// Atomically save up to `limit` bytes from `src` into `destination` by writing
+/// into a sibling owner-only temporary file, syncing it, and renaming it into
+/// place. On error, byte-limit overflow, or cancellation the temporary file is
+/// removed and `destination` stays untouched.
+#[allow(dead_code)]
+pub(super) fn atomic_save_file_to_path(
+    src: &mut File,
+    destination: &Path,
+    limit: u64,
+    cancelled: &std::sync::atomic::AtomicBool,
+    deadline: Option<std::time::Instant>,
+) -> Result<ZeroCopyStats> {
+    check_transfer_budget(cancelled, deadline)?;
+    let (mut temp_file, temp_path, parent) = create_atomic_temp_file(destination)?;
+    let mut guard = TempSaveGuard {
+        path: Some(temp_path.clone()),
+    };
+    let stats = zero_copy_file_to_file(src, &mut temp_file, limit, cancelled, deadline)?;
+    commit_atomic_temp_file(
+        temp_file,
+        &temp_path,
+        &parent,
+        destination,
+        &mut guard,
+        cancelled,
+        deadline,
+    )?;
+    Ok(stats)
+}
+
+/// Atomically save up to `limit` bytes from a pipe descriptor into `destination`
+/// by splicing (or falling back to `read`/`write`) into a sibling owner-only
+/// temporary file, syncing it, and renaming it into place. On error, byte-limit
+/// overflow, or cancellation the temporary file is removed and `destination`
+/// stays untouched.
+#[allow(dead_code)]
+#[cfg(unix)]
+pub(super) fn atomic_save_pipe_to_path(
+    pipe_fd: std::os::fd::RawFd,
+    destination: &Path,
+    limit: u64,
+    cancelled: &std::sync::atomic::AtomicBool,
+    deadline: Option<std::time::Instant>,
+) -> Result<ZeroCopyStats> {
+    check_transfer_budget(cancelled, deadline)?;
+    let (mut temp_file, temp_path, parent) = create_atomic_temp_file(destination)?;
+    let mut guard = TempSaveGuard {
+        path: Some(temp_path.clone()),
+    };
+    let stats = zero_copy_pipe_to_file(pipe_fd, &mut temp_file, limit, cancelled, deadline)?;
+    commit_atomic_temp_file(
+        temp_file,
+        &temp_path,
+        &parent,
+        destination,
+        &mut guard,
+        cancelled,
+        deadline,
+    )?;
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod zero_copy_tests {
+    use super::*;
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fallback_error_classification_matches_spec() {
+        for code in [libc::EINVAL, libc::EXDEV, libc::ENOSYS, libc::EOPNOTSUPP] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(
+                is_zero_copy_fallback_error(&error),
+                "expected fallback for {code}"
+            );
+        }
+        for code in [libc::EBADF, libc::EIO, libc::EPIPE, libc::ENOSPC] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(
+                !is_zero_copy_fallback_error(&error),
+                "unexpected fallback for {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_to_file_transfers_empty_small_and_multi_mib_exactly() {
+        for size in [0usize, 1, 4096, 4 * 1024 * 1024 + 123] {
+            let expected: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let mut src = tempfile::tempfile().unwrap();
+            src.write_all(&expected).unwrap();
+            src.seek(SeekFrom::Start(0)).unwrap();
+
+            let mut dst = tempfile::tempfile().unwrap();
+            let stats = zero_copy_file_to_file(
+                &mut src,
+                &mut dst,
+                expected.len() as u64,
+                &AtomicBool::new(false),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.bytes, expected.len() as u64);
+            #[cfg(target_os = "linux")]
+            if !expected.is_empty() {
+                assert!(stats.used_zero_copy || stats.fell_back);
+            }
+            dst.seek(SeekFrom::Start(0)).unwrap();
+            let mut actual = Vec::new();
+            dst.read_to_end(&mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn file_to_file_enforces_exact_byte_limit_and_cancellation() {
+        let payload = vec![b'a'; 100];
+        let mut src = tempfile::tempfile().unwrap();
+        src.write_all(&payload).unwrap();
+        src.seek(SeekFrom::Start(0)).unwrap();
+        let mut dst = tempfile::tempfile().unwrap();
+
+        let err = zero_copy_file_to_file(&mut src, &mut dst, 99, &AtomicBool::new(false), None)
+            .unwrap_err();
+        let io_err = err
+            .downcast_ref::<std::io::Error>()
+            .expect("QuotaExceeded io error");
+        assert_eq!(io_err.kind(), std::io::ErrorKind::QuotaExceeded);
+        assert_eq!(dst.metadata().unwrap().len(), 99);
+
+        src.seek(SeekFrom::Start(0)).unwrap();
+        let mut dst2 = tempfile::tempfile().unwrap();
+        let cancel_err =
+            zero_copy_file_to_file(&mut src, &mut dst2, 1024, &AtomicBool::new(true), None)
+                .unwrap_err();
+        assert!(cancel_err.to_string().contains("cancelled"));
+        assert_eq!(dst2.metadata().unwrap().len(), 0);
+
+        src.seek(SeekFrom::Start(0)).unwrap();
+        let deadline_err = zero_copy_file_to_file(
+            &mut src,
+            &mut dst2,
+            1024,
+            &AtomicBool::new(false),
+            Some(Instant::now()),
+        )
+        .unwrap_err();
+        assert!(deadline_err.is::<super::super::CommandTimedOut>());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_to_file_falls_back_cleanly_for_o_append_destination() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src.bin");
+        let dst_path = dir.path().join("dst.bin");
+        let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 241) as u8).collect();
+        std::fs::write(&src_path, &payload).unwrap();
+        std::fs::write(&dst_path, b"prefix:").unwrap();
+
+        let mut src = File::open(&src_path).unwrap();
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .append(true)
+            .custom_flags(libc::O_APPEND)
+            .open(&dst_path)
+            .unwrap();
+        let stats = zero_copy_file_to_file(
+            &mut src,
+            &mut dst,
+            payload.len() as u64,
+            &AtomicBool::new(false),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.bytes, payload.len() as u64);
+        #[cfg(target_os = "linux")]
+        assert!(stats.fell_back);
+        let actual = std::fs::read(&dst_path).unwrap();
+        let mut expected = b"prefix:".to_vec();
+        expected.extend_from_slice(&payload);
+        assert_eq!(actual, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipe_to_file_transfers_multi_mib_with_limit_cancel_and_fallback() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::time::Duration;
+
+        let expected: Vec<u8> = (0..(4 * 1024 * 1024 + 37))
+            .map(|i| (i % 239) as u8)
+            .collect();
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let expected_clone = expected.clone();
+        let producer = std::thread::spawn(move || {
+            writer.write_all(&expected_clone).unwrap();
+        });
+        let mut dst = tempfile::tempfile().unwrap();
+        let stats = zero_copy_pipe_to_file(
+            reader.as_raw_fd(),
+            &mut dst,
+            expected.len() as u64,
+            &AtomicBool::new(false),
+            Some(Instant::now() + Duration::from_secs(10)),
+        )
+        .unwrap();
+        producer.join().unwrap();
+        assert_eq!(stats.bytes, expected.len() as u64);
+        #[cfg(target_os = "linux")]
+        assert!(stats.used_zero_copy);
+        dst.seek(SeekFrom::Start(0)).unwrap();
+        let mut actual = Vec::new();
+        dst.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, expected);
+
+        // Byte limit exceeded on pipe.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let producer = std::thread::spawn(move || {
+            let _ = writer.write_all(b"0123456789X");
+        });
+        let mut limited_dst = tempfile::tempfile().unwrap();
+        let err = zero_copy_pipe_to_file(
+            reader.as_raw_fd(),
+            &mut limited_dst,
+            10,
+            &AtomicBool::new(false),
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap_err();
+        drop(reader);
+        producer.join().unwrap();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::QuotaExceeded
+        );
+        assert_eq!(limited_dst.metadata().unwrap().len(), 10);
+
+        // Cancellation while waiting on an idle pipe.
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&cancelled);
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let mut cancel_dst = tempfile::tempfile().unwrap();
+        let err = zero_copy_pipe_to_file(
+            reader.as_raw_fd(),
+            &mut cancel_dst,
+            1024,
+            &cancelled,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap_err();
+        cancel_thread.join().unwrap();
+        assert!(err.to_string().contains("cancelled"));
+
+        // Fallback on O_APPEND file target.
+        let dir = tempfile::tempdir().unwrap();
+        let append_path = dir.path().join("append.bin");
+        std::fs::write(&append_path, b"hdr:").unwrap();
+        let mut append_dst = std::fs::OpenOptions::new()
+            .write(true)
+            .append(true)
+            .custom_flags(libc::O_APPEND)
+            .open(&append_path)
+            .unwrap();
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let payload = vec![b'z'; 96 * 1024];
+        let payload_clone = payload.clone();
+        let producer = std::thread::spawn(move || {
+            writer.write_all(&payload_clone).unwrap();
+        });
+        let stats = zero_copy_pipe_to_file(
+            reader.as_raw_fd(),
+            &mut append_dst,
+            payload.len() as u64,
+            &AtomicBool::new(false),
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap();
+        producer.join().unwrap();
+        assert_eq!(stats.bytes, payload.len() as u64);
+        #[cfg(target_os = "linux")]
+        assert!(stats.fell_back);
+        let actual = std::fs::read(&append_path).unwrap();
+        let mut expected_append = b"hdr:".to_vec();
+        expected_append.extend_from_slice(&payload);
+        assert_eq!(actual, expected_append);
+    }
+
+    #[test]
+    fn atomic_save_file_replaces_atomically_and_preserves_target_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("target.bin");
+        std::fs::write(&dest, b"original").unwrap();
+
+        // Exceeded limit must leave target intact and remove temp file.
+        let mut big = tempfile::tempfile().unwrap();
+        big.write_all(&vec![b'x'; 200]).unwrap();
+        big.seek(SeekFrom::Start(0)).unwrap();
+        let err = atomic_save_file_to_path(&mut big, &dest, 100, &AtomicBool::new(false), None)
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::QuotaExceeded
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        // Cancelled save leaves target intact and cleans temp file.
+        big.seek(SeekFrom::Start(0)).unwrap();
+        let err = atomic_save_file_to_path(&mut big, &dest, 1024, &AtomicBool::new(true), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+
+        // Successful save replaces atomically with exact bytes.
+        let expected: Vec<u8> = (0..(2 * 1024 * 1024 + 19))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut src = tempfile::tempfile().unwrap();
+        src.write_all(&expected).unwrap();
+        src.seek(SeekFrom::Start(0)).unwrap();
+        let stats = atomic_save_file_to_path(
+            &mut src,
+            &dest,
+            expected.len() as u64,
+            &AtomicBool::new(false),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.bytes, expected.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), expected);
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_save_pipe_replaces_atomically_and_preserves_target_on_failure() {
+        use std::os::fd::AsRawFd as _;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("pipe-target.bin");
+        std::fs::write(&dest, b"keep-me").unwrap();
+
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let producer = std::thread::spawn(move || {
+            let _ = writer.write_all(b"too-long-payload");
+        });
+        let err = atomic_save_pipe_to_path(
+            reader.as_raw_fd(),
+            &dest,
+            4,
+            &AtomicBool::new(false),
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap_err();
+        drop(reader);
+        producer.join().unwrap();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::QuotaExceeded
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep-me");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let expected: Vec<u8> = (0..(2 * 1024 * 1024 + 7))
+            .map(|i| (i % 199) as u8)
+            .collect();
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let expected_clone = expected.clone();
+        let producer = std::thread::spawn(move || {
+            writer.write_all(&expected_clone).unwrap();
+        });
+        let stats = atomic_save_pipe_to_path(
+            reader.as_raw_fd(),
+            &dest,
+            expected.len() as u64,
+            &AtomicBool::new(false),
+            Some(Instant::now() + Duration::from_secs(10)),
+        )
+        .unwrap();
+        producer.join().unwrap();
+        assert_eq!(stats.bytes, expected.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), expected);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}

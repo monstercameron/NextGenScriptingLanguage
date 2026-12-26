@@ -1008,6 +1008,328 @@ impl io::Read for StdinStream<'_> {
         }
     }
 }
+
+fn poll_pipe_ready(
+    fd: RawFd,
+    events: libc::c_short,
+    cancelled: &AtomicBool,
+    deadline: Option<Instant>,
+    label: &str,
+) -> Result<()> {
+    loop {
+        super::redirect::check_transfer_budget(cancelled, deadline)?;
+        let wait = deadline.map_or(20, |end| poll_timeout_ms(end, Instant::now()));
+        match crate::platform::unix_ffi::poll_one(fd, events, wait) {
+            Ok((0, _)) => continue,
+            Ok((_, revents)) if revents & libc::POLLNVAL != 0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{label} descriptor is not open"),
+                )
+                .into());
+            }
+            Ok(_) => {
+                super::redirect::check_transfer_budget(cancelled, deadline)?;
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).with_context(|| format!("waiting for {label}")),
+        }
+    }
+}
+
+fn write_all_pipe_fd(
+    dst_fd: RawFd,
+    buf: &[u8],
+    cancelled: &AtomicBool,
+    deadline: Option<Instant>,
+    generated_sigpipe: &mut bool,
+) -> Result<()> {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        super::redirect::check_transfer_budget(cancelled, deadline)?;
+        poll_pipe_ready(
+            dst_fd,
+            libc::POLLOUT,
+            cancelled,
+            deadline,
+            "destination pipe",
+        )?;
+        let length = (buf.len() - offset).min(libc::PIPE_BUF);
+        let written = {
+            // SAFETY: offset < buf.len() and length <= buf.len() - offset. dst_fd is
+            // borrowed open and was polled writable without changing descriptor flags.
+            unsafe { libc::write(dst_fd, buf[offset..].as_ptr().cast(), length) }
+        };
+        if written > 0 {
+            offset += written as usize;
+            continue;
+        }
+        if written == 0 {
+            bail!("writing pipe output made no progress");
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            *generated_sigpipe = true;
+        }
+        if matches!(
+            error.kind(),
+            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+        ) {
+            continue;
+        }
+        return Err(error).context("writing pipe output");
+    }
+    Ok(())
+}
+
+fn probe_extra_byte_pipe(
+    src_fd: RawFd,
+    limit: u64,
+    cancelled: &AtomicBool,
+    deadline: Option<Instant>,
+    poll_readable: bool,
+) -> Result<()> {
+    let mut probe = [0u8; 1];
+    loop {
+        super::redirect::check_transfer_budget(cancelled, deadline)?;
+        if poll_readable {
+            poll_pipe_ready(src_fd, libc::POLLIN, cancelled, deadline, "source pipe")?;
+        }
+        let count = {
+            // SAFETY: probe is a live 1-byte buffer and src_fd is borrowed open.
+            unsafe { libc::read(src_fd, probe.as_mut_ptr().cast(), probe.len()) }
+        };
+        if count > 0 {
+            return Err(super::redirect::output_limit_error(limit));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if matches!(
+            error.kind(),
+            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+        ) {
+            continue;
+        }
+        return Err(error).context("probing source EOF");
+    }
+}
+
+/// Transfer bytes between two pipe descriptors up to `limit` bytes, failing with
+/// `io::ErrorKind::QuotaExceeded` if `src_fd` produces more than `limit` bytes.
+/// On Linux this uses `splice` with `SPLICE_F_MOVE | SPLICE_F_NONBLOCK`, protects
+/// against `SIGPIPE` when `dst_fd`'s reader closes, and falls back to `read`/`write`
+/// on `EINVAL`, `EXDEV`, `ENOSYS`, or `EOPNOTSUPP`.
+#[allow(dead_code)]
+pub(super) fn zero_copy_pipe_to_pipe(
+    src_fd: RawFd,
+    dst_fd: RawFd,
+    limit: u64,
+    cancelled: &AtomicBool,
+    deadline: Option<Instant>,
+) -> Result<super::redirect::ZeroCopyStats> {
+    #[cfg(target_os = "linux")]
+    let mut signal_mask = Some(LinuxSigpipeMask::block()?);
+    let mut generated_sigpipe = false;
+    let mut stats = super::redirect::ZeroCopyStats::default();
+    #[cfg(target_os = "linux")]
+    let mut use_zero_copy = true;
+    let mut buffer = Vec::<u8>::new();
+
+    let result = (|| -> Result<super::redirect::ZeroCopyStats> {
+        loop {
+            super::redirect::check_transfer_budget(cancelled, deadline)?;
+            let remaining = limit.saturating_sub(stats.bytes);
+            if remaining == 0 {
+                probe_extra_byte_pipe(src_fd, limit, cancelled, deadline, true)?;
+                return Ok(stats);
+            }
+
+            poll_pipe_ready(src_fd, libc::POLLIN, cancelled, deadline, "source pipe")?;
+            let chunk = remaining.min(super::redirect::ZERO_COPY_CHUNK_BYTES as u64) as usize;
+
+            #[cfg(target_os = "linux")]
+            if use_zero_copy {
+                match super::redirect::try_splice(src_fd, dst_fd, chunk) {
+                    Ok(0) => return Ok(stats),
+                    Ok(count) => {
+                        stats.bytes = stats.bytes.saturating_add(count as u64);
+                        stats.used_zero_copy = true;
+                        continue;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        poll_pipe_ready(
+                            dst_fd,
+                            libc::POLLOUT,
+                            cancelled,
+                            deadline,
+                            "destination pipe",
+                        )?;
+                        continue;
+                    }
+                    Err(error) if super::redirect::is_zero_copy_fallback_error(&error) => {
+                        stats.fell_back = true;
+                        use_zero_copy = false;
+                    }
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::BrokenPipe {
+                            generated_sigpipe = true;
+                        }
+                        return Err(error).context("splicing pipe to pipe");
+                    }
+                }
+            }
+
+            if buffer.is_empty() {
+                buffer.resize(64 * 1024, 0);
+            }
+            let to_read = chunk.min(buffer.len());
+            let count = {
+                // SAFETY: buffer is allocated and initialized for at least to_read
+                // bytes; src_fd is borrowed open and poll just reported readiness.
+                unsafe { libc::read(src_fd, buffer.as_mut_ptr().cast(), to_read) }
+            };
+            if count == 0 {
+                return Ok(stats);
+            }
+            if count < 0 {
+                let error = io::Error::last_os_error();
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) {
+                    continue;
+                }
+                return Err(error).context("reading source pipe");
+            }
+            let count = count as usize;
+            write_all_pipe_fd(
+                dst_fd,
+                &buffer[..count],
+                cancelled,
+                deadline,
+                &mut generated_sigpipe,
+            )?;
+            stats.bytes = stats.bytes.saturating_add(count as u64);
+        }
+    })();
+
+    #[cfg(target_os = "linux")]
+    if let Some(signal_mask) = &mut signal_mask {
+        signal_mask.finish(generated_sigpipe)?;
+    }
+    result
+}
+
+/// Transfer bytes from a regular file to a pipe descriptor up to `limit` bytes,
+/// failing with `io::ErrorKind::QuotaExceeded` if `src` contains more than
+/// `limit` bytes. On Linux this uses `splice` with `SPLICE_F_MOVE | SPLICE_F_NONBLOCK`,
+/// protects against `SIGPIPE`, and falls back to `read`/`write` on `EINVAL`,
+/// `EXDEV`, `ENOSYS`, or `EOPNOTSUPP`.
+#[allow(dead_code)]
+pub(super) fn zero_copy_file_to_pipe(
+    src: &mut std::fs::File,
+    dst_fd: RawFd,
+    limit: u64,
+    cancelled: &AtomicBool,
+    deadline: Option<Instant>,
+) -> Result<super::redirect::ZeroCopyStats> {
+    let src_fd = src.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    let mut signal_mask = Some(LinuxSigpipeMask::block()?);
+    let mut generated_sigpipe = false;
+    let mut stats = super::redirect::ZeroCopyStats::default();
+    #[cfg(target_os = "linux")]
+    let mut use_zero_copy = true;
+    let mut buffer = Vec::<u8>::new();
+
+    let result = (|| -> Result<super::redirect::ZeroCopyStats> {
+        loop {
+            super::redirect::check_transfer_budget(cancelled, deadline)?;
+            let remaining = limit.saturating_sub(stats.bytes);
+            if remaining == 0 {
+                probe_extra_byte_pipe(src_fd, limit, cancelled, deadline, false)?;
+                return Ok(stats);
+            }
+            let chunk = remaining.min(super::redirect::ZERO_COPY_CHUNK_BYTES as u64) as usize;
+
+            #[cfg(target_os = "linux")]
+            if use_zero_copy {
+                match super::redirect::try_splice(src_fd, dst_fd, chunk) {
+                    Ok(0) => return Ok(stats),
+                    Ok(count) => {
+                        stats.bytes = stats.bytes.saturating_add(count as u64);
+                        stats.used_zero_copy = true;
+                        continue;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        poll_pipe_ready(
+                            dst_fd,
+                            libc::POLLOUT,
+                            cancelled,
+                            deadline,
+                            "destination pipe",
+                        )?;
+                        continue;
+                    }
+                    Err(error) if super::redirect::is_zero_copy_fallback_error(&error) => {
+                        stats.fell_back = true;
+                        use_zero_copy = false;
+                    }
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::BrokenPipe {
+                            generated_sigpipe = true;
+                        }
+                        return Err(error).context("splicing file to pipe");
+                    }
+                }
+            }
+
+            if buffer.is_empty() {
+                buffer.resize(64 * 1024, 0);
+            }
+            let to_read = chunk.min(buffer.len());
+            let count = {
+                // SAFETY: buffer is allocated and initialized for at least to_read
+                // bytes; src_fd is borrowed open from `src`.
+                unsafe { libc::read(src_fd, buffer.as_mut_ptr().cast(), to_read) }
+            };
+            if count == 0 {
+                return Ok(stats);
+            }
+            if count < 0 {
+                let error = io::Error::last_os_error();
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) {
+                    continue;
+                }
+                return Err(error).context("reading source file");
+            }
+            let count = count as usize;
+            write_all_pipe_fd(
+                dst_fd,
+                &buffer[..count],
+                cancelled,
+                deadline,
+                &mut generated_sigpipe,
+            )?;
+            stats.bytes = stats.bytes.saturating_add(count as u64);
+        }
+    })();
+
+    #[cfg(target_os = "linux")]
+    if let Some(signal_mask) = &mut signal_mask {
+        signal_mask.finish(generated_sigpipe)?;
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2748,6 +3070,224 @@ mod tests {
                 );
                 crate::github_actions::reset_terminal_state();
                 crate::github_actions::set_enabled(false);
+            },
+        );
+    }
+
+    #[test]
+    fn pipe_to_pipe_transfers_empty_small_and_multi_mib_exactly() {
+        for size in [0usize, 1, 4096, 4 * 1024 * 1024 + 53] {
+            let expected: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let (in_reader, in_writer) = test_pipe();
+            let (out_reader, out_writer) = test_pipe();
+
+            let expected_clone = expected.clone();
+            let producer = std::thread::spawn(move || {
+                let mut writer = std::fs::File::from(in_writer);
+                writer.write_all(&expected_clone).unwrap();
+            });
+            let consumer = std::thread::spawn(move || {
+                let mut reader = std::fs::File::from(out_reader);
+                let mut actual = Vec::new();
+                reader.read_to_end(&mut actual).unwrap();
+                actual
+            });
+
+            let stats = zero_copy_pipe_to_pipe(
+                in_reader.as_raw_fd(),
+                out_writer.as_raw_fd(),
+                expected.len() as u64,
+                &AtomicBool::new(false),
+                Some(Instant::now() + Duration::from_secs(10)),
+            )
+            .unwrap();
+            drop(out_writer);
+            drop(in_reader);
+            producer.join().unwrap();
+            let actual = consumer.join().unwrap();
+
+            assert_eq!(stats.bytes, expected.len() as u64);
+            #[cfg(target_os = "linux")]
+            if !expected.is_empty() {
+                assert!(stats.used_zero_copy);
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn pipe_to_pipe_enforces_exact_limit_and_cancellation() {
+        let (in_reader, in_writer) = test_pipe();
+        let (out_reader, out_writer) = test_pipe();
+        let producer = std::thread::spawn(move || {
+            let mut writer = std::fs::File::from(in_writer);
+            let _ = writer.write_all(b"0123456789EXTRA");
+        });
+        let consumer = std::thread::spawn(move || {
+            let mut reader = std::fs::File::from(out_reader);
+            let mut actual = Vec::new();
+            reader.read_to_end(&mut actual).unwrap();
+            actual
+        });
+
+        let err = zero_copy_pipe_to_pipe(
+            in_reader.as_raw_fd(),
+            out_writer.as_raw_fd(),
+            10,
+            &AtomicBool::new(false),
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap_err();
+        drop(out_writer);
+        drop(in_reader);
+        producer.join().unwrap();
+        let actual = consumer.join().unwrap();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::QuotaExceeded
+        );
+        assert_eq!(actual.len(), 10);
+        assert_eq!(actual, b"0123456789");
+
+        // Cancellation while waiting on an idle source pipe.
+        let (idle_reader, _idle_writer) = test_pipe();
+        let (_dst_reader, dst_writer) = test_pipe();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            flag.store(true, Ordering::Release);
+        });
+        let err = zero_copy_pipe_to_pipe(
+            idle_reader.as_raw_fd(),
+            dst_writer.as_raw_fd(),
+            1024,
+            &cancelled,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap_err();
+        cancel_thread.join().unwrap();
+        assert!(err.to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn file_to_pipe_transfers_multi_mib_with_limit_and_closed_reader() {
+        use std::io::{Seek as _, SeekFrom};
+
+        let expected: Vec<u8> = (0..(3 * 1024 * 1024 + 91))
+            .map(|i| (i % 241) as u8)
+            .collect();
+        let mut src = tempfile::tempfile().unwrap();
+        src.write_all(&expected).unwrap();
+        src.seek(SeekFrom::Start(0)).unwrap();
+
+        let (out_reader, out_writer) = test_pipe();
+        let consumer = std::thread::spawn(move || {
+            let mut reader = std::fs::File::from(out_reader);
+            let mut actual = Vec::new();
+            reader.read_to_end(&mut actual).unwrap();
+            actual
+        });
+
+        let stats = zero_copy_file_to_pipe(
+            &mut src,
+            out_writer.as_raw_fd(),
+            expected.len() as u64,
+            &AtomicBool::new(false),
+            Some(Instant::now() + Duration::from_secs(10)),
+        )
+        .unwrap();
+        drop(out_writer);
+        let actual = consumer.join().unwrap();
+        assert_eq!(stats.bytes, expected.len() as u64);
+        #[cfg(target_os = "linux")]
+        assert!(stats.used_zero_copy);
+        assert_eq!(actual, expected);
+
+        // Limit exceeded on file-to-pipe.
+        src.seek(SeekFrom::Start(0)).unwrap();
+        let (out_reader, out_writer) = test_pipe();
+        let consumer = std::thread::spawn(move || {
+            let mut reader = std::fs::File::from(out_reader);
+            let mut actual = Vec::new();
+            reader.read_to_end(&mut actual).unwrap();
+            actual
+        });
+        let err = zero_copy_file_to_pipe(
+            &mut src,
+            out_writer.as_raw_fd(),
+            128,
+            &AtomicBool::new(false),
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap_err();
+        drop(out_writer);
+        let actual = consumer.join().unwrap();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::QuotaExceeded
+        );
+        assert_eq!(actual.len(), 128);
+
+        // Closed reader returns BrokenPipe instead of killing the process.
+        src.seek(SeekFrom::Start(0)).unwrap();
+        let (closed_reader, closed_writer) = test_pipe();
+        drop(closed_reader);
+        let err = zero_copy_file_to_pipe(
+            &mut src,
+            closed_writer.as_raw_fd(),
+            1024,
+            &AtomicBool::new(false),
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap_err();
+        assert!(err.chain().any(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io_err| io_err.kind() == io::ErrorKind::BrokenPipe)
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipe_to_pipe_closed_reader_under_sig_dfl_returns_broken_pipe() {
+        run_isolated_test(
+            "runtime::stdio::tests::pipe_to_pipe_closed_reader_under_sig_dfl_returns_broken_pipe",
+            "EXECUTE_TEST_SPLICE_SIGPIPE_DFL",
+            || {
+                // SAFETY: sigaction is a plain C struct where zeroed storage is valid.
+                let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+                action.sa_sigaction = libc::SIG_DFL;
+                // SAFETY: action.sa_mask is writable storage for sigemptyset.
+                assert_eq!(unsafe { libc::sigemptyset(&mut action.sa_mask) }, 0);
+                let installed = {
+                    // SAFETY: action is fully initialized and old_action is null.
+                    unsafe { libc::sigaction(libc::SIGPIPE, &action, std::ptr::null_mut()) }
+                };
+                assert_eq!(installed, 0);
+
+                let (in_reader, in_writer) = test_pipe();
+                let (out_reader, out_writer) = test_pipe();
+                drop(out_reader);
+                let producer = std::thread::spawn(move || {
+                    let mut writer = std::fs::File::from(in_writer);
+                    let _ = writer.write_all(b"payload-for-closed-pipe");
+                });
+                let err = zero_copy_pipe_to_pipe(
+                    in_reader.as_raw_fd(),
+                    out_writer.as_raw_fd(),
+                    1024,
+                    &AtomicBool::new(false),
+                    Some(Instant::now() + Duration::from_secs(5)),
+                )
+                .unwrap_err();
+                drop(in_reader);
+                producer.join().unwrap();
+                assert!(err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|io_err| io_err.kind() == io::ErrorKind::BrokenPipe)
+                }));
             },
         );
     }

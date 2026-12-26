@@ -1,0 +1,11 @@
+# Issue #408: Volume OSD desktop surface payload using execute.renderer v2.
+# Renders on the focused monitor as an overlay layer-shell surface with
+# auto-hide, icon, label, mute toggle, debounced volume slider, and progress bar.
+# Conforms to docs/schemas/desktop-v2.schema.json.
+accept volume as integer with default 65
+accept muted as boolean with default false
+accept monitor as text with default "focused"
+accept auto_hide_ms as integer with default 1500
+
+use value {"component": "surface", "layer": "overlay", "monitor": monitor, "anchors": {"bottom": true}, "margins": {"bottom": 64}, "exclusive_zone": 0, "keyboard_interactivity": "none", "namespace": "execute-osd-volume", "width": 360, "height": 96, "visible": true, "auto_hide_ms": auto_hide_ms, "child": {"component": "column", "spacing": 8, "padding": 12, "children": [{"component": "row", "spacing": 8, "alignment": "center", "children": [{"component": "icon", "name": "audio-volume-high", "size": 20}, {"component": "label", "text": "Volume", "icon": "audio-volume-high", "bold": true}, {"component": "toggle", "checked": muted, "text": "Mute", "enabled": true}]}, {"component": "slider", "value": volume, "minimum": 0, "maximum": 100, "step": 5, "enabled": true, "debounce_ms": 50}, {"component": "progress", "value": volume, "minimum": 0, "maximum": 100, "indeterminate": false, "label": "Output level"}]}} as osd_surface
+then encode osd_surface as json

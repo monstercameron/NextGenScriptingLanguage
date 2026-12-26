@@ -1,0 +1,12 @@
+# Issue #408: Menu desktop surface payload using execute.renderer v2.
+# Renders on the focused monitor as an overlay layer-shell surface with
+# exclusive keyboard interactivity, header label with icon, optional image
+# preview slot, and a selectable list with keyboard navigation.
+# Conforms to docs/schemas/desktop-v2.schema.json.
+accept title as text with default "Quick Menu"
+accept monitor as text with default "focused"
+accept selected_index as integer with default 0
+accept preview_path as text with default "/usr/share/pixmaps/execute-preview.png"
+
+use value {"component": "surface", "layer": "overlay", "monitor": monitor, "anchors": {"top": true, "left": true, "right": true}, "margins": {"top": 80, "left": 240, "right": 240}, "exclusive_zone": 0, "keyboard_interactivity": "exclusive", "namespace": "execute-menu", "width": 520, "height": 420, "visible": true, "child": {"component": "column", "spacing": 10, "padding": 16, "children": [{"component": "label", "text": title, "icon": "view-list-symbolic", "font_size": 16, "bold": true, "elide": "right"}, {"component": "image", "path": preview_path, "max_width": 320, "max_height": 120, "fill_mode": "preserve_aspect_fit"}, {"component": "list", "keyboard_navigation": true, "selected_index": selected_index, "max_height": 240, "items": [{"id": "theme", "label": "Switch Theme", "icon": "preferences-desktop-theme", "subtitle": "Choose an Omarchy color palette", "enabled": true}, {"id": "audio", "label": "Audio Output", "icon": "audio-speakers", "subtitle": "Select active PipeWire sink", "enabled": true}, {"id": "display", "label": "Display Layout", "icon": "video-display", "subtitle": "Configure monitors and scale", "enabled": true}, {"id": "lock", "label": "Lock Screen", "icon": "system-lock-screen", "enabled": true}]}]}} as menu_surface
+then encode menu_surface as json

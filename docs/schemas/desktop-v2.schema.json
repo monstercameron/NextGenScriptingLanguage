@@ -1,0 +1,445 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://execute.invalid/schemas/desktop-v2.schema.json",
+  "title": "Execute desktop renderer component schemas, protocol execute.renderer v2 (v1-compatible)",
+  "description": "Published Draft 2020-12 schema for execute.renderer protocol v2 component trees, typed signal payloads, and widget contracts (issue #408). Keeps protocol v1 components (`text`, `button`) fully compatible while adding layer-shell `surface`, layout containers (`row`, `column`), and desktop widgets (`label`, `icon`, `image`, `progress`, `slider`, `list`, `toggle`).",
+  "oneOf": [
+    { "$ref": "#/$defs/component_node" },
+    { "$ref": "#/$defs/widget_contract" },
+    { "$ref": "#/$defs/signal_event" }
+  ],
+  "$defs": {
+    "protocol_version_range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["minimum", "maximum"],
+      "properties": {
+        "minimum": { "type": "integer", "minimum": 1 },
+        "maximum": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "layer_shell_layer": {
+      "type": "string",
+      "enum": ["background", "bottom", "top", "overlay"]
+    },
+    "keyboard_interactivity": {
+      "type": "string",
+      "enum": ["none", "exclusive", "on_demand"]
+    },
+    "anchors": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "top": { "type": "boolean" },
+        "bottom": { "type": "boolean" },
+        "left": { "type": "boolean" },
+        "right": { "type": "boolean" }
+      }
+    },
+    "margins": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "top": { "type": "integer", "minimum": 0 },
+        "bottom": { "type": "integer", "minimum": 0 },
+        "left": { "type": "integer", "minimum": 0 },
+        "right": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "layout_alignment": {
+      "type": "string",
+      "enum": ["start", "center", "end", "stretch"]
+    },
+    "text_elide": {
+      "type": "string",
+      "enum": ["none", "left", "middle", "right"]
+    },
+    "image_fill_mode": {
+      "type": "string",
+      "enum": ["stretch", "preserve_aspect_fit", "preserve_aspect_crop"]
+    },
+    "list_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string" },
+        "icon": { "type": "string", "minLength": 1 },
+        "subtitle": { "type": "string" },
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "text_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component", "text"],
+      "properties": {
+        "component": { "const": "text" },
+        "text": { "type": "string" }
+      }
+    },
+    "button_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component", "text", "enabled"],
+      "properties": {
+        "component": { "const": "button" },
+        "text": { "type": "string" },
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "surface_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component", "layer"],
+      "properties": {
+        "component": { "const": "surface" },
+        "layer": { "$ref": "#/$defs/layer_shell_layer" },
+        "anchors": { "$ref": "#/$defs/anchors" },
+        "margins": { "$ref": "#/$defs/margins" },
+        "exclusive_zone": { "type": "integer", "minimum": -1 },
+        "monitor": { "type": "string", "minLength": 1 },
+        "keyboard_interactivity": { "$ref": "#/$defs/keyboard_interactivity" },
+        "namespace": { "type": "string", "minLength": 1 },
+        "title": { "type": "string" },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "color": { "type": "string", "minLength": 1 },
+        "visible": { "type": "boolean" },
+        "auto_hide_ms": { "type": "integer", "minimum": 0 },
+        "child": { "$ref": "#/$defs/component_node" },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/component_node" }
+        }
+      }
+    },
+    "row_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component", "children"],
+      "properties": {
+        "component": { "const": "row" },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/component_node" }
+        },
+        "spacing": { "type": "integer", "minimum": 0 },
+        "padding": { "type": "integer", "minimum": 0 },
+        "alignment": { "$ref": "#/$defs/layout_alignment" },
+        "visible": { "type": "boolean" }
+      }
+    },
+    "column_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component", "children"],
+      "properties": {
+        "component": { "const": "column" },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/component_node" }
+        },
+        "spacing": { "type": "integer", "minimum": 0 },
+        "padding": { "type": "integer", "minimum": 0 },
+        "alignment": { "$ref": "#/$defs/layout_alignment" },
+        "visible": { "type": "boolean" }
+      }
+    },
+    "label_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component", "text"],
+      "properties": {
+        "component": { "const": "label" },
+        "text": { "type": "string" },
+        "icon": { "type": "string", "minLength": 1 },
+        "color": { "type": "string", "minLength": 1 },
+        "font_size": { "type": "integer", "minimum": 1 },
+        "bold": { "type": "boolean" },
+        "elide": { "$ref": "#/$defs/text_elide" },
+        "visible": { "type": "boolean" }
+      }
+    },
+    "icon_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component", "name"],
+      "properties": {
+        "component": { "const": "icon" },
+        "name": { "type": "string", "minLength": 1 },
+        "size": { "type": "integer", "minimum": 1 },
+        "color": { "type": "string", "minLength": 1 },
+        "visible": { "type": "boolean" }
+      }
+    },
+    "image_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component", "path"],
+      "properties": {
+        "component": { "const": "image" },
+        "path": { "type": "string", "minLength": 1 },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "max_width": { "type": "integer", "minimum": 1 },
+        "max_height": { "type": "integer", "minimum": 1 },
+        "fill_mode": { "$ref": "#/$defs/image_fill_mode" },
+        "visible": { "type": "boolean" }
+      }
+    },
+    "progress_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component", "value"],
+      "properties": {
+        "component": { "const": "progress" },
+        "value": { "type": "number" },
+        "minimum": { "type": "number" },
+        "maximum": { "type": "number" },
+        "indeterminate": { "type": "boolean" },
+        "label": { "type": "string" },
+        "visible": { "type": "boolean" }
+      }
+    },
+    "slider_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component", "value"],
+      "properties": {
+        "component": { "const": "slider" },
+        "value": { "type": "number" },
+        "minimum": { "type": "number" },
+        "maximum": { "type": "number" },
+        "step": { "type": "number", "exclusiveMinimum": 0 },
+        "enabled": { "type": "boolean" },
+        "debounce_ms": { "type": "integer", "minimum": 0 },
+        "visible": { "type": "boolean" }
+      }
+    },
+    "list_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component", "items"],
+      "properties": {
+        "component": { "const": "list" },
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/list_item" }
+        },
+        "selected_index": {
+          "type": ["integer", "null"],
+          "minimum": -1
+        },
+        "max_height": { "type": "integer", "minimum": 1 },
+        "keyboard_navigation": { "type": "boolean" },
+        "visible": { "type": "boolean" }
+      }
+    },
+    "toggle_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component", "checked"],
+      "properties": {
+        "component": { "const": "toggle" },
+        "checked": { "type": "boolean" },
+        "text": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "visible": { "type": "boolean" }
+      }
+    },
+    "component_v1": {
+      "oneOf": [
+        { "$ref": "#/$defs/text_component" },
+        { "$ref": "#/$defs/button_component" }
+      ]
+    },
+    "component_v2": {
+      "oneOf": [
+        { "$ref": "#/$defs/surface_component" },
+        { "$ref": "#/$defs/row_component" },
+        { "$ref": "#/$defs/column_component" },
+        { "$ref": "#/$defs/label_component" },
+        { "$ref": "#/$defs/icon_component" },
+        { "$ref": "#/$defs/image_component" },
+        { "$ref": "#/$defs/progress_component" },
+        { "$ref": "#/$defs/slider_component" },
+        { "$ref": "#/$defs/list_component" },
+        { "$ref": "#/$defs/toggle_component" }
+      ]
+    },
+    "component_node": {
+      "oneOf": [
+        { "$ref": "#/$defs/text_component" },
+        { "$ref": "#/$defs/button_component" },
+        { "$ref": "#/$defs/surface_component" },
+        { "$ref": "#/$defs/row_component" },
+        { "$ref": "#/$defs/column_component" },
+        { "$ref": "#/$defs/label_component" },
+        { "$ref": "#/$defs/icon_component" },
+        { "$ref": "#/$defs/image_component" },
+        { "$ref": "#/$defs/progress_component" },
+        { "$ref": "#/$defs/slider_component" },
+        { "$ref": "#/$defs/list_component" },
+        { "$ref": "#/$defs/toggle_component" }
+      ]
+    },
+    "component_name": {
+      "type": "string",
+      "enum": [
+        "text",
+        "button",
+        "surface",
+        "row",
+        "column",
+        "label",
+        "icon",
+        "image",
+        "progress",
+        "slider",
+        "list",
+        "toggle"
+      ]
+    },
+    "port_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["delivery", "schema"],
+      "properties": {
+        "delivery": { "enum": ["single", "events"] },
+        "schema": { "type": "object" }
+      }
+    },
+    "widget_contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component", "properties"],
+      "properties": {
+        "component": { "$ref": "#/$defs/component_name" },
+        "properties": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["delivery", "schema"],
+          "properties": {
+            "delivery": { "const": "single" },
+            "schema": { "type": "object" }
+          }
+        },
+        "signals": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/port_schema" }
+        }
+      }
+    },
+    "clicked_event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["signal", "payload"],
+      "properties": {
+        "signal": { "const": "clicked" },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "maxProperties": 0
+        }
+      }
+    },
+    "changed_event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["signal", "payload"],
+      "properties": {
+        "signal": { "const": "changed" },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value"],
+          "properties": {
+            "value": { "type": "number" }
+          }
+        }
+      }
+    },
+    "activated_event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["signal", "payload"],
+      "properties": {
+        "signal": { "const": "activated" },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["index", "id", "label"],
+          "properties": {
+            "index": { "type": "integer", "minimum": 0 },
+            "id": { "type": "string", "minLength": 1 },
+            "label": { "type": "string" }
+          }
+        }
+      }
+    },
+    "selection_changed_event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["signal", "payload"],
+      "properties": {
+        "signal": { "const": "selection_changed" },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["index", "id"],
+          "properties": {
+            "index": { "type": "integer", "minimum": -1 },
+            "id": { "type": ["string", "null"] }
+          }
+        }
+      }
+    },
+    "toggled_event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["signal", "payload"],
+      "properties": {
+        "signal": { "const": "toggled" },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["checked"],
+          "properties": {
+            "checked": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "signal_event": {
+      "oneOf": [
+        { "$ref": "#/$defs/clicked_event" },
+        { "$ref": "#/$defs/changed_event" },
+        { "$ref": "#/$defs/activated_event" },
+        { "$ref": "#/$defs/selection_changed_event" },
+        { "$ref": "#/$defs/toggled_event" }
+      ]
+    },
+    "negotiated_v2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "renderer",
+        "supported",
+        "max_frame_bytes",
+        "max_widgets",
+        "max_queued_events"
+      ],
+      "properties": {
+        "kind": { "const": "negotiated" },
+        "renderer": { "const": "quickshell-qml" },
+        "supported": { "$ref": "#/$defs/protocol_version_range" },
+        "max_frame_bytes": { "type": "integer", "minimum": 256 },
+        "max_widgets": { "type": "integer", "minimum": 1 },
+        "max_queued_events": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

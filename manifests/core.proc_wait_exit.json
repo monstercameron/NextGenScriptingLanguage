@@ -1,0 +1,179 @@
+{
+  "name": "proc.wait_exit",
+  "description": "Waits for a process to exit up to timeout_ms, optionally pinned by start_time. Uses pidfd_open and poll in short bounded slices on Linux for responsive cancellation and minimal wakeups, falling back to /proc/<pid>/stat and kill(pid, 0) otherwise.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "pid": {
+      "type": "integer",
+      "required": true,
+      "description": "Positive process ID to wait for."
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "required": true,
+      "description": "Maximum wait duration in milliseconds (0 through 86400000)."
+    },
+    "start_time": {
+      "type": "unsigned_integer",
+      "required": false,
+      "description": "Optional kernel start time (clock ticks since boot) to verify against /proc/<pid>/stat."
+    },
+    "root": {
+      "type": "string",
+      "required": false,
+      "description": "Optional absolute path standing in for /proc, for tests and fixtures. Defaults to /proc."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "proc.wait_exit"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "status": {
+          "type": "text",
+          "enum": [
+            "exited",
+            "timed_out",
+            "identity_mismatch"
+          ]
+        },
+        "exited": {
+          "type": "boolean"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "elapsed_ms": {
+          "type": "unsigned_integer"
+        },
+        "expected_start_time": {
+          "type": "unsigned_integer",
+          "nullable": true
+        },
+        "actual_start_time": {
+          "type": "unsigned_integer",
+          "nullable": true
+        }
+      },
+      "required": [
+        "status",
+        "exited",
+        "pid",
+        "elapsed_ms",
+        "expected_start_time",
+        "actual_start_time"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "pid": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "timeout_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "start_time": {
+          "schema": {
+            "type": "unsigned_integer"
+          },
+          "delivery": "single"
+        },
+        "root": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "status": {
+                "type": "text",
+                "enum": [
+                  "exited",
+                  "timed_out",
+                  "identity_mismatch"
+                ]
+              },
+              "exited": {
+                "type": "boolean"
+              },
+              "pid": {
+                "type": "integer"
+              },
+              "elapsed_ms": {
+                "type": "unsigned_integer"
+              },
+              "expected_start_time": {
+                "type": "unsigned_integer",
+                "nullable": true
+              },
+              "actual_start_time": {
+                "type": "unsigned_integer",
+                "nullable": true
+              }
+            },
+            "required": [
+              "status",
+              "exited",
+              "pid",
+              "elapsed_ms",
+              "expected_start_time",
+              "actual_start_time"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "wait for process exit",
+    "proc wait exit"
+  ],
+  "examples": [
+    {
+      "program": "run proc.wait_exit with pid 99999999 and timeout_ms 0 and root \"/nonexistent-execute-proc-fixture\" as result",
+      "expected_output": {
+        "status": "exited",
+        "exited": true,
+        "pid": 99999999,
+        "elapsed_ms": 0,
+        "expected_start_time": null,
+        "actual_start_time": null
+      }
+    }
+  ]
+}

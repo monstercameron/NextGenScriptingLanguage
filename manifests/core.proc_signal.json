@@ -1,0 +1,180 @@
+{
+  "name": "proc.signal",
+  "description": "Sends a signal to a single process, optionally pinned by start_time to prevent PID-reuse mistakes. Refuses PID 0 and PID 1. Uses pidfd_open and pidfd_send_signal on Linux when available and maps ESRCH/EPERM to typed outcomes. Supports dry_run for safe checks.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "pid": {
+      "type": "integer",
+      "required": true,
+      "description": "Target process ID (PID 0 and PID 1 are always refused)."
+    },
+    "signal": {
+      "type": "string",
+      "required": true,
+      "description": "Signal name such as TERM, SIGTERM, KILL, SIGKILL, INT, HUP, USR1, USR2, STOP, or CONT."
+    },
+    "start_time": {
+      "type": "unsigned_integer",
+      "required": false,
+      "description": "Optional kernel start time (clock ticks since boot) to verify against /proc/<pid>/stat before signalling."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true, validates pid, signal, and optional start_time pin without sending an OS signal. Defaults to false."
+    },
+    "root": {
+      "type": "string",
+      "required": false,
+      "description": "Optional absolute path standing in for /proc. Only permitted when dry_run is true so fixture roots never signal real PIDs."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "proc.signal"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "status": {
+          "type": "text",
+          "enum": [
+            "signalled",
+            "already_exited",
+            "permission_denied",
+            "dry_run"
+          ]
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "signal": {
+          "type": "text"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "would_signal": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "status",
+        "pid",
+        "signal",
+        "dry_run",
+        "would_signal"
+      ]
+    },
+    "capabilities": [
+      "process.spawn"
+    ],
+    "effects": [
+      "process.spawn"
+    ],
+    "ports": {
+      "inputs": {
+        "pid": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "signal": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "start_time": {
+          "schema": {
+            "type": "unsigned_integer"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "root": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "status": {
+                "type": "text",
+                "enum": [
+                  "signalled",
+                  "already_exited",
+                  "permission_denied",
+                  "dry_run"
+                ]
+              },
+              "pid": {
+                "type": "integer"
+              },
+              "signal": {
+                "type": "text"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "would_signal": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "status",
+              "pid",
+              "signal",
+              "dry_run",
+              "would_signal"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "signal process",
+    "proc signal",
+    "send signal to pid"
+  ],
+  "examples": [
+    {
+      "program": "run proc.signal with pid 4242 and signal \"SIGTERM\" and dry_run true as result",
+      "expected_output": {
+        "status": "dry_run",
+        "pid": 4242,
+        "signal": "SIGTERM",
+        "dry_run": true,
+        "would_signal": true
+      }
+    }
+  ]
+}

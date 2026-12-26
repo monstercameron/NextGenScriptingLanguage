@@ -1,0 +1,178 @@
+{
+  "name": "proc.identity",
+  "description": "Reads a process identity snapshot (pid, ppid, start_time, uid, comm, exe, cmdline) from /proc/<pid> so callers can pin a process against PID reuse before signalling or waiting.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "pid": {
+      "type": "integer",
+      "required": true,
+      "description": "Positive process ID to inspect."
+    },
+    "root": {
+      "type": "string",
+      "required": false,
+      "description": "Optional absolute path standing in for /proc, for tests and fixtures. Defaults to /proc."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "proc.identity"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "found": {
+          "type": "boolean"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "ppid": {
+          "type": "integer",
+          "nullable": true
+        },
+        "start_time": {
+          "type": "unsigned_integer",
+          "nullable": true
+        },
+        "uid": {
+          "type": "integer",
+          "nullable": true
+        },
+        "comm": {
+          "type": "text",
+          "nullable": true
+        },
+        "exe": {
+          "type": "text",
+          "nullable": true
+        },
+        "cmdline": {
+          "type": "list",
+          "items": {
+            "type": "text"
+          }
+        }
+      },
+      "required": [
+        "found",
+        "pid",
+        "ppid",
+        "start_time",
+        "uid",
+        "comm",
+        "exe",
+        "cmdline"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "pid": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "root": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "found": {
+                "type": "boolean"
+              },
+              "pid": {
+                "type": "integer"
+              },
+              "ppid": {
+                "type": "integer",
+                "nullable": true
+              },
+              "start_time": {
+                "type": "unsigned_integer",
+                "nullable": true
+              },
+              "uid": {
+                "type": "integer",
+                "nullable": true
+              },
+              "comm": {
+                "type": "text",
+                "nullable": true
+              },
+              "exe": {
+                "type": "text",
+                "nullable": true
+              },
+              "cmdline": {
+                "type": "list",
+                "items": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "found",
+              "pid",
+              "ppid",
+              "start_time",
+              "uid",
+              "comm",
+              "exe",
+              "cmdline"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "process identity",
+    "proc identity",
+    "pin pid start time"
+  ],
+  "examples": [
+    {
+      "program": "run proc.identity with pid 99999999 and root \"/nonexistent-execute-proc-fixture\" as result",
+      "expected_output": {
+        "found": false,
+        "pid": 99999999,
+        "ppid": null,
+        "start_time": null,
+        "uid": null,
+        "comm": null,
+        "exe": null,
+        "cmdline": []
+      }
+    }
+  ]
+}

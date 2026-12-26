@@ -1,0 +1,181 @@
+{
+  "name": "proc.find",
+  "description": "Finds running processes under a proc root (default /proc) by exact name or comm (not prefix or regex), optional real uid, and optional literal cmdline substring. Returns a list of process records sorted by pid.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "name": {
+      "type": "string",
+      "required": false,
+      "description": "Exact process name to match: kernel comm (up to 15 bytes) or argv[0] basename when longer than 15 bytes."
+    },
+    "uid": {
+      "type": "integer",
+      "required": false,
+      "description": "Optional real uid filter. Defaults to the caller's real uid when reading live /proc on Unix, and matches any uid on custom fixture roots."
+    },
+    "cmdline_contains": {
+      "type": "string",
+      "required": false,
+      "description": "Optional literal substring that must appear in at least one argv element (never a regex)."
+    },
+    "root": {
+      "type": "string",
+      "required": false,
+      "description": "Optional absolute path standing in for /proc, for tests and fixtures. Defaults to /proc."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "proc.find"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "list",
+      "encoding": "json",
+      "items": {
+        "type": "record",
+        "fields": {
+          "pid": {
+            "type": "integer"
+          },
+          "ppid": {
+            "type": "integer"
+          },
+          "uid": {
+            "type": "integer"
+          },
+          "comm": {
+            "type": "text"
+          },
+          "start_time": {
+            "type": "unsigned_integer"
+          },
+          "exe": {
+            "type": "text",
+            "nullable": true
+          },
+          "cmdline": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          }
+        },
+        "required": [
+          "pid",
+          "ppid",
+          "uid",
+          "comm",
+          "start_time",
+          "exe",
+          "cmdline"
+        ]
+      }
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "name": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "uid": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "cmdline_contains": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "root": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "record",
+              "fields": {
+                "pid": {
+                  "type": "integer"
+                },
+                "ppid": {
+                  "type": "integer"
+                },
+                "uid": {
+                  "type": "integer"
+                },
+                "comm": {
+                  "type": "text"
+                },
+                "start_time": {
+                  "type": "unsigned_integer"
+                },
+                "exe": {
+                  "type": "text",
+                  "nullable": true
+                },
+                "cmdline": {
+                  "type": "list",
+                  "items": {
+                    "type": "text"
+                  }
+                }
+              },
+              "required": [
+                "pid",
+                "ppid",
+                "uid",
+                "comm",
+                "start_time",
+                "exe",
+                "cmdline"
+              ]
+            }
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "find process",
+    "proc find",
+    "is process running"
+  ],
+  "examples": [
+    {
+      "program": "run proc.find with name \"sleeper\" and root \"/nonexistent-execute-proc-fixture\" as result",
+      "expected_output": []
+    }
+  ]
+}

@@ -29,6 +29,7 @@ mod lock;
 mod lua_config;
 mod packages;
 mod path;
+mod process;
 mod redact;
 mod shared;
 mod state;
@@ -435,6 +436,10 @@ pub fn execute_with_context(
         "pkg.upgrade_plan" => packages::pkg_upgrade_plan(args, cwd, context),
         "pkg.set_load" => packages::pkg_set_load(args, cwd, context),
         "pkg.sync_set" => packages::pkg_sync_set(args, cwd, context),
+        "proc.find" => process::proc_find(args, context),
+        "proc.identity" => process::proc_identity(args, context),
+        "proc.signal" => process::proc_signal(args, context),
+        "proc.wait_exit" => process::proc_wait_exit(args, context),
         "sudo.authorize" => sudo_authorize(args),
         "sudo.revoke" => sudo_revoke(),
         "sudo.withhold" => sudo_withhold(),

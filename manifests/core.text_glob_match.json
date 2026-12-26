@@ -1,0 +1,96 @@
+{
+  "name": "text.glob_match",
+  "description": "Tests whether an entire UTF-8 string matches a shell-style glob pattern (*, ?, [...], [!...] / [^...], backslash escapes) with linear-time single-star matching.",
+  "binary": "@execute-applet",
+  "cacheable": true,
+  "accepts_stdin": true,
+  "parameters": {
+    "pattern": {
+      "type": "string",
+      "required": true,
+      "description": "Shell-style glob pattern where * matches any run of characters (including / and newline), ? matches one character, [...] matches a character class, and \\ escapes the next character."
+    },
+    "text": {
+      "type": "string",
+      "description": "Text to match against the full pattern; omitted text is read from UTF-8 stdin."
+    },
+    "case_sensitive": {
+      "type": "boolean",
+      "description": "When true (default), match case-sensitively; when false, compare characters case-insensitively."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "text.glob_match"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "boolean",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "text.transform"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "pattern": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "text": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "case_sensitive": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "stdin": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single",
+          "encoding": "raw"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "text glob match",
+    "glob match",
+    "match glob pattern"
+  ],
+  "examples": [
+    {
+      "program": "run text.glob_match with pattern \"monitoradded>>*\" and text \"monitoradded>>DP-1\" as value",
+      "expected_output": true
+    }
+  ]
+}

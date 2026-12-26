@@ -1,0 +1,141 @@
+{
+  "name": "text.regex_find_all",
+  "description": "Finds every non-overlapping match of a bounded linear-time RE2-like regular expression (no backreferences or lookaround; ASCII \\d/\\w/\\s) in UTF-8 text and returns match objects with byte offsets and capture groups.",
+  "binary": "@execute-applet",
+  "cacheable": true,
+  "accepts_stdin": true,
+  "parameters": {
+    "pattern": {
+      "type": "string",
+      "required": true,
+      "description": "RE2-like regular expression pattern to find."
+    },
+    "text": {
+      "type": "string",
+      "description": "Text to search; omitted text is read from UTF-8 stdin."
+    },
+    "flags": {
+      "type": "string",
+      "description": "Optional flag characters: i (case-insensitive), m (multiline ^/$), s (dotall . matches newline)."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional maximum number of matches to return; 0 or omitted returns all matches up to the output limit."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "text.regex_find_all"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "list",
+      "encoding": "json",
+      "items": {
+        "type": "json"
+      }
+    },
+    "capabilities": [
+      "text.transform"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "pattern": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "text": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "flags": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "limit": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "stdin": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single",
+          "encoding": "raw"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "json"
+            }
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "text regex find all",
+    "regex find all",
+    "find all regex matches"
+  ],
+  "examples": [
+    {
+      "program": "run text.regex_find_all with pattern \"[0-9]+\" and text \"a1 b22 c333\" as value",
+      "expected_output": [
+        {
+          "match": "1",
+          "start": 1,
+          "end": 2,
+          "groups": [
+            "1"
+          ],
+          "named_groups": {}
+        },
+        {
+          "match": "22",
+          "start": 4,
+          "end": 6,
+          "groups": [
+            "22"
+          ],
+          "named_groups": {}
+        },
+        {
+          "match": "333",
+          "start": 8,
+          "end": 11,
+          "groups": [
+            "333"
+          ],
+          "named_groups": {}
+        }
+      ]
+    }
+  ]
+}

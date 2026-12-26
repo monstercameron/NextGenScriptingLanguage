@@ -1,0 +1,160 @@
+{
+  "name": "text.regex_match",
+  "description": "Matches a bounded linear-time RE2-like regular expression (no backreferences or lookaround; ASCII \\d/\\w/\\s) against UTF-8 text and returns whether it matched, numbered and named capture groups, and UTF-8 byte offsets.",
+  "binary": "@execute-applet",
+  "cacheable": true,
+  "accepts_stdin": true,
+  "parameters": {
+    "pattern": {
+      "type": "string",
+      "required": true,
+      "description": "RE2-like regular expression pattern (supports literals, ., ^, $, *, +, ?, {m,n}, |, (...), (?:...), (?P<name>...)/(?<name>...), [...], [^...], \\d/\\D/\\w/\\W/\\s/\\S, \\b/\\B/\\A/\\z, inline (?i)/(?m)/(?s))."
+    },
+    "text": {
+      "type": "string",
+      "description": "Text to search; omitted text is read from UTF-8 stdin."
+    },
+    "flags": {
+      "type": "string",
+      "description": "Optional flag characters: i (case-insensitive), m (multiline ^/$), s (dotall . matches newline)."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "text.regex_match"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "matches": {
+          "type": "boolean"
+        },
+        "groups": {
+          "type": "json"
+        },
+        "named_groups": {
+          "type": "json"
+        },
+        "offsets": {
+          "type": "json"
+        }
+      },
+      "required": [
+        "matches",
+        "groups",
+        "named_groups",
+        "offsets"
+      ]
+    },
+    "capabilities": [
+      "text.transform"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "pattern": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "text": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "flags": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "stdin": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single",
+          "encoding": "raw"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "matches": {
+                "type": "boolean"
+              },
+              "groups": {
+                "type": "json"
+              },
+              "named_groups": {
+                "type": "json"
+              },
+              "offsets": {
+                "type": "json"
+              }
+            },
+            "required": [
+              "matches",
+              "groups",
+              "named_groups",
+              "offsets"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "text regex match",
+    "regex match",
+    "match regex pattern"
+  ],
+  "examples": [
+    {
+      "program": "run text.regex_match with pattern \"^(?P<key>[a-z]+)=([0-9]+)$\" and text \"port=8080\" as value",
+      "expected_output": {
+        "matches": true,
+        "groups": [
+          "port=8080",
+          "port",
+          "8080"
+        ],
+        "named_groups": {
+          "key": "port"
+        },
+        "offsets": [
+          [
+            0,
+            9
+          ],
+          [
+            0,
+            4
+          ],
+          [
+            5,
+            9
+          ]
+        ]
+      }
+    }
+  ]
+}

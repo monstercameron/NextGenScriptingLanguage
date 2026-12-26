@@ -1,7 +1,8 @@
 use super::list::usize_within;
+use super::regex_engine::{self, Match as RegexMatch, Regex};
 use super::{
-    checkpoint_work, invalid, io_error, optional_string, required_string, AppletError,
-    ExecutionContext,
+    checkpoint_work, invalid, io_error, optional_bool, optional_string, required_string,
+    AppletError, ExecutionContext,
 };
 use serde_json::{Map, Value};
 use std::io::{Read, Write};
@@ -1127,6 +1128,172 @@ fn tick(context: &ExecutionContext<'_>, work: &mut usize) -> Result<(), AppletEr
 
 pub(super) fn check_text_size(length: usize) -> Result<(), AppletError> {
     super::shared::check_bytes(length)
+}
+
+fn compile_regex(args: &Map<String, Value>) -> Result<Regex, AppletError> {
+    let pattern = required_text(args, "pattern")?;
+    let flags_raw = optional_string(args, "flags", "")?;
+    let flags = regex_engine::parse_flags(flags_raw).map_err(invalid)?;
+    Regex::compile(pattern, flags).map_err(invalid)
+}
+
+fn optional_limit(args: &Map<String, Value>, name: &str) -> Result<Option<usize>, AppletError> {
+    match args.get(name) {
+        None => Ok(None),
+        Some(value) => {
+            let n = value
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| invalid(format!("args.{name} must be a nonnegative integer")))?;
+            Ok((n > 0).then_some(n))
+        }
+    }
+}
+
+fn regex_groups_json(
+    text: &str,
+    m: &RegexMatch,
+    group_names: &[Option<String>],
+) -> (Value, Value, Value) {
+    let mut groups = Vec::with_capacity(m.groups.len());
+    let mut offsets = Vec::with_capacity(m.groups.len());
+    let mut named_groups = Map::new();
+    for (index, span) in m.groups.iter().enumerate() {
+        match span {
+            Some((start, end)) => {
+                groups.push(Value::String(text[*start..*end].to_owned()));
+                offsets.push(serde_json::json!([*start, *end]));
+                if let Some(name) = group_names.get(index).and_then(Option::as_deref) {
+                    named_groups.insert(
+                        name.to_owned(),
+                        Value::String(text[*start..*end].to_owned()),
+                    );
+                }
+            }
+            None => {
+                groups.push(Value::Null);
+                offsets.push(Value::Null);
+                if let Some(name) = group_names.get(index).and_then(Option::as_deref) {
+                    named_groups.insert(name.to_owned(), Value::Null);
+                }
+            }
+        }
+    }
+    (
+        Value::Array(groups),
+        Value::Object(named_groups),
+        Value::Array(offsets),
+    )
+}
+
+/// Match a bounded linear-time RE2-like regex against UTF-8 text and return
+/// `{matches, groups, named_groups, offsets}`. Unmatched optional groups are
+/// represented as `null`.
+pub(super) fn regex_match(
+    args: &Map<String, Value>,
+    input: &[u8],
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    let text = text_input(args, input)?;
+    check_text_size(text.len())?;
+    let regex = compile_regex(args)?;
+    let checkpoint = || context.checkpoint();
+    match regex.find(text, &checkpoint)? {
+        Some(m) => {
+            let (groups, named_groups, offsets) = regex_groups_json(text, &m, regex.group_names());
+            Ok(serde_json::json!({
+                "matches": true,
+                "groups": groups,
+                "named_groups": named_groups,
+                "offsets": offsets,
+            }))
+        }
+        None => Ok(serde_json::json!({
+            "matches": false,
+            "groups": [],
+            "named_groups": {},
+            "offsets": [],
+        })),
+    }
+}
+
+/// Replace regex matches in UTF-8 text using `$0`/`$&`, `$1`..`$99`,
+/// `${name}`, and `$$` template expansion. When `all` is false, only the
+/// first match is replaced.
+pub(super) fn regex_replace(
+    args: &Map<String, Value>,
+    input: &[u8],
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    let text = text_input(args, input)?;
+    check_text_size(text.len())?;
+    let replacement = required_text(args, "replacement")?;
+    check_text_size(replacement.len())?;
+    let replace_all = optional_bool(args, "all", true)?;
+    let regex = compile_regex(args)?;
+    let checkpoint = || context.checkpoint();
+    let result = regex.replace(text, replacement, replace_all, MAX_TEXT_BYTES, &checkpoint)?;
+    text_output(result)
+}
+
+/// Split UTF-8 text on non-overlapping matches of a bounded linear-time regex.
+/// Optional `limit` caps the number of returned items (0 or omitted means all).
+pub(super) fn regex_split(
+    args: &Map<String, Value>,
+    input: &[u8],
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    let text = text_input(args, input)?;
+    check_text_size(text.len())?;
+    let limit = optional_limit(args, "limit")?;
+    let regex = compile_regex(args)?;
+    let checkpoint = || context.checkpoint();
+    let items = regex.split(text, limit, MAX_LIST_ITEMS, &checkpoint)?;
+    Ok(Value::Array(items.into_iter().map(Value::String).collect()))
+}
+
+/// Find every non-overlapping match of a bounded linear-time regex in UTF-8
+/// text, returning `{match, start, end, groups, named_groups}` objects.
+pub(super) fn regex_find_all(
+    args: &Map<String, Value>,
+    input: &[u8],
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    let text = text_input(args, input)?;
+    check_text_size(text.len())?;
+    let limit = optional_limit(args, "limit")?;
+    let regex = compile_regex(args)?;
+    let checkpoint = || context.checkpoint();
+    let matches = regex.find_all(text, limit, MAX_MATCHES, &checkpoint)?;
+    let mut results = Vec::with_capacity(matches.len());
+    for (index, m) in matches.into_iter().enumerate() {
+        checkpoint_work(context, index)?;
+        let (groups, named_groups, _) = regex_groups_json(text, &m, regex.group_names());
+        results.push(serde_json::json!({
+            "match": &text[m.start..m.end],
+            "start": m.start,
+            "end": m.end,
+            "groups": groups,
+            "named_groups": named_groups,
+        }));
+    }
+    Ok(Value::Array(results))
+}
+
+/// Test whether an entire UTF-8 string matches a shell-style glob pattern
+/// (`*`, `?`, `[...]`, `[!...]`, `[^...]`, backslash escapes).
+pub(super) fn glob_match(
+    args: &Map<String, Value>,
+    input: &[u8],
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    let text = text_input(args, input)?;
+    check_text_size(text.len())?;
+    let pattern = required_text(args, "pattern")?;
+    let case_sensitive = optional_bool(args, "case_sensitive", true)?;
+    let checkpoint = || context.checkpoint();
+    let matched = regex_engine::glob_match(pattern, text, case_sensitive, &checkpoint)?;
+    Ok(Value::Bool(matched))
 }
 
 #[cfg(test)]

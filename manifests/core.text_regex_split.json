@@ -1,0 +1,117 @@
+{
+  "name": "text.regex_split",
+  "description": "Splits UTF-8 text on non-overlapping matches of a bounded linear-time RE2-like regular expression (no backreferences or lookaround; ASCII \\d/\\w/\\s).",
+  "binary": "@execute-applet",
+  "cacheable": true,
+  "accepts_stdin": true,
+  "parameters": {
+    "pattern": {
+      "type": "string",
+      "required": true,
+      "description": "RE2-like regular expression separator pattern."
+    },
+    "text": {
+      "type": "string",
+      "description": "Text to split; omitted text is read from UTF-8 stdin."
+    },
+    "flags": {
+      "type": "string",
+      "description": "Optional flag characters: i (case-insensitive), m (multiline ^/$), s (dotall . matches newline)."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional maximum number of returned items; 0 or omitted returns all items up to the output limit."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "text.regex_split"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "list",
+      "encoding": "json",
+      "items": {
+        "type": "text"
+      }
+    },
+    "capabilities": [
+      "text.transform"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "pattern": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "text": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "flags": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "limit": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "stdin": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single",
+          "encoding": "raw"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "text regex split",
+    "regex split",
+    "split by regex"
+  ],
+  "examples": [
+    {
+      "program": "run text.regex_split with pattern \"[,;]\" and text \"a,b;c\" as value",
+      "expected_output": [
+        "a",
+        "b",
+        "c"
+      ]
+    }
+  ]
+}

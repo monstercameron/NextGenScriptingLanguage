@@ -32,6 +32,7 @@ mod packages;
 mod path;
 mod process;
 mod redact;
+mod regex_engine;
 mod shared;
 mod state;
 mod structured;
@@ -312,6 +313,11 @@ pub fn execute_with_context(
         }
         "text.concat" => text::concat(args, context),
         "text.matches" => text::matches(args, input, context),
+        "text.regex_match" => text::regex_match(args, input, context),
+        "text.regex_replace" => text::regex_replace(args, input, context),
+        "text.regex_split" => text::regex_split(args, input, context),
+        "text.regex_find_all" => text::regex_find_all(args, input, context),
+        "text.glob_match" => text::glob_match(args, input, context),
         "text.default_if_empty" => text::default_if_empty(args, input),
         "text.replace" => text::replace(args, input, context),
         "text.strip_prefix" => text::strip_prefix(args, input),

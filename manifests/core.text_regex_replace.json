@@ -1,0 +1,117 @@
+{
+  "name": "text.regex_replace",
+  "description": "Replaces matches of a bounded linear-time RE2-like regular expression (no backreferences or lookaround; ASCII \\d/\\w/\\s) in UTF-8 text using $0/$&, $1..$99, ${name}, and $$ replacement templates.",
+  "binary": "@execute-applet",
+  "cacheable": true,
+  "accepts_stdin": true,
+  "parameters": {
+    "pattern": {
+      "type": "string",
+      "required": true,
+      "description": "RE2-like regular expression pattern to match."
+    },
+    "replacement": {
+      "type": "string",
+      "required": true,
+      "description": "Replacement template supporting $0/$& for the whole match, $1..$99 and ${name} for capture groups, and $$ for a literal $."
+    },
+    "text": {
+      "type": "string",
+      "description": "Text to transform; omitted text is read from UTF-8 stdin."
+    },
+    "flags": {
+      "type": "string",
+      "description": "Optional flag characters: i (case-insensitive), m (multiline ^/$), s (dotall . matches newline)."
+    },
+    "all": {
+      "type": "boolean",
+      "description": "When true (default), replace every non-overlapping match; when false, replace only the first match."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "text.regex_replace"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "text",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "text.transform"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "pattern": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "replacement": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "text": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "flags": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "all": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "stdin": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single",
+          "encoding": "raw"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "text regex replace",
+    "regex replace",
+    "replace regex pattern"
+  ],
+  "examples": [
+    {
+      "program": "run text.regex_replace with pattern \"[0-9]+\" and replacement \"N\" and text \"abc 123 def 45\" as value",
+      "expected_output": "abc N def N"
+    }
+  ]
+}

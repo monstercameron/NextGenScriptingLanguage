@@ -332,6 +332,7 @@ pub fn execute_with_context(
         "redact.json" => redact::json(args),
         "redact.restore" => redact::restore(args),
         "i18n.t" => i18n::translate(args, cwd, context),
+        "i18n.number" => i18n::number(args, context),
         "desktop.entry_get" => desktop_entry::entry_get(args, context),
         "desktop.entry_set" => desktop_entry::entry_set(args, context),
         "desktop.exec_argv" => desktop_entry::exec_argv(args, context),

@@ -1,0 +1,127 @@
+{
+  "name": "i18n.number",
+  "description": "Formats a decimal number string using locale-aware decimal and grouping separators, with optional currency, percent, fixed precision rounding, and grouping controls. Performs no floating-point conversion and no filesystem or process effects.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "value": {
+      "type": "string",
+      "required": true,
+      "description": "Decimal number as text with an optional sign, digits, and an optional fraction after a period."
+    },
+    "language": {
+      "type": "string",
+      "description": "Optional locale tag such as en-US, de-DE, fr-FR, ja-JP, or da. Unknown or omitted tags format as plain text."
+    },
+    "style": {
+      "type": "string",
+      "enum": [
+        "decimal",
+        "currency",
+        "percent"
+      ],
+      "description": "Formatting style: decimal (default), currency (requires currency code), or percent (scales ratio by 100)."
+    },
+    "currency": {
+      "type": "string",
+      "description": "3-letter ISO 4217 currency code such as USD, EUR, GBP, or JPY. Required when style is currency and rejected otherwise."
+    },
+    "decimals": {
+      "type": "integer",
+      "description": "Optional nonnegative count of fractional digits, padded with trailing zeros or rounded half-away-from-zero."
+    },
+    "grouping": {
+      "type": "boolean",
+      "description": "Set false to omit integer digit-group separators; omitted or true inserts locale grouping separators."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "i18n.number"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "text",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "text.transform"
+    ],
+    "effects": [],
+    "ports": {
+      "inputs": {
+        "value": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "language": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "style": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "decimal",
+              "currency",
+              "percent"
+            ]
+          },
+          "delivery": "single"
+        },
+        "currency": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "decimals": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "grouping": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "format number",
+    "localized number"
+  ],
+  "examples": [
+    {
+      "program": "run i18n.number with value \"1234.5\" and language \"de-DE\" as formatted",
+      "expected_output": "1.234,5"
+    }
+  ]
+}

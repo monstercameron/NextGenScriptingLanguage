@@ -1,13 +1,13 @@
 {
   "name": "i18n.t",
-  "description": "Looks up one message by key in the <locale>.json catalogs under catalog_dir, following the fallback chain requested language, its base language, then en, then the key itself. Selects a plural form by count and fills {name} placeholders from values. Reads only catalog files; writes nothing.",
+  "description": "Looks up one message by key in the <locale>.json or <locale>.mo catalogs under catalog_dir, following the fallback chain requested language, its base language, then en, then the key itself. Selects a plural form by count and fills {name} placeholders from values. Reads only catalog files through a bounded process-local cache; writes nothing.",
   "binary": "@execute-applet",
   "accepts_stdin": false,
   "parameters": {
     "catalog_dir": {
       "type": "path",
       "required": true,
-      "description": "Directory of <locale>.json catalogs such as da.json or pt_BR.json. Only regular files there whose names are a locale tag plus .json are read."
+      "description": "Directory of <locale>.json or <locale>.mo catalogs such as da.json, pt_BR.json, or ru.mo. Only regular files there whose names are a locale tag plus .json or .mo are read; .json takes precedence when both exist."
     },
     "key": {
       "type": "string",
@@ -126,6 +126,14 @@
     }
   },
   "phrases": [
-    "message catalog"
+    "message catalog",
+    "translate message",
+    "localize text"
+  ],
+  "examples": [
+    {
+      "program": "run i18n.t with catalog_dir \".\" and key \"Saved\" as message",
+      "expected_output": "Saved"
+    }
   ]
 }

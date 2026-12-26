@@ -21,8 +21,13 @@
 //! Plural selection never evaluates the `plural_forms` expression. The header must match one of
 //! the rules listed in [`PluralRule`]; anything else is rejected by name.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde::Deserialize;
 
@@ -198,6 +203,51 @@ impl Catalog {
     /// The `language` field, if the catalog declares one.
     pub fn language(&self) -> Option<&str> {
         self.language.as_deref()
+    }
+
+    /// Returns `true` when the catalog defines an entry for `(context, msgid)`,
+    /// even if its translation is empty.
+    pub fn contains_key(&self, context: &str, msgid: &str) -> bool {
+        self.messages
+            .get(context)
+            .is_some_and(|table| table.contains_key(msgid))
+    }
+
+    /// Returns `Some(true)` for a plural entry, `Some(false)` for a singular entry,
+    /// or `None` when the key is absent.
+    pub fn is_plural(&self, context: &str, msgid: &str) -> Option<bool> {
+        self.messages
+            .get(context)
+            .and_then(|table| table.get(msgid))
+            .map(|entry| matches!(entry, Entry::Forms(_)))
+    }
+
+    /// Returns `true` when `(context, msgid)` exists and has non-empty translation text
+    /// for every form.
+    pub fn is_translated(&self, context: &str, msgid: &str) -> bool {
+        match self
+            .messages
+            .get(context)
+            .and_then(|table| table.get(msgid))
+        {
+            Some(Entry::Text(text)) => !text.is_empty(),
+            Some(Entry::Forms(forms)) => {
+                !forms.is_empty() && forms.iter().all(|form| !form.is_empty())
+            }
+            None => false,
+        }
+    }
+
+    /// Returns every `(context, msgid)` pair in the catalog, sorted lexicographically.
+    pub fn keys(&self) -> Vec<(&str, &str)> {
+        let mut keys = Vec::new();
+        for (context, table) in &self.messages {
+            for msgid in table.keys() {
+                keys.push((context.as_str(), msgid.as_str()));
+            }
+        }
+        keys.sort_unstable();
+        keys
     }
 
     fn translation(
@@ -513,6 +563,12 @@ pub enum I18nError {
         reason: &'static str,
     },
     InvalidNumber(String),
+    InvalidCurrency(String),
+    InvalidDecimals {
+        value: usize,
+        limit: usize,
+    },
+    Io(String),
 }
 
 impl fmt::Display for I18nError {
@@ -544,6 +600,15 @@ impl fmt::Display for I18nError {
                 f,
                 "`{text}` is not a plain decimal number: an optional sign, digits, and an optional fraction after a period"
             ),
+            Self::InvalidCurrency(code) => write!(
+                f,
+                "`{code}` is not a valid 3-letter ISO 4217 currency code"
+            ),
+            Self::InvalidDecimals { value, limit } => write!(
+                f,
+                "decimal precision {value} exceeds the maximum of {limit}"
+            ),
+            Self::Io(message) => write!(f, "catalog I/O error: {message}"),
             Self::Template { offset, reason } => {
                 write!(f, "malformed template at byte {offset}: {reason}")
             }
@@ -617,15 +682,118 @@ fn checked_tag(raw: &str) -> Option<String> {
     }
 }
 
-/// Decimal separator and digit-group separator for each language in [`format_number`]'s table.
-const NUMBER_FORMATS: &[(&str, char, Option<char>)] = &[
-    ("en", '.', Some(',')),
-    ("da", ',', Some('.')),
-    ("de", ',', Some('.')),
-    ("fr", ',', Some('\u{202F}')),
-    ("sv", ',', Some('\u{00A0}')),
-    ("nb", ',', Some('\u{00A0}')),
+/// Maximum fractional digits accepted by [`format_number_with_options`].
+pub const MAX_FORMAT_DECIMALS: usize = 36;
+
+/// Display style for [`format_number_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NumberStyle {
+    /// Plain decimal number with locale separators.
+    #[default]
+    Decimal,
+    /// Currency amount using a 3-letter ISO 4217 code (e.g. `USD`, `EUR`, `JPY`).
+    Currency(String),
+    /// Ratio scaled by 100 and suffixed with the locale percent marker (e.g. `0.25` -> `25%`).
+    Percent,
+}
+
+/// Options controlling [`format_number_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumberFormatOptions {
+    pub style: NumberStyle,
+    /// Optional fixed number of fractional digits, rounded half-away-from-zero.
+    pub decimals: Option<usize>,
+    /// Whether to insert integer digit-group separators.
+    pub grouping: bool,
+}
+
+impl Default for NumberFormatOptions {
+    fn default() -> Self {
+        Self {
+            style: NumberStyle::Decimal,
+            decimals: None,
+            grouping: true,
+        }
+    }
+}
+
+struct LocaleNumberFormat {
+    tag: &'static str,
+    decimal: char,
+    group: Option<char>,
+    percent_space: &'static str,
+    currency_prefix: bool,
+    currency_space: &'static str,
+}
+
+/// Decimal separator, digit-group separator, and currency/percent affixes for each supported language.
+const NUMBER_FORMATS: &[LocaleNumberFormat] = &[
+    LocaleNumberFormat {
+        tag: "en",
+        decimal: '.',
+        group: Some(','),
+        percent_space: "",
+        currency_prefix: true,
+        currency_space: "",
+    },
+    LocaleNumberFormat {
+        tag: "ja",
+        decimal: '.',
+        group: Some(','),
+        percent_space: "",
+        currency_prefix: true,
+        currency_space: "",
+    },
+    LocaleNumberFormat {
+        tag: "da",
+        decimal: ',',
+        group: Some('.'),
+        percent_space: "\u{00A0}",
+        currency_prefix: false,
+        currency_space: "\u{00A0}",
+    },
+    LocaleNumberFormat {
+        tag: "de",
+        decimal: ',',
+        group: Some('.'),
+        percent_space: "\u{00A0}",
+        currency_prefix: false,
+        currency_space: "\u{00A0}",
+    },
+    LocaleNumberFormat {
+        tag: "fr",
+        decimal: ',',
+        group: Some('\u{202F}'),
+        percent_space: "\u{202F}",
+        currency_prefix: false,
+        currency_space: "\u{00A0}",
+    },
+    LocaleNumberFormat {
+        tag: "sv",
+        decimal: ',',
+        group: Some('\u{00A0}'),
+        percent_space: "\u{00A0}",
+        currency_prefix: false,
+        currency_space: "\u{00A0}",
+    },
+    LocaleNumberFormat {
+        tag: "nb",
+        decimal: ',',
+        group: Some('\u{00A0}'),
+        percent_space: "\u{00A0}",
+        currency_prefix: false,
+        currency_space: "\u{00A0}",
+    },
 ];
+
+const PLAIN_NUMBER_FORMAT: LocaleNumberFormat = LocaleNumberFormat {
+    tag: "",
+    decimal: '.',
+    group: None,
+    percent_space: "",
+    currency_prefix: true,
+    currency_space: " ",
+};
 
 /// Formats a decimal number, written as text, with the separators of a locale.
 ///
@@ -636,7 +804,7 @@ const NUMBER_FORMATS: &[(&str, char, Option<char>)] = &[
 /// `locale` is a locale tag such as `da_DK`. This is a fixed table, not a CLDR implementation.
 /// It covers these languages, and a region falls back to its language:
 ///
-/// - `en`: `.` decimal, `,` grouping (`1,234.5`)
+/// - `en`, `ja`: `.` decimal, `,` grouping (`1,234.5`)
 /// - `da`, `de`: `,` decimal, `.` grouping (`1.234,5`)
 /// - `fr`: `,` decimal, U+202F narrow no-break space grouping (`1 234,5`)
 /// - `sv`, `nb`: `,` decimal, U+00A0 no-break space grouping (`1 234,5`)
@@ -646,29 +814,99 @@ const NUMBER_FORMATS: &[(&str, char, Option<char>)] = &[
 /// here. The minus sign is always an ASCII hyphen-minus. A locale that is unknown or malformed
 /// formats as plain text with a period and no grouping. That is not an error.
 pub fn format_number(value_text: &str, locale: &str) -> Result<String, I18nError> {
-    let (negative, unsigned) = match value_text.strip_prefix('-') {
+    format_number_with_options(value_text, locale, &NumberFormatOptions::default())
+}
+
+/// Formats a decimal number using explicit [`NumberFormatOptions`] (decimal, currency, or percent),
+/// optional precision rounding, and optional digit grouping. All arithmetic operates on decimal
+/// digit strings without floating-point conversion.
+pub fn format_number_with_options(
+    value_text: &str,
+    locale: &str,
+    options: &NumberFormatOptions,
+) -> Result<String, I18nError> {
+    let (mut negative, unsigned) = match value_text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, value_text.strip_prefix('+').unwrap_or(value_text)),
     };
-    let (integer, fraction) = match unsigned.split_once('.') {
+    let (raw_integer, raw_fraction) = match unsigned.split_once('.') {
         Some((integer, fraction)) => (integer, Some(fraction)),
         None => (unsigned, None),
     };
-    if !is_digits(integer) || fraction.is_some_and(|digits| !is_digits(digits)) {
+    if !is_digits(raw_integer) || raw_fraction.is_some_and(|digits| !is_digits(digits)) {
         return Err(I18nError::InvalidNumber(value_text.to_string()));
     }
-    let (decimal, group) = number_convention(locale);
-    let mut out = String::with_capacity(value_text.len() + integer.len() / 3 + 1);
+    if let Some(decimals) = options.decimals {
+        if decimals > MAX_FORMAT_DECIMALS {
+            return Err(I18nError::InvalidDecimals {
+                value: decimals,
+                limit: MAX_FORMAT_DECIMALS,
+            });
+        }
+    }
+
+    let currency_info = match &options.style {
+        NumberStyle::Currency(code) => Some(resolve_currency(code)?),
+        NumberStyle::Decimal | NumberStyle::Percent => None,
+    };
+
+    let (mut integer, mut fraction) = match options.style {
+        NumberStyle::Percent => scale_percent(raw_integer, raw_fraction),
+        NumberStyle::Decimal | NumberStyle::Currency(_) => {
+            (raw_integer.to_string(), raw_fraction.map(str::to_string))
+        }
+    };
+
+    let target_decimals = match (&options.decimals, &currency_info) {
+        (Some(decimals), _) => Some(*decimals),
+        (None, Some((_, default_decimals, _))) => Some(*default_decimals),
+        (None, None) => None,
+    };
+    if let Some(decimals) = target_decimals {
+        let truncated = round_decimal_parts(&mut integer, &mut fraction, decimals);
+        if truncated && is_all_zeros(&integer) && fraction.as_deref().is_none_or(is_all_zeros) {
+            negative = false;
+        }
+    }
+
+    let format = number_format(locale);
+    let mut numeric = String::with_capacity(integer.len() + integer.len() / 3 + 4);
+    match format.group.filter(|_| options.grouping) {
+        Some(separator) => push_grouped(&mut numeric, &integer, separator),
+        None => numeric.push_str(&integer),
+    }
+    if let Some(fraction) = fraction.as_deref() {
+        numeric.push(format.decimal);
+        numeric.push_str(fraction);
+    }
+
+    let mut out = String::with_capacity(numeric.len() + 8);
     if negative {
         out.push('-');
     }
-    match group {
-        Some(separator) => push_grouped(&mut out, integer, separator),
-        None => out.push_str(integer),
-    }
-    if let Some(fraction) = fraction {
-        out.push(decimal);
-        out.push_str(fraction);
+    match options.style {
+        NumberStyle::Decimal => out.push_str(&numeric),
+        NumberStyle::Percent => {
+            out.push_str(&numeric);
+            out.push_str(format.percent_space);
+            out.push('%');
+        }
+        NumberStyle::Currency(_) => {
+            let (symbol, _, is_symbol) = currency_info.expect("currency validated above");
+            if format.currency_prefix {
+                out.push_str(&symbol);
+                if !format.currency_space.is_empty() {
+                    out.push_str(format.currency_space);
+                } else if !is_symbol {
+                    out.push(' ');
+                }
+                out.push_str(&numeric);
+            } else {
+                out.push_str(&numeric);
+                out.push_str(format.currency_space);
+                out.push_str(&symbol);
+            }
+        }
     }
     Ok(out)
 }
@@ -677,18 +915,126 @@ fn is_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// The decimal separator and group separator for `locale`, by language, or plain text.
-fn number_convention(locale: &str) -> (char, Option<char>) {
+fn is_all_zeros(text: &str) -> bool {
+    text.bytes().all(|byte| byte == b'0')
+}
+
+fn resolve_currency(code: &str) -> Result<(String, usize, bool), I18nError> {
+    if code.len() != 3 || !code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return Err(I18nError::InvalidCurrency(code.to_string()));
+    }
+    let upper = code.to_ascii_uppercase();
+    let (symbol, decimals, is_symbol) = match upper.as_str() {
+        "USD" => ("$".to_string(), 2, true),
+        "EUR" => ("€".to_string(), 2, true),
+        "GBP" => ("£".to_string(), 2, true),
+        "JPY" => ("¥".to_string(), 0, true),
+        "KRW" => ("₩".to_string(), 0, true),
+        "CNY" => ("¥".to_string(), 2, true),
+        "CAD" => ("CA$".to_string(), 2, true),
+        "AUD" => ("A$".to_string(), 2, true),
+        "CHF" => ("CHF".to_string(), 2, false),
+        "DKK" | "SEK" | "NOK" => ("kr".to_string(), 2, false),
+        _ => (upper, 2, false),
+    };
+    Ok((symbol, decimals, is_symbol))
+}
+
+/// Multiplies a validated decimal digit pair by 100 without floating-point arithmetic.
+fn scale_percent(integer: &str, fraction: Option<&str>) -> (String, Option<String>) {
+    let frac = fraction.unwrap_or("");
+    let mut scaled_int = String::with_capacity(integer.len() + 2);
+    scaled_int.push_str(integer);
+    let mut frac_bytes = frac.bytes();
+    for _ in 0..2 {
+        match frac_bytes.next() {
+            Some(digit) => scaled_int.push(char::from(digit)),
+            None => scaled_int.push('0'),
+        }
+    }
+    let trimmed = scaled_int.trim_start_matches('0');
+    let normalized_int = if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let remaining_frac = if frac.len() > 2 {
+        Some(frac[2..].to_string())
+    } else {
+        None
+    };
+    (normalized_int, remaining_frac)
+}
+
+/// Pads or rounds `(integer, fraction)` to exactly `decimals` fractional digits using
+/// half-away-from-zero rounding. Returns `true` if trailing digits were truncated.
+fn round_decimal_parts(
+    integer: &mut String,
+    fraction: &mut Option<String>,
+    decimals: usize,
+) -> bool {
+    let current = fraction.take().unwrap_or_default();
+    if current.len() <= decimals {
+        if decimals > 0 {
+            let mut padded = current;
+            padded.extend(std::iter::repeat_n('0', decimals - padded.len()));
+            *fraction = Some(padded);
+        }
+        return false;
+    }
+
+    let round_up = current.as_bytes()[decimals] >= b'5';
+    let mut frac_bytes = current.as_bytes()[..decimals].to_vec();
+    if round_up {
+        let mut carry = true;
+        for byte in frac_bytes.iter_mut().rev() {
+            if !carry {
+                break;
+            }
+            if *byte == b'9' {
+                *byte = b'0';
+            } else {
+                *byte += 1;
+                carry = false;
+            }
+        }
+        if carry {
+            let mut int_bytes = integer.as_bytes().to_vec();
+            for byte in int_bytes.iter_mut().rev() {
+                if !carry {
+                    break;
+                }
+                if *byte == b'9' {
+                    *byte = b'0';
+                } else {
+                    *byte += 1;
+                    carry = false;
+                }
+            }
+            if carry {
+                int_bytes.insert(0, b'1');
+            }
+            *integer = String::from_utf8(int_bytes).expect("ASCII digits remain UTF-8");
+        }
+    }
+    if decimals > 0 {
+        *fraction = Some(String::from_utf8(frac_bytes).expect("ASCII digits remain UTF-8"));
+    }
+    true
+}
+
+/// The formatting convention for `locale`, by language, or plain text.
+fn number_format(locale: &str) -> &'static LocaleNumberFormat {
     let Some(normal) = normalise_locale(locale) else {
-        return ('.', None);
+        return &PLAIN_NUMBER_FORMAT;
     };
     let language = normal
         .split_once('_')
         .map_or(normal.as_str(), |(language, _)| language);
     NUMBER_FORMATS
         .iter()
-        .find(|(tag, _, _)| *tag == language)
-        .map_or(('.', None), |&(_, decimal, group)| (decimal, group))
+        .find(|entry| entry.tag == language)
+        .unwrap_or(&PLAIN_NUMBER_FORMAT)
 }
 
 /// Appends `digits` with `separator` before every group of three from the right. The input is
@@ -701,6 +1047,518 @@ fn push_grouped(out: &mut String, digits: &str, separator: char) {
         }
         out.push(digit);
     }
+}
+
+// ---------------------------------------------------------------------------
+// GNU `.mo` binary gettext catalog parser
+// ---------------------------------------------------------------------------
+
+/// Little-endian GNU `.mo` magic number.
+pub const MO_MAGIC_LE: u32 = 0x9504_12de;
+/// Big-endian GNU `.mo` magic number (as read in little-endian byte order).
+pub const MO_MAGIC_BE: u32 = 0xde12_0495;
+const MO_HEADER_LEN: usize = 28;
+const MO_ENTRY_LEN: usize = 8;
+
+/// Parses a GNU `.mo` binary gettext catalog in either little-endian (`0x950412de`) or
+/// big-endian (`0xde120495`) byte order, enforcing [`MAX_CATALOG_BYTES`] and
+/// [`MAX_CATALOG_ENTRIES`].
+pub fn parse_mo_catalog(bytes: &[u8]) -> Result<Catalog, I18nError> {
+    parse_mo_catalog_limited(bytes, MAX_CATALOG_BYTES, MAX_CATALOG_ENTRIES)
+}
+
+fn parse_mo_catalog_limited(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_entries: usize,
+) -> Result<Catalog, I18nError> {
+    if bytes.len() > max_bytes {
+        return Err(I18nError::TooLarge {
+            bytes: bytes.len(),
+            limit: max_bytes,
+        });
+    }
+    if bytes.len() < MO_HEADER_LEN {
+        return Err(I18nError::Syntax(format!(
+            ".mo catalog is {} bytes, header requires {MO_HEADER_LEN}",
+            bytes.len()
+        )));
+    }
+    let magic_bytes: [u8; 4] = bytes[0..4].try_into().expect("checked length >= 28");
+    let big_endian = if u32::from_le_bytes(magic_bytes) == MO_MAGIC_LE {
+        false
+    } else if u32::from_le_bytes(magic_bytes) == MO_MAGIC_BE {
+        true
+    } else {
+        return Err(I18nError::Syntax(format!(
+            "invalid .mo magic bytes: 0x{:08x}",
+            u32::from_le_bytes(magic_bytes)
+        )));
+    };
+
+    let revision = read_mo_u32(bytes, 4, big_endian)?;
+    let major = revision >> 16;
+    if major > 1 {
+        return Err(I18nError::Syntax(format!(
+            "unsupported .mo revision major version {major}"
+        )));
+    }
+    let num_strings = read_mo_u32(bytes, 8, big_endian)? as usize;
+    if num_strings > max_entries.saturating_add(1) {
+        return Err(I18nError::TooManyEntries { limit: max_entries });
+    }
+    let orig_table_offset = read_mo_u32(bytes, 12, big_endian)? as usize;
+    let trans_table_offset = read_mo_u32(bytes, 16, big_endian)? as usize;
+
+    let table_bytes = num_strings
+        .checked_mul(MO_ENTRY_LEN)
+        .ok_or_else(|| I18nError::Syntax(".mo string table size overflows".to_string()))?;
+    for (label, offset) in [
+        ("original", orig_table_offset),
+        ("translation", trans_table_offset),
+    ] {
+        let end = offset
+            .checked_add(table_bytes)
+            .ok_or_else(|| I18nError::Syntax(format!(".mo {label} table offset overflows")))?;
+        if end > bytes.len() {
+            return Err(I18nError::Syntax(format!(
+                ".mo {label} table ({offset}..{end}) exceeds catalog size {}",
+                bytes.len()
+            )));
+        }
+    }
+
+    let mut pairs = Vec::with_capacity(num_strings);
+    let mut language: Option<String> = None;
+    let mut plural = PluralRule::NotOne;
+    for index in 0..num_strings {
+        let orig = read_mo_string(bytes, orig_table_offset, index, big_endian)?;
+        let trans = read_mo_string(bytes, trans_table_offset, index, big_endian)?;
+        if orig.is_empty() {
+            for line in trans.lines() {
+                let line = line.trim_end_matches('\r');
+                let Some((key, value)) = line.split_once(':') else {
+                    continue;
+                };
+                let key = key.trim();
+                let value = value.trim();
+                if key.eq_ignore_ascii_case("Language") && !value.is_empty() {
+                    language = Some(value.to_string());
+                } else if key.eq_ignore_ascii_case("Plural-Forms") && !value.is_empty() {
+                    plural = plural_rule(value)?;
+                }
+            }
+        } else {
+            pairs.push((orig, trans));
+        }
+    }
+
+    let mut messages: HashMap<String, HashMap<String, Entry>> = HashMap::new();
+    let mut count = 0usize;
+    for (orig, trans) in pairs {
+        let (context, id_part) = match orig.split_once('\x04') {
+            Some((ctx, rest)) => (ctx, rest),
+            None => ("", orig),
+        };
+        let (msgid, is_plural) = match id_part.split_once('\0') {
+            Some((singular, _)) => (singular, true),
+            None => (id_part, false),
+        };
+        if msgid.is_empty() {
+            return Err(I18nError::Message {
+                context: context.to_string(),
+                msgid: msgid.to_string(),
+                reason: "the message id is empty".to_string(),
+            });
+        }
+        count += 1;
+        if count > max_entries {
+            return Err(I18nError::TooManyEntries { limit: max_entries });
+        }
+        let entry = if is_plural {
+            if trans.is_empty() {
+                Entry::Text(String::new())
+            } else {
+                let forms: Vec<String> = trans.split('\0').map(str::to_string).collect();
+                if forms.len() != plural.form_count() {
+                    return Err(I18nError::Message {
+                        context: context.to_string(),
+                        msgid: msgid.to_string(),
+                        reason: format!(
+                            "has {} plural forms but the plural rule needs {}",
+                            forms.len(),
+                            plural.form_count()
+                        ),
+                    });
+                }
+                Entry::Forms(forms)
+            }
+        } else {
+            Entry::Text(trans.to_string())
+        };
+        messages
+            .entry(context.to_string())
+            .or_default()
+            .insert(msgid.to_string(), entry);
+    }
+
+    Ok(Catalog {
+        language,
+        plural,
+        messages,
+    })
+}
+
+fn read_mo_u32(bytes: &[u8], offset: usize, big_endian: bool) -> Result<u32, I18nError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| I18nError::Syntax(".mo integer offset overflows".to_string()))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| I18nError::Syntax(format!(".mo truncated at byte {offset}")))?;
+    let raw: [u8; 4] = slice.try_into().expect("slice length is 4");
+    Ok(if big_endian {
+        u32::from_be_bytes(raw)
+    } else {
+        u32::from_le_bytes(raw)
+    })
+}
+
+fn read_mo_string<'a>(
+    bytes: &'a [u8],
+    table_offset: usize,
+    index: usize,
+    big_endian: bool,
+) -> Result<&'a str, I18nError> {
+    let entry_offset = table_offset
+        .checked_add(index.saturating_mul(MO_ENTRY_LEN))
+        .ok_or_else(|| I18nError::Syntax(".mo entry offset overflows".to_string()))?;
+    let len = read_mo_u32(bytes, entry_offset, big_endian)? as usize;
+    let offset = read_mo_u32(bytes, entry_offset + 4, big_endian)? as usize;
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| I18nError::Syntax(".mo string offset overflows".to_string()))?;
+    let slice = bytes.get(offset..end).ok_or_else(|| {
+        I18nError::Syntax(format!(
+            ".mo string at {offset}..{end} exceeds catalog size {}",
+            bytes.len()
+        ))
+    })?;
+    std::str::from_utf8(slice).map_err(|error| {
+        I18nError::Syntax(format!(
+            ".mo string at byte {offset} is not valid UTF-8: {error}"
+        ))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Bounded process-local catalog cache
+// ---------------------------------------------------------------------------
+
+/// Default maximum number of catalogs retained in the process-local cache.
+pub const DEFAULT_CATALOG_CACHE_CAPACITY: usize = 64;
+/// Default maximum cumulative source byte size retained in the process-local cache.
+pub const DEFAULT_CATALOG_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Cache key identifying a catalog file by its canonical path, modification time, and byte length.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CatalogCacheKey {
+    pub canonical_path: PathBuf,
+    pub modified: Option<SystemTime>,
+    pub len: u64,
+}
+
+impl CatalogCacheKey {
+    /// Builds a cache key from a canonical path and file metadata.
+    pub fn from_metadata(canonical_path: PathBuf, metadata: &std::fs::Metadata) -> Self {
+        Self {
+            canonical_path,
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        }
+    }
+}
+
+/// Snapshot of catalog cache hit/miss/eviction counters and occupancy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CatalogCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub entries: usize,
+    pub bytes: usize,
+}
+
+struct CachedCatalog {
+    catalog: Arc<Catalog>,
+    bytes: usize,
+    last_used: u64,
+}
+
+/// Bounded LRU cache mapping [`CatalogCacheKey`] to parsed [`Catalog`] instances.
+pub struct CatalogCache {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    clock: u64,
+    stats: CatalogCacheStats,
+    entries: HashMap<CatalogCacheKey, CachedCatalog>,
+}
+
+impl Default for CatalogCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CatalogCache {
+    /// Creates a cache with [`DEFAULT_CATALOG_CACHE_CAPACITY`] and
+    /// [`DEFAULT_CATALOG_CACHE_MAX_BYTES`].
+    pub fn new() -> Self {
+        Self::with_limits(
+            DEFAULT_CATALOG_CACHE_CAPACITY,
+            DEFAULT_CATALOG_CACHE_MAX_BYTES,
+        )
+    }
+
+    /// Creates a cache bounded by `max_entries` and `max_bytes`.
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
+            clock: 0,
+            stats: CatalogCacheStats::default(),
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Number of currently cached catalogs.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no catalogs are cached.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns cumulative counters and current occupancy.
+    pub fn stats(&self) -> CatalogCacheStats {
+        CatalogCacheStats {
+            entries: self.entries.len(),
+            bytes: self.total_bytes,
+            ..self.stats
+        }
+    }
+
+    /// Removes all cached catalogs and resets occupancy (preserving counters).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    /// Loads `path` as a JSON or `.mo` catalog, returning a cached [`Arc<Catalog>`] when
+    /// `(canonical_path, mtime, len)` matches.
+    pub fn get_or_load(&mut self, path: &Path) -> Result<Arc<Catalog>, I18nError> {
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|error| I18nError::Io(format!("{}: {error}", path.display())))?;
+        let pre_meta = std::fs::metadata(&canonical)
+            .map_err(|error| I18nError::Io(format!("{}: {error}", canonical.display())))?;
+        let lookup_key = CatalogCacheKey::from_metadata(canonical.clone(), &pre_meta);
+        if let Some(entry) = self.entries.get_mut(&lookup_key) {
+            self.clock = self.clock.wrapping_add(1);
+            entry.last_used = self.clock;
+            self.stats.hits += 1;
+            return Ok(Arc::clone(&entry.catalog));
+        }
+
+        self.stats.misses += 1;
+        let (catalog, stored_key, byte_len) = read_and_parse_catalog(&canonical)?;
+        let catalog = Arc::new(catalog);
+
+        // Drop stale versions for the same canonical path before inserting the new one.
+        let stale_keys: Vec<CatalogCacheKey> = self
+            .entries
+            .keys()
+            .filter(|key| key.canonical_path == canonical && **key != stored_key)
+            .cloned()
+            .collect();
+        for stale in stale_keys {
+            if let Some(removed) = self.entries.remove(&stale) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+
+        if self.max_entries == 0 || byte_len > self.max_bytes {
+            return Ok(catalog);
+        }
+
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(byte_len) > self.max_bytes
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                self.stats.evictions += 1;
+            }
+        }
+
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
+        self.entries.insert(
+            stored_key,
+            CachedCatalog {
+                catalog: Arc::clone(&catalog),
+                bytes: byte_len,
+                last_used: self.clock,
+            },
+        );
+        Ok(catalog)
+    }
+}
+
+fn read_and_parse_catalog(
+    canonical: &Path,
+) -> Result<(Catalog, CatalogCacheKey, usize), I18nError> {
+    let file = File::open(canonical)
+        .map_err(|error| I18nError::Io(format!("{}: {error}", canonical.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| I18nError::Io(format!("{}: {error}", canonical.display())))?;
+    let key = CatalogCacheKey::from_metadata(canonical.to_path_buf(), &meta);
+    let limit = MAX_CATALOG_BYTES;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| I18nError::Io(format!("{}: {error}", canonical.display())))?;
+    if bytes.len() > limit {
+        return Err(I18nError::TooLarge {
+            bytes: bytes.len(),
+            limit,
+        });
+    }
+    let is_mo = canonical
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mo"));
+    let catalog = if is_mo {
+        parse_mo_catalog(&bytes)?
+    } else {
+        let source = String::from_utf8(bytes)
+            .map_err(|error| I18nError::Syntax(format!("catalog is not valid UTF-8: {error}")))?;
+        let parsed = parse_catalog(&source)?;
+        return Ok((parsed, key, source.len()));
+    };
+    Ok((catalog, key, bytes.len()))
+}
+
+fn global_catalog_cache() -> &'static Mutex<CatalogCache> {
+    static CACHE: OnceLock<Mutex<CatalogCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CatalogCache::new()))
+}
+
+/// Loads a catalog through the bounded process-local cache keyed by
+/// `(canonical_path, mtime, len)`.
+pub fn load_catalog_cached(path: &Path) -> Result<Arc<Catalog>, I18nError> {
+    let mut cache = global_catalog_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.get_or_load(path)
+}
+
+/// Returns current stats from the process-local catalog cache.
+pub fn catalog_cache_stats() -> CatalogCacheStats {
+    let cache = global_catalog_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.stats()
+}
+
+/// Clears all entries from the process-local catalog cache.
+pub fn clear_catalog_cache() {
+    let mut cache = global_catalog_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Catalog key-coverage validation
+// ---------------------------------------------------------------------------
+
+/// Summary of differences between a reference catalog and a target translation catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CoverageReport {
+    /// Keys present in `reference` but absent from `target`.
+    pub missing: Vec<(String, String)>,
+    /// Keys present in both catalogs where `target` has an empty translation string or form.
+    pub untranslated: Vec<(String, String)>,
+    /// Keys present in `target` but absent from `reference`.
+    pub extra: Vec<(String, String)>,
+    /// Keys whose singular/plural shape differs between `reference` and `target`.
+    pub plural_mismatch: Vec<(String, String)>,
+}
+
+impl CoverageReport {
+    /// Returns `true` when every reference key is present, translated, and matches plural shape.
+    pub fn is_complete(&self) -> bool {
+        self.missing.is_empty() && self.untranslated.is_empty() && self.plural_mismatch.is_empty()
+    }
+}
+
+/// Validates that `target` covers every `(context, msgid)` key in `reference`, reporting
+/// missing keys, empty translations, plural-shape mismatches, and extra keys.
+pub fn validate_catalog_coverage(reference: &Catalog, target: &Catalog) -> CoverageReport {
+    let mut report = CoverageReport::default();
+    let ref_keys: BTreeSet<(&str, &str)> = reference.keys().into_iter().collect();
+    let target_keys: BTreeSet<(&str, &str)> = target.keys().into_iter().collect();
+
+    for &(context, msgid) in &ref_keys {
+        match target.is_plural(context, msgid) {
+            None => report
+                .missing
+                .push((context.to_string(), msgid.to_string())),
+            Some(target_plural) => {
+                if reference.is_plural(context, msgid) != Some(target_plural) {
+                    report
+                        .plural_mismatch
+                        .push((context.to_string(), msgid.to_string()));
+                } else if !target.is_translated(context, msgid) {
+                    report
+                        .untranslated
+                        .push((context.to_string(), msgid.to_string()));
+                }
+            }
+        }
+    }
+
+    for &(context, msgid) in &target_keys {
+        if !ref_keys.contains(&(context, msgid)) {
+            report.extra.push((context.to_string(), msgid.to_string()));
+        }
+    }
+
+    report
+}
+
+/// Returns every required `(context, msgid)` key that is missing from `catalog`.
+pub fn find_missing_keys<'a>(
+    catalog: &Catalog,
+    required: &[(&'a str, &'a str)],
+) -> Vec<(&'a str, &'a str)> {
+    required
+        .iter()
+        .copied()
+        .filter(|&(context, msgid)| !catalog.contains_key(context, msgid))
+        .collect()
 }
 
 #[cfg(test)]

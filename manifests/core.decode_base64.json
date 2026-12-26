@@ -1,13 +1,13 @@
 {
   "name": "decode.base64",
-  "description": "Decodes RFC 4648 base64 text to UTF-8, with options for the URL-safe alphabet and inputs that omit padding.",
+  "description": "Decodes RFC 4648 base64 text to UTF-8 text (default), a raw byte array, standard base64, or lowercase hex, with options for the URL-safe alphabet and inputs that omit padding.",
   "binary": "@execute-applet",
   "accepts_stdin": false,
   "parameters": {
     "text": {
       "type": "string",
       "required": true,
-      "description": "Base64-encoded text to decode; decoded bytes must be valid UTF-8."
+      "description": "Base64-encoded text to decode; decoded bytes must be valid UTF-8 when output_encoding is \"utf8\" (the default)."
     },
     "url_safe": {
       "type": "boolean",
@@ -16,6 +16,16 @@
     "padding": {
       "type": "boolean",
       "description": "Set false to accept unpadded input and restore omitted padding; omitted means padding is required."
+    },
+    "output_encoding": {
+      "type": "string",
+      "enum": [
+        "utf8",
+        "bytes",
+        "base64",
+        "hex"
+      ],
+      "description": "Output format: \"utf8\" (default string), \"bytes\" (array of integers 0..=255), \"base64\" (canonical standard base64 string), or \"hex\" (lowercase hexadecimal string)."
     }
   },
   "arguments": [
@@ -60,6 +70,18 @@
         "padding": {
           "schema": {
             "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "output_encoding": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "utf8",
+              "bytes",
+              "base64",
+              "hex"
+            ]
           },
           "delivery": "single"
         }

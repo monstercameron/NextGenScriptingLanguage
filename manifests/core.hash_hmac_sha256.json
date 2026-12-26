@@ -1,0 +1,154 @@
+{
+  "name": "hash.hmac_sha256",
+  "description": "Computes the RFC 2104 lowercase HMAC-SHA256 authentication code of text, a regular file streamed in fixed-size chunks, or input-stream bytes using a UTF-8 or hexadecimal key, returning 64 hexadecimal characters.",
+  "binary": "@execute-applet",
+  "accepts_stdin": true,
+  "parameters": {
+    "key": {
+      "type": "string",
+      "required": false,
+      "description": "UTF-8 HMAC key; supply exactly one of key or key_hex."
+    },
+    "key_hex": {
+      "type": "string",
+      "required": false,
+      "description": "Even-length hexadecimal HMAC key; supply exactly one of key or key_hex."
+    },
+    "text": {
+      "type": "string",
+      "required": false,
+      "description": "Optional text to authenticate; mutually exclusive with path. When both are omitted, the applet reads bytes from its input stream."
+    },
+    "path": {
+      "type": "path",
+      "required": false,
+      "description": "Optional path to a regular file to stream and authenticate in 64 KiB chunks; mutually exclusive with text."
+    }
+  },
+  "parameter_alternatives": [
+    {
+      "message": "hash.hmac_sha256 requires exactly one of key or key_hex",
+      "any_of": [
+        [
+          {
+            "test": "present",
+            "parameter": "key"
+          },
+          {
+            "test": "absent",
+            "parameter": "key_hex"
+          }
+        ],
+        [
+          {
+            "test": "absent",
+            "parameter": "key"
+          },
+          {
+            "test": "present",
+            "parameter": "key_hex"
+          }
+        ]
+      ]
+    },
+    {
+      "message": "hash.hmac_sha256 accepts at most one of text or path",
+      "any_of": [
+        [
+          {
+            "test": "absent",
+            "parameter": "text"
+          }
+        ],
+        [
+          {
+            "test": "absent",
+            "parameter": "path"
+          }
+        ]
+      ]
+    }
+  ],
+  "arguments": [
+    {
+      "literal": "hash.hmac_sha256"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "encoding": "json",
+      "type": "text"
+    },
+    "capabilities": [
+      "hash.compute",
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "key": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "key_hex": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "text": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "stdin": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single",
+          "encoding": "raw"
+        }
+      },
+      "outputs": {
+        "value": {
+          "delivery": "single",
+          "schema": {
+            "type": "text"
+          }
+        }
+      }
+    }
+  },
+  "phrases": [
+    "hash hmac sha256",
+    "hmac sha256"
+  ],
+  "examples": [
+    {
+      "program": "run hash.hmac_sha256 with key \"Jefe\" and text \"what do ya want for nothing?\" as mac",
+      "expected_output": "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    }
+  ]
+}

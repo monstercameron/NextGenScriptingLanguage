@@ -1,39 +1,69 @@
 use super::{
-    checkpoint_work, invalid, optional_bool, required_string, AppletError, ExecutionContext,
+    checkpoint_work, invalid, io_error, optional_bool, optional_string, required_string,
+    AppletError, ExecutionContext,
 };
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256, Sha512};
+use std::io::Read;
+use std::path::Path;
 
 /// Chunk between budget checks so hashing or recoding a large input stops
 /// promptly on cancellation or deadline. Each chunk is plain CPU work; no
 /// helper thread is spawned.
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
+const HMAC_BLOCK_BYTES: usize = 64;
 
+#[cfg(test)]
 pub(super) fn run(
     operation: &str,
     args: &Map<String, Value>,
     input: &[u8],
     context: &ExecutionContext<'_>,
 ) -> Result<Value, AppletError> {
-    context.checkpoint()?;
-    let bytes = match args.get("text") {
-        Some(Value::String(text)) => text.as_bytes(),
-        Some(_) => return Err(invalid("args.text must be a string")),
-        None => input,
+    let cwd = if args.contains_key("path") {
+        std::env::current_dir()
+            .map_err(|error| io_error(error, "getting the process working directory"))?
+    } else {
+        std::path::PathBuf::new()
     };
+    run_in_cwd(operation, args, input, &cwd, context)
+}
+
+pub(super) fn run_in_cwd(
+    operation: &str,
+    args: &Map<String, Value>,
+    input: &[u8],
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
     match operation {
-        "hash.sha256" => Ok(Value::String(hex(&digest_sha256(bytes, context)?))),
-        "hash.sha512" => Ok(Value::String(hex(&digest_sha512(bytes, context)?))),
-        "encode.hex" => Ok(Value::String(hex_chunked(bytes, context)?)),
-        "decode.hex" => Ok(Value::String(
-            String::from_utf8(decode_hex_with_context(
-                required_string(args, "text")?,
-                context,
-            )?)
-            .map_err(|_| invalid("hex input is not UTF-8"))?,
-        )),
+        "hash.sha256" => {
+            let digest = match hash_source(args, input)? {
+                HashSource::Bytes(bytes) => digest_sha256(bytes, context)?,
+                HashSource::Path(path) => stream_sha256(path, cwd, context)?,
+            };
+            Ok(Value::String(hex(&digest)))
+        }
+        "hash.sha512" => {
+            let digest = match hash_source(args, input)? {
+                HashSource::Bytes(bytes) => digest_sha512(bytes, context)?,
+                HashSource::Path(path) => stream_sha512(path, cwd, context)?,
+            };
+            Ok(Value::String(hex(&digest)))
+        }
+        "hash.hmac_sha256" => hmac_sha256(args, input, cwd, context),
+        "encode.hex" => Ok(Value::String(hex_chunked(
+            inline_bytes(args, input)?,
+            context,
+        )?)),
+        "decode.hex" => {
+            let output_encoding = parse_output_encoding(args)?;
+            let decoded = decode_hex_with_context(required_string(args, "text")?, context)?;
+            encode_decoded(decoded, output_encoding, "hex input is not UTF-8", context)
+        }
         "encode.base64" => {
-            let mut encoded = base64(bytes, context)?;
+            let mut encoded = base64(inline_bytes(args, input)?, context)?;
             if optional_bool(args, "url_safe", false)? {
                 encoded = encoded.replace('+', "-").replace('/', "_");
             }
@@ -45,12 +75,14 @@ pub(super) fn run(
         "decode.base64" => {
             let text = required_string(args, "text")?;
             let url_safe = optional_bool(args, "url_safe", false)?;
+            let padding = optional_bool(args, "padding", true)?;
+            let output_encoding = parse_output_encoding(args)?;
             let mut normalized = if url_safe {
                 text.replace('-', "+").replace('_', "/")
             } else {
                 text.to_owned()
             };
-            if !optional_bool(args, "padding", true)? {
+            if !padding {
                 if normalized.len() % 4 == 1 {
                     return Err(invalid("base64 input has an impossible unpadded length"));
                 }
@@ -58,14 +90,20 @@ pub(super) fn run(
                     normalized.push('=');
                 }
             }
-            Ok(Value::String(
-                String::from_utf8(decode_base64(&normalized, context)?)
-                    .map_err(|_| invalid("base64 input is not UTF-8"))?,
-            ))
+            let decoded = decode_base64(&normalized, context)?;
+            encode_decoded(
+                decoded,
+                output_encoding,
+                "base64 input is not UTF-8",
+                context,
+            )
         }
-        "encode.url" | "encode.form" => {
-            Ok(Value::String(url_encode(operation, args, bytes, context)?))
-        }
+        "encode.url" | "encode.form" => Ok(Value::String(url_encode(
+            operation,
+            args,
+            inline_bytes(args, input)?,
+            context,
+        )?)),
         "decode.url" => Ok(Value::String(url_decode(
             required_string(args, "text")?,
             optional_bool(args, "form", false)?,
@@ -73,6 +111,189 @@ pub(super) fn run(
         )?)),
         _ => Err(invalid("unsupported hash or encoding operation")),
     }
+}
+
+pub(super) fn hmac_sha256(
+    args: &Map<String, Value>,
+    input: &[u8],
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let key = resolve_hmac_key(args, context)?;
+    let digest = match hash_source(args, input)? {
+        HashSource::Bytes(bytes) => digest_hmac_sha256(&key, bytes, context)?,
+        HashSource::Path(path) => stream_hmac_sha256(&key, path, cwd, context)?,
+    };
+    Ok(Value::String(hex(&digest)))
+}
+
+#[cfg(test)]
+pub(super) fn compute_hmac_sha256(key: &[u8], data: &[u8]) -> String {
+    let mut hmac = HmacSha256::new(key);
+    hmac.update(data);
+    hex(&hmac.finalize())
+}
+
+enum HashSource<'a> {
+    Bytes(&'a [u8]),
+    Path(&'a str),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputEncoding {
+    Utf8,
+    Bytes,
+    Base64,
+    Hex,
+}
+
+fn inline_bytes<'a>(
+    args: &'a Map<String, Value>,
+    input: &'a [u8],
+) -> Result<&'a [u8], AppletError> {
+    match args.get("text") {
+        Some(Value::String(text)) => Ok(text.as_bytes()),
+        Some(_) => Err(invalid("args.text must be a string")),
+        None => Ok(input),
+    }
+}
+
+fn hash_source<'a>(
+    args: &'a Map<String, Value>,
+    input: &'a [u8],
+) -> Result<HashSource<'a>, AppletError> {
+    let has_text = args.contains_key("text");
+    let has_path = args.contains_key("path");
+    if has_text && has_path {
+        return Err(invalid("args.text and args.path are mutually exclusive"));
+    }
+    if let Some(value) = args.get("path") {
+        let path = value
+            .as_str()
+            .ok_or_else(|| invalid("args.path must be a string"))?;
+        if path.is_empty() || path.contains('\0') {
+            return Err(invalid("args.path must be nonempty and contain no NUL"));
+        }
+        return Ok(HashSource::Path(path));
+    }
+    Ok(HashSource::Bytes(inline_bytes(args, input)?))
+}
+
+fn resolve_hmac_key(
+    args: &Map<String, Value>,
+    context: &ExecutionContext<'_>,
+) -> Result<Vec<u8>, AppletError> {
+    match (args.get("key"), args.get("key_hex")) {
+        (Some(_), Some(_)) => Err(invalid("args.key and args.key_hex are mutually exclusive")),
+        (None, None) => Err(invalid(
+            "hash.hmac_sha256 requires args.key or args.key_hex",
+        )),
+        (Some(Value::String(text)), None) => Ok(text.as_bytes().to_vec()),
+        (Some(_), None) => Err(invalid("args.key must be a string")),
+        (None, Some(Value::String(hex_key))) => decode_hex_with_context(hex_key, context),
+        (None, Some(_)) => Err(invalid("args.key_hex must be a string")),
+    }
+}
+
+fn parse_output_encoding(args: &Map<String, Value>) -> Result<OutputEncoding, AppletError> {
+    match optional_string(args, "output_encoding", "utf8")? {
+        "utf8" => Ok(OutputEncoding::Utf8),
+        "bytes" => Ok(OutputEncoding::Bytes),
+        "base64" => Ok(OutputEncoding::Base64),
+        "hex" => Ok(OutputEncoding::Hex),
+        _ => Err(invalid(
+            "args.output_encoding must be one of \"utf8\", \"bytes\", \"base64\", or \"hex\"",
+        )),
+    }
+}
+
+fn encode_decoded(
+    decoded: Vec<u8>,
+    encoding: OutputEncoding,
+    utf8_error: &str,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    match encoding {
+        OutputEncoding::Utf8 => Ok(Value::String(
+            String::from_utf8(decoded).map_err(|_| invalid(utf8_error))?,
+        )),
+        OutputEncoding::Bytes => {
+            let mut out = Vec::with_capacity(decoded.len());
+            for (index, byte) in decoded.into_iter().enumerate() {
+                out.push(Value::from(byte));
+                checkpoint_work(context, index)?;
+            }
+            context.checkpoint()?;
+            Ok(Value::Array(out))
+        }
+        OutputEncoding::Base64 => Ok(Value::String(base64(&decoded, context)?)),
+        OutputEncoding::Hex => Ok(Value::String(hex_chunked(&decoded, context)?)),
+    }
+}
+
+/// RFC 2104 HMAC-SHA256 built directly on `sha2::Sha256`.
+struct HmacSha256 {
+    inner: Sha256,
+    outer_pad: [u8; HMAC_BLOCK_BYTES],
+}
+
+impl HmacSha256 {
+    fn new(key: &[u8]) -> Self {
+        let mut block = [0u8; HMAC_BLOCK_BYTES];
+        if key.len() > HMAC_BLOCK_BYTES {
+            let digest = Sha256::digest(key);
+            block[..digest.len()].copy_from_slice(&digest);
+        } else {
+            block[..key.len()].copy_from_slice(key);
+        }
+        let mut inner_pad = [0u8; HMAC_BLOCK_BYTES];
+        let mut outer_pad = [0u8; HMAC_BLOCK_BYTES];
+        for i in 0..HMAC_BLOCK_BYTES {
+            inner_pad[i] = block[i] ^ 0x36;
+            outer_pad[i] = block[i] ^ 0x5c;
+        }
+        let mut inner = Sha256::new();
+        inner.update(inner_pad);
+        Self { inner, outer_pad }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.inner.update(bytes);
+    }
+
+    fn finalize(self) -> [u8; 32] {
+        let inner_digest = self.inner.finalize();
+        let mut outer = Sha256::new();
+        outer.update(self.outer_pad);
+        outer.update(inner_digest);
+        outer.finalize().into()
+    }
+}
+
+fn stream_file_chunks(
+    path: &str,
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+    mut update: impl FnMut(&[u8]),
+) -> Result<(), AppletError> {
+    let resolved = super::filesystem::resolve_path(path, cwd);
+    let mut file = super::open_regular_input(&resolved, &resolved, false, context)?;
+    let mut buffer = vec![0u8; HASH_CHUNK_BYTES];
+    loop {
+        context.checkpoint()?;
+        let count = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(io_error(error, format!("reading {}", resolved.display())));
+            }
+        };
+        update(&buffer[..count]);
+    }
+    context.checkpoint()?;
+    Ok(())
 }
 
 fn digest_sha256(bytes: &[u8], context: &ExecutionContext<'_>) -> Result<[u8; 32], AppletError> {
@@ -84,6 +305,16 @@ fn digest_sha256(bytes: &[u8], context: &ExecutionContext<'_>) -> Result<[u8; 32
     Ok(hasher.finalize().into())
 }
 
+fn stream_sha256(
+    path: &str,
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<[u8; 32], AppletError> {
+    let mut hasher = Sha256::new();
+    stream_file_chunks(path, cwd, context, |chunk| hasher.update(chunk))?;
+    Ok(hasher.finalize().into())
+}
+
 fn digest_sha512(bytes: &[u8], context: &ExecutionContext<'_>) -> Result<[u8; 64], AppletError> {
     let mut hasher = Sha512::new();
     for chunk in bytes.chunks(HASH_CHUNK_BYTES) {
@@ -91,6 +322,40 @@ fn digest_sha512(bytes: &[u8], context: &ExecutionContext<'_>) -> Result<[u8; 64
         context.checkpoint()?;
     }
     Ok(hasher.finalize().into())
+}
+
+fn stream_sha512(
+    path: &str,
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<[u8; 64], AppletError> {
+    let mut hasher = Sha512::new();
+    stream_file_chunks(path, cwd, context, |chunk| hasher.update(chunk))?;
+    Ok(hasher.finalize().into())
+}
+
+fn digest_hmac_sha256(
+    key: &[u8],
+    bytes: &[u8],
+    context: &ExecutionContext<'_>,
+) -> Result<[u8; 32], AppletError> {
+    let mut hmac = HmacSha256::new(key);
+    for chunk in bytes.chunks(HASH_CHUNK_BYTES) {
+        hmac.update(chunk);
+        context.checkpoint()?;
+    }
+    Ok(hmac.finalize())
+}
+
+fn stream_hmac_sha256(
+    key: &[u8],
+    path: &str,
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<[u8; 32], AppletError> {
+    let mut hmac = HmacSha256::new(key);
+    stream_file_chunks(path, cwd, context, |chunk| hmac.update(chunk))?;
+    Ok(hmac.finalize())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -381,6 +646,163 @@ mod tests {
         assert!(run(
             "decode.hex",
             &Map::from_iter([("text".into(), Value::String("0g".into()))]),
+            b"",
+            &context,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rfc4231_hmac_sha256_vectors_and_boundaries() {
+        let context = unrestricted();
+        let cwd = Path::new(".");
+
+        assert_eq!(
+            compute_hmac_sha256(&[0x0b; 20], b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        assert_eq!(
+            compute_hmac_sha256(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(
+            compute_hmac_sha256(&[0xaa; 20], &[0xdd; 50]),
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        );
+        assert_eq!(
+            compute_hmac_sha256(
+                &[
+                    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+                    0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+                ],
+                &[0xcd; 50],
+            ),
+            "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
+        );
+        assert_eq!(
+            compute_hmac_sha256(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First",
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+        assert_eq!(
+            compute_hmac_sha256(
+                &[0xaa; 131],
+                b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.",
+            ),
+            "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+        );
+        assert_eq!(
+            compute_hmac_sha256(b"", b""),
+            "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+        );
+        assert_eq!(
+            compute_hmac_sha256(&[0x55; 64], b"exact block"),
+            "24f157eb234f16eb3d3a462648728c92dc639f33e0a309b229343c231445531a"
+        );
+        assert_eq!(
+            compute_hmac_sha256(&[0x55; 65], b"over block"),
+            "ff79e630e8253a3219113b6b0eff7cc3bec876063451b72f6d0c580c866db8c3"
+        );
+
+        let args = Map::from_iter([
+            ("key".into(), Value::String("secret-key".into())),
+            ("text".into(), Value::String("hello world".into())),
+        ]);
+        assert_eq!(
+            hmac_sha256(&args, b"", cwd, &context).unwrap(),
+            "095d5a21fe6d0646db223fdf3de6436bb8dfb2fab0b51677ecf6441fcf5f2a67"
+        );
+
+        let hex_key_args = Map::from_iter([(
+            "key_hex".into(),
+            Value::String("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b".into()),
+        )]);
+        assert_eq!(
+            run_in_cwd(
+                "hash.hmac_sha256",
+                &hex_key_args,
+                b"Hi There",
+                cwd,
+                &context
+            )
+            .unwrap(),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
+
+    #[test]
+    fn raw_bytes_decode_preserves_binary_payloads_and_utf8_default() {
+        let context = unrestricted();
+        let bytes = [0x00u8, 0x01, 0x7f, 0x80, 0xfe, 0xff];
+        let expected_bytes = Value::Array(bytes.iter().map(|&b| Value::from(b)).collect());
+
+        assert_eq!(
+            run(
+                "decode.hex",
+                &Map::from_iter([
+                    ("text".into(), Value::String("00017f80feff".into())),
+                    ("output_encoding".into(), Value::String("bytes".into())),
+                ]),
+                b"",
+                &context,
+            )
+            .unwrap(),
+            expected_bytes
+        );
+        assert_eq!(
+            run(
+                "decode.base64",
+                &Map::from_iter([
+                    ("text".into(), Value::String("AAF/gP7/".into())),
+                    ("output_encoding".into(), Value::String("bytes".into())),
+                ]),
+                b"",
+                &context,
+            )
+            .unwrap(),
+            expected_bytes
+        );
+        assert_eq!(
+            run(
+                "decode.base64",
+                &Map::from_iter([
+                    ("text".into(), Value::String("AAF_gP7_".into())),
+                    ("url_safe".into(), Value::Bool(true)),
+                    ("padding".into(), Value::Bool(false)),
+                    ("output_encoding".into(), Value::String("hex".into())),
+                ]),
+                b"",
+                &context,
+            )
+            .unwrap(),
+            "00017f80feff"
+        );
+        assert_eq!(
+            run(
+                "decode.hex",
+                &Map::from_iter([
+                    ("text".into(), Value::String("00017f80feff".into())),
+                    ("output_encoding".into(), Value::String("base64".into())),
+                ]),
+                b"",
+                &context,
+            )
+            .unwrap(),
+            "AAF/gP7/"
+        );
+
+        assert!(run(
+            "decode.hex",
+            &Map::from_iter([("text".into(), Value::String("ff".into()))]),
+            b"",
+            &context,
+        )
+        .is_err());
+        assert!(run(
+            "decode.base64",
+            &Map::from_iter([("text".into(), Value::String("/w==".into()))]),
             b"",
             &context,
         )

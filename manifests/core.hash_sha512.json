@@ -1,15 +1,39 @@
 {
   "name": "hash.sha512",
-  "description": "Computes the lowercase SHA-512 digest of text or input-stream bytes and returns 128 hexadecimal characters.",
+  "description": "Computes the lowercase SHA-512 digest of text, a regular file streamed in fixed-size chunks, or input-stream bytes and returns 128 hexadecimal characters.",
   "binary": "@execute-applet",
   "accepts_stdin": true,
   "parameters": {
     "text": {
       "type": "string",
       "required": false,
-      "description": "Optional text to hash; when omitted, the applet hashes bytes from its input stream."
+      "description": "Optional text to hash; mutually exclusive with path. When both are omitted, the applet hashes bytes from its input stream."
+    },
+    "path": {
+      "type": "path",
+      "required": false,
+      "description": "Optional path to a regular file to stream and hash in 64 KiB chunks; mutually exclusive with text."
     }
   },
+  "parameter_alternatives": [
+    {
+      "message": "hash.sha512 accepts at most one of text or path",
+      "any_of": [
+        [
+          {
+            "test": "absent",
+            "parameter": "text"
+          }
+        ],
+        [
+          {
+            "test": "absent",
+            "parameter": "path"
+          }
+        ]
+      ]
+    }
+  ],
   "arguments": [
     {
       "literal": "hash.sha512"
@@ -32,14 +56,23 @@
       "type": "text"
     },
     "capabilities": [
-      "hash.compute"
+      "hash.compute",
+      "filesystem.read"
     ],
-    "effects": [],
+    "effects": [
+      "filesystem.read"
+    ],
     "ports": {
       "inputs": {
         "text": {
           "schema": {
             "type": "text"
+          },
+          "delivery": "single"
+        },
+        "path": {
+          "schema": {
+            "type": "path"
           },
           "delivery": "single"
         },

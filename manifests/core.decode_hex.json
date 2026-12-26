@@ -1,13 +1,23 @@
 {
   "name": "decode.hex",
-  "description": "Decodes an even-length hexadecimal byte string and returns the decoded bytes as UTF-8 text.",
+  "description": "Decodes an even-length hexadecimal byte string to UTF-8 text (default), a raw byte array, standard base64, or lowercase hex.",
   "binary": "@execute-applet",
   "accepts_stdin": false,
   "parameters": {
     "text": {
       "type": "string",
       "required": true,
-      "description": "Hexadecimal byte pairs to decode; the decoded bytes must form valid UTF-8."
+      "description": "Hexadecimal byte pairs to decode; decoded bytes must form valid UTF-8 when output_encoding is \"utf8\" (the default)."
+    },
+    "output_encoding": {
+      "type": "string",
+      "enum": [
+        "utf8",
+        "bytes",
+        "base64",
+        "hex"
+      ],
+      "description": "Output format: \"utf8\" (default string), \"bytes\" (array of integers 0..=255), \"base64\" (canonical standard base64 string), or \"hex\" (lowercase hexadecimal string)."
     }
   },
   "arguments": [
@@ -40,6 +50,18 @@
         "text": {
           "schema": {
             "type": "text"
+          },
+          "delivery": "single"
+        },
+        "output_encoding": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "utf8",
+              "bytes",
+              "base64",
+              "hex"
+            ]
           },
           "delivery": "single"
         }

@@ -2,7 +2,10 @@
 use super::checkpoint::{CheckpointOptions, EmissionDeliveryState, Journal};
 use super::resume;
 use super::*;
-use crate::schedule::{advance_cron_minute, read_cron_progress, write_cron_progress, CronSchedule};
+use crate::schedule::{
+    advance_cron_minute, compute_due_runs, next_cron_match_after, read_cron_progress,
+    refuse_if_symlink, CronSchedule, MissedRunPolicy, ScheduleState,
+};
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use std::collections::{BTreeSet, VecDeque};
 #[cfg(unix)]
@@ -174,18 +177,60 @@ fn queue_cron_ticks(
     Ok(())
 }
 
-/// Save cron progress only when the minute changes, so the file is rewritten
-/// about once a minute rather than on every poll.
-fn save_cron_progress(
+fn missed_run_policy(policy: MissedTickPolicy) -> MissedRunPolicy {
+    match policy {
+        MissedTickPolicy::Skip => MissedRunPolicy::Skip,
+        MissedTickPolicy::Coalesce => MissedRunPolicy::RunOnce,
+        MissedTickPolicy::CatchUp { max_runs } => MissedRunPolicy::CatchUp { max_runs },
+    }
+}
+
+/// Load durable schedule state for `spec`. Symlinks and non-regular targets
+/// always return `Err`; missing, corrupt, or foreign-spec files return `Ok(None)`
+/// so services preserve the `--schedule-state` contract of starting fresh.
+fn load_durable_schedule_state(path: &Path, spec: &str) -> Result<Option<ScheduleState>> {
+    refuse_if_symlink(path)?;
+    match ScheduleState::load_optional(path) {
+        Ok(Some(state)) if state.matches_spec(spec) => Ok(Some(state)),
+        Ok(_) => Ok(None),
+        Err(_) => {
+            // Re-check symlink/non-regular refusal so load errors from corrupt
+            // JSON fall back cleanly without ever ignoring a symlink target.
+            refuse_if_symlink(path)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Save durable cron state atomically. When `fired_minute` is `Some`, advances
+/// `last_fired_epoch_secs` and increments `total_runs`; otherwise updates only
+/// `next_due_epoch_secs` (and lowers `last_fired_epoch_secs` on a backward clock
+/// step so a restart does not stall on the old future timestamp).
+fn save_cron_state(
     path: &Path,
-    expression: &str,
+    schedule: &CronSchedule,
+    state: &mut ScheduleState,
     minute: i64,
+    fired_minute: Option<i64>,
     saved_minute: &mut Option<i64>,
 ) -> Result<()> {
-    if *saved_minute == Some(minute) {
+    if fired_minute.is_none() && *saved_minute == Some(minute) {
         return Ok(());
     }
-    write_cron_progress(path, expression, minute)?;
+    let next_due = next_cron_match_after(schedule, minute, None);
+    if let Some(tick_minute) = fired_minute {
+        state.record_run(tick_minute.saturating_mul(60), next_due);
+    } else {
+        let observed_secs = minute.saturating_mul(60);
+        if state
+            .last_fired_epoch_secs
+            .is_some_and(|lf| observed_secs < lf)
+        {
+            state.last_fired_epoch_secs = Some(observed_secs);
+        }
+        state.next_due_epoch_secs = next_due;
+    }
+    state.save_atomic(path)?;
     *saved_minute = Some(minute);
     Ok(())
 }
@@ -545,7 +590,10 @@ fn wait_until(deadline: Instant, signals: &Signals) -> Result<()> {
         if now >= deadline {
             return Ok(());
         }
-        let remaining = deadline - now;
+        let effective_deadline = signals
+            .deadline
+            .map_or(deadline, |run_deadline| deadline.min(run_deadline));
+        let remaining = effective_deadline.saturating_duration_since(now);
         #[cfg(unix)]
         if !signals.cancel_wakes.is_empty() {
             let wait = if signals.unnotified_cancellation {
@@ -1591,20 +1639,76 @@ fn run_service_with_signals(
             if interval.is_zero() {
                 bail!("interval must be greater than zero");
             }
-            let mut next_due = Instant::now()
-                .checked_add(interval)
-                .ok_or_else(|| anyhow!("interval deadline is out of range"))?;
-            let mut pending_runs = 0usize;
+            if let Some(path) = schedule_state {
+                refuse_if_symlink(path)?;
+            }
+            let durable_interval_secs =
+                (*interval_ms >= 1000 && *interval_ms % 1000 == 0).then_some(*interval_ms / 1000);
+            let mut interval_state: Option<(
+                String,
+                ScheduleState,
+                VecDeque<i64>,
+                Option<i64>,
+                u64,
+            )> = if let (Some(path), Some(secs)) = (schedule_state, durable_interval_secs) {
+                let spec = format!("every:{secs}s");
+                let loaded = load_durable_schedule_state(path, &spec)?
+                    .unwrap_or_else(|| ScheduleState::new(spec.as_str()));
+                let now_secs = Local::now().timestamp();
+                let due = compute_due_runs(
+                    &spec,
+                    &loaded,
+                    now_secs,
+                    missed_run_policy(schedule_options.missed_ticks),
+                )?;
+                let pending_due: VecDeque<i64> = due.runs_to_fire.into_iter().collect();
+                let state_to_keep = if pending_due.is_empty() {
+                    due.next_state.save_atomic(path)?;
+                    due.next_state
+                } else {
+                    loaded
+                };
+                Some((
+                    spec,
+                    state_to_keep,
+                    pending_due,
+                    due.next_due_epoch_secs,
+                    due.missed_count,
+                ))
+            } else {
+                None
+            };
+            let mut next_due =
+                if let Some((_, _, _, Some(next_due_secs), _)) = interval_state.as_ref() {
+                    let wait_secs = next_due_secs
+                        .saturating_sub(Local::now().timestamp())
+                        .max(0) as u64;
+                    Instant::now()
+                        .checked_add(Duration::from_secs(wait_secs))
+                        .ok_or_else(|| anyhow!("interval deadline is out of range"))?
+                } else {
+                    Instant::now()
+                        .checked_add(interval)
+                        .ok_or_else(|| anyhow!("interval deadline is out of range"))?
+                };
+            let mut pending_runs = interval_state
+                .as_ref()
+                .map_or(0usize, |(_, _, pending_due, _, _)| pending_due.len());
             loop {
+                let mut scheduled_epoch_secs = None;
                 let scheduled_due = if pending_runs == 0 {
                     wait_until(next_due, &signals)?;
                     let scheduled_due = next_due;
+                    scheduled_epoch_secs = Some(Local::now().timestamp());
                     next_due = next_due
                         .checked_add(interval)
                         .ok_or_else(|| anyhow!("interval deadline is out of range"))?;
                     Some(scheduled_due)
                 } else {
                     pending_runs -= 1;
+                    if let Some((_, _, pending_due, _, _)) = interval_state.as_mut() {
+                        scheduled_epoch_secs = pending_due.pop_front();
+                    }
                     stopped(&signals)?;
                     None
                 };
@@ -1630,6 +1734,32 @@ fn run_service_with_signals(
                     supervision,
                     health,
                 )?;
+                if let (
+                    Some(path),
+                    Some(secs),
+                    Some((_, state, pending_due, saved_next_due, pending_missed)),
+                ) = (
+                    schedule_state,
+                    durable_interval_secs,
+                    interval_state.as_mut(),
+                ) {
+                    let fired_secs =
+                        scheduled_epoch_secs.unwrap_or_else(|| Local::now().timestamp());
+                    let interval_i64 = i64::try_from(secs).unwrap_or(i64::MAX);
+                    let next_due_secs = if pending_due.is_empty() {
+                        let next = (*saved_next_due)
+                            .filter(|&nd| nd > fired_secs)
+                            .or_else(|| fired_secs.checked_add(interval_i64));
+                        *saved_next_due = next;
+                        state.missed_count = state.missed_count.saturating_add(*pending_missed);
+                        *pending_missed = 0;
+                        next
+                    } else {
+                        pending_due.front().copied().or(*saved_next_due)
+                    };
+                    state.record_run(fired_secs, next_due_secs);
+                    state.save_atomic(path)?;
+                }
                 if limit_reached(limits, &result) {
                     health.state = SupervisionState::Stopped;
                     supervision.notify(health);
@@ -1647,11 +1777,35 @@ fn run_service_with_signals(
         }
         Trigger::Cron { expression, .. } => {
             let schedule = CronSchedule::parse(expression)?;
-            // Resume after the minute saved for this expression. Without a usable
-            // state file, begin at the next calendar minute. Catch-up scans only a
-            // bounded recent window so a long outage cannot produce unbounded work.
-            let loaded_minute =
-                schedule_state.and_then(|path| read_cron_progress(path, expression));
+            // Resume after the state saved for this expression. Symlinks are always
+            // refused; a missing, corrupt or foreign state file starts at the next
+            // calendar minute. Legacy v1 cron progress files are migrated on save.
+            let loaded_state = if let Some(path) = schedule_state {
+                match load_durable_schedule_state(path, expression)? {
+                    Some(state) => Some(state),
+                    None => read_cron_progress(path, expression).map(|minute| {
+                        let mut migrated = ScheduleState::new(expression.as_str());
+                        migrated.last_fired_epoch_secs = Some(minute.saturating_mul(60));
+                        migrated.next_due_epoch_secs =
+                            next_cron_match_after(&schedule, minute, None);
+                        migrated
+                    }),
+                }
+            } else {
+                None
+            };
+            let loaded_minute = loaded_state.as_ref().and_then(|state| {
+                match (state.last_fired_epoch_secs, state.next_due_epoch_secs) {
+                    (Some(lf), Some(nd)) => {
+                        Some(lf.div_euclid(60).max(nd.div_euclid(60).saturating_sub(1)))
+                    }
+                    (Some(lf), None) => Some(lf.div_euclid(60)),
+                    (None, Some(nd)) => Some(nd.div_euclid(60).saturating_sub(1)),
+                    (None, None) => None,
+                }
+            });
+            let mut cron_state =
+                loaded_state.unwrap_or_else(|| ScheduleState::new(expression.as_str()));
             let mut saved_minute = loaded_minute;
             let mut last_minute =
                 loaded_minute.unwrap_or_else(|| Local::now().timestamp().div_euclid(60));
@@ -1676,7 +1830,14 @@ fn run_service_with_signals(
                 if let Some(path) = schedule_state {
                     if pending_ticks.is_empty() {
                         // Every tick up to this minute has fired or been dropped by policy.
-                        save_cron_progress(path, expression, minute, &mut saved_minute)?;
+                        save_cron_state(
+                            path,
+                            &schedule,
+                            &mut cron_state,
+                            minute,
+                            None,
+                            &mut saved_minute,
+                        )?;
                     }
                 }
                 if let Some((tick_minute, candidate)) = pending_ticks.pop_front() {
@@ -1699,14 +1860,22 @@ fn run_service_with_signals(
                         supervision,
                         health,
                     )?;
+                    // Saved after the run completes and before returning at max_runs,
+                    // so a stop mid-run re-runs it while a completed run never double-fires.
+                    if let Some(path) = schedule_state {
+                        save_cron_state(
+                            path,
+                            &schedule,
+                            &mut cron_state,
+                            tick_minute,
+                            Some(tick_minute),
+                            &mut saved_minute,
+                        )?;
+                    }
                     if limit_reached(limits, &result) {
                         health.state = SupervisionState::Stopped;
                         supervision.notify(health);
                         return Ok(result);
-                    }
-                    // Saved after the run completes: a stop during the run re-runs it on restart.
-                    if let Some(path) = schedule_state {
-                        save_cron_progress(path, expression, tick_minute, &mut saved_minute)?;
                     }
                     continue;
                 }

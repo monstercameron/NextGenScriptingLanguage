@@ -1,0 +1,82 @@
+{
+  "name": "sys.pci",
+  "description": "Enumerates PCI devices from sys/bus/pci/devices below root with slot, vendor, device, class, subsystem IDs, driver name, and known vendor name. Optionally filters by PCI class hex prefix or vendor ID/name. Reads only files below root and executes nothing.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "root": {
+      "type": "string",
+      "description": "Optional absolute directory that stands in for the root of the filesystem, for tests and chroots. Omitted reads the live system under /."
+    },
+    "class": {
+      "type": "string",
+      "description": "Optional PCI class hex prefix filter (e.g. \"0x03\" or \"0300\")."
+    },
+    "vendor": {
+      "type": "string",
+      "description": "Optional PCI vendor filter as a hex ID (e.g. \"0x10de\" or \"10de\") or known vendor name (e.g. \"nvidia\", \"amd\", \"intel\")."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "sys.pci"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "json",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "root": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "class": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "vendor": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "pci devices",
+    "list pci"
+  ]
+}

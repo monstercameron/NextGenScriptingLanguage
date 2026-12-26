@@ -5,7 +5,7 @@
 //! never an error. Reads are bounded, no path may leave `root` through a
 //! symlink, and nothing is executed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 const SYSFS_ATTR_LIMIT: u64 = 4 * 1024;
 /// Largest `/proc/cpuinfo` read. Each logical CPU adds a few KiB, so this is generous.
 const CPUINFO_LIMIT: u64 = 8 * 1024 * 1024;
-/// Most entries read from one listing (`power_supply`, `drm`). Real machines have a handful.
+/// Largest `/proc/bus/input/devices` read. Real machines use a few KiB.
+const INPUT_DEVICES_LIMIT: u64 = 1024 * 1024;
+/// Most entries read from one listing (`power_supply`, `drm`, `pci/devices`, input devices).
 const MAX_LISTED: usize = 1024;
 /// Largest `os-release` read. The file is a few hundred bytes; this is a ceiling.
 const OS_RELEASE_LIMIT: u64 = 64 * 1024;
@@ -207,6 +209,144 @@ pub struct PciDevice {
     pub device_id: Option<String>,
 }
 
+/// Full PCI device entry enumerated from `sys/bus/pci/devices/<slot>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PciDeviceInfo {
+    /// Directory name under `sys/bus/pci/devices`, e.g. `0000:01:00.0`.
+    pub slot: String,
+    /// Raw vendor id, e.g. `0x10de`.
+    pub vendor: Option<String>,
+    /// Raw device id, e.g. `0x25a2`.
+    pub device: Option<String>,
+    /// Raw class code, e.g. `0x030000`.
+    pub class: Option<String>,
+    /// Raw subsystem vendor id, e.g. `0x17aa`.
+    pub subsystem_vendor: Option<String>,
+    /// Raw subsystem device id, e.g. `0x22f8`.
+    pub subsystem_device: Option<String>,
+    /// Driver name derived from the `driver` symlink target basename (or bounded file value).
+    pub driver: Option<String>,
+    /// Name for NVIDIA, AMD and Intel. `None` for other vendors.
+    pub vendor_name: Option<String>,
+}
+
+/// Counts of DRM connector statuses under `sys/class/drm`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrmSummary {
+    /// Total number of `cardN-CONNECTOR` entries.
+    pub total: usize,
+    /// Connectors with status `connected`.
+    pub connected: usize,
+    /// Connectors with status `disconnected`.
+    pub disconnected: usize,
+    /// Connectors with status `unknown` or missing/unrecognized status.
+    pub unknown: usize,
+}
+
+/// Display-class PCI devices, DRM connector summary, and GPU vendor flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gpus {
+    /// Display-class (PCI base class `0x03`) devices, sorted by slot.
+    pub devices: Vec<PciDeviceInfo>,
+    /// Every `cardN-CONNECTOR` entry under `sys/class/drm`, sorted by name.
+    pub drm_outputs: Vec<DrmOutput>,
+    /// Summary counts over `drm_outputs`.
+    pub drm_summary: DrmSummary,
+    /// True when any display-class PCI device has vendor NVIDIA (`0x10de`).
+    pub nvidia: bool,
+    /// True when any display-class PCI device has vendor AMD (`0x1002`).
+    pub amd: bool,
+    /// True when any display-class PCI device has vendor Intel (`0x8086`).
+    pub intel: bool,
+    /// True when at least two distinct display-class PCI vendor IDs are present.
+    pub hybrid: bool,
+}
+
+/// One device stanza parsed from `proc/bus/input/devices`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputDevice {
+    /// `N: Name="..."` value.
+    pub name: Option<String>,
+    /// `P: Phys=...` value.
+    pub phys: Option<String>,
+    /// `U: Uniq=...` value.
+    pub uniq: Option<String>,
+    /// `I: Bus=...` value.
+    pub bus: Option<String>,
+    /// `I: Vendor=...` value.
+    pub vendor: Option<String>,
+    /// `I: Product=...` value.
+    pub product: Option<String>,
+    /// Tokens from `H: Handlers=...`.
+    pub handlers: Vec<String>,
+    /// Raw capability bitmasks from `B: KEY=VALUE` lines.
+    pub capabilities: BTreeMap<String, String>,
+    /// True when event/capability masks identify a touchpad.
+    pub is_touchpad: bool,
+    /// True when event/capability masks identify a keyboard.
+    pub is_keyboard: bool,
+    /// True when event/capability masks identify an ACPI lid switch.
+    pub is_lid_switch: bool,
+}
+
+/// Deterministic predicate criteria for [`match_facts`].
+/// Every `Some(...)` criterion must match (logical AND); `None` fields are ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchCriteria {
+    /// Platform label (e.g. `x86`, `x86_64`, `aarch64`, `arm64`, `laptop`, `desktop`, `vm`).
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// CPU architecture (e.g. `x86`, `x86_64`, `amd64`, `aarch64`, `arm64`, `arm`).
+    #[serde(default)]
+    pub arch: Option<String>,
+    /// CPU vendor substring, ASCII case-insensitive (matches `cpu.vendor` or `cpu.implementer`).
+    #[serde(default)]
+    pub cpu_vendor: Option<String>,
+    /// GPU vendor match over `facts.pci_display` (vendor name or hex id, ASCII case-insensitive).
+    #[serde(default)]
+    pub gpu_vendor: Option<String>,
+    /// Laptop classification derived from chassis kind, battery, and lid evidence.
+    #[serde(default)]
+    pub is_laptop: Option<bool>,
+    /// Virtual machine classification from `facts.virtualization.likely_virtual`.
+    #[serde(default)]
+    pub is_vm: Option<bool>,
+    /// Distribution match against `facts.os.id` or `facts.os.id_like` (ASCII case-insensitive exact).
+    #[serde(default)]
+    pub os_id: Option<String>,
+    /// DMI `sys_vendor` substring match, ASCII case-insensitive.
+    #[serde(default)]
+    pub dmi_vendor: Option<String>,
+    /// DMI `product_name`, `product_version`, or `board_name` substring match, ASCII case-insensitive.
+    #[serde(default)]
+    pub dmi_product: Option<String>,
+    /// PCI vendor id or name match over `facts.pci_display`, ASCII case-insensitive.
+    #[serde(default)]
+    pub pci_vendor: Option<String>,
+    /// PCI device id match over `facts.pci_display`, ASCII case-insensitive.
+    #[serde(default)]
+    pub pci_device: Option<String>,
+}
+
+/// Result of evaluating [`MatchCriteria`] against [`Facts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchResult {
+    /// True when every specified criterion matched.
+    pub matched: bool,
+    /// Names of criteria that matched.
+    pub matched_criteria: Vec<String>,
+    /// Names of criteria that failed to match.
+    pub failed_criteria: Vec<String>,
+    /// Architecture inferred from `facts.cpu`.
+    pub arch: Option<String>,
+    /// Primary platform label inferred from `facts`.
+    pub platform: Option<String>,
+    /// Laptop classification inferred from chassis kind, battery, and lid.
+    pub is_laptop: Option<bool>,
+    /// Hypervisor classification from `facts.virtualization.likely_virtual`.
+    pub is_vm: Option<bool>,
+}
+
 /// One entry under `sys/class/power_supply`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PowerSupply {
@@ -384,6 +524,199 @@ pub fn facts(root: &Path) -> Facts {
         virtualization,
         os: os_release(&root),
     }
+}
+
+/// Enumerates all PCI devices under `sys/bus/pci/devices` below `root`, sorted by slot.
+/// Symlinks leaving `root` are refused and missing files become `None`.
+pub fn pci_devices(root: &Path) -> Vec<PciDeviceInfo> {
+    let Ok(root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    pci_devices_in_canonical(&root)
+}
+
+/// Summarizes display-class PCI devices, DRM connectors, and GPU vendor flags below `root`.
+pub fn gpus(root: &Path) -> Gpus {
+    let Ok(root) = fs::canonicalize(root) else {
+        return Gpus::default();
+    };
+    let devices: Vec<PciDeviceInfo> = pci_devices_in_canonical(&root)
+        .into_iter()
+        .filter(|dev| {
+            dev.class
+                .as_deref()
+                .and_then(parse_hex)
+                .is_some_and(|code| (code >> 16) == 0x03)
+        })
+        .collect();
+    let drm_outputs = drm_outputs(&root);
+    let mut drm_summary = DrmSummary {
+        total: drm_outputs.len(),
+        ..DrmSummary::default()
+    };
+    for output in &drm_outputs {
+        match output.status {
+            Some(DrmStatus::Connected) => drm_summary.connected += 1,
+            Some(DrmStatus::Disconnected) => drm_summary.disconnected += 1,
+            Some(DrmStatus::Unknown) | None => drm_summary.unknown += 1,
+        }
+    }
+    let mut distinct_vendors = BTreeSet::new();
+    let mut nvidia = false;
+    let mut amd = false;
+    let mut intel = false;
+    for dev in &devices {
+        if let Some(vendor_id) = dev.vendor.as_deref().and_then(parse_hex) {
+            distinct_vendors.insert(vendor_id);
+            match vendor_id {
+                0x10de => nvidia = true,
+                0x1002 => amd = true,
+                0x8086 => intel = true,
+                _ => {}
+            }
+        }
+    }
+    let hybrid = distinct_vendors.len() >= 2;
+    Gpus {
+        devices,
+        drm_outputs,
+        drm_summary,
+        nvidia,
+        amd,
+        intel,
+        hybrid,
+    }
+}
+
+/// Parses `proc/bus/input/devices` below `root`. Missing, oversized, or escaping
+/// files yield an empty list.
+pub fn input_devices(root: &Path) -> Vec<InputDevice> {
+    let Ok(root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    let Some(path) = join_checked(&root, &["proc", "bus", "input", "devices"]) else {
+        return Vec::new();
+    };
+    let Some(text) = read_bounded(&path, INPUT_DEVICES_LIMIT) else {
+        return Vec::new();
+    };
+    parse_input_devices(&text)
+}
+
+/// Evaluates deterministic predicates in `rules` against `facts`.
+/// Every specified (`Some`) criterion must match; an empty `MatchCriteria` matches.
+pub fn match_facts(facts: &Facts, rules: &MatchCriteria) -> MatchResult {
+    let arch = infer_arch(facts).map(str::to_owned);
+    let is_laptop = infer_is_laptop(facts);
+    let is_vm = facts.virtualization.likely_virtual;
+    let platform = arch.clone().or_else(|| match (is_vm, is_laptop) {
+        (Some(true), _) => Some("vm".to_owned()),
+        (_, Some(true)) => Some("laptop".to_owned()),
+        (_, Some(false)) => Some("desktop".to_owned()),
+        _ => None,
+    });
+
+    let mut matched_criteria = Vec::new();
+    let mut failed_criteria = Vec::new();
+    let mut record = |name: &str, ok: bool| {
+        if ok {
+            matched_criteria.push(name.to_owned());
+        } else {
+            failed_criteria.push(name.to_owned());
+        }
+    };
+
+    if let Some(want) = rules.platform.as_deref() {
+        record("platform", matches_platform(facts, is_laptop, is_vm, want));
+    }
+    if let Some(want) = rules.arch.as_deref() {
+        record("arch", matches_arch(facts, want));
+    }
+    if let Some(want) = rules.cpu_vendor.as_deref() {
+        let needle = want.to_ascii_lowercase();
+        let ok = contains_ci(facts.cpu.vendor.as_deref(), &needle)
+            || contains_ci(facts.cpu.implementer.as_deref(), &needle);
+        record("cpu_vendor", ok);
+    }
+    if let Some(want) = rules.gpu_vendor.as_deref() {
+        let ok = facts.pci_display.iter().any(|dev| {
+            matches_pci_vendor(dev.vendor_id.as_deref(), dev.vendor_name.as_deref(), want)
+        });
+        record("gpu_vendor", ok);
+    }
+    if let Some(want) = rules.is_laptop {
+        record("is_laptop", is_laptop == Some(want));
+    }
+    if let Some(want) = rules.is_vm {
+        record("is_vm", is_vm == Some(want));
+    }
+    if let Some(want) = rules.os_id.as_deref() {
+        let ok = facts
+            .os
+            .id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(want))
+            || facts
+                .os
+                .id_like
+                .as_deref()
+                .is_some_and(|list| list.iter().any(|item| item.eq_ignore_ascii_case(want)));
+        record("os_id", ok);
+    }
+    if let Some(want) = rules.dmi_vendor.as_deref() {
+        let needle = want.to_ascii_lowercase();
+        record(
+            "dmi_vendor",
+            contains_ci(facts.dmi.sys_vendor.as_deref(), &needle),
+        );
+    }
+    if let Some(want) = rules.dmi_product.as_deref() {
+        let needle = want.to_ascii_lowercase();
+        let ok = contains_ci(facts.dmi.product_name.as_deref(), &needle)
+            || contains_ci(facts.dmi.product_version.as_deref(), &needle)
+            || contains_ci(facts.dmi.board_name.as_deref(), &needle);
+        record("dmi_product", ok);
+    }
+    if let Some(want) = rules.pci_vendor.as_deref() {
+        let ok = facts.pci_display.iter().any(|dev| {
+            matches_pci_vendor(dev.vendor_id.as_deref(), dev.vendor_name.as_deref(), want)
+        });
+        record("pci_vendor", ok);
+    }
+    if let Some(want) = rules.pci_device.as_deref() {
+        let ok = facts
+            .pci_display
+            .iter()
+            .any(|dev| hex_eq(dev.device_id.as_deref(), want));
+        record("pci_device", ok);
+    }
+
+    MatchResult {
+        matched: failed_criteria.is_empty(),
+        matched_criteria,
+        failed_criteria,
+        arch,
+        platform,
+        is_laptop,
+        is_vm,
+    }
+}
+
+/// Checks whether a PCI class code matches a hex prefix filter (with or without `0x`).
+pub fn pci_class_matches(class: Option<&str>, filter: &str) -> bool {
+    let Some(class) = class else {
+        return false;
+    };
+    let class_hex = strip_hex_prefix(class).to_ascii_lowercase();
+    let filter_hex = strip_hex_prefix(filter).to_ascii_lowercase();
+    !filter_hex.is_empty()
+        && filter_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && class_hex.starts_with(&filter_hex)
+}
+
+/// Checks whether a PCI vendor id or name matches a filter (hex with/without `0x`, or name).
+pub fn pci_vendor_matches(vendor: Option<&str>, vendor_name: Option<&str>, filter: &str) -> bool {
+    matches_pci_vendor(vendor, vendor_name, filter)
 }
 
 /// Reads `etc/os-release`, falling back to `usr/lib/os-release`. A file that
@@ -714,6 +1047,374 @@ fn pci_display(root: &Path) -> Vec<PciDevice> {
         .collect();
     devices.sort_by(|a, b| a.slot.cmp(&b.slot));
     devices
+}
+
+fn pci_devices_in_canonical(root: &Path) -> Vec<PciDeviceInfo> {
+    let Some(dir) = join_checked(root, &["sys", "bus", "pci", "devices"]) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut devices: Vec<PciDeviceInfo> = entries
+        .take(MAX_LISTED)
+        .flatten()
+        .filter_map(|entry| {
+            let slot = entry.file_name().into_string().ok()?;
+            let base = contained(root, &entry.path())?;
+            if !base.is_dir() {
+                return None;
+            }
+            let vendor = attr_at(root, &base.join("vendor"));
+            let device = attr_at(root, &base.join("device"));
+            let class = attr_at(root, &base.join("class"));
+            let subsystem_vendor = attr_at(root, &base.join("subsystem_vendor"));
+            let subsystem_device = attr_at(root, &base.join("subsystem_device"));
+            let driver = read_driver_name(root, &base.join("driver"));
+            let vendor_name = vendor
+                .as_deref()
+                .and_then(parse_hex)
+                .and_then(gpu_vendor_name)
+                .map(str::to_owned);
+            Some(PciDeviceInfo {
+                slot,
+                vendor,
+                device,
+                class,
+                subsystem_vendor,
+                subsystem_device,
+                driver,
+                vendor_name,
+            })
+        })
+        .collect();
+    devices.sort_by(|a, b| a.slot.cmp(&b.slot));
+    devices
+}
+
+/// Reads a PCI device driver name from the `driver` symlink target basename
+/// (or a bounded regular file for non-symlink fixtures). Refuses symlinks that
+/// escape `root`, including dangling links whose prefix or `..` exits `root`.
+fn read_driver_name(root: &Path, driver_path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(driver_path).ok()?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(driver_path).ok()?;
+        let parent = driver_path.parent()?;
+        match fs::canonicalize(driver_path) {
+            Ok(resolved) => {
+                if !resolved.starts_with(root) {
+                    return None;
+                }
+                resolved
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if target.is_absolute() {
+                    return None;
+                }
+                let mut cursor = parent.to_path_buf();
+                for comp in target.components() {
+                    match comp {
+                        Component::CurDir => {}
+                        Component::ParentDir => {
+                            if !cursor.pop() || !cursor.starts_with(root) {
+                                return None;
+                            }
+                        }
+                        Component::Normal(part) => {
+                            cursor.push(part);
+                            if let Ok(resolved) = fs::canonicalize(&cursor) {
+                                if !resolved.starts_with(root) {
+                                    return None;
+                                }
+                            }
+                        }
+                        Component::Prefix(_) | Component::RootDir => return None,
+                    }
+                }
+                target
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+            }
+            Err(_) => None,
+        }
+    } else if meta.file_type().is_file() {
+        attr_at(root, driver_path)
+    } else {
+        None
+    }
+}
+
+fn parse_input_devices(text: &str) -> Vec<InputDevice> {
+    let mut devices = Vec::new();
+    let mut current = InputDevice::default();
+    let mut saw_line = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if saw_line {
+                finalize_input_device(&mut current);
+                devices.push(current);
+                if devices.len() >= MAX_LISTED {
+                    return devices;
+                }
+                current = InputDevice::default();
+                saw_line = false;
+            }
+            continue;
+        }
+        let Some((tag, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        saw_line = true;
+        match tag.trim() {
+            "I" => {
+                for token in rest.split_whitespace() {
+                    if let Some((key, val)) = token.split_once('=') {
+                        match key {
+                            "Bus" => keep_first(&mut current.bus, val),
+                            "Vendor" => keep_first(&mut current.vendor, val),
+                            "Product" => keep_first(&mut current.product, val),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "N" => {
+                if let Some(val) = rest.strip_prefix("Name=") {
+                    keep_first(&mut current.name, unquote(val.trim()));
+                }
+            }
+            "P" => {
+                if let Some(val) = rest.strip_prefix("Phys=") {
+                    keep_first(&mut current.phys, val.trim());
+                }
+            }
+            "U" => {
+                if let Some(val) = rest.strip_prefix("Uniq=") {
+                    keep_first(&mut current.uniq, val.trim());
+                }
+            }
+            "H" => {
+                if let Some(val) = rest.strip_prefix("Handlers=") {
+                    current.handlers = val.split_whitespace().map(str::to_owned).collect();
+                }
+            }
+            "B" => {
+                if let Some((key, val)) = rest.split_once('=') {
+                    current
+                        .capabilities
+                        .insert(key.trim().to_owned(), val.trim().to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    if saw_line && devices.len() < MAX_LISTED {
+        finalize_input_device(&mut current);
+        devices.push(current);
+    }
+    devices
+}
+
+fn finalize_input_device(device: &mut InputDevice) {
+    let ev = device.capabilities.get("EV").map(String::as_str);
+    let key = device.capabilities.get("KEY").map(String::as_str);
+    let abs = device.capabilities.get("ABS").map(String::as_str);
+    let sw = device.capabilities.get("SW").map(String::as_str);
+    let prop = device.capabilities.get("PROP").map(String::as_str);
+
+    // Linux input-event-codes.h constants.
+    const EV_KEY: usize = 1;
+    const EV_ABS: usize = 3;
+    const EV_SW: usize = 5;
+    const SW_LID: usize = 0;
+    const ABS_X: usize = 0;
+    const ABS_Y: usize = 1;
+    const ABS_MT_POSITION_X: usize = 53;
+    const ABS_MT_POSITION_Y: usize = 54;
+    const INPUT_PROP_DIRECT: usize = 1;
+    const INPUT_PROP_BUTTONPAD: usize = 2;
+    const BTN_TOOL_FINGER: usize = 325;
+    const KEY_Q: usize = 16;
+    const KEY_ENTER: usize = 28;
+    const KEY_A: usize = 30;
+    const KEY_Z: usize = 44;
+    const KEY_SPACE: usize = 57;
+
+    let has_ev_sw = ev.is_some_and(|m| bitmap_has_bit(m, EV_SW));
+    let has_ev_abs = ev.is_some_and(|m| bitmap_has_bit(m, EV_ABS));
+    let has_ev_key = ev.is_some_and(|m| bitmap_has_bit(m, EV_KEY));
+
+    // Lid switch: SW_LID bit with EV_SW (or EV omitted in minimal fixtures).
+    device.is_lid_switch =
+        sw.is_some_and(|m| bitmap_has_bit(m, SW_LID)) && (ev.is_none() || has_ev_sw);
+
+    // Touchpad: EV_ABS + XY (or MT XY) axes, plus BTN_TOOL_FINGER / buttonpad / name hint,
+    // excluding direct touchscreens unless BTN_TOOL_FINGER is also set.
+    let has_xy = abs.is_some_and(|m| {
+        (bitmap_has_bit(m, ABS_X) && bitmap_has_bit(m, ABS_Y))
+            || (bitmap_has_bit(m, ABS_MT_POSITION_X) && bitmap_has_bit(m, ABS_MT_POSITION_Y))
+    });
+    let has_finger = key.is_some_and(|m| bitmap_has_bit(m, BTN_TOOL_FINGER));
+    let is_buttonpad = prop.is_some_and(|m| bitmap_has_bit(m, INPUT_PROP_BUTTONPAD));
+    let is_direct = prop.is_some_and(|m| bitmap_has_bit(m, INPUT_PROP_DIRECT));
+    let name_says_touchpad = device.name.as_deref().is_some_and(|n| {
+        let lower = n.to_ascii_lowercase();
+        lower.contains("touchpad") || lower.contains("trackpad")
+    });
+    device.is_touchpad = has_ev_abs
+        && has_xy
+        && (has_finger || (!is_direct && (is_buttonpad || name_says_touchpad)));
+
+    // Keyboard: EV_KEY plus core alphanumeric/whitespace keys (excludes power buttons,
+    // lid switches, mice, and touchpads).
+    device.is_keyboard = has_ev_key
+        && key.is_some_and(|m| {
+            bitmap_has_bit(m, KEY_Q)
+                && bitmap_has_bit(m, KEY_A)
+                && bitmap_has_bit(m, KEY_Z)
+                && bitmap_has_bit(m, KEY_ENTER)
+                && bitmap_has_bit(m, KEY_SPACE)
+        });
+}
+
+/// Tests whether `bit` is set in a Linux `/proc/bus/input/devices` hex bitmap
+/// (space-separated 64-bit hex words, most-significant word first).
+fn bitmap_has_bit(bitmap: &str, bit: usize) -> bool {
+    let words: Vec<&str> = bitmap.split_whitespace().collect();
+    let word_idx = bit / 64;
+    let bit_in_word = bit % 64;
+    let Some(word) = words.len().checked_sub(word_idx + 1).map(|i| words[i]) else {
+        return false;
+    };
+    u64::from_str_radix(word, 16)
+        .map(|val| (val & (1u64 << bit_in_word)) != 0)
+        .unwrap_or(false)
+}
+
+fn infer_arch(facts: &Facts) -> Option<&'static str> {
+    if facts.cpu.implementer.is_some() || facts.cpu.cpu_part.is_some() {
+        Some("aarch64")
+    } else if facts.cpu.vendor.is_some() {
+        Some("x86_64")
+    } else {
+        None
+    }
+}
+
+fn infer_is_laptop(facts: &Facts) -> Option<bool> {
+    use ChassisKind::*;
+    if let Some(kind) = facts.dmi.chassis_kind {
+        if matches!(
+            kind,
+            Portable
+                | Laptop
+                | Notebook
+                | HandHeld
+                | SubNotebook
+                | Tablet
+                | Convertible
+                | Detachable
+        ) {
+            return Some(true);
+        }
+    }
+    if facts.power.battery == Some(true) || facts.power.lid == Some(true) {
+        return Some(true);
+    }
+    if facts.dmi.chassis_kind.is_some()
+        || facts.power.battery == Some(false)
+        || facts.power.lid == Some(false)
+    {
+        return Some(false);
+    }
+    None
+}
+
+fn matches_arch(facts: &Facts, want: &str) -> bool {
+    let Some(arch) = infer_arch(facts) else {
+        return false;
+    };
+    match (arch, want.to_ascii_lowercase().as_str()) {
+        ("x86_64", "x86" | "x86_64" | "amd64") => true,
+        ("aarch64", "aarch64" | "arm64" | "arm") => true,
+        _ => false,
+    }
+}
+
+fn matches_platform(
+    facts: &Facts,
+    is_laptop: Option<bool>,
+    is_vm: Option<bool>,
+    want: &str,
+) -> bool {
+    if matches_arch(facts, want) {
+        return true;
+    }
+    match want.to_ascii_lowercase().as_str() {
+        "laptop" => is_laptop == Some(true),
+        "desktop" => is_laptop == Some(false),
+        "vm" => is_vm == Some(true),
+        "bare_metal" | "bare-metal" => is_vm == Some(false),
+        "apple" => {
+            facts
+                .cpu
+                .implementer
+                .as_deref()
+                .is_some_and(|i| i.eq_ignore_ascii_case("Apple"))
+                || contains_ci(facts.dmi.sys_vendor.as_deref(), "apple")
+        }
+        "nvidia" => {
+            facts
+                .cpu
+                .implementer
+                .as_deref()
+                .is_some_and(|i| i.eq_ignore_ascii_case("NVIDIA"))
+                || facts.pci_display.iter().any(|dev| {
+                    matches_pci_vendor(
+                        dev.vendor_id.as_deref(),
+                        dev.vendor_name.as_deref(),
+                        "nvidia",
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
+fn contains_ci(haystack: Option<&str>, needle_lower: &str) -> bool {
+    !needle_lower.is_empty()
+        && haystack.is_some_and(|text| text.to_ascii_lowercase().contains(needle_lower))
+}
+
+fn strip_hex_prefix(text: &str) -> &str {
+    text.strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text)
+}
+
+fn hex_eq(actual: Option<&str>, filter: &str) -> bool {
+    let Some(actual) = actual else {
+        return false;
+    };
+    let a = strip_hex_prefix(actual);
+    let b = strip_hex_prefix(filter);
+    !b.is_empty() && b.bytes().all(|c| c.is_ascii_hexdigit()) && a.eq_ignore_ascii_case(b)
+}
+
+fn matches_pci_vendor(vendor: Option<&str>, vendor_name: Option<&str>, filter: &str) -> bool {
+    if hex_eq(vendor, filter) {
+        return true;
+    }
+    vendor_name.is_some_and(|name| name.eq_ignore_ascii_case(filter))
 }
 
 /// The name of the three common GPU vendors. Other ids have no name.

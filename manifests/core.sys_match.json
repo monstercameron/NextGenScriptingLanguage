@@ -1,0 +1,172 @@
+{
+  "name": "sys.match",
+  "description": "Evaluates deterministic hardware and OS predicates (platform, arch, cpu_vendor, gpu_vendor, is_laptop, is_vm, os_id, dmi_vendor, dmi_product, pci_vendor, pci_device) against system facts read below root. Every specified criterion must match. Reads only files below root and executes nothing.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "root": {
+      "type": "string",
+      "description": "Optional absolute directory that stands in for the root of the filesystem, for tests and chroots. Omitted reads the live system under /."
+    },
+    "platform": {
+      "type": "string",
+      "description": "Optional platform predicate (e.g. \"x86\", \"x86_64\", \"aarch64\", \"arm64\", \"laptop\", \"desktop\", \"vm\", \"apple\", \"nvidia\")."
+    },
+    "arch": {
+      "type": "string",
+      "description": "Optional CPU architecture predicate (e.g. \"x86\", \"x86_64\", \"amd64\", \"aarch64\", \"arm64\")."
+    },
+    "cpu_vendor": {
+      "type": "string",
+      "description": "Optional case-insensitive substring match against CPU vendor or arm64 implementer."
+    },
+    "gpu_vendor": {
+      "type": "string",
+      "description": "Optional GPU vendor match (name or hex ID) against display-class PCI devices."
+    },
+    "is_laptop": {
+      "type": "boolean",
+      "description": "Optional laptop predicate derived from chassis type, battery, and lid state."
+    },
+    "is_vm": {
+      "type": "boolean",
+      "description": "Optional virtual machine predicate from hypervisor evidence."
+    },
+    "os_id": {
+      "type": "string",
+      "description": "Optional case-insensitive exact match against os-release ID or any ID_LIKE entry."
+    },
+    "dmi_vendor": {
+      "type": "string",
+      "description": "Optional case-insensitive substring match against DMI sys_vendor."
+    },
+    "dmi_product": {
+      "type": "string",
+      "description": "Optional case-insensitive substring match against DMI product_name, product_version, or board_name."
+    },
+    "pci_vendor": {
+      "type": "string",
+      "description": "Optional PCI vendor ID or name match against display-class PCI devices."
+    },
+    "pci_device": {
+      "type": "string",
+      "description": "Optional PCI device hex ID match against display-class PCI devices."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "sys.match"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "json",
+      "encoding": "json"
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "root": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "platform": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "arch": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "cpu_vendor": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "gpu_vendor": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "is_laptop": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "is_vm": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "os_id": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dmi_vendor": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dmi_product": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "pci_vendor": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "pci_device": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "match hardware",
+    "system match"
+  ]
+}

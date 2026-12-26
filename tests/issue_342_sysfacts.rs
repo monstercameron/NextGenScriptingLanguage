@@ -4,11 +4,15 @@
 //! PCI slot names use `-` rather than `:` because `:` is not a valid file name
 //! character on Windows. The reader does not depend on the slot format.
 
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use flow::manifest::Registry;
 use flow::sysfacts::{
-    facts, BatteryStatus, ChassisKind, DrmStatus, Facts, Os, SupplyKind, Virtualization,
+    facts, gpus, input_devices, match_facts, pci_class_matches, pci_devices, pci_vendor_matches,
+    BatteryStatus, ChassisKind, DrmStatus, DrmSummary, Facts, Gpus, MatchCriteria, Os, SupplyKind,
+    Virtualization,
 };
 
 fn write(root: &Path, rel: &str, text: &str) {
@@ -691,4 +695,606 @@ fn first_slice_json_without_new_fields_still_reads() {
     assert!(f.power_supplies.is_empty());
     assert!(f.drm_outputs.is_empty());
     assert_eq!(f.virtualization, Virtualization::default());
+}
+
+fn manifest_path(file: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("manifests")
+        .join(file)
+}
+
+#[test]
+fn pci_devices_enumerates_full_bus_with_subsystems_and_driver_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    laptop(dir.path());
+    write(
+        dir.path(),
+        "sys/bus/pci/devices/0000-00-02.0/subsystem_vendor",
+        "0x17aa\n",
+    );
+    write(
+        dir.path(),
+        "sys/bus/pci/devices/0000-00-02.0/subsystem_device",
+        "0x22f8\n",
+    );
+    write(
+        dir.path(),
+        "sys/bus/pci/devices/0000-00-02.0/driver",
+        "i915\n",
+    );
+    write(
+        dir.path(),
+        "sys/bus/pci/devices/0000-01-00.0/driver",
+        "nvidia\n",
+    );
+    write(
+        dir.path(),
+        "sys/bus/pci/devices/0000-00-1f.3/driver",
+        "snd_hda_intel\n",
+    );
+    // Stray regular file in devices directory must be ignored.
+    write(dir.path(), "sys/bus/pci/devices/README", "not a device\n");
+
+    let devices = pci_devices(dir.path());
+    let slots: Vec<&str> = devices.iter().map(|d| d.slot.as_str()).collect();
+    assert_eq!(slots, ["0000-00-02.0", "0000-00-1f.3", "0000-01-00.0"]);
+
+    let intel = &devices[0];
+    assert_eq!(intel.vendor.as_deref(), Some("0x8086"));
+    assert_eq!(intel.device.as_deref(), Some("0x9a49"));
+    assert_eq!(intel.class.as_deref(), Some("0x030000"));
+    assert_eq!(intel.subsystem_vendor.as_deref(), Some("0x17aa"));
+    assert_eq!(intel.subsystem_device.as_deref(), Some("0x22f8"));
+    assert_eq!(intel.driver.as_deref(), Some("i915"));
+    assert_eq!(intel.vendor_name.as_deref(), Some("Intel"));
+
+    let audio = &devices[1];
+    assert_eq!(audio.class.as_deref(), Some("0x040300"));
+    assert_eq!(audio.driver.as_deref(), Some("snd_hda_intel"));
+    assert_eq!(audio.subsystem_vendor, None);
+    assert_eq!(audio.subsystem_device, None);
+
+    let nvidia = &devices[2];
+    assert_eq!(nvidia.vendor.as_deref(), Some("0x10de"));
+    assert_eq!(nvidia.vendor_name.as_deref(), Some("NVIDIA"));
+    assert_eq!(nvidia.driver.as_deref(), Some("nvidia"));
+
+    assert!(pci_class_matches(intel.class.as_deref(), "0x03"));
+    assert!(pci_class_matches(intel.class.as_deref(), "0300"));
+    assert!(!pci_class_matches(audio.class.as_deref(), "0x03"));
+    assert!(pci_vendor_matches(
+        nvidia.vendor.as_deref(),
+        nvidia.vendor_name.as_deref(),
+        "0x10DE"
+    ));
+    assert!(pci_vendor_matches(
+        nvidia.vendor.as_deref(),
+        nvidia.vendor_name.as_deref(),
+        "10de"
+    ));
+    assert!(pci_vendor_matches(
+        nvidia.vendor.as_deref(),
+        nvidia.vendor_name.as_deref(),
+        "nvidia"
+    ));
+    assert!(!pci_vendor_matches(
+        intel.vendor.as_deref(),
+        intel.vendor_name.as_deref(),
+        "nvidia"
+    ));
+}
+
+#[test]
+fn pci_devices_empty_and_missing_root() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert!(pci_devices(dir.path()).is_empty());
+    assert!(pci_devices(&dir.path().join("missing")).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn pci_driver_symlink_inside_root_and_escape_refusal() {
+    let outside = tempfile::tempdir().expect("outside");
+    let outside_driver = outside.path().join("evil_driver");
+    fs::create_dir_all(&outside_driver).expect("create outside driver");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    pci(dir.path(), "0000-00-02.0", "0x030000", "0x8086", "0x9a49");
+    pci(dir.path(), "0000-01-00.0", "0x030200", "0x10de", "0x25a2");
+    pci(dir.path(), "0000-02-00.0", "0x028000", "0x14e4", "0x43a0");
+    fs::create_dir_all(dir.path().join("sys/bus/pci/drivers/i915"))
+        .expect("create i915 driver dir");
+
+    // Existing relative symlink inside root.
+    std::os::unix::fs::symlink(
+        "../../drivers/i915",
+        dir.path().join("sys/bus/pci/devices/0000-00-02.0/driver"),
+    )
+    .expect("symlink i915");
+    // Dangling relative symlink staying strictly inside root.
+    std::os::unix::fs::symlink(
+        "../../drivers/nvidia",
+        dir.path().join("sys/bus/pci/devices/0000-01-00.0/driver"),
+    )
+    .expect("symlink nvidia");
+    // Symlink escaping outside root must be refused.
+    std::os::unix::fs::symlink(
+        &outside_driver,
+        dir.path().join("sys/bus/pci/devices/0000-02-00.0/driver"),
+    )
+    .expect("symlink escape");
+
+    let devices = pci_devices(dir.path());
+    assert_eq!(devices[0].driver.as_deref(), Some("i915"));
+    assert_eq!(devices[1].driver.as_deref(), Some("nvidia"));
+    assert_eq!(devices[2].driver, None, "escaping symlink must be refused");
+}
+
+#[cfg(unix)]
+#[test]
+fn pci_device_symlink_escaping_root_is_refused() {
+    let outside = tempfile::tempdir().expect("outside");
+    let secret_dev = outside.path().join("0000-99-00.0");
+    fs::create_dir_all(&secret_dev).expect("create secret dev");
+    fs::write(secret_dev.join("class"), "0x030000\n").expect("class");
+    fs::write(secret_dev.join("vendor"), "0x10de\n").expect("vendor");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join("sys/bus/pci/devices")).expect("create dir");
+    std::os::unix::fs::symlink(
+        &secret_dev,
+        dir.path().join("sys/bus/pci/devices/0000-99-00.0"),
+    )
+    .expect("symlink");
+
+    assert!(pci_devices(dir.path()).is_empty());
+}
+
+#[test]
+fn gpus_reports_hybrid_single_vendor_dual_same_vendor_and_vm() {
+    // Hybrid Intel + NVIDIA laptop.
+    let hybrid_dir = tempfile::tempdir().expect("tempdir");
+    laptop(hybrid_dir.path());
+    let hybrid = gpus(hybrid_dir.path());
+    assert_eq!(hybrid.devices.len(), 2);
+    assert!(hybrid.intel);
+    assert!(hybrid.nvidia);
+    assert!(!hybrid.amd);
+    assert!(hybrid.hybrid);
+    assert_eq!(
+        hybrid.drm_summary,
+        DrmSummary {
+            total: 2,
+            connected: 1,
+            disconnected: 1,
+            unknown: 0,
+        }
+    );
+
+    // Single AMD desktop.
+    let desktop_dir = tempfile::tempdir().expect("tempdir");
+    desktop(desktop_dir.path());
+    let amd = gpus(desktop_dir.path());
+    assert_eq!(amd.devices.len(), 1);
+    assert!(amd.amd);
+    assert!(!amd.intel);
+    assert!(!amd.nvidia);
+    assert!(!amd.hybrid);
+    assert_eq!(
+        amd.drm_summary,
+        DrmSummary {
+            total: 1,
+            connected: 1,
+            disconnected: 0,
+            unknown: 0,
+        }
+    );
+
+    // VM with unnamed vendor and unknown DRM status.
+    let vm_dir = tempfile::tempdir().expect("tempdir");
+    vm(vm_dir.path());
+    let virt = gpus(vm_dir.path());
+    assert_eq!(virt.devices.len(), 1);
+    assert!(!virt.nvidia && !virt.amd && !virt.intel && !virt.hybrid);
+    assert_eq!(
+        virt.drm_summary,
+        DrmSummary {
+            total: 1,
+            connected: 0,
+            disconnected: 0,
+            unknown: 1,
+        }
+    );
+
+    // Dual same-vendor NVIDIA cards are not hybrid.
+    let dual_dir = tempfile::tempdir().expect("tempdir");
+    pci(
+        dual_dir.path(),
+        "0000-01-00.0",
+        "0x030000",
+        "0x10de",
+        "0x2684",
+    );
+    pci(
+        dual_dir.path(),
+        "0000-02-00.0",
+        "0x030200",
+        "0x10de",
+        "0x2684",
+    );
+    let dual = gpus(dual_dir.path());
+    assert_eq!(dual.devices.len(), 2);
+    assert!(dual.nvidia);
+    assert!(!dual.hybrid);
+
+    // Empty / missing root yields default.
+    let empty = tempfile::tempdir().expect("tempdir");
+    assert_eq!(gpus(empty.path()), Gpus::default());
+    assert_eq!(gpus(&empty.path().join("missing")), Gpus::default());
+}
+
+#[test]
+fn input_devices_parses_stanzas_and_classifies_keyboard_touchpad_and_lid() {
+    let sample = "\
+I: Bus=0011 Vendor=0001 Product=0001 Version=ab83
+N: Name=\"AT Translated Set 2 keyboard\"
+P: Phys=isa0060/serio0/input0
+S: Sysfs=/devices/platform/i8042/serio0/input/input0
+U: Uniq=kb-001
+H: Handlers=sysrq kbd event0 leds 
+B: PROP=0
+B: EV=120013
+B: KEY=402000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe
+B: MSC=10
+B: LED=7
+
+I: Bus=0019 Vendor=0000 Product=0005 Version=0000
+N: Name=\"Lid Switch\"
+P: Phys=PNP0C0D/button/input0
+U: Uniq=
+H: Handlers=event1 
+B: PROP=0
+B: EV=21
+B: SW=1
+
+I: Bus=0018 Vendor=06cb Product=cefe Version=0100
+N: Name=\"SYNA8016:00 06CB:CEFE Touchpad\"
+P: Phys=i2c-SYNA8016:00
+U: Uniq=
+H: Handlers=mouse1 event10 
+B: PROP=5
+B: EV=1b
+B: KEY=e520 10000 0 0 0 0
+B: ABS=2e0800000000003
+B: MSC=20
+
+I: Bus=0019 Vendor=0000 Product=0001 Version=0000
+N: Name=\"Power Button\"
+P: Phys=PNP0C0C/button/input0
+U: Uniq=
+H: Handlers=kbd event2 
+B: PROP=0
+B: EV=3
+B: KEY=10000000000000 0
+
+I: Bus=0003 Vendor=046d Product=c077 Version=0111
+N: Name=\"Logitech USB Optical Mouse\"
+P: Phys=usb-0000:00:14.0-1/input0
+U: Uniq=
+H: Handlers=mouse0 event3 
+B: PROP=0
+B: EV=17
+B: KEY=70000 0 0 0 0
+B: REL=903
+
+I: Bus=0018 Vendor=04f3 Product=2abc Version=0100
+N: Name=\"ELAN Touchscreen\"
+P: Phys=i2c-ELAN
+U: Uniq=
+H: Handlers=mouse2 event11 
+B: PROP=2
+B: EV=1b
+B: KEY=400 0 0 0 0 0
+B: ABS=2e0800000000003
+";
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(dir.path(), "proc/bus/input/devices", sample);
+
+    let devices = input_devices(dir.path());
+    assert_eq!(devices.len(), 6);
+
+    let kb = &devices[0];
+    assert_eq!(kb.name.as_deref(), Some("AT Translated Set 2 keyboard"));
+    assert_eq!(kb.phys.as_deref(), Some("isa0060/serio0/input0"));
+    assert_eq!(kb.uniq.as_deref(), Some("kb-001"));
+    assert_eq!(kb.bus.as_deref(), Some("0011"));
+    assert_eq!(kb.vendor.as_deref(), Some("0001"));
+    assert_eq!(kb.product.as_deref(), Some("0001"));
+    assert_eq!(kb.handlers, ["sysrq", "kbd", "event0", "leds"]);
+    assert_eq!(
+        kb.capabilities.get("EV").map(String::as_str),
+        Some("120013")
+    );
+    assert!(kb.is_keyboard);
+    assert!(!kb.is_touchpad);
+    assert!(!kb.is_lid_switch);
+
+    let lid = &devices[1];
+    assert_eq!(lid.name.as_deref(), Some("Lid Switch"));
+    assert_eq!(lid.uniq, None);
+    assert!(lid.is_lid_switch);
+    assert!(!lid.is_keyboard);
+    assert!(!lid.is_touchpad);
+
+    let tp = &devices[2];
+    assert_eq!(tp.name.as_deref(), Some("SYNA8016:00 06CB:CEFE Touchpad"));
+    assert_eq!(tp.vendor.as_deref(), Some("06cb"));
+    assert_eq!(tp.product.as_deref(), Some("cefe"));
+    assert!(tp.is_touchpad);
+    assert!(!tp.is_keyboard);
+    assert!(!tp.is_lid_switch);
+
+    let power_btn = &devices[3];
+    assert!(
+        !power_btn.is_keyboard,
+        "Power Button with kbd handler must not be classified as a keyboard"
+    );
+    assert!(!power_btn.is_touchpad);
+    assert!(!power_btn.is_lid_switch);
+
+    let mouse = &devices[4];
+    assert!(!mouse.is_keyboard && !mouse.is_touchpad && !mouse.is_lid_switch);
+
+    let touchscreen = &devices[5];
+    assert!(
+        !touchscreen.is_touchpad,
+        "direct touchscreen without BTN_TOOL_FINGER is not a touchpad"
+    );
+}
+
+#[test]
+fn input_devices_missing_and_oversized() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert!(input_devices(dir.path()).is_empty());
+    assert!(input_devices(&dir.path().join("missing")).is_empty());
+
+    let big = "N: Name=\"x\"\n\n".repeat(100 * 1024);
+    write(dir.path(), "proc/bus/input/devices", &big);
+    assert!(input_devices(dir.path()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn input_devices_symlink_leaving_root_is_refused() {
+    let outside = tempfile::tempdir().expect("outside");
+    let secret = outside.path().join("devices");
+    fs::write(&secret, "N: Name=\"Evil\"\nB: EV=21\nB: SW=1\n").expect("write");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join("proc/bus/input")).expect("create dir");
+    std::os::unix::fs::symlink(&secret, dir.path().join("proc/bus/input/devices"))
+        .expect("symlink");
+
+    assert!(input_devices(dir.path()).is_empty());
+}
+
+#[test]
+fn match_facts_ports_omarchy_hw_predicates() {
+    let laptop_dir = tempfile::tempdir().expect("tempdir");
+    laptop(laptop_dir.path());
+    write(
+        laptop_dir.path(),
+        "etc/os-release",
+        "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\n",
+    );
+    let laptop_facts = facts(laptop_dir.path());
+
+    let desktop_dir = tempfile::tempdir().expect("tempdir");
+    desktop(desktop_dir.path());
+    write(
+        desktop_dir.path(),
+        "proc/cpuinfo",
+        "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD Ryzen 9\n",
+    );
+    let desktop_facts = facts(desktop_dir.path());
+
+    let vm_dir = tempfile::tempdir().expect("tempdir");
+    vm(vm_dir.path());
+    let vm_facts = facts(vm_dir.path());
+
+    let arm_dir = tempfile::tempdir().expect("tempdir");
+    write(
+        arm_dir.path(),
+        "proc/cpuinfo",
+        "processor\t: 0\nCPU implementer\t: 0x61\nCPU part\t: 0x032\n",
+    );
+    let arm_facts = facts(arm_dir.path());
+
+    let empty_facts = Facts::default();
+
+    // omarchy-hw-nvidia
+    let nvidia_rule = MatchCriteria {
+        gpu_vendor: Some("nvidia".to_owned()),
+        ..MatchCriteria::default()
+    };
+    assert!(match_facts(&laptop_facts, &nvidia_rule).matched);
+    assert!(!match_facts(&desktop_facts, &nvidia_rule).matched);
+    assert!(!match_facts(&vm_facts, &nvidia_rule).matched);
+
+    // omarchy-hw-laptop (with tri-state unknown)
+    let is_laptop = MatchCriteria {
+        is_laptop: Some(true),
+        ..MatchCriteria::default()
+    };
+    let not_laptop = MatchCriteria {
+        is_laptop: Some(false),
+        ..MatchCriteria::default()
+    };
+    assert!(match_facts(&laptop_facts, &is_laptop).matched);
+    assert!(!match_facts(&desktop_facts, &is_laptop).matched);
+    assert!(match_facts(&desktop_facts, &not_laptop).matched);
+    assert!(!match_facts(&empty_facts, &is_laptop).matched);
+    assert!(!match_facts(&empty_facts, &not_laptop).matched);
+
+    // omarchy-hw-intel
+    let intel_cpu = MatchCriteria {
+        cpu_vendor: Some("intel".to_owned()),
+        ..MatchCriteria::default()
+    };
+    let intel_gpu = MatchCriteria {
+        gpu_vendor: Some("0x8086".to_owned()),
+        ..MatchCriteria::default()
+    };
+    assert!(match_facts(&laptop_facts, &intel_cpu).matched);
+    assert!(match_facts(&laptop_facts, &intel_gpu).matched);
+    assert!(!match_facts(&desktop_facts, &intel_cpu).matched);
+    assert!(!match_facts(&arm_facts, &intel_cpu).matched);
+
+    // omarchy-hw-x86
+    let x86_rule = MatchCriteria {
+        arch: Some("x86".to_owned()),
+        ..MatchCriteria::default()
+    };
+    assert!(match_facts(&laptop_facts, &x86_rule).matched);
+    assert!(match_facts(&desktop_facts, &x86_rule).matched);
+    assert!(!match_facts(&arm_facts, &x86_rule).matched);
+
+    // omarchy-hw-platform
+    let arm_platform = MatchCriteria {
+        platform: Some("arm64".to_owned()),
+        ..MatchCriteria::default()
+    };
+    let apple_platform = MatchCriteria {
+        platform: Some("apple".to_owned()),
+        ..MatchCriteria::default()
+    };
+    let vm_platform = MatchCriteria {
+        platform: Some("vm".to_owned()),
+        ..MatchCriteria::default()
+    };
+    let laptop_platform = MatchCriteria {
+        platform: Some("laptop".to_owned()),
+        ..MatchCriteria::default()
+    };
+    assert!(match_facts(&arm_facts, &arm_platform).matched);
+    assert!(match_facts(&arm_facts, &apple_platform).matched);
+    assert!(!match_facts(&laptop_facts, &arm_platform).matched);
+    assert!(match_facts(&vm_facts, &vm_platform).matched);
+    assert!(match_facts(&laptop_facts, &laptop_platform).matched);
+
+    // omarchy-hw-match (case-insensitive substring over DMI product/version/vendor)
+    let thinkpad = MatchCriteria {
+        dmi_vendor: Some("lenovo".to_owned()),
+        dmi_product: Some("thinkpad x1".to_owned()),
+        ..MatchCriteria::default()
+    };
+    assert!(match_facts(&laptop_facts, &thinkpad).matched);
+    assert!(!match_facts(&desktop_facts, &thinkpad).matched);
+
+    // os_id matches ID and ID_LIKE; is_vm tri-state; pci_vendor & pci_device without 0x.
+    let compound = MatchCriteria {
+        os_id: Some("debian".to_owned()),
+        is_vm: Some(false),
+        pci_vendor: Some("10DE".to_owned()),
+        pci_device: Some("25a2".to_owned()),
+        ..MatchCriteria::default()
+    };
+    let res = match_facts(&laptop_facts, &compound);
+    assert!(res.matched);
+    assert!(res.failed_criteria.is_empty());
+    assert_eq!(res.matched_criteria.len(), 4);
+    assert_eq!(res.arch.as_deref(), Some("x86_64"));
+    assert_eq!(res.is_laptop, Some(true));
+    assert_eq!(res.is_vm, Some(false));
+
+    // Failing criterion is reported.
+    let failing = MatchCriteria {
+        os_id: Some("ubuntu".to_owned()),
+        is_vm: Some(true),
+        ..MatchCriteria::default()
+    };
+    let fail_res = match_facts(&laptop_facts, &failing);
+    assert!(!fail_res.matched);
+    assert_eq!(fail_res.matched_criteria, ["os_id"]);
+    assert_eq!(fail_res.failed_criteria, ["is_vm"]);
+
+    // Unknown is_vm matches neither true nor false.
+    assert!(
+        !match_facts(
+            &empty_facts,
+            &MatchCriteria {
+                is_vm: Some(true),
+                ..MatchCriteria::default()
+            }
+        )
+        .matched
+    );
+    assert!(
+        !match_facts(
+            &empty_facts,
+            &MatchCriteria {
+                is_vm: Some(false),
+                ..MatchCriteria::default()
+            }
+        )
+        .matched
+    );
+
+    // Empty criteria always matches.
+    assert!(match_facts(&empty_facts, &MatchCriteria::default()).matched);
+}
+
+#[test]
+fn sys_facts_new_manifests_are_valid_and_consistent() {
+    let entries = [
+        ("sys.pci", "core.sys_pci.json"),
+        ("sys.gpus", "core.sys_gpus.json"),
+        ("sys.input_devices", "core.sys_input_devices.json"),
+        ("sys.match", "core.sys_match.json"),
+    ];
+    let sources: Vec<String> = entries
+        .iter()
+        .map(|(_, file)| fs::read_to_string(manifest_path(file)).expect("read manifest"))
+        .collect();
+
+    let registry = Registry::from_sources(&sources).expect("manifests register cleanly");
+    for (name, raw) in entries.iter().map(|(n, _)| *n).zip(sources.iter()) {
+        assert!(registry.resolve(name).is_ok(), "{name} must resolve");
+        let value: serde_json::Value = serde_json::from_str(raw).expect("parse manifest JSON");
+        assert_eq!(value["name"], serde_json::json!(name));
+        let params: BTreeSet<_> = value["parameters"]
+            .as_object()
+            .expect("parameters object")
+            .keys()
+            .cloned()
+            .collect();
+        let inputs: BTreeSet<_> = value["contract"]["ports"]["inputs"]
+            .as_object()
+            .expect("ports.inputs object")
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(
+            params, inputs,
+            "{name}: parameters and contract.ports.inputs must match 1:1"
+        );
+        let mut expected_output_schema = value["contract"]["output"].clone();
+        expected_output_schema
+            .as_object_mut()
+            .expect("contract.output object")
+            .remove("encoding");
+        assert_eq!(
+            value["contract"]["ports"]["outputs"]["value"]["schema"], expected_output_schema,
+            "{name}: contract.ports.outputs.value.schema must match contract.output"
+        );
+        assert_eq!(
+            value["contract"]["capabilities"],
+            serde_json::json!(["filesystem.read"])
+        );
+        assert_eq!(
+            value["contract"]["effects"],
+            serde_json::json!(["filesystem.read"])
+        );
+        assert_eq!(value["parameters"]["root"]["type"], "string");
+    }
 }

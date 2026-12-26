@@ -8,6 +8,7 @@ use crate::contracts::{
 };
 use crate::diagnostics::{schema_mismatch_reasons, schemas_compatible};
 use crate::manifest::{Manifest, Registry};
+use crate::program_files::{ProgramKind, ProgramWalkLimits};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::cmp::Reverse;
@@ -953,6 +954,1256 @@ fn schema_from_output(output: &OutputSchema) -> ValueSchema {
         minimum: None,
         pattern: None,
     }
+}
+
+/// Protocol identifier of the JSON program discovery report.
+pub const PROGRAM_DISCOVERY_PROTOCOL: &str = "execute.discover/1";
+
+const DISCOVER_USAGE: &str =
+    "usage: execute discover [DIR...] [--dir DIR]... [--recursive | --no-recursive] \
+     [--query TEXT] [--kind KIND] [--tag TAG] [--effect EFFECT] [--json | --json=compact] \
+     [--max-depth N] [--max-entries N] [--max-files N] [--no-errors]";
+
+/// Filter criteria for reusable `.program` discovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramDiscoveryFilter {
+    /// Case-insensitive substring match against path, name, description,
+    /// omarchy summary, reusable definitions, inputs, and output description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Exact program kind filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ProgramKind>,
+    /// Case-insensitive match against tags (omarchy group/category/aliases,
+    /// `# execute-policy:` categories, effects, and capabilities).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// Case-insensitive match against static effects or capabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
+}
+
+impl ProgramDiscoveryFilter {
+    /// True when no filter predicates are configured.
+    pub fn is_empty(&self) -> bool {
+        self.query.is_none() && self.kind.is_none() && self.tag.is_none() && self.effect.is_none()
+    }
+}
+
+/// Configuration for [`discover_programs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramDiscoveryOptions {
+    /// One or more root directories to scan for `.program` files.
+    pub roots: Vec<PathBuf>,
+    /// Descend into subdirectories (skipping hidden, `target`, and `node_modules`).
+    pub recursive: bool,
+    /// Safety bounds on traversal depth, entries, file count, and file size.
+    pub limits: ProgramWalkLimits,
+    /// Optional filtering predicates applied after extraction.
+    pub filter: ProgramDiscoveryFilter,
+    /// Whether to retain per-file errors in the returned report.
+    pub show_errors: bool,
+}
+
+impl Default for ProgramDiscoveryOptions {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            recursive: true,
+            limits: ProgramWalkLimits::default(),
+            filter: ProgramDiscoveryFilter::default(),
+            show_errors: true,
+        }
+    }
+}
+
+/// A declared `accept` input extracted from a `.program` file or definition.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredInput {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<String>>,
+    pub line: usize,
+}
+
+/// A declared `produce` output extracted from a `.program` file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredOutput {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub line: usize,
+}
+
+/// Aggregated static effects and capability summary for a program or definition.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredEffects {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executables: Vec<String>,
+    pub invocations: usize,
+    pub writes: bool,
+    pub reads: bool,
+    pub network: bool,
+    pub privileged: bool,
+    pub undeclared_invocations: usize,
+    pub effects_declared: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub irreversible_effects: Vec<String>,
+}
+
+impl DiscoveredEffects {
+    fn merge(&mut self, other: &Self) {
+        let mut effects: BTreeSet<String> = self.effects.iter().cloned().collect();
+        effects.extend(other.effects.iter().cloned());
+        self.effects = effects.into_iter().collect();
+
+        let mut capabilities: BTreeSet<String> = self.capabilities.iter().cloned().collect();
+        capabilities.extend(other.capabilities.iter().cloned());
+        self.capabilities = capabilities.into_iter().collect();
+
+        let mut applets: BTreeSet<String> = self.applets.iter().cloned().collect();
+        applets.extend(other.applets.iter().cloned());
+        self.applets = applets.into_iter().collect();
+
+        let mut executables: BTreeSet<String> = self.executables.iter().cloned().collect();
+        executables.extend(other.executables.iter().cloned());
+        self.executables = executables.into_iter().collect();
+
+        let mut irreversible: BTreeSet<String> =
+            self.irreversible_effects.iter().cloned().collect();
+        irreversible.extend(other.irreversible_effects.iter().cloned());
+        self.irreversible_effects = irreversible.into_iter().collect();
+
+        self.invocations += other.invocations;
+        self.writes |= other.writes;
+        self.reads |= other.reads;
+        self.network |= other.network;
+        self.privileged |= other.privileged;
+        self.undeclared_invocations += other.undeclared_invocations;
+        self.effects_declared = self.undeclared_invocations == 0;
+    }
+}
+
+/// A reusable `define a program named ...` definition inside a `.program` file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredDefinition {
+    pub name: String,
+    pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<DiscoveredInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<DiscoveredEffects>,
+}
+
+/// Metadata extracted from a single `.program` file without running it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredProgram {
+    pub name: String,
+    pub path: String,
+    /// Populated only when discovering across multiple roots to disambiguate hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    pub kind: ProgramKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omarchy_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omarchy_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omarchy_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modules_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy_categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub definitions: Vec<DiscoveredDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<DiscoveredInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<DiscoveredOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<DiscoveredEffects>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Per-file read, symlink, or parse failure captured without aborting discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredProgramError {
+    pub path: String,
+    pub error: String,
+}
+
+/// Deterministic output envelope for `execute discover` (`protocol: "execute.discover/1"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgramDiscoveryReport {
+    pub protocol: String,
+    pub roots: Vec<String>,
+    pub programs: Vec<DiscoveredProgram>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<DiscoveredProgramError>,
+    pub total_scanned: usize,
+    pub matched: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+/// Walk `options.roots` safely, extract reusable `.program` metadata, apply
+/// filters, and return a deterministic [`ProgramDiscoveryReport`].
+///
+/// Parse errors, unreadable files, oversized files, and escaping symlinks are
+/// recorded per entry in `report.errors` without aborting the directory listing.
+pub fn discover_programs(
+    options: &ProgramDiscoveryOptions,
+    registry: Option<&Registry>,
+) -> anyhow::Result<ProgramDiscoveryReport> {
+    use crate::program_files::{read_bounded_program_file, walk_program_directories};
+
+    let walked = walk_program_directories(&options.roots, options.recursive, options.limits)?;
+    let multiple_roots = options.roots.len() > 1;
+    let total_scanned = walked.files.len();
+
+    let mut programs = Vec::new();
+    let mut errors: Vec<DiscoveredProgramError> = walked
+        .errors
+        .into_iter()
+        .map(|entry| DiscoveredProgramError {
+            path: entry.relative_path,
+            error: entry.error,
+        })
+        .collect();
+
+    for entry in walked.files {
+        let source =
+            match read_bounded_program_file(&entry.canonical_path, options.limits.max_file_bytes) {
+                Ok(source) => source,
+                Err(error) => {
+                    errors.push(DiscoveredProgramError {
+                        path: entry.relative_path,
+                        error: format!("{error:#}"),
+                    });
+                    continue;
+                }
+            };
+        let display_source_path = entry.canonical_path.to_string_lossy();
+        match inspect_program_source(
+            &entry.relative_path,
+            &display_source_path,
+            &source,
+            registry,
+        ) {
+            Ok(mut program) => {
+                if multiple_roots {
+                    program.root = Some(entry.root.to_string_lossy().into_owned());
+                }
+                if program_matches_filter(&program, &options.filter) {
+                    programs.push(program);
+                }
+            }
+            Err(error) => {
+                errors.push(DiscoveredProgramError {
+                    path: entry.relative_path,
+                    error: format!("{error:#}"),
+                });
+            }
+        }
+    }
+
+    programs.sort_by(|left, right| {
+        (&left.path, &left.root, &left.name).cmp(&(&right.path, &right.root, &right.name))
+    });
+    errors.sort_by(|left, right| (&left.path, &left.error).cmp(&(&right.path, &right.error)));
+    if !options.show_errors {
+        errors.clear();
+    }
+
+    let matched = programs.len();
+    Ok(ProgramDiscoveryReport {
+        protocol: PROGRAM_DISCOVERY_PROTOCOL.to_owned(),
+        roots: options
+            .roots
+            .iter()
+            .map(|root| root.to_string_lossy().into_owned())
+            .collect(),
+        programs,
+        errors,
+        total_scanned,
+        matched,
+        truncated: walked.truncated,
+    })
+}
+
+/// Extract interface metadata and optional static effects from one `.program` source.
+/// Performs no filesystem reads and never executes commands.
+pub fn inspect_program_source(
+    relative_path: &str,
+    explain_path: &str,
+    source: &str,
+    registry: Option<&Registry>,
+) -> anyhow::Result<DiscoveredProgram> {
+    let name = Path::new(relative_path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(relative_path)
+        .to_owned();
+
+    let mut warnings = Vec::new();
+    let header_description = match crate::agent::help::header_description(source) {
+        Ok(desc) => desc,
+        Err(error) => {
+            warnings.push(format!("{error:#}"));
+            None
+        }
+    };
+    let header_examples = match crate::agent::help::header_examples(source) {
+        Ok(examples) => examples,
+        Err(error) => {
+            warnings.push(format!("{error:#}"));
+            Vec::new()
+        }
+    };
+    let omarchy = match crate::agent::help::parse_omarchy_headers(source) {
+        Ok(meta) => meta,
+        Err(error) => {
+            warnings.push(format!("{error:#}"));
+            crate::agent::help::OmarchyMetadata::default()
+        }
+    };
+    let modules_dir = match crate::manifest::execute_modules_header(source) {
+        Ok(dir) => dir.map(|path| path.to_string_lossy().replace('\\', "/")),
+        Err(error) => {
+            warnings.push(format!("{error:#}"));
+            None
+        }
+    };
+    let policy_categories = match parse_policy_header_categories(source) {
+        Ok(categories) => categories.unwrap_or_default(),
+        Err(error) => {
+            warnings.push(format!("{error:#}"));
+            Vec::new()
+        }
+    };
+    let nested_headers = match crate::agent::help::nested_program_headers(source) {
+        Ok(headers) => headers,
+        Err(error) => {
+            warnings.push(format!("{error:#}"));
+            BTreeMap::new()
+        }
+    };
+
+    let description = header_description
+        .or_else(|| omarchy.description.clone())
+        .or_else(|| omarchy.summary.clone());
+    let examples = if header_examples.is_empty() && !omarchy.examples.is_empty() {
+        omarchy.examples.clone()
+    } else {
+        header_examples
+    };
+
+    let mut tags_set = BTreeSet::new();
+    if let Some(group) = &omarchy.group {
+        if !group.trim().is_empty() {
+            tags_set.insert(group.trim().to_owned());
+        }
+    }
+    if let Some(category) = &omarchy.category {
+        if !category.trim().is_empty() {
+            tags_set.insert(category.trim().to_owned());
+        }
+    }
+    for alias in &omarchy.aliases {
+        if !alias.trim().is_empty() {
+            tags_set.insert(alias.trim().to_owned());
+        }
+    }
+    for category in &policy_categories {
+        if !category.trim().is_empty() {
+            tags_set.insert(category.trim().to_owned());
+        }
+    }
+
+    let kind;
+    let mut inputs = Vec::new();
+    let mut output = None;
+    let mut definitions = Vec::new();
+    let mut effects = None;
+
+    #[cfg(feature = "graph")]
+    let is_graph = crate::graph::is_graph(source);
+    #[cfg(not(feature = "graph"))]
+    let is_graph = false;
+
+    #[cfg(feature = "screens")]
+    let is_screen = !is_graph && crate::ui::syntax::is_screen(source);
+    #[cfg(not(feature = "screens"))]
+    let is_screen = false;
+
+    let is_stream = !is_graph && !is_screen && crate::stream::is_stream(source);
+
+    if is_graph {
+        kind = ProgramKind::Graph;
+        #[cfg(feature = "graph")]
+        {
+            let default_registry;
+            let parse_registry = match registry {
+                Some(provided) => provided,
+                None => {
+                    default_registry = Registry::default();
+                    &default_registry
+                }
+            };
+            let plan = crate::graph::parse(source, parse_registry)?;
+            inputs = plan
+                .input_declarations()
+                .iter()
+                .map(discovered_input)
+                .collect();
+            if let Some(provided) = registry {
+                effects = Some(summarize_graph_effects(&plan, provided));
+            }
+        }
+    } else if is_screen {
+        kind = ProgramKind::Screen;
+        #[cfg(feature = "screens")]
+        {
+            let screen = crate::ui::syntax::parse(source)?;
+            if let Some(provided) = registry {
+                match crate::ui::syntax::explain_json(&screen, provided, explain_path) {
+                    Ok(plan) => effects = Some(summarize_explain_plan(&plan)),
+                    Err(error) => warnings.push(format!("effects unavailable: {error:#}")),
+                }
+            }
+        }
+    } else if is_stream {
+        kind = ProgramKind::Stream;
+        let stream = crate::stream::parse(source)?;
+        inputs = stream
+            .pipeline
+            .inputs
+            .iter()
+            .map(discovered_input)
+            .collect();
+        output = stream
+            .pipeline
+            .output
+            .as_ref()
+            .map(|decl| DiscoveredOutput {
+                kind: decl.kind.label().to_owned(),
+                description: decl.description.clone(),
+                line: decl.line,
+            });
+        if let Some(provided) = registry {
+            match crate::stream::explain_json(&stream, provided, explain_path) {
+                Ok(plan) => effects = Some(summarize_explain_plan(&plan)),
+                Err(error) => warnings.push(format!("effects unavailable: {error:#}")),
+            }
+        }
+    } else {
+        let program = crate::parser::parse(source)?;
+        let has_user_definitions = program
+            .definitions
+            .keys()
+            .any(|key| !key.starts_with(crate::parser::PROGRAM_FILE_PREFIX));
+        kind = if program.trigger.is_some() {
+            ProgramKind::Trigger
+        } else if program.steps.is_empty() && has_user_definitions {
+            ProgramKind::ModuleLibrary
+        } else {
+            ProgramKind::Finite
+        };
+        inputs = program.inputs.iter().map(discovered_input).collect();
+        output = program.output.as_ref().map(|decl| DiscoveredOutput {
+            kind: decl.kind.label().to_owned(),
+            description: decl.description.clone(),
+            line: decl.line,
+        });
+
+        let mut merged_library_effects = DiscoveredEffects::default();
+        let mut saw_library_effects = false;
+        for (def_name, definition) in program.definitions.iter() {
+            if def_name.starts_with(crate::parser::PROGRAM_FILE_PREFIX) {
+                continue;
+            }
+            let headers = nested_headers.get(def_name);
+            let def_effects = registry.and_then(|provided| {
+                let synthetic = crate::ast::Program {
+                    definitions: program.definitions.clone(),
+                    inputs: definition.inputs.clone(),
+                    output: None,
+                    steps: definition.steps.clone(),
+                    trigger: None,
+                };
+                match crate::agent::explain::explain_json(&synthetic, provided, explain_path) {
+                    Ok(plan) => Some(summarize_explain_plan(&plan)),
+                    Err(error) => {
+                        warnings.push(format!(
+                            "definition `{def_name}` effects unavailable: {error:#}"
+                        ));
+                        None
+                    }
+                }
+            });
+            if kind == ProgramKind::ModuleLibrary {
+                if let Some(ref summary) = def_effects {
+                    merged_library_effects.merge(summary);
+                    saw_library_effects = true;
+                }
+            }
+            definitions.push(DiscoveredDefinition {
+                name: def_name.clone(),
+                line: definition.line,
+                description: headers.and_then(|item| item.description.clone()),
+                examples: headers
+                    .map(|item| item.examples.clone())
+                    .unwrap_or_default(),
+                inputs: definition.inputs.iter().map(discovered_input).collect(),
+                effects: def_effects,
+            });
+        }
+
+        if let Some(provided) = registry {
+            if kind == ProgramKind::ModuleLibrary && saw_library_effects {
+                effects = Some(merged_library_effects);
+            } else {
+                match crate::agent::explain::explain_json(&program, provided, explain_path) {
+                    Ok(plan) => effects = Some(summarize_explain_plan(&plan)),
+                    Err(error) => warnings.push(format!("effects unavailable: {error:#}")),
+                }
+            }
+        }
+    }
+
+    Ok(DiscoveredProgram {
+        name,
+        path: relative_path.to_owned(),
+        root: None,
+        kind,
+        description,
+        omarchy_summary: omarchy.summary,
+        omarchy_group: omarchy.group,
+        omarchy_category: omarchy.category,
+        tags: tags_set.into_iter().collect(),
+        examples,
+        modules_dir,
+        policy_categories,
+        definitions,
+        inputs,
+        output,
+        effects,
+        warnings,
+    })
+}
+
+fn discovered_input(input: &crate::ast::InputDeclaration) -> DiscoveredInput {
+    let required = input.default.is_none()
+        && !matches!(input.source, Some(crate::ast::InputSource::Flag { .. }));
+    let default = input
+        .default
+        .as_ref()
+        .map(ast_value_to_plain_json)
+        .or_else(|| {
+            matches!(input.source, Some(crate::ast::InputSource::Flag { .. }))
+                .then(|| JsonValue::Bool(false))
+        });
+    DiscoveredInput {
+        name: input.name.clone(),
+        kind: input.kind.to_string(),
+        required,
+        default,
+        description: input.description.clone(),
+        source: input
+            .source
+            .as_ref()
+            .map(|source| format_input_source(source, input.public)),
+        choices: input.choices.clone(),
+        line: input.line,
+    }
+}
+
+fn format_input_source(source: &crate::ast::InputSource, public: bool) -> String {
+    use crate::ast::InputSource;
+    match source {
+        InputSource::Environment(name) if public => format!("public environment {name}"),
+        InputSource::Environment(name) => format!("environment {name}"),
+        InputSource::Argument(index) => format!("argument {index}"),
+        InputSource::Arguments => "all arguments".to_owned(),
+        InputSource::ProgramDirectory => "program directory".to_owned(),
+        InputSource::ProgramPath => "program path".to_owned(),
+        InputSource::Prompt { secret: true, .. } => "secret prompt".to_owned(),
+        InputSource::Prompt { secret: false, .. } => "prompt".to_owned(),
+        InputSource::Flag {
+            name,
+            env: Some(env),
+            ..
+        } if public => format!("flag {name} or public environment {env}"),
+        InputSource::Flag {
+            name,
+            env: Some(env),
+            ..
+        } => format!("flag {name} or environment {env}"),
+        InputSource::Flag { name, .. } => format!("flag {name}"),
+        InputSource::Option {
+            name,
+            env: Some(env),
+            ..
+        } if public => format!("option {name} or public environment {env}"),
+        InputSource::Option {
+            name,
+            env: Some(env),
+            ..
+        } => format!("option {name} or environment {env}"),
+        InputSource::Option { name, .. } => format!("option {name}"),
+    }
+}
+
+fn ast_value_to_plain_json(value: &crate::ast::Value) -> JsonValue {
+    use crate::ast::Value as AstValue;
+    match value {
+        AstValue::String(text) => JsonValue::String(text.clone()),
+        AstValue::Integer(number) => JsonValue::Number((*number).into()),
+        AstValue::Bool(flag) => JsonValue::Bool(*flag),
+        AstValue::Number(number) => JsonValue::Number(number.clone()),
+        AstValue::Null => JsonValue::Null,
+        AstValue::List(items) => {
+            JsonValue::Array(items.iter().map(ast_value_to_plain_json).collect())
+        }
+        AstValue::Record(fields) => JsonValue::Object(
+            fields
+                .iter()
+                .map(|(key, val)| (key.clone(), ast_value_to_plain_json(val)))
+                .collect(),
+        ),
+        AstValue::Reference(name) => serde_json::json!({ "reference": name }),
+    }
+}
+
+fn summarize_explain_plan(plan: &JsonValue) -> DiscoveredEffects {
+    let mut effects = BTreeSet::new();
+    let mut capabilities = BTreeSet::new();
+    let mut applets = BTreeSet::new();
+    let mut executables = BTreeSet::new();
+    let mut irreversible = BTreeSet::new();
+
+    if let Some(items) = plan.get("effects").and_then(JsonValue::as_array) {
+        for item in items.iter().filter_map(JsonValue::as_str) {
+            effects.insert(item.to_owned());
+        }
+    }
+    if let Some(items) = plan.get("applets").and_then(JsonValue::as_array) {
+        for item in items.iter().filter_map(JsonValue::as_str) {
+            applets.insert(item.to_owned());
+        }
+    }
+    if let Some(steps) = plan.get("steps").and_then(JsonValue::as_array) {
+        for step in steps {
+            if let Some(applet) = step.get("applet").and_then(JsonValue::as_str) {
+                applets.insert(applet.to_owned());
+            }
+            if let Some(step_effects) = step.get("effects").and_then(JsonValue::as_array) {
+                for effect in step_effects.iter().filter_map(JsonValue::as_str) {
+                    effects.insert(effect.to_owned());
+                }
+            }
+            if let Some(step_caps) = step.get("capabilities").and_then(JsonValue::as_array) {
+                for capability in step_caps.iter().filter_map(JsonValue::as_str) {
+                    capabilities.insert(capability.to_owned());
+                }
+            }
+        }
+    }
+
+    let summary = plan.get("summary");
+    if let Some(items) = summary
+        .and_then(|s| s.get("executables"))
+        .and_then(JsonValue::as_array)
+    {
+        for item in items.iter().filter_map(JsonValue::as_str) {
+            executables.insert(item.to_owned());
+        }
+    }
+    if let Some(items) = summary
+        .and_then(|s| s.get("irreversible_effects"))
+        .and_then(JsonValue::as_array)
+    {
+        for item in items.iter().filter_map(JsonValue::as_str) {
+            irreversible.insert(item.to_owned());
+        }
+    }
+    let undeclared_invocations = summary
+        .and_then(|s| s.get("undeclared_invocations"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0) as usize;
+
+    DiscoveredEffects {
+        effects: effects.into_iter().collect(),
+        capabilities: capabilities.into_iter().collect(),
+        applets: applets.into_iter().collect(),
+        executables: executables.into_iter().collect(),
+        invocations: summary
+            .and_then(|s| s.get("invocations"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0) as usize,
+        writes: summary
+            .and_then(|s| s.get("writes"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        reads: summary
+            .and_then(|s| s.get("reads"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        network: summary
+            .and_then(|s| s.get("network"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        privileged: summary
+            .and_then(|s| s.get("privileged"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        undeclared_invocations,
+        effects_declared: summary
+            .and_then(|s| s.get("effects_declared"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(undeclared_invocations == 0),
+        irreversible_effects: irreversible.into_iter().collect(),
+    }
+}
+
+#[cfg(feature = "graph")]
+fn summarize_graph_effects(
+    plan: &crate::graph::GraphPlan,
+    registry: &Registry,
+) -> DiscoveredEffects {
+    use crate::graph::GraphNodeKind;
+
+    let mut effects = BTreeSet::new();
+    let mut capabilities = BTreeSet::new();
+    let mut applets = BTreeSet::new();
+    let mut executables = BTreeSet::new();
+    let mut irreversible = BTreeSet::new();
+    let mut invocations = 0usize;
+    let mut undeclared_invocations = 0usize;
+    let mut writes = false;
+    let mut reads = false;
+    let mut network = false;
+    let mut privileged = false;
+
+    for node in plan.nodes() {
+        let calls: Vec<&crate::ast::Invocation> = match &node.kind {
+            GraphNodeKind::Applet { call }
+            | GraphNodeKind::AppletResultEvent { call, .. }
+            | GraphNodeKind::ProgramService { call } => vec![call],
+            GraphNodeKind::NativeStream { calls, .. } => calls.iter().collect(),
+            GraphNodeKind::Timer { .. }
+            | GraphNodeKind::Listener { .. }
+            | GraphNodeKind::Renderer { .. }
+            | GraphNodeKind::Zip
+            | GraphNodeKind::LatestOf
+            | GraphNodeKind::KeyedJoin { .. } => Vec::new(),
+        };
+        for call in calls {
+            invocations += 1;
+            match registry.resolve_call(call) {
+                Ok(manifest) => {
+                    applets.insert(manifest.name_for(call).to_owned());
+                    executables.insert(manifest.binary_for(call).to_owned());
+                    if let Some(contract) = manifest.execution_contract() {
+                        for effect in &contract.effects {
+                            effects.insert(effect.clone());
+                            if effect.starts_with("fs.write")
+                                || effect.starts_with("file.write")
+                                || effect.contains(".write")
+                            {
+                                writes = true;
+                            }
+                            if effect.starts_with("network.") {
+                                network = true;
+                            }
+                            if effect.contains(".read") || effect.starts_with("fs.read") {
+                                reads = true;
+                            }
+                        }
+                        for capability in &contract.capabilities {
+                            capabilities.insert(capability.clone());
+                            if capability == "privilege.elevate" || capability == "elevate.root" {
+                                privileged = true;
+                            }
+                        }
+                        for entry in crate::contracts::irreversible_effects(contract) {
+                            irreversible.insert(entry.to_owned());
+                        }
+                    } else {
+                        undeclared_invocations += 1;
+                    }
+                }
+                Err(_) => {
+                    undeclared_invocations += 1;
+                }
+            }
+        }
+    }
+
+    DiscoveredEffects {
+        effects: effects.into_iter().collect(),
+        capabilities: capabilities.into_iter().collect(),
+        applets: applets.into_iter().collect(),
+        executables: executables.into_iter().collect(),
+        invocations,
+        writes,
+        reads,
+        network,
+        privileged,
+        undeclared_invocations,
+        effects_declared: undeclared_invocations == 0,
+        irreversible_effects: irreversible.into_iter().collect(),
+    }
+}
+
+fn has_leading_policy_word(source: &str) -> bool {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take_while(|line| line.starts_with('#'))
+        .any(|line| line.contains("execute-policy"))
+}
+
+#[cfg(feature = "agent-advisory")]
+fn parse_policy_header_categories(source: &str) -> anyhow::Result<Option<Vec<String>>> {
+    if !has_leading_policy_word(source) {
+        return Ok(None);
+    }
+    let categories = crate::agent::policy::header_categories(source)?;
+    Ok(Some(categories.into_iter().collect()))
+}
+
+#[cfg(not(feature = "agent-advisory"))]
+fn parse_policy_header_categories(source: &str) -> anyhow::Result<Option<Vec<String>>> {
+    if !has_leading_policy_word(source) {
+        return Ok(None);
+    }
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut headers = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.starts_with('#') {
+            break;
+        }
+        let rest = trimmed
+            .strip_prefix('#')
+            .map(str::trim_start)
+            .map(|inner| inner.trim_start_matches('#').trim_start())
+            .and_then(|inner| inner.strip_prefix("execute-policy:"));
+        if let Some(rest) = rest {
+            headers.push(rest.trim().to_owned());
+        } else if trimmed.contains("execute-policy") {
+            anyhow::bail!("malformed `# execute-policy:` header: {trimmed}");
+        }
+    }
+    let rest = match headers.as_slice() {
+        [] => return Ok(None),
+        [single] => single.as_str(),
+        _ => anyhow::bail!("more than one `# execute-policy:` header in the leading comments"),
+    };
+    let mut words = rest.split_whitespace();
+    if words.next() != Some("allow") {
+        anyhow::bail!("`# execute-policy:` must be `allow CATEGORY...` or `allow none`");
+    }
+    let names: Vec<String> = words.map(str::to_owned).collect();
+    if names.is_empty() {
+        anyhow::bail!("`# execute-policy:` must name at least one category, or `allow none`");
+    }
+    if names.len() == 1 && names[0] == "none" {
+        return Ok(Some(Vec::new()));
+    }
+    if names.iter().any(|name| name == "none") {
+        anyhow::bail!("`none` cannot be combined with other categories in `# execute-policy:`");
+    }
+    Ok(Some(names))
+}
+
+fn program_matches_filter(program: &DiscoveredProgram, filter: &ProgramDiscoveryFilter) -> bool {
+    if let Some(kind) = filter.kind {
+        if program.kind != kind {
+            return false;
+        }
+    }
+    if let Some(raw_effect) = filter.effect.as_deref() {
+        let needle = raw_effect.trim().to_ascii_lowercase();
+        if !needle.is_empty() {
+            let matched = program.effects.as_ref().is_some_and(|summary| {
+                summary
+                    .effects
+                    .iter()
+                    .chain(summary.capabilities.iter())
+                    .any(|item| item.to_ascii_lowercase().contains(&needle))
+            });
+            if !matched {
+                return false;
+            }
+        }
+    }
+    if let Some(raw_tag) = filter.tag.as_deref() {
+        let needle = raw_tag.trim().to_ascii_lowercase();
+        if !needle.is_empty() {
+            let tag_hit = program
+                .tags
+                .iter()
+                .chain(program.policy_categories.iter())
+                .any(|item| item.to_ascii_lowercase() == needle);
+            let effect_hit = program.effects.as_ref().is_some_and(|summary| {
+                summary
+                    .effects
+                    .iter()
+                    .chain(summary.capabilities.iter())
+                    .any(|item| {
+                        let lower = item.to_ascii_lowercase();
+                        lower == needle || lower.starts_with(&format!("{needle}."))
+                    })
+            });
+            if !tag_hit && !effect_hit {
+                return false;
+            }
+        }
+    }
+    if let Some(raw_query) = filter.query.as_deref() {
+        let needle = raw_query.trim().to_ascii_lowercase();
+        if !needle.is_empty() && !program_matches_query(program, &needle) {
+            return false;
+        }
+    }
+    true
+}
+
+fn program_matches_query(program: &DiscoveredProgram, needle: &str) -> bool {
+    let contains = |text: &str| text.to_ascii_lowercase().contains(needle);
+    if contains(&program.name) || contains(&program.path) {
+        return true;
+    }
+    if program.description.as_deref().is_some_and(contains)
+        || program.omarchy_summary.as_deref().is_some_and(contains)
+        || program.omarchy_group.as_deref().is_some_and(contains)
+        || program.omarchy_category.as_deref().is_some_and(contains)
+    {
+        return true;
+    }
+    if program
+        .inputs
+        .iter()
+        .any(|input| contains(&input.name) || input.description.as_deref().is_some_and(contains))
+    {
+        return true;
+    }
+    if program
+        .output
+        .as_ref()
+        .and_then(|output| output.description.as_deref())
+        .is_some_and(contains)
+    {
+        return true;
+    }
+    if program.definitions.iter().any(|definition| {
+        contains(&definition.name)
+            || definition.description.as_deref().is_some_and(contains)
+            || definition.inputs.iter().any(|input| {
+                contains(&input.name) || input.description.as_deref().is_some_and(contains)
+            })
+    }) {
+        return true;
+    }
+    false
+}
+
+/// Serialize a [`ProgramDiscoveryReport`] deterministically as JSON.
+pub fn render_program_discovery_json(
+    report: &ProgramDiscoveryReport,
+    pretty: bool,
+) -> anyhow::Result<String> {
+    if pretty {
+        Ok(serde_json::to_string_pretty(report)?)
+    } else {
+        Ok(serde_json::to_string(report)?)
+    }
+}
+
+/// Render a [`ProgramDiscoveryReport`] as a concise, terminal-safe table.
+pub fn render_program_discovery_table(report: &ProgramDiscoveryReport) -> String {
+    use crate::terminal_text::escape_terminal_field;
+
+    let mut out = String::new();
+    let rows: Vec<[String; 6]> = report
+        .programs
+        .iter()
+        .map(|program| {
+            let path = escape_terminal_field(&program.path);
+            let kind = program.kind.as_str().to_owned();
+            let inputs = if program.inputs.is_empty() {
+                "-".to_owned()
+            } else {
+                program
+                    .inputs
+                    .iter()
+                    .map(|input| {
+                        let marker = if input.required { "*" } else { "" };
+                        format!("{}{marker}:{}", input.name, input.kind)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let output = program
+                .output
+                .as_ref()
+                .map(|output| output.kind.clone())
+                .unwrap_or_else(|| "-".to_owned());
+            let effects = match &program.effects {
+                Some(summary) if !summary.effects.is_empty() => summary.effects.join(","),
+                Some(summary) if !summary.capabilities.is_empty() => summary.capabilities.join(","),
+                Some(_) => "pure".to_owned(),
+                None => "-".to_owned(),
+            };
+            let description = program
+                .description
+                .as_deref()
+                .or(program.omarchy_summary.as_deref())
+                .map(escape_terminal_field)
+                .unwrap_or_else(|| "-".to_owned());
+            [path, kind, inputs, output, effects, description]
+        })
+        .collect();
+
+    if !rows.is_empty() {
+        let headers = ["PATH", "KIND", "INPUTS", "OUTPUT", "EFFECTS", "DESCRIPTION"];
+        let mut widths = [
+            headers[0].len(),
+            headers[1].len(),
+            headers[2].len(),
+            headers[3].len(),
+            headers[4].len(),
+            0usize,
+        ];
+        for row in &rows {
+            for col in 0..5 {
+                widths[col] = widths[col].max(row[col].chars().count());
+            }
+        }
+        out.push_str(&format!(
+            "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {}\n",
+            headers[0],
+            headers[1],
+            headers[2],
+            headers[3],
+            headers[4],
+            headers[5],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
+            w4 = widths[4],
+        ));
+        for (program, row) in report.programs.iter().zip(&rows) {
+            out.push_str(&format!(
+                "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {}\n",
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+                row[5],
+                w0 = widths[0],
+                w1 = widths[1],
+                w2 = widths[2],
+                w3 = widths[3],
+                w4 = widths[4],
+            ));
+            for def in &program.definitions {
+                let def_inputs = def
+                    .inputs
+                    .iter()
+                    .map(|input| {
+                        let marker = if input.required { "*" } else { "" };
+                        format!("{}{marker}:{}", input.name, input.kind)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let def_desc = def
+                    .description
+                    .as_deref()
+                    .map(|text| format!(" - {}", escape_terminal_field(text)))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "  def {} ({}){}\n",
+                    escape_terminal_field(&def.name),
+                    def_inputs,
+                    def_desc
+                ));
+            }
+        }
+    }
+
+    if !report.errors.is_empty() {
+        out.push_str("errors:\n");
+        for error in &report.errors {
+            out.push_str(&format!(
+                "  {}: {}\n",
+                escape_terminal_field(&error.path),
+                escape_terminal_field(&error.error)
+            ));
+        }
+    }
+
+    out.push_str(&format!(
+        "{} program(s) matched ({} scanned)",
+        report.matched, report.total_scanned
+    ));
+    if !report.errors.is_empty() {
+        out.push_str(&format!(", {} error(s)", report.errors.len()));
+    }
+    if report.truncated {
+        out.push_str(", truncated");
+    }
+    out.push('\n');
+    out
+}
+
+/// Parse `discover` CLI arguments and return the rendered JSON or table text.
+/// Ready to be wired into `src/main.rs` via [`discover_programs_cli`].
+pub fn run_discover_programs_cli(
+    args: &[String],
+    registry: Option<&Registry>,
+) -> anyhow::Result<String> {
+    let mut options = ProgramDiscoveryOptions::default();
+    let mut as_json = false;
+    let mut compact = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(format!("{DISCOVER_USAGE}\n")),
+            "--dir" => {
+                let value = iter.next().ok_or_else(|| {
+                    anyhow::anyhow!("--dir requires a directory; {DISCOVER_USAGE}")
+                })?;
+                options.roots.push(PathBuf::from(value));
+            }
+            "--recursive" => options.recursive = true,
+            "--no-recursive" => options.recursive = false,
+            "--query" | "-q" => {
+                let value = iter.next().ok_or_else(|| {
+                    anyhow::anyhow!("{arg} requires a search string; {DISCOVER_USAGE}")
+                })?;
+                options.filter.query = Some(value.clone());
+            }
+            "--kind" => {
+                let value = iter.next().ok_or_else(|| {
+                    anyhow::anyhow!("--kind requires a program kind; {DISCOVER_USAGE}")
+                })?;
+                let parsed = ProgramKind::parse(value).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown program kind {value:?}; expected one of: finite, trigger, stream, screen, graph, module_library"
+                    )
+                })?;
+                options.filter.kind = Some(parsed);
+            }
+            "--tag" => {
+                let value = iter.next().ok_or_else(|| {
+                    anyhow::anyhow!("--tag requires a tag name; {DISCOVER_USAGE}")
+                })?;
+                options.filter.tag = Some(value.clone());
+            }
+            "--effect" => {
+                let value = iter.next().ok_or_else(|| {
+                    anyhow::anyhow!("--effect requires an effect name; {DISCOVER_USAGE}")
+                })?;
+                options.filter.effect = Some(value.clone());
+            }
+            "--json" => {
+                as_json = true;
+                compact = false;
+            }
+            "--json=compact" => {
+                as_json = true;
+                compact = true;
+            }
+            "--max-depth" => {
+                let value = iter.next().ok_or_else(|| {
+                    anyhow::anyhow!("--max-depth requires a number; {DISCOVER_USAGE}")
+                })?;
+                options.limits.max_depth = value
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --max-depth {value:?}"))?;
+            }
+            "--max-entries" => {
+                let value = iter.next().ok_or_else(|| {
+                    anyhow::anyhow!("--max-entries requires a number; {DISCOVER_USAGE}")
+                })?;
+                options.limits.max_entries = value
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --max-entries {value:?}"))?;
+            }
+            "--max-files" => {
+                let value = iter.next().ok_or_else(|| {
+                    anyhow::anyhow!("--max-files requires a number; {DISCOVER_USAGE}")
+                })?;
+                options.limits.max_files = value
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --max-files {value:?}"))?;
+            }
+            "--no-errors" => options.show_errors = false,
+            other if other.starts_with("--") => {
+                anyhow::bail!("unknown option {other}; {DISCOVER_USAGE}");
+            }
+            positional => options.roots.push(PathBuf::from(positional)),
+        }
+    }
+
+    if options.roots.is_empty() {
+        options.roots.push(PathBuf::from("."));
+    }
+
+    let report = discover_programs(&options, registry)?;
+    if as_json {
+        let mut rendered = render_program_discovery_json(&report, !compact)?;
+        rendered.push('\n');
+        Ok(rendered)
+    } else {
+        Ok(render_program_discovery_table(&report))
+    }
+}
+
+/// CLI entry point for `execute discover`, printing deterministic JSON or table output.
+pub fn discover_programs_cli(args: &[String], registry: Option<&Registry>) -> anyhow::Result<i32> {
+    use std::io::{self, Write};
+    let rendered = run_discover_programs_cli(args, registry)?;
+    io::stdout().write_all(rendered.as_bytes())?;
+    Ok(0)
 }
 
 #[cfg(test)]

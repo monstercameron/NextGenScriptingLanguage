@@ -1030,6 +1030,410 @@ fn program_interface(path: &Path, access: Access<'_>) -> Result<serde_json::Valu
     ))
 }
 
+/// Default maximum directory nesting depth for bounded `.program` discovery.
+pub const DEFAULT_DISCOVERY_MAX_DEPTH: usize = 16;
+/// Default maximum directory entries inspected across all discovery roots.
+pub const DEFAULT_DISCOVERY_MAX_ENTRIES: usize = 4_096;
+/// Default maximum `.program` files collected across all discovery roots.
+pub const DEFAULT_DISCOVERY_MAX_FILES: usize = 1_024;
+/// Default maximum bytes read from any single `.program` file during discovery.
+pub const DEFAULT_DISCOVERY_MAX_FILE_BYTES: u64 = MAX_PROGRAM_FILE_BYTES;
+
+/// High-level classification of a `.program` source file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramKind {
+    Finite,
+    Trigger,
+    Stream,
+    Screen,
+    Graph,
+    ModuleLibrary,
+}
+
+impl ProgramKind {
+    /// Canonical lowercase label used in CLI filters, JSON, and tables.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Finite => "finite",
+            Self::Trigger => "trigger",
+            Self::Stream => "stream",
+            Self::Screen => "screen",
+            Self::Graph => "graph",
+            Self::ModuleLibrary => "module_library",
+        }
+    }
+
+    /// Parse a canonical kind name (ASCII case-insensitive, accepting `-` or `_`).
+    pub fn parse(value: &str) -> Option<Self> {
+        let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "finite" => Some(Self::Finite),
+            "trigger" => Some(Self::Trigger),
+            "stream" => Some(Self::Stream),
+            "screen" => Some(Self::Screen),
+            "graph" => Some(Self::Graph),
+            "module_library" | "library" | "module" => Some(Self::ModuleLibrary),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ProgramKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Resource bounds for safely walking one or more `.program` directories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramWalkLimits {
+    /// Maximum subdirectory nesting depth below each root (`0` = root entries only).
+    pub max_depth: usize,
+    /// Maximum total directory entries inspected across all roots.
+    pub max_entries: usize,
+    /// Maximum `.program` files returned across all roots.
+    pub max_files: usize,
+    /// Maximum bytes read from any single `.program` file.
+    pub max_file_bytes: u64,
+}
+
+impl Default for ProgramWalkLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: DEFAULT_DISCOVERY_MAX_DEPTH,
+            max_entries: DEFAULT_DISCOVERY_MAX_ENTRIES,
+            max_files: DEFAULT_DISCOVERY_MAX_FILES,
+            max_file_bytes: DEFAULT_DISCOVERY_MAX_FILE_BYTES,
+        }
+    }
+}
+
+/// One `.program` file discovered inside a bounded root directory.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramWalkEntry {
+    pub root: PathBuf,
+    pub path: PathBuf,
+    pub relative_path: String,
+    pub canonical_path: PathBuf,
+}
+
+/// One non-fatal error encountered while walking a discovery directory.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramWalkError {
+    pub path: PathBuf,
+    pub relative_path: String,
+    pub error: String,
+}
+
+/// Deterministic result of [`walk_program_directories`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgramWalkResult {
+    pub files: Vec<ProgramWalkEntry>,
+    pub errors: Vec<ProgramWalkError>,
+    pub truncated: bool,
+}
+
+/// Returns true for descendant directories skipped during program discovery:
+/// hidden directories (leading `.`), `target`, and `node_modules`.
+pub fn is_skipped_discovery_dir(name: &str) -> bool {
+    name.starts_with('.') || matches!(name, "target" | "node_modules")
+}
+
+/// Conventional XDG user library directory for reusable `.program` files
+/// (`$XDG_DATA_HOME/execute/programs`, falling back to `~/.local/share/execute/programs`
+/// on Unix or `%LOCALAPPDATA%\execute\programs` on Windows).
+pub fn default_program_library_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        let base = PathBuf::from(xdg);
+        if base.is_absolute() {
+            return Some(base.join("execute").join("programs"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+            let base = PathBuf::from(local);
+            if base.is_absolute() {
+                return Some(base.join("execute").join("programs"));
+            }
+        }
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| {
+            home.join(".local")
+                .join("share")
+                .join("execute")
+                .join("programs")
+        })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Read a regular `.program` file capped at `max_bytes`, rejecting non-regular
+/// files, oversized files, and invalid UTF-8 without quoting file contents.
+pub fn read_bounded_program_file(path: &Path, max_bytes: u64) -> Result<String> {
+    let shown = display_path(path);
+    let metadata = fs::metadata(path).with_context(|| format!("reading program file {shown}"))?;
+    if !metadata.is_file() {
+        bail!("program file {shown} is not a regular file");
+    }
+    if metadata.len() > max_bytes {
+        bail!("program file {shown} exceeds {max_bytes} bytes");
+    }
+    let file = File::open(path).with_context(|| format!("reading program file {shown}"))?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        bail!("program file {shown} is not a regular file");
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading program file {shown}"))?;
+    if bytes.len() as u64 > max_bytes {
+        bail!("program file {shown} exceeds {max_bytes} bytes");
+    }
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("program file {shown} is not UTF-8 text"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Format `path` relative to `root` using forward slashes for deterministic output.
+pub fn relative_display_path(root: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    let parts: Vec<String> = relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        display_path(path)
+    } else {
+        parts.join("/")
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Safely walk one or more root directories for `.program` files.
+///
+/// - Enforces `limits.max_depth`, `limits.max_entries`, and `limits.max_files`.
+/// - Skips descendant hidden directories, `target`, and `node_modules`.
+/// - Refuses dangling symlinks and symlinks whose canonical target escapes the
+///   root directory (recording a [`ProgramWalkError`] without reading outside).
+/// - Prevents symlink directory cycles by tracking canonical directory identities.
+/// - Returns entries and errors sorted deterministically by relative path.
+pub fn walk_program_directories(
+    roots: &[PathBuf],
+    recursive: bool,
+    limits: ProgramWalkLimits,
+) -> Result<ProgramWalkResult> {
+    if roots.is_empty() {
+        bail!("at least one program directory is required");
+    }
+    let mut result = ProgramWalkResult::default();
+    let mut seen_entries = 0usize;
+    let mut seen_files: std::collections::BTreeMap<PathBuf, (usize, bool)> =
+        std::collections::BTreeMap::new();
+
+    for root in roots {
+        if result.truncated {
+            break;
+        }
+        let canonical_root = fs::canonicalize(filesystem_spelling(root))
+            .with_context(|| format!("resolving program directory {}", root.display()))?;
+        let root_meta = fs::metadata(&canonical_root)
+            .with_context(|| format!("reading program directory {}", root.display()))?;
+        if !root_meta.is_dir() {
+            bail!("program path {} is not a directory", root.display());
+        }
+        let canonical_root_key = identity_key(&canonical_root);
+        let mut visited_dirs = std::collections::BTreeSet::new();
+        visited_dirs.insert(canonical_root_key.clone());
+
+        // Stack holds (directory_to_read, depth_below_root, display_relative_prefix).
+        let mut stack = vec![(canonical_root.clone(), 0usize, String::new())];
+        while let Some((current_dir, depth, rel_prefix)) = stack.pop() {
+            if result.truncated {
+                break;
+            }
+            let listing = match read_listing(&current_dir) {
+                Ok(listing) => listing,
+                Err(error) => {
+                    result.errors.push(ProgramWalkError {
+                        relative_path: if rel_prefix.is_empty() {
+                            ".".to_owned()
+                        } else {
+                            rel_prefix
+                        },
+                        path: current_dir,
+                        error: format!("{error:#}"),
+                    });
+                    continue;
+                }
+            };
+            // Reverse push preserves ascending lexical order when popping from the stack.
+            let mut subdirs = Vec::new();
+            for entry in listing {
+                if seen_entries >= limits.max_entries {
+                    result.truncated = true;
+                    break;
+                }
+                seen_entries += 1;
+
+                let entry_path = entry.path();
+                let entry_name = entry.file_name().to_string_lossy().into_owned();
+                let rel_path = if rel_prefix.is_empty() {
+                    entry_name.clone()
+                } else {
+                    format!("{rel_prefix}/{entry_name}")
+                };
+
+                let file_type = match entry.file_type() {
+                    Ok(file_type) => file_type,
+                    Err(error) => {
+                        result.errors.push(ProgramWalkError {
+                            path: entry_path,
+                            relative_path: rel_path,
+                            error: format!("{error:#}"),
+                        });
+                        continue;
+                    }
+                };
+
+                if file_type.is_symlink() {
+                    let target = match fs::canonicalize(filesystem_spelling(&entry_path)) {
+                        Ok(target) => target,
+                        Err(error) => {
+                            result.errors.push(ProgramWalkError {
+                                path: entry_path,
+                                relative_path: rel_path,
+                                error: format!("refusing unreadable or dangling symlink: {error}"),
+                            });
+                            continue;
+                        }
+                    };
+                    let target_key = identity_key(&target);
+                    if !target_key.starts_with(&canonical_root_key) {
+                        result.errors.push(ProgramWalkError {
+                            path: entry_path,
+                            relative_path: rel_path,
+                            error: "refusing symlink escaping discovery root".to_owned(),
+                        });
+                        continue;
+                    }
+                    let target_meta = match fs::metadata(&target) {
+                        Ok(meta) => meta,
+                        Err(error) => {
+                            result.errors.push(ProgramWalkError {
+                                path: entry_path,
+                                relative_path: rel_path,
+                                error: format!("{error:#}"),
+                            });
+                            continue;
+                        }
+                    };
+                    if target_meta.is_dir() {
+                        if recursive
+                            && !is_skipped_discovery_dir(&entry_name)
+                            && depth < limits.max_depth
+                            && visited_dirs.insert(target_key)
+                        {
+                            subdirs.push((target, depth + 1, rel_path));
+                        }
+                    } else if target_meta.is_file()
+                        && entry_path.extension().is_some_and(|ext| ext == "program")
+                    {
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            seen_files.entry(target_key)
+                        {
+                            if result.files.len() >= limits.max_files {
+                                result.truncated = true;
+                                break;
+                            }
+                            let idx = result.files.len();
+                            slot.insert((idx, true));
+                            result.files.push(ProgramWalkEntry {
+                                root: canonical_root.clone(),
+                                path: entry_path,
+                                relative_path: rel_path,
+                                canonical_path: target,
+                            });
+                        }
+                    }
+                } else if file_type.is_dir() {
+                    if recursive
+                        && !is_skipped_discovery_dir(&entry_name)
+                        && depth < limits.max_depth
+                    {
+                        let child_canonical = fs::canonicalize(filesystem_spelling(&entry_path))
+                            .unwrap_or_else(|_| entry_path.clone());
+                        let child_key = identity_key(&child_canonical);
+                        if child_key.starts_with(&canonical_root_key)
+                            && visited_dirs.insert(child_key)
+                        {
+                            subdirs.push((child_canonical, depth + 1, rel_path));
+                        }
+                    }
+                } else if file_type.is_file()
+                    && entry_path.extension().is_some_and(|ext| ext == "program")
+                {
+                    let canonical_file = fs::canonicalize(filesystem_spelling(&entry_path))
+                        .unwrap_or_else(|_| entry_path.clone());
+                    let file_key = identity_key(&canonical_file);
+                    match seen_files.entry(file_key) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            if result.files.len() >= limits.max_files {
+                                result.truncated = true;
+                                break;
+                            }
+                            let idx = result.files.len();
+                            slot.insert((idx, false));
+                            result.files.push(ProgramWalkEntry {
+                                root: canonical_root.clone(),
+                                path: entry_path,
+                                relative_path: rel_path,
+                                canonical_path: canonical_file,
+                            });
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut existing) => {
+                            let (idx, was_symlink) = *existing.get();
+                            if was_symlink {
+                                result.files[idx] = ProgramWalkEntry {
+                                    root: canonical_root.clone(),
+                                    path: entry_path,
+                                    relative_path: rel_path,
+                                    canonical_path: canonical_file,
+                                };
+                                existing.insert((idx, false));
+                            }
+                        }
+                    }
+                }
+            }
+            for subdir in subdirs.into_iter().rev() {
+                stack.push(subdir);
+            }
+        }
+    }
+
+    result.files.sort_by(|left, right| {
+        (&left.relative_path, &left.root, &left.path).cmp(&(
+            &right.relative_path,
+            &right.root,
+            &right.path,
+        ))
+    });
+    result.errors.sort_by(|left, right| {
+        (&left.relative_path, &left.path).cmp(&(&right.relative_path, &right.path))
+    });
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -121,6 +121,7 @@ pub fn run_with_io<R: Read, W: Write>(reader: R, writer: W, registry: Registry) 
     let mut workspace = Workspace::default();
     let mut watch_dynamic_registration = false;
     let mut inlay_hints_enabled = false;
+    let mut effect_inlay_hints_enabled = false;
     while let Some(message) = read_message(&mut reader)? {
         let message = match message {
             Ok(message) => message,
@@ -143,6 +144,10 @@ pub fn run_with_io<R: Read, W: Write>(reader: R, writer: W, registry: Registry) 
                     == Some(true);
                 inlay_hints_enabled = params
                     .pointer("/initializationOptions/inlayHints")
+                    .and_then(JsonValue::as_bool)
+                    == Some(true);
+                effect_inlay_hints_enabled = params
+                    .pointer("/initializationOptions/effectInlayHints")
                     .and_then(JsonValue::as_bool)
                     == Some(true);
                 Some(json!({
@@ -391,13 +396,30 @@ pub fn run_with_io<R: Read, W: Write>(reader: R, writer: W, registry: Registry) 
                 ))
             }
             "workspace/symbol" => Some(workspace_symbols(&params, &documents, &workspace)),
-            "textDocument/inlayHint" => Some(if inlay_hints_enabled {
-                let doc_registry =
-                    document_registry_for_request(&params, &documents, &workspace, &registry);
-                inlay_hints(&params, &documents, &doc_registry)
-            } else {
-                json!([])
-            }),
+            "textDocument/inlayHint" => {
+                Some(if inlay_hints_enabled || effect_inlay_hints_enabled {
+                    let doc_registry =
+                        document_registry_for_request(&params, &documents, &workspace, &registry);
+                    let mut hints = Vec::new();
+                    if inlay_hints_enabled {
+                        if let Some(items) =
+                            inlay_hints(&params, &documents, &doc_registry).as_array()
+                        {
+                            hints.extend(items.iter().cloned());
+                        }
+                    }
+                    if effect_inlay_hints_enabled {
+                        if let Some(items) =
+                            effect_inlay_hints(&params, &documents, &doc_registry).as_array()
+                        {
+                            hints.extend(items.iter().cloned());
+                        }
+                    }
+                    JsonValue::Array(hints)
+                } else {
+                    json!([])
+                })
+            }
             "textDocument/formatting" => match document_formatting(&params, &documents) {
                 Ok(edits) => Some(edits),
                 Err(message) => {
@@ -3610,6 +3632,403 @@ fn collect_jobs(source: &str, before_line: usize) -> Vec<JobDecl> {
         .collect()
 }
 
+/// Aggregated effect-plan details for one 1-based source line.
+#[derive(Debug, Default, Clone)]
+struct StepEffectSummary {
+    /// Gate categories triggered by rows on this line (`writes`, `network`,
+    /// `reads`, `cwd`, `environment`, `process`, `privileged`, `system`,
+    /// `undeclared`).
+    categories: BTreeSet<String>,
+    /// Specific declared contract effect identifiers (e.g. `filesystem.read`).
+    declared_effects: BTreeSet<String>,
+    /// Contract reversibility annotations carried by explain rows.
+    irreversible_effects: BTreeSet<String>,
+    reversible_effects: BTreeSet<String>,
+    confirmable_effects: BTreeSet<String>,
+    /// True when any row on this line cannot have its effects stated or retries
+    /// past an uncertain network/write outcome.
+    undeclared: bool,
+    /// True when any row on this line executes a native process.
+    process: bool,
+    /// True when any row on this line is privileged or elevated.
+    privileged: bool,
+    /// True when any row on this line writes outside the program directory.
+    escapes_cwd: bool,
+    /// Highest declared retry attempt count on this line, when any.
+    retry_attempts: Option<u64>,
+    /// True when a retry uses `even if uncertain`.
+    retry_even_if_uncertain: bool,
+}
+
+impl StepEffectSummary {
+    fn is_empty(&self) -> bool {
+        self.categories.is_empty()
+            && self.declared_effects.is_empty()
+            && !self.undeclared
+            && !self.process
+            && !self.privileged
+    }
+
+    /// Concise display label used for per-step code lenses and effect inlay hints.
+    fn compact_label(&self, policy_violations: Option<&BTreeSet<String>>) -> String {
+        let mut by_category: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for effect in &self.declared_effects {
+            let category = crate::contracts::effect_category(effect);
+            if effect.as_str() != category {
+                by_category.entry(category).or_default().push(effect);
+            }
+        }
+        let mut ordered_categories = self.categories.clone();
+        if self.undeclared {
+            ordered_categories.insert("undeclared".to_owned());
+        }
+        let mut parts: Vec<String> = ordered_categories
+            .iter()
+            .map(|category| {
+                if let Some(effects) = by_category.get(category.as_str()) {
+                    format!("{category} ({})", effects.join(", "))
+                } else {
+                    category.clone()
+                }
+            })
+            .collect();
+        if self.escapes_cwd {
+            parts.push("escapes cwd".to_owned());
+        }
+        if !self.irreversible_effects.is_empty() {
+            parts.push("irreversible".to_owned());
+        }
+        if let Some(attempts) = self.retry_attempts.filter(|attempts| *attempts > 1) {
+            if self.retry_even_if_uncertain {
+                parts.push(format!("retry {attempts}x (uncertain)"));
+            } else {
+                parts.push(format!("retry {attempts}x"));
+            }
+        }
+        if let Some(violations) = policy_violations.filter(|v| !v.is_empty()) {
+            let names = violations.iter().cloned().collect::<Vec<_>>().join(", ");
+            parts.push(format!("not in policy: {names}"));
+        }
+        parts.join(" · ")
+    }
+
+    /// Markdown description for hover cards and inlay-hint tooltips.
+    fn markdown(&self, policy_violations: Option<&BTreeSet<String>>) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut lines = Vec::new();
+        let mut effect_tokens: Vec<String> = self
+            .categories
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect();
+        for effect in &self.declared_effects {
+            if !self.categories.contains(effect) {
+                effect_tokens.push(format!("`{effect}`"));
+            }
+        }
+        if !effect_tokens.is_empty() {
+            lines.push(format!("**Effects:** {}", effect_tokens.join(", ")));
+        }
+        if !self.irreversible_effects.is_empty() {
+            let names = self
+                .irreversible_effects
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("**Irreversible:** {names}"));
+        }
+        if !self.reversible_effects.is_empty() {
+            let names = self
+                .reversible_effects
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("**Reversible:** {names}"));
+        }
+        if !self.confirmable_effects.is_empty() {
+            let names = self
+                .confirmable_effects
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("**Confirmable:** {names}"));
+        }
+        if self.escapes_cwd {
+            lines.push("**Path:** writes outside the program directory.".to_owned());
+        }
+        if let Some(attempts) = self.retry_attempts.filter(|attempts| *attempts > 1) {
+            if self.retry_even_if_uncertain {
+                lines.push(format!(
+                    "**Retry:** up to {attempts} attempts (may repeat after an uncertain outcome)."
+                ));
+            } else {
+                lines.push(format!("**Retry:** up to {attempts} attempts."));
+            }
+        }
+        if self.undeclared {
+            lines.push("**Undeclared:** the effects of this step cannot be stated.".to_owned());
+        }
+        if let Some(violations) = policy_violations.filter(|v| !v.is_empty()) {
+            let names = violations
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "**Policy:** not declared in `# execute-policy:` ({names})."
+            ));
+        }
+        (!lines.is_empty()).then(|| lines.join("\n\n"))
+    }
+}
+
+/// Find the first leading comment line mentioning `execute-policy`, returning its
+/// 0-based line index and trimmed text.
+fn find_policy_header_line(source: &str) -> Option<(usize, String)> {
+    let stripped = source.strip_prefix('\u{feff}').unwrap_or(source);
+    for (index, line) in stripped.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.starts_with('#') {
+            break;
+        }
+        if trimmed.contains("execute-policy") {
+            return Some((index, trimmed.to_owned()));
+        }
+    }
+    None
+}
+
+#[cfg(feature = "agent-advisory")]
+fn sanitize_single_line(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let truncated: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        format!("{truncated}…")
+    }
+}
+
+/// Summary of a document's leading `# execute-policy:` header checked against
+/// the explain plan via `crate::agent::gate::verdict`.
+#[derive(Debug, Clone)]
+struct PolicyHeaderSummary {
+    line_index: usize,
+    declared: std::result::Result<BTreeSet<String>, String>,
+    violations_by_line: BTreeMap<usize, BTreeSet<String>>,
+    total_violations: usize,
+    violating_categories: BTreeSet<String>,
+}
+
+impl PolicyHeaderSummary {
+    fn lens_title(&self, has_plan: bool) -> String {
+        match &self.declared {
+            Err(error) => format!("policy: invalid header — {error}"),
+            Ok(declared) => {
+                let allow_text = if declared.is_empty() {
+                    "none".to_owned()
+                } else {
+                    declared.iter().cloned().collect::<Vec<_>>().join(", ")
+                };
+                if !has_plan {
+                    format!("policy: allow {allow_text} (parse error)")
+                } else if self.total_violations == 0 {
+                    format!("policy: allow {allow_text} · ok")
+                } else {
+                    let noun = if self.total_violations == 1 {
+                        "violation"
+                    } else {
+                        "violations"
+                    };
+                    let cats = self
+                        .violating_categories
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "policy: allow {allow_text} · {} {noun}: {cats}",
+                        self.total_violations
+                    )
+                }
+            }
+        }
+    }
+
+    fn markdown(&self, has_plan: bool) -> String {
+        match &self.declared {
+            Err(error) => format!("**Policy header:** invalid — {}", escape_markdown(error)),
+            Ok(declared) => {
+                let allow_text = if declared.is_empty() {
+                    "`none`".to_owned()
+                } else {
+                    declared
+                        .iter()
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                if !has_plan {
+                    format!(
+                        "**Policy header:** declares {allow_text}.\n\nEffects cannot be checked until the document parses."
+                    )
+                } else if self.total_violations == 0 {
+                    format!(
+                        "**Policy header:** declares {allow_text}.\n\nEvery statically known effect is covered by this header. (The header restricts; approvals still come from `--allow`.)"
+                    )
+                } else {
+                    let noun = if self.total_violations == 1 {
+                        "violation"
+                    } else {
+                        "violations"
+                    };
+                    let cats = self
+                        .violating_categories
+                        .iter()
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "**Policy header:** declares {allow_text}.\n\n**{count} {noun}:** {cats}.",
+                        count = self.total_violations
+                    )
+                }
+            }
+        }
+    }
+
+    fn short_hint(&self, has_plan: bool) -> String {
+        match &self.declared {
+            Err(_) => "policy: invalid header".to_owned(),
+            Ok(_) if !has_plan => "policy: parse error".to_owned(),
+            Ok(_) if self.total_violations == 0 => "policy: ok".to_owned(),
+            Ok(_) => {
+                let noun = if self.total_violations == 1 {
+                    "violation"
+                } else {
+                    "violations"
+                };
+                let cats = self
+                    .violating_categories
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("policy: {} {noun} ({cats})", self.total_violations)
+            }
+        }
+    }
+
+    fn violations_for_line(&self, line: usize) -> Option<&BTreeSet<String>> {
+        self.violations_by_line.get(&line)
+    }
+}
+
+#[cfg(feature = "agent-advisory")]
+fn analyze_policy_header(source: &str, plan: Option<&JsonValue>) -> Option<PolicyHeaderSummary> {
+    let (line_index, _) = find_policy_header_line(source)?;
+    match crate::agent::policy::header_categories(source) {
+        Err(error) => Some(PolicyHeaderSummary {
+            line_index,
+            declared: Err(sanitize_single_line(&error.to_string(), 96)),
+            violations_by_line: BTreeMap::new(),
+            total_violations: 0,
+            violating_categories: BTreeSet::new(),
+        }),
+        Ok(declared) => {
+            let mut violations_by_line: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+            let mut total_violations = 0usize;
+            let mut violating_categories = BTreeSet::new();
+            if let Some(plan) = plan {
+                let all_categories: BTreeSet<String> = crate::agent::gate::CATEGORIES
+                    .iter()
+                    .map(|category| (*category).to_owned())
+                    .collect();
+                let verdict = crate::agent::gate::verdict(plan, &all_categories, Some(&declared));
+                for violation in verdict["violations"].as_array().into_iter().flatten() {
+                    let Some(category) = violation["category"].as_str() else {
+                        continue;
+                    };
+                    total_violations += 1;
+                    violating_categories.insert(category.to_owned());
+                    if let Some(line) = violation["line"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                    {
+                        violations_by_line
+                            .entry(line)
+                            .or_default()
+                            .insert(category.to_owned());
+                    }
+                }
+            }
+            Some(PolicyHeaderSummary {
+                line_index,
+                declared: Ok(declared),
+                violations_by_line,
+                total_violations,
+                violating_categories,
+            })
+        }
+    }
+}
+
+#[cfg(not(feature = "agent-advisory"))]
+fn analyze_policy_header(source: &str, _plan: Option<&JsonValue>) -> Option<PolicyHeaderSummary> {
+    let (line_index, _) = find_policy_header_line(source)?;
+    Some(PolicyHeaderSummary {
+        line_index,
+        declared: Err("policy header analysis requires the agent-advisory feature".to_owned()),
+        violations_by_line: BTreeMap::new(),
+        total_violations: 0,
+        violating_categories: BTreeSet::new(),
+    })
+}
+
+fn effect_plan_summary_title(plan: &JsonValue) -> Option<String> {
+    let rows = plan["steps"].as_array()?;
+    if rows.is_empty() {
+        return None;
+    }
+    let mut categories = BTreeSet::new();
+    let mut has_irreversible = false;
+    let lines: BTreeSet<u64> = rows.iter().filter_map(|row| row["line"].as_u64()).collect();
+    for line in lines {
+        let Ok(line) = usize::try_from(line) else {
+            continue;
+        };
+        if let Some(summary) = plan_line_summary(plan, line) {
+            categories.extend(summary.categories);
+            if summary.undeclared {
+                categories.insert("undeclared".to_owned());
+            }
+            has_irreversible |= !summary.irreversible_effects.is_empty();
+        }
+    }
+    if categories.is_empty() {
+        return Some("effect plan: no effects".to_owned());
+    }
+    let mut parts = vec![format!(
+        "effect plan: {}",
+        categories.into_iter().collect::<Vec<_>>().join(", ")
+    )];
+    if has_irreversible {
+        parts.push("irreversible".to_owned());
+    }
+    Some(parts.join(" · "))
+}
+
 /// Markdown naming the effects the explain plan states for the step on `line`
 /// (1-based). It reads the same rows as `explain --json`. Returns None when no
 /// plan row on that line has an effect or an undeclared flag.
@@ -3621,60 +4040,126 @@ fn step_effects_markdown(
 ) -> Option<String> {
     let program = crate::parser::parse(source).ok()?;
     let plan = crate::agent::explain::explain_json(&program, registry, program_path).ok()?;
-    let (categories, undeclared) = plan_line_effects(&plan, line)?;
-    let mut lines = Vec::new();
-    if !categories.is_empty() {
-        let names = categories
-            .iter()
-            .map(|name| format!("`{name}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(format!("**Effects:** {names}"));
-    }
-    if undeclared {
-        lines.push("**Undeclared:** the effects of this step cannot be stated.".to_owned());
-    }
-    (!lines.is_empty()).then(|| lines.join("\n\n"))
+    let summary = plan_line_summary(&plan, line)?;
+    let policy = analyze_policy_header(source, Some(&plan));
+    let violations = policy
+        .as_ref()
+        .and_then(|summary| summary.violations_for_line(line));
+    summary.markdown(violations)
 }
 
-/// The effect categories and the undeclared flag that the explain plan rows on
-/// `line` (1-based) state. None when the plan has no step rows.
-fn plan_line_effects(plan: &JsonValue, line: usize) -> Option<(BTreeSet<String>, bool)> {
-    let mut categories = BTreeSet::new();
-    let mut undeclared = false;
+/// Markdown summary for a hovered `# execute-policy:` header line (0-based).
+fn policy_header_markdown(
+    source: &str,
+    program_path: &str,
+    line_index: usize,
+    registry: &Registry,
+) -> Option<String> {
+    let plan = crate::parser::parse(source).ok().and_then(|program| {
+        crate::agent::explain::explain_json(&program, registry, program_path).ok()
+    });
+    let policy = analyze_policy_header(source, plan.as_ref())?;
+    (policy.line_index == line_index).then(|| policy.markdown(plan.is_some()))
+}
+
+/// Aggregate all explain-plan rows on `line` (1-based) into a `StepEffectSummary`.
+fn plan_line_summary(plan: &JsonValue, line: usize) -> Option<StepEffectSummary> {
+    let mut summary = StepEffectSummary::default();
     for row in plan["steps"]
         .as_array()?
         .iter()
         .filter(|row| row["line"].as_u64() == Some(line as u64))
     {
-        for flag in [
-            "writes",
-            "network",
-            "reads",
-            "cwd_change",
-            "process",
-            "privileged",
-        ] {
-            if row[flag] == true {
-                categories.insert(flag.to_owned());
+        // A resolved reusable-program call has no effects of its own; its body
+        // rows carry their own line numbers in the plan.
+        if row["kind"] == "call_program" && row["resolved"] == true {
+            continue;
+        }
+        let mut row_categories = BTreeSet::new();
+        match row["effects"].as_array() {
+            Some(effects) => {
+                for effect in effects.iter().filter_map(JsonValue::as_str) {
+                    summary.declared_effects.insert(effect.to_owned());
+                    row_categories.insert(crate::contracts::effect_category(effect).to_owned());
+                }
+            }
+            None => {
+                if matches!(
+                    row["kind"].as_str(),
+                    Some("task_group" | "spawn_job" | "if_command" | "while_command" | "invoke")
+                ) {
+                    summary.undeclared = true;
+                    row_categories.insert("undeclared".to_owned());
+                }
             }
         }
-        if let Some(effects) = row["effects"].as_array() {
-            categories.extend(
-                effects
-                    .iter()
-                    .filter_map(JsonValue::as_str)
-                    .map(str::to_owned),
+        if row["writes"] == true || row["escapes_cwd"] == true {
+            row_categories.insert("writes".to_owned());
+        }
+        if row["network"] == true {
+            row_categories.insert("network".to_owned());
+        }
+        if row["reads"] == true {
+            row_categories.insert("reads".to_owned());
+        }
+        if row["cwd_change"] == true || row["escapes_cwd"] == true {
+            row_categories.insert("cwd".to_owned());
+        }
+        if row["modifies_next_invocation"] == true || row["environment_tainted"] == true {
+            row_categories.insert("environment".to_owned());
+        }
+        if row["process"] == true {
+            summary.process = true;
+            row_categories.insert("process".to_owned());
+        }
+        if row["privileged"] == true || row["elevated"] == true {
+            summary.privileged = true;
+            row_categories.insert("privileged".to_owned());
+        }
+        if row["escapes_cwd"] == true {
+            summary.escapes_cwd = true;
+        }
+        if row["undeclared"] == true {
+            summary.undeclared = true;
+            row_categories.insert("undeclared".to_owned());
+        }
+        if let Some(attempts) = row["retry"]["attempts"].as_u64() {
+            summary.retry_attempts = Some(
+                summary
+                    .retry_attempts
+                    .map_or(attempts, |prev| prev.max(attempts)),
             );
         }
-        undeclared |= row["undeclared"] == true;
+        if row["retry"]["even_if_uncertain"] == true {
+            summary.retry_even_if_uncertain = true;
+            if row_categories.contains("network") || row_categories.contains("writes") {
+                summary.undeclared = true;
+                row_categories.insert("undeclared".to_owned());
+            }
+        }
+        for (field, target) in [
+            ("irreversible_effects", &mut summary.irreversible_effects),
+            ("reversible_effects", &mut summary.reversible_effects),
+            ("confirmable_effects", &mut summary.confirmable_effects),
+        ] {
+            if let Some(items) = row[field].as_array() {
+                target.extend(
+                    items
+                        .iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(str::to_owned),
+                );
+            }
+        }
+        summary.categories.extend(row_categories);
     }
-    Some((categories, undeclared))
+    Some(summary)
 }
 
-/// Code lenses for the request's document: one per step with an effect in the
-/// explain plan, titled with its categories. The lens text reads the same rows as
-/// the hover does.
+/// Code lenses for the request's document: a policy-header summary lens (or a
+/// document-level effect plan summary lens when no `# execute-policy:` header
+/// is present), plus one per step line with an effect or undeclared flag in the
+/// explain plan.
 fn code_lenses(
     params: &JsonValue,
     documents: &BTreeMap<String, Document>,
@@ -3694,42 +4179,172 @@ fn code_lenses(
     json!(code_lenses_in(&document.text, &program_path, registry))
 }
 
-/// The lenses for `source`, one per 1-based step line of the explain plan that has a
-/// category or an undeclared flag. A document that does not parse gets none.
+/// The lenses for `source`: policy-header summary lens (or document effect plan
+/// summary on line 0 when no policy header exists), plus one per 1-based step
+/// line of the explain plan that has an effect category, reversibility note, or
+/// undeclared flag.
 fn code_lenses_in(source: &str, program_path: &str, registry: &Registry) -> Vec<JsonValue> {
-    let Ok(program) = crate::parser::parse(source) else {
-        return Vec::new();
-    };
-    let Ok(plan) = crate::agent::explain::explain_json(&program, registry, program_path) else {
-        return Vec::new();
+    let plan = crate::parser::parse(source).ok().and_then(|program| {
+        crate::agent::explain::explain_json(&program, registry, program_path).ok()
+    });
+    let policy = analyze_policy_header(source, plan.as_ref());
+    let mut lenses = Vec::new();
+    if let Some(policy) = &policy {
+        let position = json!({ "line": policy.line_index, "character": 0 });
+        lenses.push(json!({
+            "range": { "start": position, "end": position },
+            "command": { "title": policy.lens_title(plan.is_some()), "command": "" },
+        }));
+    } else if let Some(plan) = &plan {
+        if let Some(title) = effect_plan_summary_title(plan) {
+            let position = json!({ "line": 0, "character": 0 });
+            lenses.push(json!({
+                "range": { "start": position, "end": position },
+                "command": { "title": title, "command": "" },
+            }));
+        }
+    }
+    let Some(plan) = &plan else {
+        return lenses;
     };
     let Some(rows) = plan["steps"].as_array() else {
-        return Vec::new();
+        return lenses;
     };
     let lines = rows
         .iter()
         .filter_map(|row| row["line"].as_u64())
         .collect::<BTreeSet<u64>>();
-    lines
+    for line in lines {
+        let Ok(line) = usize::try_from(line) else {
+            continue;
+        };
+        let Some(line_index) = line.checked_sub(1) else {
+            continue;
+        };
+        let Some(summary) = plan_line_summary(plan, line) else {
+            continue;
+        };
+        if summary.is_empty() {
+            continue;
+        }
+        let violations = policy
+            .as_ref()
+            .and_then(|policy| policy.violations_for_line(line));
+        let title = summary.compact_label(violations);
+        let position = json!({ "line": line_index, "character": 0 });
+        lenses.push(json!({
+            "range": { "start": position, "end": position },
+            "command": { "title": title, "command": "" },
+        }));
+    }
+    lenses
+}
+
+/// Opt-in effect inlay hints for the request's range (enabled via
+/// `initializationOptions.effectInlayHints: true`).
+fn effect_inlay_hints(
+    params: &JsonValue,
+    documents: &BTreeMap<String, Document>,
+    registry: &Registry,
+) -> JsonValue {
+    let Some(uri) = params
+        .pointer("/textDocument/uri")
+        .and_then(JsonValue::as_str)
+    else {
+        return json!([]);
+    };
+    let Some(document) = documents.get(uri) else {
+        return json!([]);
+    };
+    let first = params
+        .pointer("/range/start/line")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    let last = params
+        .pointer("/range/end/line")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(u64::MAX);
+    let program_path =
+        local_file_path(uri).map_or_else(|| uri.to_owned(), |path| path.display().to_string());
+    let hints = effect_inlay_hints_in(&document.text, &program_path, registry)
         .into_iter()
-        .filter_map(|line| {
-            let line = usize::try_from(line).ok()?;
-            let line_index = line.checked_sub(1)?;
-            let (categories, undeclared) = plan_line_effects(&plan, line)?;
-            if categories.is_empty() && !undeclared {
-                return None;
-            }
-            let mut parts = categories.into_iter().collect::<Vec<_>>();
-            if undeclared {
-                parts.push("undeclared".to_owned());
-            }
-            let position = json!({ "line": line_index, "character": 0 });
-            Some(json!({
-                "range": { "start": position, "end": position },
-                "command": { "title": parts.join(" · "), "command": "" },
-            }))
-        })
-        .collect()
+        .filter(|(line, _)| (first..=last).contains(&(*line as u64)))
+        .map(|(_, hint)| hint)
+        .collect::<Vec<_>>();
+    json!(hints)
+}
+
+/// End-of-line effect plan inlay hints for `source`: policy-header verdict on
+/// the header line when present, plus one hint per step line that has an effect
+/// or undeclared flag in the explain plan.
+fn effect_inlay_hints_in(
+    source: &str,
+    program_path: &str,
+    registry: &Registry,
+) -> Vec<(usize, JsonValue)> {
+    let plan = crate::parser::parse(source).ok().and_then(|program| {
+        crate::agent::explain::explain_json(&program, registry, program_path).ok()
+    });
+    let policy = analyze_policy_header(source, plan.as_ref());
+    let positions = SourcePositions::new(source);
+    let mut hints = Vec::new();
+    if let Some(policy) = &policy {
+        if let Some((_, line_end)) = line_bounds(source, policy.line_index) {
+            let position = positions.position(source, line_end);
+            hints.push((
+                policy.line_index,
+                json!({
+                    "position": position_json(position),
+                    "label": policy.short_hint(plan.is_some()),
+                    "paddingLeft": true,
+                    "tooltip": {
+                        "kind": "markdown",
+                        "value": policy.markdown(plan.is_some()),
+                    },
+                }),
+            ));
+        }
+    }
+    let Some(plan) = &plan else {
+        return hints;
+    };
+    let Some(rows) = plan["steps"].as_array() else {
+        return hints;
+    };
+    let lines = rows
+        .iter()
+        .filter_map(|row| row["line"].as_u64())
+        .collect::<BTreeSet<u64>>();
+    for line in lines {
+        let Ok(line) = usize::try_from(line) else {
+            continue;
+        };
+        let Some(line_index) = line.checked_sub(1) else {
+            continue;
+        };
+        let Some(summary) = plan_line_summary(plan, line) else {
+            continue;
+        };
+        if summary.is_empty() {
+            continue;
+        }
+        let Some((_, line_end)) = line_bounds(source, line_index) else {
+            continue;
+        };
+        let violations = policy
+            .as_ref()
+            .and_then(|policy| policy.violations_for_line(line));
+        let mut hint = json!({
+            "position": position_json(positions.position(source, line_end)),
+            "label": summary.compact_label(violations),
+            "paddingLeft": true,
+        });
+        if let Some(tooltip) = summary.markdown(violations) {
+            hint["tooltip"] = json!({ "kind": "markdown", "value": tooltip });
+        }
+        hints.push((line_index, hint));
+    }
+    hints
 }
 
 fn hover(
@@ -3752,7 +4367,8 @@ fn hover(
     }
     let program_path =
         local_file_path(uri).map_or_else(|| uri.to_owned(), |path| path.display().to_string());
-    let effects = step_effects_markdown(&document.text, &program_path, position.line + 1, registry);
+    let effects = step_effects_markdown(&document.text, &program_path, position.line + 1, registry)
+        .or_else(|| policy_header_markdown(&document.text, &program_path, position.line, registry));
     let binding = binding_hover_markdown(&document.text, offset, &program_path, registry);
     if let Some(manifest) = manifest_at(&document.text, offset, manifests) {
         let mut value = format_applet_signature_markdown(manifest);

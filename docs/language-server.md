@@ -15,8 +15,34 @@ reusable-program hover, scope-aware binding definition, references, hover
 (kind, introducing line, inferred static type including `list of ...`, `record {...}`,
 and closed allowed-value sets, plus an input's default, source, choices, and
 description), opt-in inlay hints (`initializationOptions.inlayHints: true`)
-for bindings with statically known types, and validated rename for reusable
-programs and bindings. Binding navigation and references resolve within their
+for bindings with statically known types, effect-plan code lenses
+(`textDocument/codeLens`), opt-in effect inlay hints
+(`initializationOptions.effectInlayHints: true`), and validated rename for reusable
+programs and bindings.
+
+Effect-plan code lenses read the same `execute.explain/2` plan rows as
+`execute explain --json`. Each step line that produces effects, changes the
+working directory, modifies the invocation environment, escapes the program
+directory, runs a native process, carries a retry policy, or has undeclared
+effects receives a code lens showing its gate categories, declared contract
+effects, and reversibility/retry notes (for example, `reads (filesystem.read)`,
+`cwd · writes · escapes cwd`, or `process · undeclared`). When the document has
+a leading `# execute-policy:` header, the server places a policy-header summary
+code lens on that header line showing the declared categories and the result of
+checking the plan against `gate::verdict` (`ok`, the violation count and
+categories, or an invalid-header error), and marks violating step lenses and
+hovers with the undeclared categories. Without a policy header, line 0 shows a
+summary lens of the document's overall effect plan. Hovering an effectful step
+or the `# execute-policy:` header shows the same plan details in Markdown,
+including irreversibility/reversibility/confirmability notes, retry uncertainty,
+and policy violations. Enabling `initializationOptions.effectInlayHints: true`
+adds end-of-line effect inlay hints with Markdown tooltips (and a verdict hint
+on the policy header line); it is independent of
+`initializationOptions.inlayHints: true`, and clients may enable either or both.
+The policy header remains advisory in the editor and restricts rather than
+approves effects.
+
+Binding navigation and references resolve within their
 lexical scope (top-level program, reusable program definition, `for each` /
 `parallel for each` loop, `catch` block, and `with temporary` scope) and skip
 string literals, comments, parameter keys, type keywords, and program names.

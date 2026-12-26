@@ -37,6 +37,7 @@ mod text;
 mod time;
 mod toml;
 mod transaction;
+mod unix_socket;
 mod wait;
 mod yaml;
 
@@ -409,6 +410,7 @@ pub fn execute_with_context(
         "fs.move" => filesystem::move_file(args, cwd, context),
         "sys.facts" => sys_facts::facts(args, context),
         "system.restart_required" => system_restart::assess(args, context),
+        "unix.request" => unix_socket::request(args, cwd, context),
         "sudo.authorize" => sudo_authorize(args),
         "sudo.revoke" => sudo_revoke(),
         "sudo.withhold" => sudo_withhold(),

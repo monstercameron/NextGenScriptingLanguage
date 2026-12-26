@@ -1,0 +1,355 @@
+{
+  "name": "unix.request",
+  "description": "Sends one framed request over a Unix domain socket with bounded connect/read/write timeouts and returns the typed outcome, reply text or hex bytes, truncation flag, and retry-safety flag. Only not_connected sets may_retry_safely to true.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "path": {
+      "type": "string",
+      "required": true,
+      "description": "Path to the Unix domain socket; relative paths resolve from the program working directory."
+    },
+    "request": {
+      "type": "string",
+      "required": false,
+      "description": "UTF-8 request payload. Mutually exclusive with request_hex and request_bytes."
+    },
+    "request_hex": {
+      "type": "string",
+      "required": false,
+      "description": "Hex-encoded request bytes for binary or NUL-framed payloads. Mutually exclusive with request and request_bytes."
+    },
+    "request_bytes": {
+      "type": "list",
+      "items": "integer",
+      "required": false,
+      "description": "List of byte integers (0 through 255) for binary or NUL-framed payloads. Mutually exclusive with request and request_hex."
+    },
+    "framing": {
+      "type": "string",
+      "required": false,
+      "enum": [
+        "none",
+        "until_close",
+        "line",
+        "delimiter",
+        "fixed_len",
+        "length_prefix"
+      ],
+      "description": "Reply framing mode: none (send only), until_close (default, shuts down write half), line (LF-delimited), delimiter (requires delimiter), fixed_len (requires fixed_len), or length_prefix (4-byte big-endian length header)."
+    },
+    "delimiter": {
+      "type": "string",
+      "required": false,
+      "description": "Non-empty reply delimiter string; required when framing is delimiter and rejected otherwise."
+    },
+    "fixed_len": {
+      "type": "integer",
+      "required": false,
+      "minimum": 0,
+      "description": "Exact reply byte count; required when framing is fixed_len and rejected otherwise."
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "required": false,
+      "minimum": 1,
+      "maximum": 300000,
+      "description": "Total connect, write, and read timeout in milliseconds (1 through 300000; defaults to 5000)."
+    },
+    "max_reply_bytes": {
+      "type": "integer",
+      "required": false,
+      "minimum": 0,
+      "description": "Maximum reply body size in bytes (defaults to 67108864). Exceeding this limit reports outcome reply_too_large with truncated true."
+    },
+    "check_owner": {
+      "type": "boolean",
+      "required": false,
+      "description": "When true, rejects world-writable parent directories and verifies the socket file and peer process belong to the current effective user before sending any byte. Defaults to false."
+    }
+  },
+  "parameter_alternatives": [
+    {
+      "message": "provide one of request, request_hex, or request_bytes",
+      "any_of": [
+        [
+          {
+            "test": "present",
+            "parameter": "request"
+          }
+        ],
+        [
+          {
+            "test": "present",
+            "parameter": "request_hex"
+          }
+        ],
+        [
+          {
+            "test": "present",
+            "parameter": "request_bytes"
+          }
+        ]
+      ]
+    },
+    {
+      "message": "provide only one of request, request_hex, or request_bytes",
+      "any_of": [
+        [
+          {
+            "test": "absent",
+            "parameter": "request_hex"
+          },
+          {
+            "test": "absent",
+            "parameter": "request_bytes"
+          }
+        ],
+        [
+          {
+            "test": "absent",
+            "parameter": "request"
+          },
+          {
+            "test": "absent",
+            "parameter": "request_bytes"
+          }
+        ],
+        [
+          {
+            "test": "absent",
+            "parameter": "request"
+          },
+          {
+            "test": "absent",
+            "parameter": "request_hex"
+          }
+        ]
+      ]
+    },
+    {
+      "message": "delimiter is required when framing is delimiter",
+      "any_of": [
+        [
+          {
+            "test": "string_not_equals",
+            "parameter": "framing",
+            "value": "delimiter"
+          }
+        ],
+        [
+          {
+            "test": "present",
+            "parameter": "delimiter"
+          }
+        ]
+      ]
+    },
+    {
+      "message": "fixed_len is required when framing is fixed_len",
+      "any_of": [
+        [
+          {
+            "test": "string_not_equals",
+            "parameter": "framing",
+            "value": "fixed_len"
+          }
+        ],
+        [
+          {
+            "test": "present",
+            "parameter": "fixed_len"
+          }
+        ]
+      ]
+    }
+  ],
+  "arguments": [
+    {
+      "literal": "unix.request"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "outcome": {
+          "type": "text",
+          "enum": [
+            "not_connected",
+            "sent_no_reply",
+            "reply_complete",
+            "reply_truncated",
+            "timeout_after_send",
+            "reply_too_large",
+            "reply_trailing_bytes"
+          ]
+        },
+        "reply": {
+          "type": "text",
+          "nullable": true
+        },
+        "reply_hex": {
+          "type": "text",
+          "nullable": true
+        },
+        "may_retry_safely": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "outcome",
+        "reply",
+        "reply_hex",
+        "may_retry_safely",
+        "truncated"
+      ]
+    },
+    "capabilities": [
+      "network.loopback"
+    ],
+    "effects": [
+      "network.loopback"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "request": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "request_hex": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "request_bytes": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "delivery": "single"
+        },
+        "framing": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "none",
+              "until_close",
+              "line",
+              "delimiter",
+              "fixed_len",
+              "length_prefix"
+            ]
+          },
+          "delivery": "single"
+        },
+        "delimiter": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "fixed_len": {
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "delivery": "single"
+        },
+        "timeout_ms": {
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "delivery": "single"
+        },
+        "max_reply_bytes": {
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "delivery": "single"
+        },
+        "check_owner": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "outcome": {
+                "type": "text",
+                "enum": [
+                  "not_connected",
+                  "sent_no_reply",
+                  "reply_complete",
+                  "reply_truncated",
+                  "timeout_after_send",
+                  "reply_too_large",
+                  "reply_trailing_bytes"
+                ]
+              },
+              "reply": {
+                "type": "text",
+                "nullable": true
+              },
+              "reply_hex": {
+                "type": "text",
+                "nullable": true
+              },
+              "may_retry_safely": {
+                "type": "boolean"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "outcome",
+              "reply",
+              "reply_hex",
+              "may_retry_safely",
+              "truncated"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "unix request"
+  ]
+}

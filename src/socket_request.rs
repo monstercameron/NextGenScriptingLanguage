@@ -11,6 +11,7 @@
 
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
+use std::path::Path;
 
 /// Default reply size limit (64 MiB). Every framing carries its own limit.
 pub const DEFAULT_MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
@@ -20,6 +21,7 @@ const CHUNK: usize = 8 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Kind {
+    None,
     UntilClose,
     Delimiter(Vec<u8>),
     Fixed(usize),
@@ -60,6 +62,14 @@ impl fmt::Display for FramingError {
 impl std::error::Error for FramingError {}
 
 impl Framing {
+    /// No reply is expected; the exchange completes once the request is written.
+    pub fn none() -> Self {
+        Framing {
+            kind: Kind::None,
+            max_reply_bytes: 0,
+        }
+    }
+
     /// The reply ends when the peer closes its side (end of stream).
     pub fn until_close(max_reply_bytes: usize) -> Self {
         Framing {
@@ -287,11 +297,385 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// A pre-send transport error (no request byte was written).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransportError {
+    /// Unix domain sockets are not supported on this platform.
+    UnsupportedPlatform,
+    /// The supplied socket path is invalid (empty, contains NUL, or too long).
+    InvalidPath(String),
+    /// The socket or its parent directory failed the ownership / privacy check.
+    UntrustedPath(String),
+    /// Configuring the socket or connecting failed unexpectedly before sending.
+    SocketSetup(String),
+}
+
+impl fmt::Display for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TransportError::UnsupportedPlatform => {
+                write!(f, "unix domain sockets are not supported on this platform")
+            }
+            TransportError::InvalidPath(reason) => write!(f, "invalid socket path: {reason}"),
+            TransportError::UntrustedPath(reason) => write!(f, "untrusted socket path: {reason}"),
+            TransportError::SocketSetup(reason) => write!(f, "socket setup failed: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
+
+/// Connect to a Unix domain socket at `path` and run one request/reply exchange.
+///
+/// When `check_owner` is `true`, the parent directory must exist and must not be
+/// world-writable, the target path must be a Unix socket owned by the current
+/// effective user, and (after connecting, before sending any byte) the peer
+/// process must also run as the current effective user.
+///
+/// When `shutdown_write` is `true`, the write half of the stream is shut down
+/// after the full request is written so peers that read until EOF reply promptly.
+///
+/// Returns `Ok(Outcome::NotConnected)` when the socket or its parent directory
+/// is absent, when the listener refuses connections, or when connecting exceeds
+/// `timeout_ms`. No request byte is sent before returning `NotConnected` or `Err`.
+#[cfg(unix)]
+pub fn unix_request(
+    path: &Path,
+    request: &[u8],
+    framing: &Framing,
+    timeout_ms: u64,
+    check_owner: bool,
+    shutdown_write: bool,
+) -> Result<Outcome, TransportError> {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    if path.as_os_str().is_empty() {
+        return Err(TransportError::InvalidPath(
+            "socket path must not be empty".to_owned(),
+        ));
+    }
+    if path.to_string_lossy().contains('\0') {
+        return Err(TransportError::InvalidPath(
+            "socket path must not contain NUL bytes".to_owned(),
+        ));
+    }
+
+    if check_owner && !check_socket_owner_and_dir(path)? {
+        return Ok(Outcome::NotConnected);
+    }
+
+    let start = Instant::now();
+    let total_timeout = Duration::from_millis(timeout_ms);
+    let Some(mut stream) = connect_unix_with_timeout(path, total_timeout)? else {
+        return Ok(Outcome::NotConnected);
+    };
+
+    if check_owner && !crate::ipc::peer::peer_is_owner(&stream) {
+        return Err(TransportError::UntrustedPath(
+            "the process listening on the socket is not owned by the current user".to_owned(),
+        ));
+    }
+
+    // Clamp socket read/write timeouts to at least 1 ms because POSIX treats
+    // a zero SO_RCVTIMEO / SO_SNDTIMEO as an infinite timeout.
+    let remaining = total_timeout
+        .saturating_sub(start.elapsed())
+        .max(Duration::from_millis(1));
+    stream
+        .set_read_timeout(Some(remaining))
+        .map_err(|err| TransportError::SocketSetup(format!("setting read timeout: {err}")))?;
+    stream
+        .set_write_timeout(Some(remaining))
+        .map_err(|err| TransportError::SocketSetup(format!("setting write timeout: {err}")))?;
+
+    let mut now_ms = || -> u64 { start.elapsed().as_millis().min(u64::MAX as u128) as u64 };
+    if shutdown_write {
+        let mut shut = |s: &mut UnixStream| s.shutdown(Shutdown::Write);
+        Ok(exchange(
+            &mut stream,
+            request,
+            framing,
+            timeout_ms,
+            &mut now_ms,
+            Some(&mut shut),
+        ))
+    } else {
+        Ok(exchange(
+            &mut stream,
+            request,
+            framing,
+            timeout_ms,
+            &mut now_ms,
+            None,
+        ))
+    }
+}
+
+/// Safe non-Unix stub: Unix domain sockets are unavailable on this platform.
+#[cfg(not(unix))]
+pub fn unix_request(
+    _path: &Path,
+    _request: &[u8],
+    _framing: &Framing,
+    _timeout_ms: u64,
+    _check_owner: bool,
+    _shutdown_write: bool,
+) -> Result<Outcome, TransportError> {
+    Err(TransportError::UnsupportedPlatform)
+}
+
+/// Verifies the socket path's parent directory is not world-writable and that
+/// the socket entry itself is a Unix socket owned by the current effective user.
+/// Returns `Ok(false)` when the parent directory or socket does not exist.
+#[cfg(unix)]
+fn check_socket_owner_and_dir(path: &Path) -> Result<bool, TransportError> {
+    use std::fs;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_meta = match fs::symlink_metadata(parent) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(TransportError::UntrustedPath(format!(
+                "cannot inspect parent directory {}: {err}",
+                parent.display()
+            )));
+        }
+    };
+    if !parent_meta.is_dir() {
+        return Err(TransportError::UntrustedPath(format!(
+            "socket parent {} is not a directory",
+            parent.display()
+        )));
+    }
+    if parent_meta.mode() & 0o002 != 0 {
+        return Err(TransportError::UntrustedPath(format!(
+            "socket parent directory {} is world-writable",
+            parent.display()
+        )));
+    }
+
+    let socket_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(TransportError::UntrustedPath(format!(
+                "cannot inspect socket {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    if !socket_meta.file_type().is_socket() {
+        return Err(TransportError::UntrustedPath(format!(
+            "{} is not a unix socket",
+            path.display()
+        )));
+    }
+    let euid = crate::platform::unix_ffi::effective_uid();
+    if socket_meta.uid() != euid {
+        return Err(TransportError::UntrustedPath(format!(
+            "socket {} is owned by uid {}, expected {euid}",
+            path.display(),
+            socket_meta.uid()
+        )));
+    }
+    Ok(true)
+}
+
+/// Connects to an `AF_UNIX` stream socket using non-blocking `connect(2)` and
+/// `poll(2)` so the caller's timeout bounds connection setup as well as I/O.
+/// Returns `Ok(None)` when the socket is absent, refused, or times out.
+#[cfg(unix)]
+fn connect_unix_with_timeout(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> Result<Option<std::os::unix::net::UnixStream>, TransportError> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
+
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return Err(TransportError::InvalidPath(
+            "socket path must not be empty".to_owned(),
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(TransportError::InvalidPath(
+            "socket path must not contain NUL bytes".to_owned(),
+        ));
+    }
+
+    // SAFETY: `sockaddr_un` is a plain C struct for which all-zero bytes is valid.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(TransportError::InvalidPath(format!(
+            "socket path length {} exceeds limit {}",
+            bytes.len(),
+            addr.sun_path.len().saturating_sub(1)
+        )));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = src as libc::c_char;
+    }
+    let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let addr_len = (path_offset + bytes.len() + 1) as libc::socklen_t;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        addr.sun_len = addr_len as u8;
+    }
+
+    #[cfg(target_os = "linux")]
+    let fd = {
+        // SAFETY: `socket` creates a new AF_UNIX stream descriptor with close-on-exec
+        // and non-blocking flags; it takes no pointers.
+        unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+            )
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let fd = {
+        // SAFETY: `socket` creates a new AF_UNIX stream descriptor; it takes no pointers.
+        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) }
+    };
+    if fd < 0 {
+        return Err(TransportError::SocketSetup(
+            io::Error::last_os_error().to_string(),
+        ));
+    }
+    // SAFETY: `fd` is a fresh descriptor returned by `socket` above with no other owner.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::platform::unix_ffi::set_close_on_exec(owned.as_raw_fd())
+            .map_err(|err| TransportError::SocketSetup(err.to_string()))?;
+        crate::platform::unix_ffi::set_nonblocking(owned.as_raw_fd())
+            .map_err(|err| TransportError::SocketSetup(err.to_string()))?;
+    }
+
+    let rc = {
+        // SAFETY: `owned` is a live AF_UNIX stream socket descriptor; `addr` is an
+        // initialized `sockaddr_un` valid for `addr_len` bytes.
+        unsafe {
+            libc::connect(
+                owned.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                addr_len,
+            )
+        }
+    };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        #[allow(unreachable_patterns)]
+    match err.raw_os_error() {
+            Some(libc::EINPROGRESS) | Some(libc::EAGAIN) | Some(libc::EINTR) => {
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let wait_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(libc::c_int::MAX as u128)
+                        as libc::c_int;
+                    match crate::platform::unix_ffi::poll_one(
+                        owned.as_raw_fd(),
+                        libc::POLLOUT,
+                        wait_ms,
+                    ) {
+                        Ok((0, _)) => return Ok(None),
+                        Ok((_, _)) => break,
+                        Err(poll_err) if poll_err.kind() == ErrorKind::Interrupted => continue,
+                        Err(poll_err) => {
+                            return Err(TransportError::SocketSetup(format!(
+                                "waiting for connect: {poll_err}"
+                            )));
+                        }
+                    }
+                }
+                let mut so_err: libc::c_int = 0;
+                let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let gso = {
+                    // SAFETY: `owned` is a live socket descriptor; `so_err` is writable
+                    // for `so_len` bytes.
+                    unsafe {
+                        libc::getsockopt(
+                            owned.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_ERROR,
+                            (&mut so_err as *mut libc::c_int).cast(),
+                            &mut so_len,
+                        )
+                    }
+                };
+                if gso < 0 {
+                    return Err(TransportError::SocketSetup(format!(
+                        "checking SO_ERROR: {}",
+                        io::Error::last_os_error()
+                    )));
+                }
+                if so_err != 0 {
+                    return map_connect_error(io::Error::from_raw_os_error(so_err));
+                }
+            }
+            _ => return map_connect_error(err),
+        }
+    }
+
+    let stream = UnixStream::from(owned);
+    stream
+        .set_nonblocking(false)
+        .map_err(|err| TransportError::SocketSetup(format!("restoring blocking mode: {err}")))?;
+    Ok(Some(stream))
+}
+
+#[cfg(unix)]
+fn map_connect_error(
+    err: io::Error,
+) -> Result<Option<std::os::unix::net::UnixStream>, TransportError> {
+    #[allow(unreachable_patterns)]
+    match err.raw_os_error() {
+        Some(
+            libc::ENOENT
+            | libc::ECONNREFUSED
+            | libc::EAGAIN
+            | libc::EWOULDBLOCK
+            | libc::ETIMEDOUT
+            | libc::ENOTDIR
+            | libc::ECONNRESET
+            | libc::ENOTSOCK,
+        ) => Ok(None),
+        Some(libc::EACCES | libc::EPERM) => Err(TransportError::UntrustedPath(err.to_string())),
+        _ => Err(TransportError::SocketSetup(format!(
+            "connecting failed: {err}"
+        ))),
+    }
+}
+
 fn read_reply<S: Read>(stream: &mut S, framing: &Framing, deadline: &mut Deadline<'_>) -> Outcome {
     let max = framing.max_reply_bytes;
     let mut buf: Vec<u8> = Vec::new();
 
     match &framing.kind {
+        Kind::None => Outcome::ReplyComplete { reply: Vec::new() },
         Kind::UntilClose => loop {
             match read_some(stream, &mut buf, CHUNK, deadline) {
                 Ok(()) => {

@@ -2295,6 +2295,1073 @@ pub fn apply_hook_uninstall(hook_dir: &Path, plan: &UninstallPlan) -> Result<Uni
     }
 }
 
+/// SHA-256 body-integrity header emitted immediately after [`GENERATED_MARKER`]
+/// in declarative hook files (`udev`, XDG autostart, `cron.d`) and in
+/// `networkd-dispatcher` shims.
+pub const HOOK_SHA256_PREFIX: &str = "# Execute-SHA256: ";
+
+/// Supported OS entry-point hook kinds managed by Execute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HookKind {
+    /// Omarchy `~/.config/omarchy/hooks/theme-set.d/<name>`.
+    OmarchyThemeSet,
+    /// NetworkManager `/etc/NetworkManager/dispatcher.d/<name>`.
+    NetworkManagerDispatcher,
+    /// udev rule `/etc/udev/rules.d/<name>.rules`.
+    UdevRule,
+    /// XDG autostart desktop entry `~/.config/autostart/<name>.desktop`.
+    XdgAutostart,
+    /// `networkd-dispatcher` shim `/etc/networkd-dispatcher/<state>.d/<name>`.
+    NetworkdDispatcher,
+    /// `cron.d` drop-in `/etc/cron.d/<name>`.
+    CronD,
+}
+
+impl HookKind {
+    /// Stable identifier for display and diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OmarchyThemeSet => "omarchy-theme-set",
+            Self::NetworkManagerDispatcher => "networkmanager-dispatcher",
+            Self::UdevRule => "udev-rule",
+            Self::XdgAutostart => "xdg-autostart",
+            Self::NetworkdDispatcher => "networkd-dispatcher",
+            Self::CronD => "cron-d",
+        }
+    }
+
+    /// True when the OS runner executes the file directly (mode `0755` on Unix).
+    pub fn is_executable(self) -> bool {
+        matches!(
+            self,
+            Self::OmarchyThemeSet | Self::NetworkManagerDispatcher | Self::NetworkdDispatcher
+        )
+    }
+
+    /// Validate a hook stem name (ASCII letters, digits, `-` and `_`) and
+    /// return the on-disk file name for this kind.
+    pub fn file_name(self, name: &str) -> Result<String> {
+        check_hook_file_name(name)?;
+        Ok(match self {
+            Self::UdevRule => format!("{name}.rules"),
+            Self::XdgAutostart => format!("{name}.desktop"),
+            Self::OmarchyThemeSet
+            | Self::NetworkManagerDispatcher
+            | Self::NetworkdDispatcher
+            | Self::CronD => name.to_owned(),
+        })
+    }
+
+    /// Inverse of [`Self::file_name`] for directory scanning. Returns `None`
+    /// for files whose extension or stem does not match this hook kind.
+    fn stem_from_file_name(self, file_name: &str) -> Option<String> {
+        let stem = match self {
+            Self::UdevRule => file_name.strip_suffix(".rules")?,
+            Self::XdgAutostart => file_name.strip_suffix(".desktop")?,
+            Self::OmarchyThemeSet
+            | Self::NetworkManagerDispatcher
+            | Self::NetworkdDispatcher
+            | Self::CronD => file_name,
+        };
+        if check_hook_file_name(stem).is_ok() {
+            Some(stem.to_owned())
+        } else {
+            None
+        }
+    }
+}
+
+/// Match operator allowed in a udev rule clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdevMatchOp {
+    /// Exact match (`==`).
+    Equals,
+    /// Negated match (`!=`).
+    NotEquals,
+}
+
+impl UdevMatchOp {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Equals => "==",
+            Self::NotEquals => "!=",
+        }
+    }
+}
+
+/// One validated match clause in a udev rule (for example `SUBSYSTEM=="usb"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdevMatch {
+    pub key: String,
+    pub op: UdevMatchOp,
+    pub value: String,
+}
+
+/// Specification for generating a udev rule under `<udev_config>/rules.d/<name>.rules`
+/// (normally `/etc/udev/rules.d/<name>.rules`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdevRuleSpec {
+    pub run: HookRunSpec,
+    /// Non-empty list of match clauses joined with `, `.
+    pub matches: Vec<UdevMatch>,
+}
+
+/// Specification for generating an XDG autostart `.desktop` entry under
+/// `<config_home>/autostart/<name>.desktop` (normally `~/.config/autostart/<name>.desktop`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XdgAutostartSpec {
+    pub run: HookRunSpec,
+    /// Human-readable Desktop Entry `Name=`.
+    pub display_name: String,
+    /// Optional Desktop Entry `Comment=`.
+    pub comment: Option<String>,
+    /// Optional `OnlyShowIn=` desktop environment list (for example `["Hyprland"]`).
+    pub only_show_in: Vec<String>,
+    /// Desktop Entry `Hidden=` value.
+    pub hidden: bool,
+}
+
+/// Operational state directories supported by `networkd-dispatcher(8)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NetworkdState {
+    Off,
+    NoCarrier,
+    Dormant,
+    Carrier,
+    DegradedCarrier,
+    Degraded,
+    Routable,
+    Configured,
+    Configuring,
+    Missing,
+}
+
+impl NetworkdState {
+    /// All standard `networkd-dispatcher` state directories.
+    pub const ALL: &'static [Self] = &[
+        Self::Off,
+        Self::NoCarrier,
+        Self::Dormant,
+        Self::Carrier,
+        Self::DegradedCarrier,
+        Self::Degraded,
+        Self::Routable,
+        Self::Configured,
+        Self::Configuring,
+        Self::Missing,
+    ];
+
+    /// Directory prefix (without `.d`) used under `/etc/networkd-dispatcher/`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::NoCarrier => "no-carrier",
+            Self::Dormant => "dormant",
+            Self::Carrier => "carrier",
+            Self::DegradedCarrier => "degraded-carrier",
+            Self::Degraded => "degraded",
+            Self::Routable => "routable",
+            Self::Configured => "configured",
+            Self::Configuring => "configuring",
+            Self::Missing => "missing",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "off" => Ok(Self::Off),
+            "no-carrier" => Ok(Self::NoCarrier),
+            "dormant" => Ok(Self::Dormant),
+            "carrier" => Ok(Self::Carrier),
+            "degraded-carrier" => Ok(Self::DegradedCarrier),
+            "degraded" => Ok(Self::Degraded),
+            "routable" => Ok(Self::Routable),
+            "configured" => Ok(Self::Configured),
+            "configuring" => Ok(Self::Configuring),
+            "missing" => Ok(Self::Missing),
+            _ => bail!("unsupported networkd-dispatcher state {value:?}"),
+        }
+    }
+}
+
+/// Specification for generating a `networkd-dispatcher` shim under
+/// `<root>/<state>.d/<name>` (normally `/etc/networkd-dispatcher/<state>.d/<name>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkdDispatcherSpec {
+    pub run: HookRunSpec,
+    pub state: NetworkdState,
+}
+
+/// Specification for generating a `cron.d` entry under `<etc_root>/cron.d/<name>`
+/// (normally `/etc/cron.d/<name>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronDSpec {
+    pub run: HookRunSpec,
+    /// Five-field numeric cron expression validated by [`crate::schedule::CronSchedule`].
+    pub schedule: String,
+    /// Unix account name under which cron executes the command.
+    pub user: String,
+}
+
+/// A rendered hook paired with its kind, optional networkd state, and body SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookArtifact {
+    pub kind: HookKind,
+    /// Hook stem name (without `.rules` or `.desktop` suffix).
+    pub name: String,
+    /// For [`HookKind::NetworkdDispatcher`], the target state directory.
+    pub state: Option<NetworkdState>,
+    /// On-disk file name and complete file contents.
+    pub file: UnitFile,
+    /// Lowercase hex SHA-256 digest of the rendered body after the marker headers.
+    pub body_sha256: String,
+}
+
+impl HookArtifact {
+    /// Target drop-in directory under `root` for this artifact.
+    pub fn target_dir(&self, root: &Path) -> Result<PathBuf> {
+        match self.kind {
+            HookKind::NetworkdDispatcher => {
+                let state = self
+                    .state
+                    .ok_or_else(|| anyhow!("networkd-dispatcher hook artifact requires a state"))?;
+                Ok(networkd_dispatcher_directory(root, state))
+            }
+            kind => kind_single_directory(kind, root),
+        }
+    }
+}
+
+/// Root directories searched by [`list_installed_hooks`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookRoots {
+    /// Omarchy config root (contains `hooks/theme-set.d/`).
+    pub omarchy_config: Option<PathBuf>,
+    /// NetworkManager config root (contains `dispatcher.d/`).
+    pub networkmanager_config: Option<PathBuf>,
+    /// udev config root (contains `rules.d/`).
+    pub udev_config: Option<PathBuf>,
+    /// XDG config home root (contains `autostart/`).
+    pub xdg_config_home: Option<PathBuf>,
+    /// `networkd-dispatcher` root (contains `<state>.d/`).
+    pub networkd_dispatcher_root: Option<PathBuf>,
+    /// Directory containing `cron.d/` (normally `/etc`).
+    pub cron_etc_root: Option<PathBuf>,
+}
+
+/// One Execute-owned hook discovered by [`list_installed_hooks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledHook {
+    pub kind: HookKind,
+    /// Hook stem name (without `.rules` or `.desktop` suffix).
+    pub name: String,
+    /// On-disk file name.
+    pub file_name: String,
+    /// Full path to the hook file.
+    pub path: PathBuf,
+    /// State directory when `kind` is [`HookKind::NetworkdDispatcher`].
+    pub state: Option<NetworkdState>,
+    /// Lowercase hex SHA-256 digest of the complete file contents on disk.
+    pub sha256: String,
+}
+
+/// The udev rules directory under the udev config root, normally `/etc/udev`.
+pub fn udev_rules_directory(udev_config: &Path) -> PathBuf {
+    udev_config.join("rules.d")
+}
+
+/// The XDG autostart directory under the config root, normally `~/.config`.
+pub fn xdg_autostart_directory(config_home: &Path) -> PathBuf {
+    config_home.join("autostart")
+}
+
+/// The `networkd-dispatcher` state directory under the root, normally `/etc/networkd-dispatcher`.
+pub fn networkd_dispatcher_directory(root: &Path, state: NetworkdState) -> PathBuf {
+    root.join(format!("{}.d", state.as_str()))
+}
+
+/// The `cron.d` drop-in directory under the etc root, normally `/etc`.
+pub fn cron_d_directory(etc_root: &Path) -> PathBuf {
+    etc_root.join("cron.d")
+}
+
+fn kind_single_directory(kind: HookKind, root: &Path) -> Result<PathBuf> {
+    match kind {
+        HookKind::OmarchyThemeSet => Ok(omarchy_theme_set_directory(root)),
+        HookKind::NetworkManagerDispatcher => Ok(networkmanager_dispatcher_directory(root)),
+        HookKind::UdevRule => Ok(udev_rules_directory(root)),
+        HookKind::XdgAutostart => Ok(xdg_autostart_directory(root)),
+        HookKind::CronD => Ok(cron_d_directory(root)),
+        HookKind::NetworkdDispatcher => {
+            bail!("networkd-dispatcher directory requires an explicit state")
+        }
+    }
+}
+
+fn hook_sha256_hex(contents: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(contents.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn validate_hook_run_spec(spec: &HookRunSpec) -> Result<()> {
+    check_hook_file_name(&spec.name)?;
+    if !spec.executable.starts_with('/') {
+        bail!("execute binary path must be absolute");
+    }
+    if !spec.program.starts_with('/') {
+        bail!("program path must be absolute");
+    }
+    if spec
+        .executable
+        .bytes()
+        .any(|byte| byte == 0 || byte.is_ascii_control())
+    {
+        bail!("execute binary path cannot contain newlines, tabs, control characters or NUL");
+    }
+    if spec
+        .program
+        .bytes()
+        .any(|byte| byte == 0 || byte.is_ascii_control())
+    {
+        bail!("program path cannot contain newlines, tabs, control characters or NUL");
+    }
+    let fingerprint_ok = !spec.fingerprint.is_empty()
+        && spec
+            .fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'-' | b'_'));
+    if !fingerprint_ok {
+        bail!("fingerprint must be non-empty and use only ASCII letters, digits, ':', '-' and '_'");
+    }
+    Ok(())
+}
+
+fn check_sha256_header(rest: &str) -> std::result::Result<(), &'static str> {
+    let Some((header_line, body)) = rest.split_once('\n') else {
+        return Err("is missing the Execute SHA-256 header");
+    };
+    let Some(recorded) = header_line.strip_prefix(HOOK_SHA256_PREFIX) else {
+        return Err("is missing the Execute SHA-256 header");
+    };
+    if recorded.len() != 64
+        || !recorded
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err("has a malformed Execute SHA-256 header");
+    }
+    if hook_sha256_hex(body) != recorded {
+        return Err("failed Execute SHA-256 integrity check");
+    }
+    Ok(())
+}
+
+/// Verify Execute ownership marker (and body SHA-256 header for the four new
+/// hook kinds) without touching the filesystem.
+fn verify_hook_ownership(kind: HookKind, contents: &str) -> std::result::Result<(), &'static str> {
+    match kind {
+        HookKind::OmarchyThemeSet | HookKind::NetworkManagerDispatcher => {
+            if is_generated_hook(contents) {
+                Ok(())
+            } else {
+                Err("was not generated by Execute")
+            }
+        }
+        HookKind::NetworkdDispatcher => {
+            let Some(after_shebang) = contents
+                .strip_prefix(HOOK_SHEBANG)
+                .and_then(|rest| rest.strip_prefix('\n'))
+            else {
+                return Err("was not generated by Execute");
+            };
+            let Some(after_marker) = after_shebang
+                .strip_prefix(GENERATED_MARKER)
+                .and_then(|rest| rest.strip_prefix('\n'))
+            else {
+                return Err("was not generated by Execute");
+            };
+            check_sha256_header(after_marker)
+        }
+        HookKind::UdevRule | HookKind::XdgAutostart | HookKind::CronD => {
+            let Some(after_marker) = contents
+                .strip_prefix(GENERATED_MARKER)
+                .and_then(|rest| rest.strip_prefix('\n'))
+            else {
+                return Err("was not generated by Execute");
+            };
+            check_sha256_header(after_marker)
+        }
+    }
+}
+
+fn inspect_hook_for_kind(path: &Path, kind: HookKind) -> Result<OnDisk> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(OnDisk::Absent);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspecting {}", path.display()));
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(OnDisk::Foreign("is a symbolic link"));
+    }
+    if !metadata.is_file() {
+        return Ok(OnDisk::Foreign("is not a regular file"));
+    }
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    match String::from_utf8(bytes) {
+        Ok(text) => match verify_hook_ownership(kind, &text) {
+            Ok(()) => Ok(OnDisk::Generated(text)),
+            Err(reason) => Ok(OnDisk::Foreign(reason)),
+        },
+        Err(_) => Ok(OnDisk::Foreign("was not generated by Execute")),
+    }
+}
+
+const UDEV_SIMPLE_MATCH_KEYS: &[&str] = &[
+    "ACTION",
+    "DEVPATH",
+    "KERNEL",
+    "KERNELS",
+    "SUBSYSTEM",
+    "SUBSYSTEMS",
+    "DRIVER",
+    "DRIVERS",
+    "RESULT",
+    "TAG",
+    "TAGS",
+    "TEST",
+];
+
+const UDEV_PARAM_MATCH_KEYS: &[&str] = &["ATTR", "ATTRS", "ENV", "CONST", "SYSCTL", "TEST"];
+
+fn validate_udev_match_key(key: &str) -> Result<()> {
+    if let Some((base, rest)) = key.split_once('{') {
+        let Some(param) = rest.strip_suffix('}') else {
+            bail!("udev match key {key:?} has an unclosed '{{'");
+        };
+        if !UDEV_PARAM_MATCH_KEYS.contains(&base) {
+            bail!("unsupported parameterized udev match key {key:?}");
+        }
+        let param_ok = !param.is_empty()
+            && !param.starts_with('/')
+            && !param.ends_with('/')
+            && !param.contains("..")
+            && param.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/')
+            });
+        if !param_ok {
+            bail!("invalid parameter name in udev match key {key:?}");
+        }
+        Ok(())
+    } else if UDEV_SIMPLE_MATCH_KEYS.contains(&key) {
+        Ok(())
+    } else {
+        bail!("unsupported udev match key {key:?}");
+    }
+}
+
+fn validate_udev_match_value(value: &str) -> Result<()> {
+    if value
+        .bytes()
+        .any(|byte| byte == 0 || byte.is_ascii_control())
+    {
+        bail!("udev match value cannot contain newlines, tabs, control characters or NUL");
+    }
+    if value.contains(['\\', '"']) {
+        bail!("udev match value cannot contain a backslash or double quote");
+    }
+    Ok(())
+}
+
+fn udev_run_arg(value: &str, label: &str) -> Result<String> {
+    if value.is_empty() {
+        bail!("{label} must not be empty");
+    }
+    if value
+        .bytes()
+        .any(|byte| byte == 0 || byte.is_ascii_control())
+    {
+        bail!("{label} cannot contain newlines, tabs, control characters or NUL");
+    }
+    if value.contains(['\\', '"', '\'']) {
+        bail!("{label} cannot contain backslashes, single quotes, or double quotes in a udev rule");
+    }
+    let escaped = value.replace('%', "%%").replace('$', "$$");
+    let needs_quote = escaped
+        .bytes()
+        .any(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_')));
+    if needs_quote {
+        Ok(format!("'{escaped}'"))
+    } else {
+        Ok(escaped)
+    }
+}
+
+/// Render a udev rule that runs one reviewed program on matching events.
+/// Match keys are strictly restricted to read-only udev match predicates, and
+/// `RUN+=` escapes `%`/`$` and quotes arguments containing spaces or shell
+/// metacharacters. Pure: writes nothing.
+pub fn render_udev_rule(spec: &UdevRuleSpec) -> Result<HookArtifact> {
+    validate_hook_run_spec(&spec.run)?;
+    if spec.matches.is_empty() {
+        bail!("udev rule requires at least one match clause");
+    }
+    let mut clauses = Vec::with_capacity(spec.matches.len() + 1);
+    for clause in &spec.matches {
+        validate_udev_match_key(&clause.key)?;
+        validate_udev_match_value(&clause.value)?;
+        clauses.push(format!(
+            "{}{}\"{}\"",
+            clause.key,
+            clause.op.as_str(),
+            clause.value
+        ));
+    }
+    let executable = udev_run_arg(&spec.run.executable, "execute binary path")?;
+    let program = udev_run_arg(&spec.run.program, "program path")?;
+    clauses.push(format!(
+        "RUN+=\"{executable} run {program} --confirm {}\"",
+        spec.run.fingerprint
+    ));
+
+    let body = format!(
+        "# Runs one reviewed program on matching udev events.\n{}\n",
+        clauses.join(", ")
+    );
+    let body_sha256 = hook_sha256_hex(&body);
+    let contents = format!("{GENERATED_MARKER}\n{HOOK_SHA256_PREFIX}{body_sha256}\n{body}");
+    let file_name = HookKind::UdevRule.file_name(&spec.run.name)?;
+    Ok(HookArtifact {
+        kind: HookKind::UdevRule,
+        name: spec.run.name.clone(),
+        state: None,
+        file: UnitFile {
+            file_name,
+            contents,
+        },
+        body_sha256,
+    })
+}
+
+/// Render an XDG autostart `.desktop` entry validated with
+/// [`crate::desktop_entry`]. Confirms that the emitted `Exec=` value
+/// round-trips back to the exact literal argument vector. Pure: writes nothing.
+pub fn render_xdg_autostart(spec: &XdgAutostartSpec) -> Result<HookArtifact> {
+    validate_hook_run_spec(&spec.run)?;
+    if spec.display_name.trim().is_empty() {
+        bail!("desktop entry display name must not be empty");
+    }
+    if spec
+        .display_name
+        .bytes()
+        .any(|byte| byte == 0 || byte.is_ascii_control())
+    {
+        bail!(
+            "desktop entry display name cannot contain newlines, tabs, control characters or NUL"
+        );
+    }
+    if let Some(comment) = &spec.comment {
+        if comment
+            .bytes()
+            .any(|byte| byte == 0 || byte.is_ascii_control())
+        {
+            bail!("desktop entry comment cannot contain newlines, tabs, control characters or NUL");
+        }
+    }
+    for desktop in &spec.only_show_in {
+        let valid = !desktop.is_empty()
+            && desktop
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        if !valid {
+            bail!(
+                "desktop environment name {desktop:?} must use only ASCII letters, digits, '-', '_' and '.'"
+            );
+        }
+    }
+    let file_name = HookKind::XdgAutostart.file_name(&spec.run.name)?;
+    if !crate::desktop_entry::is_valid_desktop_id(&file_name) {
+        bail!("invalid XDG autostart desktop file id {file_name:?}");
+    }
+
+    let argv = [
+        spec.run.executable.as_str(),
+        "run",
+        spec.run.program.as_str(),
+        "--confirm",
+        spec.run.fingerprint.as_str(),
+    ];
+    let exec_raw = crate::desktop_entry::exec_text(&argv);
+    let exec_escaped = crate::desktop_entry::escape_string(&exec_raw)
+        .map_err(|error| anyhow!("encoding desktop entry Exec: {error}"))?;
+    let name_escaped = crate::desktop_entry::escape_string(&spec.display_name)
+        .map_err(|error| anyhow!("encoding desktop entry Name: {error}"))?;
+
+    let mut body = format!(
+        "[{}]\n\
+Type=Application\n\
+Name={name_escaped}\n",
+        crate::desktop_entry::DESKTOP_ENTRY_GROUP
+    );
+    if let Some(comment) = &spec.comment {
+        let comment_escaped = crate::desktop_entry::escape_string(comment)
+            .map_err(|error| anyhow!("encoding desktop entry Comment: {error}"))?;
+        body.push_str(&format!("Comment={comment_escaped}\n"));
+    }
+    body.push_str(&format!("Exec={exec_escaped}\n"));
+    body.push_str("Terminal=false\n");
+    body.push_str(&format!(
+        "Hidden={}\n",
+        if spec.hidden { "true" } else { "false" }
+    ));
+    if !spec.only_show_in.is_empty() {
+        let refs: Vec<&str> = spec.only_show_in.iter().map(String::as_str).collect();
+        let list = crate::desktop_entry::join_list(&refs)
+            .map_err(|error| anyhow!("encoding desktop entry OnlyShowIn: {error}"))?;
+        body.push_str(&format!("OnlyShowIn={list}\n"));
+    }
+
+    let body_sha256 = hook_sha256_hex(&body);
+    let contents = format!("{GENERATED_MARKER}\n{HOOK_SHA256_PREFIX}{body_sha256}\n{body}");
+
+    crate::desktop_entry::validate_entry_semantic(&contents)
+        .map_err(|error| anyhow!("generated XDG autostart entry is invalid: {error}"))?;
+    let roundtrip =
+        crate::desktop_entry::exec_argv(&contents, &crate::desktop_entry::FieldContext::default())
+            .map_err(|error| anyhow!("parsing generated XDG autostart Exec: {error}"))?;
+    let expected: Vec<String> = argv.iter().map(|part| (*part).to_owned()).collect();
+    if roundtrip.as_deref() != Some(expected.as_slice()) {
+        bail!("generated XDG autostart Exec did not round-trip to the exact argument vector");
+    }
+
+    Ok(HookArtifact {
+        kind: HookKind::XdgAutostart,
+        name: spec.run.name.clone(),
+        state: None,
+        file: UnitFile {
+            file_name,
+            contents,
+        },
+        body_sha256,
+    })
+}
+
+/// Render a `networkd-dispatcher` shim that safely forwards `$IFACE` and
+/// `$STATE` as literal positional arguments after `--`. Pure: writes nothing.
+pub fn render_networkd_dispatcher(spec: &NetworkdDispatcherSpec) -> Result<HookArtifact> {
+    validate_hook_run_spec(&spec.run)?;
+    let executable = sh_quote(&spec.run.executable, "execute binary path")?;
+    let program = sh_quote(&spec.run.program, "program path")?;
+    let state = spec.state.as_str();
+    let fingerprint = &spec.run.fingerprint;
+    let body = format!(
+        "# Runs one reviewed program on networkd-dispatcher events for state {state}.\n\
+# Forwards IFACE and STATE safely as literal positional arguments after `--`.\n\
+exec {executable} run {program} --confirm {fingerprint} -- \"${{IFACE-}}\" \"${{STATE-}}\"\n"
+    );
+    let body_sha256 = hook_sha256_hex(&body);
+    let contents =
+        format!("{HOOK_SHEBANG}\n{GENERATED_MARKER}\n{HOOK_SHA256_PREFIX}{body_sha256}\n{body}");
+    let file_name = HookKind::NetworkdDispatcher.file_name(&spec.run.name)?;
+    Ok(HookArtifact {
+        kind: HookKind::NetworkdDispatcher,
+        name: spec.run.name.clone(),
+        state: Some(spec.state),
+        file: UnitFile {
+            file_name,
+            contents,
+        },
+        body_sha256,
+    })
+}
+
+fn validate_cron_user(user: &str) -> Result<()> {
+    let mut bytes = user.bytes();
+    let Some(first) = bytes.next() else {
+        bail!("cron.d user must not be empty");
+    };
+    let first_ok = first.is_ascii_lowercase() || first == b'_';
+    let rest_ok = bytes.all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+    });
+    if user.len() > 32 || !first_ok || !rest_ok {
+        bail!(
+            "cron.d user {user:?} must match POSIX syntax (lowercase ASCII letters, digits, '_' and '-', starting with a letter or '_', up to 32 bytes)"
+        );
+    }
+    Ok(())
+}
+
+/// Quote one argument for a `/etc/cron.d` command line: POSIX single-quote it
+/// and escape `%` as `\%` so Vixie/ISC cron does not split the line into stdin.
+fn cron_quote(value: &str, label: &str) -> Result<String> {
+    Ok(sh_quote(value, label)?.replace('%', "\\%"))
+}
+
+/// Render a `/etc/cron.d/<name>` schedule file. Validates the five-field cron
+/// expression via [`crate::schedule::CronSchedule::parse`], validates the user
+/// name, refuses dot-containing file names, and escapes both shell metacharacters
+/// and cron `%` characters. Pure: writes nothing.
+pub fn render_cron_d(spec: &CronDSpec) -> Result<HookArtifact> {
+    validate_hook_run_spec(&spec.run)?;
+    if spec
+        .schedule
+        .bytes()
+        .any(|byte| byte == 0 || byte.is_ascii_control())
+    {
+        bail!("cron.d schedule cannot contain newlines, tabs, control characters or NUL");
+    }
+    crate::schedule::CronSchedule::parse(&spec.schedule)
+        .context("cron.d entry requires a valid five-field cron expression")?;
+    let schedule = spec
+        .schedule
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    validate_cron_user(&spec.user)?;
+
+    let executable = cron_quote(&spec.run.executable, "execute binary path")?;
+    let program = cron_quote(&spec.run.program, "program path")?;
+    let user = &spec.user;
+    let fingerprint = &spec.run.fingerprint;
+    let body = format!(
+        "# Runs one reviewed program on a cron.d schedule as {user}.\n\
+{schedule} {user} {executable} run {program} --confirm {fingerprint}\n"
+    );
+    let body_sha256 = hook_sha256_hex(&body);
+    let contents = format!("{GENERATED_MARKER}\n{HOOK_SHA256_PREFIX}{body_sha256}\n{body}");
+    let file_name = HookKind::CronD.file_name(&spec.run.name)?;
+    Ok(HookArtifact {
+        kind: HookKind::CronD,
+        name: spec.run.name.clone(),
+        state: None,
+        file: UnitFile {
+            file_name,
+            contents,
+        },
+        body_sha256,
+    })
+}
+
+/// Decide whether installing a [`HookArtifact`] under `root` creates, leaves
+/// unchanged, replaces, or refuses the target file. Writes nothing.
+pub fn plan_hook_artifact_install(root: &Path, artifact: &HookArtifact) -> Result<InstallPlan> {
+    let expected_name = artifact.kind.file_name(&artifact.name)?;
+    if artifact.file.file_name != expected_name {
+        bail!(
+            "hook file name {:?} does not match expected name {expected_name:?}",
+            artifact.file.file_name
+        );
+    }
+    if let Err(reason) = verify_hook_ownership(artifact.kind, &artifact.file.contents) {
+        bail!("hook file {} {reason}", artifact.file.file_name);
+    }
+    let target_dir = artifact.target_dir(root)?;
+    let action = match inspect_hook_for_kind(&target_dir.join(&expected_name), artifact.kind)? {
+        OnDisk::Absent => InstallAction::Create,
+        OnDisk::Generated(existing) if existing == artifact.file.contents => {
+            InstallAction::Unchanged
+        }
+        OnDisk::Generated(_) => InstallAction::Replace,
+        OnDisk::Foreign(reason) => {
+            InstallAction::Refuse(refusal(&expected_name, reason, "overwrite"))
+        }
+    };
+    Ok(InstallPlan {
+        unit_dir: target_dir,
+        files: vec![PlannedFile {
+            file_name: expected_name,
+            contents: artifact.file.contents.clone(),
+            action,
+        }],
+    })
+}
+
+fn check_expected_target_dir(root: &Path, kind: HookKind, unit_dir: &Path) -> Result<()> {
+    let valid = match kind {
+        HookKind::NetworkdDispatcher => NetworkdState::ALL
+            .iter()
+            .any(|state| networkd_dispatcher_directory(root, *state) == unit_dir),
+        other => kind_single_directory(other, root)? == unit_dir,
+    };
+    if !valid {
+        bail!(
+            "the plan was made for {} which is not a valid {} directory under {}",
+            unit_dir.display(),
+            kind.as_str(),
+            root.display()
+        );
+    }
+    Ok(())
+}
+
+/// Write a planned [`HookArtifact`] under `root`. Refuses plans with refusals
+/// and re-verifies ownership and SHA-256 integrity on disk before writing. Sets
+/// mode `0755` for executable shims and keeps mode `0644` for config files on Unix.
+pub fn apply_hook_artifact_install(
+    root: &Path,
+    plan: &InstallPlan,
+    kind: HookKind,
+) -> Result<InstallOutcome> {
+    check_expected_target_dir(root, kind, &plan.unit_dir)?;
+    if plan.has_refusal() {
+        bail!("install refused, nothing written: {}", plan_refusals(plan));
+    }
+    let [file] = plan.files.as_slice() else {
+        bail!("a hook install writes exactly one file");
+    };
+    if kind.stem_from_file_name(&file.file_name).is_none() {
+        bail!(
+            "hook file name {:?} is not valid for {}",
+            file.file_name,
+            kind.as_str()
+        );
+    }
+    if let Err(reason) = verify_hook_ownership(kind, &file.contents) {
+        bail!("hook file {} {reason}", file.file_name);
+    }
+    let path = plan.unit_dir.join(&file.file_name);
+    let (changed, unchanged) = match inspect_hook_for_kind(&path, kind)? {
+        OnDisk::Generated(existing) if existing == file.contents => {
+            (Vec::new(), vec![file.file_name.clone()])
+        }
+        OnDisk::Absent | OnDisk::Generated(_) => {
+            fs::create_dir_all(&plan.unit_dir)
+                .with_context(|| format!("creating {}", plan.unit_dir.display()))?;
+            write_unit_file(&path, file.contents.as_bytes()).map_err(|error| error.error)?;
+            #[cfg(unix)]
+            if kind.is_executable() {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                    .with_context(|| format!("making {} executable", path.display()))?;
+            }
+            (vec![file.file_name.clone()], Vec::new())
+        }
+        OnDisk::Foreign(reason) => {
+            bail!(
+                "install refused, nothing written: {}",
+                refusal(&file.file_name, reason, "overwrite")
+            );
+        }
+    };
+    Ok(InstallOutcome::Installed {
+        changed,
+        unchanged,
+        commands: Vec::new(),
+    })
+}
+
+/// Plan and apply a [`HookArtifact`] install under `root` in one step.
+pub fn install_hook(root: &Path, artifact: &HookArtifact) -> Result<InstallOutcome> {
+    let plan = plan_hook_artifact_install(root, artifact)?;
+    apply_hook_artifact_install(root, &plan, artifact.kind)
+}
+
+fn scan_hook_dir(
+    dir: &Path,
+    kind: HookKind,
+    state: Option<NetworkdState>,
+    out: &mut Vec<InstalledHook>,
+) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading entry in {}", dir.display()))?;
+        let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(name) = kind.stem_from_file_name(&file_name) else {
+            continue;
+        };
+        let path = entry.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if verify_hook_ownership(kind, &text).is_err() {
+            continue;
+        }
+        out.push(InstalledHook {
+            kind,
+            name,
+            file_name,
+            path,
+            state,
+            sha256: hook_sha256_hex(&text),
+        });
+    }
+    Ok(())
+}
+
+/// List all Execute-owned hooks across the provided roots. Foreign files,
+/// symlinks, non-regular files, and tampered files failing SHA-256 verification
+/// are skipped.
+pub fn list_installed_hooks(roots: &HookRoots) -> Result<Vec<InstalledHook>> {
+    let mut hooks = Vec::new();
+    if let Some(root) = &roots.omarchy_config {
+        scan_hook_dir(
+            &omarchy_theme_set_directory(root),
+            HookKind::OmarchyThemeSet,
+            None,
+            &mut hooks,
+        )?;
+    }
+    if let Some(root) = &roots.networkmanager_config {
+        scan_hook_dir(
+            &networkmanager_dispatcher_directory(root),
+            HookKind::NetworkManagerDispatcher,
+            None,
+            &mut hooks,
+        )?;
+    }
+    if let Some(root) = &roots.udev_config {
+        scan_hook_dir(
+            &udev_rules_directory(root),
+            HookKind::UdevRule,
+            None,
+            &mut hooks,
+        )?;
+    }
+    if let Some(root) = &roots.xdg_config_home {
+        scan_hook_dir(
+            &xdg_autostart_directory(root),
+            HookKind::XdgAutostart,
+            None,
+            &mut hooks,
+        )?;
+    }
+    if let Some(root) = &roots.networkd_dispatcher_root {
+        for state in NetworkdState::ALL {
+            scan_hook_dir(
+                &networkd_dispatcher_directory(root, *state),
+                HookKind::NetworkdDispatcher,
+                Some(*state),
+                &mut hooks,
+            )?;
+        }
+    }
+    if let Some(root) = &roots.cron_etc_root {
+        scan_hook_dir(&cron_d_directory(root), HookKind::CronD, None, &mut hooks)?;
+    }
+    hooks.sort_by(|left, right| {
+        (left.kind, left.state, &left.file_name).cmp(&(right.kind, right.state, &right.file_name))
+    });
+    Ok(hooks)
+}
+
+/// Remove an Execute-owned hook from a single `networkd-dispatcher` state
+/// directory under `root`. Refuses foreign, symlinked, or tampered files.
+pub fn uninstall_networkd_dispatcher(
+    state: NetworkdState,
+    name: &str,
+    root: &Path,
+) -> Result<UninstallOutcome> {
+    let file_name = HookKind::NetworkdDispatcher.file_name(name)?;
+    let path = networkd_dispatcher_directory(root, state).join(&file_name);
+    match inspect_hook_for_kind(&path, HookKind::NetworkdDispatcher)? {
+        OnDisk::Absent => Ok(UninstallOutcome {
+            removed: Vec::new(),
+            absent: vec![file_name],
+        }),
+        OnDisk::Generated(_) => {
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            Ok(UninstallOutcome {
+                removed: vec![file_name],
+                absent: Vec::new(),
+            })
+        }
+        OnDisk::Foreign(reason) => bail!(
+            "uninstall refused, nothing removed: {}",
+            refusal(&file_name, reason, "remove")
+        ),
+    }
+}
+
+/// Remove an Execute-owned hook identified by `kind` and stem `name` under
+/// `root`. For [`HookKind::NetworkdDispatcher`], checks every state directory
+/// under `root` and refuses without removing anything if any matching file is
+/// foreign, symlinked, or fails Execute SHA-256 verification.
+pub fn uninstall_hook(kind: HookKind, name: &str, root: &Path) -> Result<UninstallOutcome> {
+    let file_name = kind.file_name(name)?;
+    if kind == HookKind::NetworkdDispatcher {
+        let mut doomed = Vec::new();
+        let mut refusals = Vec::new();
+        for state in NetworkdState::ALL {
+            let path = networkd_dispatcher_directory(root, *state).join(&file_name);
+            match inspect_hook_for_kind(&path, kind)? {
+                OnDisk::Absent => {}
+                OnDisk::Generated(_) => doomed.push(path),
+                OnDisk::Foreign(reason) => {
+                    let display_name = format!("{}.d/{file_name}", state.as_str());
+                    refusals.push(refusal(&display_name, reason, "remove"));
+                }
+            }
+        }
+        if !refusals.is_empty() {
+            bail!(
+                "uninstall refused, nothing removed: {}",
+                refusals.join("; ")
+            );
+        }
+        if doomed.is_empty() {
+            return Ok(UninstallOutcome {
+                removed: Vec::new(),
+                absent: vec![file_name],
+            });
+        }
+        let mut removed = Vec::with_capacity(doomed.len());
+        for path in doomed {
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            removed.push(file_name.clone());
+        }
+        return Ok(UninstallOutcome {
+            removed,
+            absent: Vec::new(),
+        });
+    }
+
+    let path = kind_single_directory(kind, root)?.join(&file_name);
+    match inspect_hook_for_kind(&path, kind)? {
+        OnDisk::Absent => Ok(UninstallOutcome {
+            removed: Vec::new(),
+            absent: vec![file_name],
+        }),
+        OnDisk::Generated(_) => {
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            Ok(UninstallOutcome {
+                removed: vec![file_name],
+                absent: Vec::new(),
+            })
+        }
+        OnDisk::Foreign(reason) => bail!(
+            "uninstall refused, nothing removed: {}",
+            refusal(&file_name, reason, "remove")
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

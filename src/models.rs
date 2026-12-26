@@ -29,24 +29,66 @@ const MAX_TIMEOUT_MS: u64 = 300_000;
 const MAX_LIST_ITEMS: usize = 128;
 const MAX_ENV_FILE_BYTES: usize = 64 * 1024;
 const JEV_DEFAULT_MODEL: &str = "jev-latest";
+const LOCAL_DEFAULT_MODEL: &str = "local";
+/// Version tag recorded in semantic requests for local bounded decisions (#376).
+pub const LOCAL_DECISION_PROMPT_VERSION: &str = "jev-local/1";
 const MAX_BATCH_QUESTIONS: usize = 32;
 const MAX_NAME_BYTES: usize = 128;
 const JEV_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
 const OPENAI_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 const OPENAI_CHAT_BASE: &str = "https://api.openai.com/v1";
+const OLLAMA_DEFAULT_PORT: u16 = 11434;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Provider {
     Jev,
     OpenAi,
+    Local,
 }
 
-/// OpenAI wire protocol. `Responses` is the default; `ChatCompletions` serves
-/// llama.cpp, Ollama, vLLM and other compatible hosts.
+/// Wire protocol selector. `Responses` is the default for OpenAI;
+/// `ChatCompletions` serves llama.cpp, Ollama OpenAI-compat, vLLM and other
+/// compatible hosts; `Ollama` serves native Ollama `/api/chat` and `/api/generate`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Api {
     Responses,
     ChatCompletions,
+    Ollama,
+}
+
+impl Api {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Responses => "responses",
+            Self::ChatCompletions => "chat_completions",
+            Self::Ollama => "ollama",
+        }
+    }
+}
+
+/// Local inference backend wire protocol for bounded Jev decisions (#376).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalBackendKind {
+    OpenAiCompatible,
+    Ollama,
+}
+
+impl LocalBackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "openai_compatible",
+            Self::Ollama => "ollama",
+        }
+    }
+}
+
+/// Resolved local backend endpoint configuration for bounded Jev decisions (#376).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalBackendConfig {
+    pub kind: LocalBackendKind,
+    pub base_url: String,
+    pub endpoint: String,
+    pub is_loopback: bool,
 }
 
 /// Jev question type of one batched question.
@@ -84,6 +126,7 @@ impl Provider {
         match self {
             Self::Jev => "jev",
             Self::OpenAi => "openai",
+            Self::Local => "local",
         }
     }
 }
@@ -391,16 +434,18 @@ pub fn run<R: Read, W: Write>(args: &[String], input: &mut R, output: &mut W) ->
 pub fn help() -> &'static str {
     "Usage: execute-model <classify|judge|score|ask|generate|extract> [options]\n\
 Reads state/input bytes from stdin and writes one execute.model/1 JSON result.\n\
-Options: --provider jev|openai --model NAME --question TEXT --instruction TEXT\n\
+Options: --provider jev|openai|local --model NAME --question TEXT --instruction TEXT\n\
          --labels LABEL... | --criteria JSON --levels LEVEL... --questions JSON\n\
          --act-on LABEL... | true|false | LEVEL | at_least LEVEL\n\
          --schema JSON --minimum 0..100 --max-tokens N --timeout-ms N\n\
          --max-bytes N --env-file PATH --endpoint URL\n\
          --api-key-env EXECUTE_MODEL_KEY_NAME\n\
          --fixture PATH | --fixture-dir DIR\n\
-         --api responses|chat_completions --effort none|low|medium|high|xhigh|max\n\
+         --api responses|chat_completions|ollama --effort none|low|medium|high|xhigh|max\n\
          --temperature 0..2\n\
-Jev defaults to jev-latest. OpenAI requires --model. Fixture mode never reads\n\
+Jev defaults to jev-latest. Local Jev decisions default to model local and\n\
+require --endpoint on loopback unless explicitly granted. OpenAI requires --model.\n\
+Fixture mode never reads\n\
 credentials or contacts a network service. OpenAI output is capped at 512\n\
 tokens unless --max-tokens overrides it. Values beginning with -- cannot be\n\
 used as labels or levels. Set EXECUTE_MODELS_OFFLINE to reject live requests.
@@ -490,6 +535,7 @@ fn parse_args(args: &[String]) -> Result<Options> {
                 options.provider = match value.as_str() {
                     "jev" => Provider::Jev,
                     "openai" => Provider::OpenAi,
+                    "local" => Provider::Local,
                     _ => bail!("unsupported provider"),
                 }
             }
@@ -497,6 +543,7 @@ fn parse_args(args: &[String]) -> Result<Options> {
                 options.api = match value.as_str() {
                     "responses" => Api::Responses,
                     "chat_completions" => Api::ChatCompletions,
+                    "ollama" => Api::Ollama,
                     _ => bail!("unsupported api"),
                 }
             }
@@ -820,15 +867,56 @@ fn validate_options(options: &mut Options, seen: &BTreeSet<String>) -> Result<()
     {
         bail!("operation requires --instruction only");
     }
+    // Route `jev.{classify,judge,score}` to the local backend when an explicit
+    // local API (`chat_completions` / `ollama`) is requested, or when the
+    // custom endpoint path clearly targets an OpenAI-compatible or Ollama API.
+    // A bare `--endpoint .../v1/systemone` without `--api` remains Provider::Jev.
+    if options.provider == Provider::Jev
+        && matches!(options.kind, Kind::Classify | Kind::Judge | Kind::Score)
+    {
+        if seen.contains("--api") && options.api == Api::Responses {
+            bail!("responses api is not supported for jev decisions");
+        }
+        let explicit_local_api =
+            seen.contains("--api") && matches!(options.api, Api::ChatCompletions | Api::Ollama);
+        let endpoint_implies_local = options
+            .endpoint
+            .as_deref()
+            .is_some_and(endpoint_path_implies_local);
+        if explicit_local_api || endpoint_implies_local {
+            if options.endpoint.is_none() {
+                bail!("local backend requires --endpoint");
+            }
+            options.provider = Provider::Local;
+        }
+    }
+    if options.provider == Provider::Local {
+        let Some(endpoint) = options.endpoint.as_deref() else {
+            bail!("local backend requires --endpoint");
+        };
+        if !seen.contains("--api") {
+            options.api = if endpoint_path_implies_ollama(endpoint) {
+                Api::Ollama
+            } else {
+                Api::ChatCompletions
+            };
+        } else if options.api == Api::Responses {
+            bail!("responses api is not supported for local jev decisions");
+        }
+    }
     match (options.provider, options.kind) {
-        (Provider::Jev, Kind::Classify) if options.labels.len() >= 2 => {}
-        (Provider::Jev, Kind::Classify) => {
+        (Provider::Jev | Provider::Local, Kind::Classify) if options.labels.len() >= 2 => {}
+        (Provider::Jev | Provider::Local, Kind::Classify) => {
             bail!("classify needs labels or criteria with at least two entries")
         }
-        (Provider::Jev, Kind::Judge) if options.labels.is_empty() && options.levels.is_empty() => {}
-        (Provider::Jev, Kind::Judge) => bail!("judge does not accept labels or levels"),
-        (Provider::Jev, Kind::Score) if options.levels.len() >= 2 && options.labels.is_empty() => {}
-        (Provider::Jev, Kind::Score) => bail!("score needs at least two levels"),
+        (Provider::Jev | Provider::Local, Kind::Judge)
+            if options.labels.is_empty() && options.levels.is_empty() => {}
+        (Provider::Jev | Provider::Local, Kind::Judge) => {
+            bail!("judge does not accept labels or levels")
+        }
+        (Provider::Jev | Provider::Local, Kind::Score)
+            if options.levels.len() >= 2 && options.labels.is_empty() => {}
+        (Provider::Jev | Provider::Local, Kind::Score) => bail!("score needs at least two levels"),
         (Provider::Jev, Kind::Ask) if options.questions.is_some() => {}
         (Provider::OpenAi, Kind::Generate)
             if options.labels.is_empty()
@@ -840,18 +928,23 @@ fn validate_options(options: &mut Options, seen: &BTreeSet<String>) -> Result<()
                 && options.schema.is_some() => {}
         _ => bail!("operation is not supported by the selected provider"),
     }
-    if options.provider == Provider::OpenAi && options.model.as_deref().is_none_or(str::is_empty) {
-        bail!("OpenAI requires an explicit model");
+    if options.provider == Provider::OpenAi {
+        if options.model.as_deref().is_none_or(str::is_empty) {
+            bail!("OpenAI requires an explicit model");
+        }
+        if options.api == Api::Ollama {
+            bail!("ollama api is only supported for local jev decisions");
+        }
     }
-    if options.provider == Provider::Jev {
+    if matches!(options.provider, Provider::Jev | Provider::Local) {
         if options.max_tokens.is_some() {
             bail!("max-tokens is only supported by OpenAI Responses");
         }
         if options.schema.is_some() {
             bail!("schema is only supported by OpenAI extraction");
         }
-        if seen.contains("--api") {
-            bail!("api is only supported by OpenAI");
+        if options.provider == Provider::Jev && seen.contains("--api") {
+            bail!("api is only supported by OpenAI or local jev decisions");
         }
         if options.effort.is_some() || options.temperature.is_some() {
             bail!("effort and temperature are only supported by OpenAI");
@@ -904,10 +997,13 @@ fn read_state<R: Read>(input: &mut R, limit: usize) -> Result<Value> {
 }
 
 fn semantic_request(options: &Options, state: Value) -> Result<Value> {
-    let model = options
-        .model
-        .clone()
-        .unwrap_or_else(|| JEV_DEFAULT_MODEL.to_owned());
+    let model = options.model.clone().unwrap_or_else(|| {
+        if options.provider == Provider::Local {
+            LOCAL_DEFAULT_MODEL.to_owned()
+        } else {
+            JEV_DEFAULT_MODEL.to_owned()
+        }
+    });
     let mut request = Map::new();
     request.insert("provider".into(), json!(options.provider.as_str()));
     request.insert("kind".into(), json!(options.kind.as_str()));
@@ -922,6 +1018,24 @@ fn semantic_request(options: &Options, state: Value) -> Result<Value> {
             request.insert("minimum".into(), json!(options.minimum));
             if options.kind == Kind::Classify {
                 // Keep the semantic key for each form: criteria replaces labels.
+                match &options.criteria {
+                    Some(criteria) => request.insert("criteria".into(), json!(criteria)),
+                    None => request.insert("labels".into(), json!(options.labels)),
+                };
+            }
+            if options.kind == Kind::Score {
+                request.insert("levels".into(), json!(options.levels));
+            }
+        }
+        Provider::Local => {
+            request.insert("question".into(), json!(options.question));
+            request.insert("minimum".into(), json!(options.minimum));
+            request.insert("api".into(), json!(options.api.as_str()));
+            request.insert(
+                "prompt_version".into(),
+                json!(LOCAL_DECISION_PROMPT_VERSION),
+            );
+            if options.kind == Kind::Classify {
                 match &options.criteria {
                     Some(criteria) => request.insert("criteria".into(), json!(criteria)),
                     None => request.insert("labels".into(), json!(options.labels)),
@@ -1063,6 +1177,19 @@ fn provider_request(options: &Options, state: Option<&Value>) -> Result<Value> {
                 "questions": { "decision": question }
             }))
         }
+        Provider::Local => {
+            let model = semantic["model"]
+                .as_str()
+                .ok_or_else(|| anyhow!("missing model name"))?;
+            let state = semantic
+                .get("state")
+                .ok_or_else(|| anyhow!("missing model state"))?;
+            let input = match state {
+                Value::String(text) => text.clone(),
+                value => serde_json::to_string(value).context("encoding model state")?,
+            };
+            local_decision_request(options, model, &input)
+        }
         Provider::OpenAi => {
             let state = semantic
                 .get("state")
@@ -1089,6 +1216,7 @@ fn provider_request(options: &Options, state: Option<&Value>) -> Result<Value> {
                     ],
                     "max_tokens": max_tokens
                 }),
+                Api::Ollama => bail!("ollama api is only supported for local jev decisions"),
             };
             if let Some(schema) = &options.schema {
                 match options.api {
@@ -1112,12 +1240,14 @@ fn provider_request(options: &Options, state: Option<&Value>) -> Result<Value> {
                             }
                         });
                     }
+                    Api::Ollama => bail!("ollama api is only supported for local jev decisions"),
                 }
             }
             if let Some(effort) = &options.effort {
                 match options.api {
                     Api::Responses => request["reasoning"] = json!({ "effort": effort }),
                     Api::ChatCompletions => request["reasoning_effort"] = json!(effort),
+                    Api::Ollama => bail!("ollama api is only supported for local jev decisions"),
                 }
             }
             if let Some(temperature) = options.temperature {
@@ -1125,6 +1255,277 @@ fn provider_request(options: &Options, state: Option<&Value>) -> Result<Value> {
             }
             Ok(request)
         }
+    }
+}
+
+fn endpoint_path_implies_ollama(endpoint: &str) -> bool {
+    let Ok(parsed) = Url::parse(endpoint) else {
+        return false;
+    };
+    let path = parsed.path().trim_end_matches('/');
+    path.ends_with("/api/chat")
+        || path.ends_with("/api/generate")
+        || (parsed.port() == Some(OLLAMA_DEFAULT_PORT) && path.is_empty())
+}
+
+fn endpoint_path_implies_local(endpoint: &str) -> bool {
+    let Ok(parsed) = Url::parse(endpoint) else {
+        return false;
+    };
+    let path = parsed.path().trim_end_matches('/');
+    path.ends_with("/api/chat")
+        || path.ends_with("/api/generate")
+        || path.ends_with("/chat/completions")
+        || (parsed.port() == Some(OLLAMA_DEFAULT_PORT) && path.is_empty())
+}
+
+/// Resolve and validate a local inference backend endpoint for bounded Jev
+/// decisions (`jev.classify`, `jev.judge`, `jev.score`).
+///
+/// Loopback hosts (`127.0.0.1`, `::1`, `localhost`) are permitted over HTTP or
+/// HTTPS. Non-loopback endpoints are refused unless `allow_non_loopback` is
+/// explicitly enabled (and plain HTTP to non-loopback hosts is always refused
+/// by [`validate_endpoint`]).
+pub fn resolve_local_backend(
+    endpoint: &str,
+    requested_api: Option<&str>,
+    allow_non_loopback: bool,
+) -> Result<LocalBackendConfig> {
+    validate_endpoint(endpoint)?;
+    let parsed = Url::parse(endpoint).context("invalid endpoint URL")?;
+    let host = parsed
+        .host()
+        .ok_or_else(|| anyhow!("endpoint must name a host"))?;
+    let loopback = is_loopback(host);
+    if !loopback && !allow_non_loopback {
+        bail!("local backend requires a loopback endpoint unless non-loopback access is explicitly allowed");
+    }
+    let raw_path = parsed.path().trim_end_matches('/');
+    let kind = match requested_api {
+        Some("ollama") => LocalBackendKind::Ollama,
+        Some("chat_completions" | "openai_compatible" | "openai") => {
+            LocalBackendKind::OpenAiCompatible
+        }
+        Some("responses") => {
+            bail!("responses api is not supported for local jev decisions")
+        }
+        Some(other) => bail!("unsupported local backend api: {other}"),
+        None => {
+            if raw_path.ends_with("/api/chat") || raw_path.ends_with("/api/generate") {
+                LocalBackendKind::Ollama
+            } else if raw_path.ends_with("/chat/completions") {
+                LocalBackendKind::OpenAiCompatible
+            } else if parsed.port() == Some(OLLAMA_DEFAULT_PORT) && raw_path.is_empty() {
+                LocalBackendKind::Ollama
+            } else {
+                LocalBackendKind::OpenAiCompatible
+            }
+        }
+    };
+    let full_path = match kind {
+        LocalBackendKind::Ollama => {
+            if raw_path.ends_with("/api/chat") || raw_path.ends_with("/api/generate") {
+                raw_path.to_owned()
+            } else {
+                format!("{raw_path}/api/chat")
+            }
+        }
+        LocalBackendKind::OpenAiCompatible => {
+            if raw_path.ends_with("/chat/completions") {
+                raw_path.to_owned()
+            } else if raw_path.ends_with("/v1") {
+                format!("{raw_path}/chat/completions")
+            } else if raw_path.is_empty() {
+                "/v1/chat/completions".to_owned()
+            } else {
+                format!("{raw_path}/chat/completions")
+            }
+        }
+    };
+    let base_path = match kind {
+        LocalBackendKind::Ollama => raw_path
+            .strip_suffix("/api/chat")
+            .or_else(|| raw_path.strip_suffix("/api/generate"))
+            .unwrap_or(raw_path),
+        LocalBackendKind::OpenAiCompatible => raw_path
+            .strip_suffix("/chat/completions")
+            .unwrap_or(raw_path),
+    }
+    .to_owned();
+    let mut resolved_url = parsed.clone();
+    resolved_url.set_path(&full_path);
+    let mut base_url_parsed = parsed;
+    base_url_parsed.set_path(&base_path);
+    Ok(LocalBackendConfig {
+        kind,
+        base_url: base_url_parsed.as_str().trim_end_matches('/').to_owned(),
+        endpoint: resolved_url.as_str().to_owned(),
+        is_loopback: loopback,
+    })
+}
+
+fn local_decision_labels(options: &Options) -> Result<Vec<String>> {
+    match options.kind {
+        Kind::Classify => Ok(options.labels.clone()),
+        Kind::Judge => Ok(vec!["yes".to_owned(), "no".to_owned()]),
+        Kind::Score => Ok(options.levels.clone()),
+        _ => bail!("unsupported local jev operation"),
+    }
+}
+
+fn local_decision_instruction(options: &Options) -> Result<String> {
+    let question = options.question.as_deref().unwrap_or_default();
+    let mut text = format!("[prompt_version={LOCAL_DECISION_PROMPT_VERSION}]\n{question}");
+    match options.kind {
+        Kind::Classify => {
+            if let Some(criteria) = &options.criteria {
+                text.push_str("\n\nCriteria:");
+                for (label, description) in criteria {
+                    text.push_str(&format!(
+                        "\n- {}: {}",
+                        quote_label(label)?,
+                        quote_label(description)?
+                    ));
+                }
+            }
+        }
+        Kind::Judge => {
+            text.push_str("\n\nAnswer yes or no based strictly on the input.");
+        }
+        Kind::Score => {
+            text.push_str("\n\nOrdered levels (0-based index):");
+            for (index, level) in options.levels.iter().enumerate() {
+                text.push_str(&format!("\n- {index}: {}", quote_label(level)?));
+            }
+        }
+        _ => bail!("unsupported local jev operation"),
+    }
+    Ok(text)
+}
+
+fn local_structured_schema(options: &Options) -> Result<Value> {
+    match options.kind {
+        Kind::Classify => Ok(json!({
+            "type": "object",
+            "properties": {
+                "label": { "type": "string", "enum": options.labels },
+                "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+            },
+            "required": ["label", "confidence"],
+            "additionalProperties": false
+        })),
+        Kind::Judge => Ok(json!({
+            "type": "object",
+            "properties": {
+                "decision": { "type": "boolean" },
+                "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+            },
+            "required": ["decision", "confidence"],
+            "additionalProperties": false
+        })),
+        Kind::Score => Ok(json!({
+            "type": "object",
+            "properties": {
+                "score": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": options.levels.len().saturating_sub(1)
+                },
+                "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+            },
+            "required": ["score", "confidence"],
+            "additionalProperties": false
+        })),
+        _ => bail!("unsupported local jev operation"),
+    }
+}
+
+fn local_decision_request(options: &Options, model: &str, input: &str) -> Result<Value> {
+    let labels = local_decision_labels(options)?;
+    let instruction = local_decision_instruction(options)?;
+    match options.api {
+        Api::ChatCompletions => {
+            let set = LogprobLabelSet::new(&labels)?;
+            let schema = local_structured_schema(options)?;
+            let system = format!("{instruction}\n\n{}", set.prompt_fragment()?);
+            Ok(json!({
+                "model": model,
+                "stream": false,
+                "messages": [
+                    { "role": "system", "content": system },
+                    { "role": "user", "content": input }
+                ],
+                "max_tokens": 64,
+                "temperature": 0,
+                "seed": 0,
+                "logprobs": true,
+                "top_logprobs": labels.len().min(CHAT_TOP_LOGPROBS_MAX),
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "execute_jev_local_decision",
+                        "strict": true,
+                        "schema": schema
+                    }
+                }
+            }))
+        }
+        Api::Ollama => {
+            let schema_hint = match options.kind {
+                Kind::Classify => {
+                    let quoted = labels
+                        .iter()
+                        .map(|label| quote_label(label))
+                        .collect::<Result<Vec<_>>>()?;
+                    format!(
+                        "Respond with strict JSON only: {{\"label\": <one of {}>, \"confidence\": <0..1>}}.",
+                        quoted.join(", ")
+                    )
+                }
+                Kind::Judge => {
+                    "Respond with strict JSON only: {\"decision\": true|false, \"confidence\": <0..1>}."
+                        .to_owned()
+                }
+                Kind::Score => format!(
+                    "Respond with strict JSON only: {{\"score\": <0..{}>, \"confidence\": <0..1>}}.",
+                    options.levels.len().saturating_sub(1)
+                ),
+                _ => bail!("unsupported local jev operation"),
+            };
+            let system = format!("{instruction}\n\n{schema_hint}");
+            let is_generate = options
+                .endpoint
+                .as_deref()
+                .and_then(|raw| Url::parse(raw).ok())
+                .is_some_and(|parsed| {
+                    parsed
+                        .path()
+                        .trim_end_matches('/')
+                        .ends_with("/api/generate")
+                });
+            if is_generate {
+                Ok(json!({
+                    "model": model,
+                    "stream": false,
+                    "format": "json",
+                    "options": { "temperature": 0, "seed": 0 },
+                    "system": system,
+                    "prompt": input
+                }))
+            } else {
+                Ok(json!({
+                    "model": model,
+                    "stream": false,
+                    "format": "json",
+                    "options": { "temperature": 0, "seed": 0 },
+                    "messages": [
+                        { "role": "system", "content": system },
+                        { "role": "user", "content": input }
+                    ]
+                }))
+            }
+        }
+        Api::Responses => bail!("responses api is not supported for local jev decisions"),
     }
 }
 
@@ -1420,13 +1821,29 @@ fn fixture_is_clean(path: &std::path::Path, file_name: &str) -> bool {
 }
 
 /// The URL that receives the provider request. Responses uses `endpoint` as the
-/// full URL; Chat Completions treats it as the base and appends `/chat/completions`.
+/// full URL; Chat Completions treats it as the base and appends `/chat/completions`;
+/// local backends are resolved via [`resolve_local_backend`].
 fn endpoint_for(options: &Options) -> Result<String> {
     match (options.provider, options.api) {
         (Provider::Jev, _) => Ok(options
             .endpoint
             .clone()
             .unwrap_or_else(|| JEV_ENDPOINT.to_owned())),
+        (Provider::Local, api) => {
+            let raw = options
+                .endpoint
+                .as_deref()
+                .ok_or_else(|| anyhow!("local backend requires --endpoint"))?;
+            let allow_non_loopback = Url::parse(raw)
+                .ok()
+                .is_some_and(|parsed| model_ssrf_grant(&model_origin(&parsed)));
+            let api_name = match api {
+                Api::Ollama => Some("ollama"),
+                Api::ChatCompletions => Some("chat_completions"),
+                Api::Responses => Some("responses"),
+            };
+            Ok(resolve_local_backend(raw, api_name, allow_non_loopback)?.endpoint)
+        }
         (Provider::OpenAi, Api::Responses) => Ok(options
             .endpoint
             .clone()
@@ -1434,6 +1851,9 @@ fn endpoint_for(options: &Options) -> Result<String> {
         (Provider::OpenAi, Api::ChatCompletions) => {
             let base = options.endpoint.as_deref().unwrap_or(OPENAI_CHAT_BASE);
             Ok(format!("{}/chat/completions", base.trim_end_matches('/')))
+        }
+        (Provider::OpenAi, Api::Ollama) => {
+            bail!("ollama api is only supported for local jev decisions")
         }
     }
 }
@@ -1633,6 +2053,7 @@ fn provider_credential_names(provider: Provider) -> &'static [&'static str] {
     match provider {
         Provider::OpenAi => &["OPENAI_API_KEY", "openai"],
         Provider::Jev => &["JEV_API_KEY", "TYPESAFE_API_KEY", "jev"],
+        Provider::Local => &[],
     }
 }
 
@@ -1642,6 +2063,7 @@ fn is_default_host(provider: Provider, endpoint: &Url) -> bool {
     let expected = match provider {
         Provider::Jev => "api.typesafe.ai",
         Provider::OpenAi => "api.openai.com",
+        Provider::Local => return false,
     };
     endpoint.scheme() == "https"
         && endpoint.port().is_none()
@@ -1885,7 +2307,13 @@ fn normalize_response(
     let usage = match (options.provider, options.api) {
         (Provider::Jev, _) => normalize_jev_usage(raw.get("usage"))?,
         (Provider::OpenAi, Api::Responses) => normalize_openai_usage(raw.get("usage"))?,
-        (Provider::OpenAi, Api::ChatCompletions) => normalize_chat_usage(raw.get("usage"))?,
+        (Provider::OpenAi | Provider::Local, Api::ChatCompletions) => {
+            normalize_chat_usage(raw.get("usage"))?
+        }
+        (Provider::Local, Api::Ollama) => normalize_ollama_usage(raw)?,
+        (Provider::OpenAi, Api::Ollama) | (Provider::Local, Api::Responses) => {
+            bail!("unsupported provider/api combination")
+        }
     };
     let mut normalized = Map::new();
     normalized.insert("protocol".into(), json!("execute.model/1"));
@@ -1896,6 +2324,7 @@ fn normalize_response(
     normalized.insert("usage".into(), usage);
     match options.provider {
         Provider::Jev => normalize_jev_answer(options, raw, &mut normalized)?,
+        Provider::Local => normalize_local_answer(options, raw, &mut normalized)?,
         Provider::OpenAi => normalize_openai_answer(options, semantic, raw, &mut normalized)?,
     }
     Ok(Value::Object(normalized))
@@ -2326,6 +2755,357 @@ fn normalize_text_answer(
         _ => bail!("unsupported OpenAI operation"),
     }
     Ok(())
+}
+
+fn normalize_ollama_usage(raw: &Value) -> Result<Value> {
+    let input = match raw.get("prompt_eval_count") {
+        Some(value) => nonnegative_integer(Some(value))?,
+        None => 0,
+    };
+    let output = match raw.get("eval_count") {
+        Some(value) => nonnegative_integer(Some(value))?,
+        None => 0,
+    };
+    let total = input
+        .checked_add(output)
+        .ok_or_else(|| anyhow!("provider token counts overflow"))?;
+    Ok(json!({ "input_tokens": input, "output_tokens": output, "total_tokens": total }))
+}
+
+fn fields_from_logprob_decision(
+    options: &Options,
+    decision: &LogprobDecision,
+) -> Result<Map<String, Value>> {
+    let mut out = Map::new();
+    match options.kind {
+        Kind::Classify => {
+            if !options.labels.contains(&decision.label) {
+                return Err(provider_output());
+            }
+            out.insert("label".into(), json!(decision.label));
+            out.insert(
+                "confidence_percent".into(),
+                json!(decision.confidence_percent),
+            );
+            out.insert("accepted".into(), json!(decision.accepted));
+        }
+        Kind::Judge => {
+            let p_yes = *decision
+                .distribution
+                .get("yes")
+                .ok_or_else(provider_output)?;
+            let confidence = p_yes.max(1.0 - p_yes);
+            let conf_pct = confidence_percent(confidence);
+            out.insert("decision".into(), json!(p_yes >= 0.5));
+            out.insert("confidence_percent".into(), json!(conf_pct));
+            out.insert("accepted".into(), json!(conf_pct >= options.minimum));
+        }
+        Kind::Score => {
+            let mut expected = 0.0;
+            for (index, level) in options.levels.iter().enumerate() {
+                let p = *decision
+                    .distribution
+                    .get(level)
+                    .ok_or_else(provider_output)?;
+                expected += index as f64 * p;
+            }
+            let max_score = options.levels.len().saturating_sub(1) as f64;
+            if !expected.is_finite() || expected < 0.0 || expected > max_score {
+                return Err(provider_output());
+            }
+            out.insert("score".into(), json!(expected));
+            out.insert(
+                "confidence_percent".into(),
+                json!(decision.confidence_percent),
+            );
+            out.insert("accepted".into(), json!(decision.accepted));
+        }
+        _ => return Err(provider_output()),
+    }
+    Ok(out)
+}
+
+fn interpret_structured_decision(options: &Options, parsed: &Value) -> Result<Map<String, Value>> {
+    let object = parsed.as_object().ok_or_else(provider_output)?;
+    let mut out = Map::new();
+    match options.kind {
+        Kind::Classify => {
+            let expected: BTreeSet<String> = options.labels.iter().cloned().collect();
+            let (label, confidence) = if let Some(probs_val) = object.get("probabilities") {
+                let probs = probs_val.as_object().ok_or_else(provider_output)?;
+                validate_probabilities(probs, &expected).map_err(|_| provider_output())?;
+                let chosen = match object.get("label") {
+                    Some(val) => {
+                        let name = val.as_str().ok_or_else(provider_output)?;
+                        if !expected.contains(name) {
+                            return Err(provider_output());
+                        }
+                        name.to_owned()
+                    }
+                    None => {
+                        options
+                            .labels
+                            .iter()
+                            .filter_map(|name| probs.get(name)?.as_f64().map(|p| (name.clone(), p)))
+                            .reduce(|best, candidate| {
+                                if candidate.1 > best.1 {
+                                    candidate
+                                } else {
+                                    best
+                                }
+                            })
+                            .ok_or_else(provider_output)?
+                            .0
+                    }
+                };
+                let conf = match object.get("confidence") {
+                    Some(val) => finite_probability(Some(val)).map_err(|_| provider_output())?,
+                    None => {
+                        finite_probability(probs.get(&chosen)).map_err(|_| provider_output())?
+                    }
+                };
+                (chosen, conf)
+            } else {
+                let name = object
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|label| expected.contains(*label))
+                    .ok_or_else(provider_output)?
+                    .to_owned();
+                let conf =
+                    finite_probability(object.get("confidence")).map_err(|_| provider_output())?;
+                (name, conf)
+            };
+            let conf_pct = confidence_percent(confidence);
+            out.insert("label".into(), json!(label));
+            out.insert("confidence_percent".into(), json!(conf_pct));
+            out.insert("accepted".into(), json!(conf_pct >= options.minimum));
+        }
+        Kind::Judge => {
+            let (decision, confidence) = if let Some(noul) = object.get("noul") {
+                let p_yes = finite_probability(Some(noul)).map_err(|_| provider_output())?;
+                (p_yes >= 0.5, p_yes.max(1.0 - p_yes))
+            } else if let Some(val) = object.get("decision") {
+                let flag = val.as_bool().ok_or_else(provider_output)?;
+                let conf =
+                    finite_probability(object.get("confidence")).map_err(|_| provider_output())?;
+                (flag, conf)
+            } else if let Some(val) = object.get("label") {
+                let flag = match val.as_str() {
+                    Some("yes" | "true") => true,
+                    Some("no" | "false") => false,
+                    _ => return Err(provider_output()),
+                };
+                let conf =
+                    finite_probability(object.get("confidence")).map_err(|_| provider_output())?;
+                (flag, conf)
+            } else if let Some(probs_val) = object.get("probabilities") {
+                let probs = probs_val.as_object().ok_or_else(provider_output)?;
+                let expected = BTreeSet::from(["yes".to_owned(), "no".to_owned()]);
+                validate_probabilities(probs, &expected).map_err(|_| provider_output())?;
+                let p_yes = finite_probability(probs.get("yes")).map_err(|_| provider_output())?;
+                let conf = match object.get("confidence") {
+                    Some(val) => finite_probability(Some(val)).map_err(|_| provider_output())?,
+                    None => p_yes.max(1.0 - p_yes),
+                };
+                (p_yes >= 0.5, conf)
+            } else {
+                return Err(provider_output());
+            };
+            let conf_pct = confidence_percent(confidence);
+            out.insert("decision".into(), json!(decision));
+            out.insert("confidence_percent".into(), json!(conf_pct));
+            out.insert("accepted".into(), json!(conf_pct >= options.minimum));
+        }
+        Kind::Score => {
+            let max_score = options.levels.len().saturating_sub(1) as f64;
+            let (score, confidence) = if let Some(probs_val) = object.get("probabilities") {
+                let probs = probs_val.as_object().ok_or_else(provider_output)?;
+                let index_keys: BTreeSet<String> =
+                    (0..options.levels.len()).map(|i| i.to_string()).collect();
+                let name_keys: BTreeSet<String> = options.levels.iter().cloned().collect();
+                let use_indices = validate_probabilities(probs, &index_keys).is_ok();
+                if !use_indices {
+                    validate_probabilities(probs, &name_keys).map_err(|_| provider_output())?;
+                }
+                let mut expected_score = 0.0;
+                let mut max_p = 0.0f64;
+                for (index, level) in options.levels.iter().enumerate() {
+                    let key = if use_indices {
+                        index.to_string()
+                    } else {
+                        level.clone()
+                    };
+                    let p = finite_probability(probs.get(&key)).map_err(|_| provider_output())?;
+                    expected_score += index as f64 * p;
+                    if p > max_p {
+                        max_p = p;
+                    }
+                }
+                let conf = match object.get("confidence") {
+                    Some(val) => finite_probability(Some(val)).map_err(|_| provider_output())?,
+                    None => max_p,
+                };
+                (expected_score, conf)
+            } else if let Some(val) = object.get("score") {
+                let score = val
+                    .as_f64()
+                    .filter(|s| s.is_finite() && *s >= 0.0 && *s <= max_score)
+                    .ok_or_else(provider_output)?;
+                let conf =
+                    finite_probability(object.get("confidence")).map_err(|_| provider_output())?;
+                (score, conf)
+            } else if let Some(val) = object.get("label") {
+                let name = val.as_str().ok_or_else(provider_output)?;
+                let index = options
+                    .levels
+                    .iter()
+                    .position(|level| level == name)
+                    .ok_or_else(provider_output)?;
+                let conf =
+                    finite_probability(object.get("confidence")).map_err(|_| provider_output())?;
+                (index as f64, conf)
+            } else {
+                return Err(provider_output());
+            };
+            let conf_pct = confidence_percent(confidence);
+            out.insert("score".into(), json!(score));
+            out.insert("confidence_percent".into(), json!(conf_pct));
+            out.insert("accepted".into(), json!(conf_pct >= options.minimum));
+        }
+        _ => return Err(provider_output()),
+    }
+    Ok(out)
+}
+
+fn normalize_local_answer(
+    options: &Options,
+    raw: &Value,
+    out: &mut Map<String, Value>,
+) -> Result<()> {
+    let fields = match options.api {
+        Api::ChatCompletions => normalize_local_openai_fields(options, raw)?,
+        Api::Ollama => normalize_local_ollama_fields(options, raw)?,
+        Api::Responses => return Err(provider_output()),
+    };
+    let gate = match &options.act_on {
+        Some(act_on) => {
+            let (decided, accepted) = decided_from_fields(options.kind, &fields)?;
+            Some(act_and_reason(&decided, accepted, act_on, &options.levels)?)
+        }
+        None => None,
+    };
+    out.extend(fields);
+    if let Some((act, reason)) = gate {
+        out.insert("act".into(), json!(act));
+        out.insert("reason".into(), json!(reason));
+    }
+    Ok(())
+}
+
+fn normalize_local_openai_fields(options: &Options, raw: &Value) -> Result<Map<String, Value>> {
+    let choices = raw
+        .get("choices")
+        .and_then(Value::as_array)
+        .ok_or_else(provider_output)?;
+    let [choice] = choices.as_slice() else {
+        return Err(provider_output());
+    };
+    let message = choice
+        .get("message")
+        .and_then(Value::as_object)
+        .ok_or_else(provider_output)?;
+    if message
+        .get("refusal")
+        .is_some_and(|refusal| !refusal.is_null())
+    {
+        return Err(failure(FailureClass::Refusal));
+    }
+    match choice.get("finish_reason").and_then(Value::as_str) {
+        Some("stop" | "length") => {}
+        Some("content_filter") => return Err(failure(FailureClass::Refusal)),
+        _ => return Err(provider_output()),
+    }
+    if message.get("role").is_some_and(|role| role != "assistant") {
+        return Err(provider_output());
+    }
+    if message
+        .get("tool_calls")
+        .is_some_and(|calls| !calls.is_null())
+    {
+        return Err(provider_output());
+    }
+    let labels = local_decision_labels(options)?;
+    let has_logprobs = choice
+        .get("logprobs")
+        .and_then(Value::as_object)
+        .and_then(|lp| lp.get("content"))
+        .and_then(Value::as_array)
+        .and_then(|tokens| tokens.first())
+        .and_then(|first| first.get("top_logprobs"))
+        .is_some_and(Value::is_array);
+    if has_logprobs {
+        let set = LogprobLabelSet::new(&labels).map_err(|_| provider_output())?;
+        if let Some(content) = message.get("content").and_then(Value::as_str) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() && !set.aliases.iter().any(|alias| alias == trimmed) {
+                return Err(provider_output());
+            }
+        }
+        let decision = interpret_logprob_decision(&set, raw, options.minimum)?;
+        return fields_from_logprob_decision(options, &decision);
+    }
+    let text = message
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(provider_output)?;
+    let parsed = parse_unique_json(text.as_bytes()).map_err(|_| provider_output())?;
+    interpret_structured_decision(options, &parsed)
+}
+
+fn normalize_local_ollama_fields(options: &Options, raw: &Value) -> Result<Map<String, Value>> {
+    if raw.get("done") == Some(&Value::Bool(false)) {
+        return Err(failure(FailureClass::Incomplete));
+    }
+    if raw.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(provider_output());
+    }
+    let text = if let Some(message) = raw.get("message").and_then(Value::as_object) {
+        if message.get("role").is_some_and(|role| role != "assistant") {
+            return Err(provider_output());
+        }
+        message
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(provider_output)?
+    } else if let Some(response) = raw.get("response").and_then(Value::as_str) {
+        if response.trim().is_empty() {
+            return Err(provider_output());
+        }
+        response
+    } else {
+        return Err(provider_output());
+    };
+    if let Some(top) = raw
+        .get("logprobs")
+        .and_then(Value::as_array)
+        .and_then(|tokens| tokens.first())
+        .and_then(|first| first.get("top_logprobs"))
+        .and_then(Value::as_array)
+    {
+        let labels = local_decision_labels(options)?;
+        let set = LogprobLabelSet::new(&labels).map_err(|_| provider_output())?;
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && !set.aliases.iter().any(|alias| alias == trimmed) {
+            return Err(provider_output());
+        }
+        let decision = interpret_top_logprobs(&set, top, options.minimum)?;
+        return fields_from_logprob_decision(options, &decision);
+    }
+    let parsed = parse_unique_json(text.as_bytes()).map_err(|_| provider_output())?;
+    interpret_structured_decision(options, &parsed)
 }
 
 fn normalize_chat_usage(value: Option<&Value>) -> Result<Value> {
@@ -3657,7 +4437,14 @@ pub fn interpret_logprob_decision(
         .get("top_logprobs")
         .and_then(Value::as_array)
         .ok_or_else(provider_output)?;
+    interpret_top_logprobs(set, top, minimum)
+}
 
+fn interpret_top_logprobs(
+    set: &LogprobLabelSet,
+    top: &[Value],
+    minimum: u8,
+) -> Result<LogprobDecision> {
     let mut kept: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
     for entry in top {
         let token = entry

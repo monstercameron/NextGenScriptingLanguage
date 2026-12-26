@@ -617,7 +617,10 @@
   },
   "jev.classify": {
     "act_on": "list<string>",
+    "api": "string",
+    "api_key_env": "string",
     "criteria": "record",
+    "endpoint": "string",
     "env_file": "path",
     "fixture": "path",
     "labels": "list<string>",
@@ -629,6 +632,9 @@
   },
   "jev.judge": {
     "act_on": "list<string>",
+    "api": "string",
+    "api_key_env": "string",
+    "endpoint": "string",
     "env_file": "path",
     "fixture": "path",
     "max_bytes": "integer",
@@ -639,6 +645,9 @@
   },
   "jev.score": {
     "act_on": "list<string>",
+    "api": "string",
+    "api_key_env": "string",
+    "endpoint": "string",
     "env_file": "path",
     "fixture": "path",
     "levels": "list<string>",

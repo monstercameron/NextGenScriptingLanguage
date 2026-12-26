@@ -311,28 +311,28 @@ git.commit.json	1571	git.commit	commit changes	242245	640
 grep.json	924	grep		242885	402
 head.json	613	head		243287	299
 jev.ask.json	2373	jev.ask		243586	676
-jev.classify.json	5755	jev.classify		244262	1267
-jev.judge.json	4514	jev.judge		245529	1065
-jev.score.json	4752	jev.score		246594	1124
-join.json	876	join		247718	367
-jq.json	990	jq		248085	451
-jq.ps.json	1335	jq.ps		248536	645
-llm.ask.json	8890	llm.ask		249181	1323
-llm.extract.json	9230	llm.extract		250504	1369
-ls.json	902	ls		251873	360
-mkdir.json	874	mkdir		252233	362
-omarchy.browser-refresh.json	1067	omarchy.browser-refresh		252595	433
-omarchy.editor-install.json	1107	omarchy.editor-install		253028	411
-omarchy.editor-list.json	1083	omarchy.editor-list		253439	443
-paste.json	867	paste		253882	360
-printf.json	613	printf	print	254242	299
-ps.json	718	ps		254541	352
-pwd.json	437	pwd		254893	249
-sed.json	1579	sed		255142	668
-sort.json	847	sort		255810	373
-tail.follow.json	825	tail.follow	follow file	256183	357
-tail.json	968	tail		256540	396
-tr.json	928	tr		256936	374
-uniq.json	874	uniq		257310	393
-upper.json	579	upper	uppercase	257703	292
-wc.json	801	wc		257995	377
+jev.classify.json	6507	jev.classify		244262	1358
+jev.judge.json	5266	jev.judge		245620	1155
+jev.score.json	5504	jev.score		246775	1213
+join.json	876	join		247988	367
+jq.json	990	jq		248355	451
+jq.ps.json	1335	jq.ps		248806	645
+llm.ask.json	8890	llm.ask		249451	1323
+llm.extract.json	9230	llm.extract		250774	1369
+ls.json	902	ls		252143	360
+mkdir.json	874	mkdir		252503	362
+omarchy.browser-refresh.json	1067	omarchy.browser-refresh		252865	433
+omarchy.editor-install.json	1107	omarchy.editor-install		253298	411
+omarchy.editor-list.json	1083	omarchy.editor-list		253709	443
+paste.json	867	paste		254152	360
+printf.json	613	printf	print	254512	299
+ps.json	718	ps		254811	352
+pwd.json	437	pwd		255163	249
+sed.json	1579	sed		255412	668
+sort.json	847	sort		256080	373
+tail.follow.json	825	tail.follow	follow file	256453	357
+tail.json	968	tail		256810	396
+tr.json	928	tr		257206	374
+uniq.json	874	uniq		257580	393
+upper.json	579	upper	uppercase	257973	292
+wc.json	801	wc		258265	377

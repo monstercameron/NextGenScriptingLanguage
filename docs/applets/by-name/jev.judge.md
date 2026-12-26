@@ -21,6 +21,9 @@ Evaluates the question as a yes-or-no decision and returns the decision, confide
 | --- | --- | --- | --- | --- |
 | `question` | string (non-empty, min length 1) | yes | — |  |
 | `model` | string (non-empty, min length 1) | no | — |  |
+| `endpoint` | string | no | — |  |
+| `api_key_env` | string | no | — |  |
+| `api` | string, one of `chat_completions`, `ollama` | no | — |  |
 | `act_on` | list of string (min 1 items) | no | — | The decision that counts as acting: `true` or `false`. Adds `act` (accepted and the decision matches act_on) and `reason` to the result. |
 | `minimum` | integer (0..100) | no | — | Confidence percentage required for `accepted` to be true; ranges from 0 to 100 and defaults to 0, independent of the label or yes/no decision. |
 | `max_bytes` | integer (1..16777216) | no | — |  |

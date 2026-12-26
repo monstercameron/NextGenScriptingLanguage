@@ -22,6 +22,9 @@ Scores the question against the ordered levels and returns the score, confidence
 | `question` | string (non-empty, min length 1) | yes | — |  |
 | `levels` | list of string (min 2 items) | yes | — |  |
 | `model` | string (non-empty, min length 1) | no | — |  |
+| `endpoint` | string | no | — |  |
+| `api_key_env` | string | no | — |  |
+| `api` | string, one of `chat_completions`, `ollama` | no | — |  |
 | `act_on` | list of string (min 1 items) | no | — | One level, or `at_least` followed by one level. The score is read as its nearest level; act_on matches that level exactly, or it and every level above. Adds `act` and `reason` to the result. |
 | `minimum` | integer (0..100) | no | — | Confidence percentage required for `accepted` to be true; ranges from 0 to 100 and defaults to 0, independent of the label or yes/no decision. |
 | `max_bytes` | integer (1..16777216) | no | — |  |

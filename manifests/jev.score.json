@@ -23,6 +23,19 @@
       "min_length": 1,
       "nonempty": true
     },
+    "endpoint": {
+      "type": "string"
+    },
+    "api_key_env": {
+      "type": "string"
+    },
+    "api": {
+      "type": "string",
+      "enum": [
+        "chat_completions",
+        "ollama"
+      ]
+    },
     "act_on": {
       "type": "list",
       "items": "string",
@@ -70,6 +83,39 @@
         },
         {
           "parameter": "model"
+        }
+      ]
+    },
+    {
+      "when_present": "endpoint",
+      "append": [
+        {
+          "literal": "--endpoint"
+        },
+        {
+          "parameter": "endpoint"
+        }
+      ]
+    },
+    {
+      "when_present": "api_key_env",
+      "append": [
+        {
+          "literal": "--api-key-env"
+        },
+        {
+          "parameter": "api_key_env"
+        }
+      ]
+    },
+    {
+      "when_present": "api",
+      "append": [
+        {
+          "literal": "--api"
+        },
+        {
+          "parameter": "api"
         }
       ]
     },

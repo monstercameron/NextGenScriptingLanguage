@@ -23,6 +23,9 @@ Chooses a label or described criterion for the question and returns the label, c
 | `labels` | list of string (min 2 items) | no | — |  |
 | `criteria` | record (2..128 properties) | no | — |  |
 | `model` | string (non-empty, min length 1) | no | — |  |
+| `endpoint` | string | no | — |  |
+| `api_key_env` | string | no | — |  |
+| `api` | string, one of `chat_completions`, `ollama` | no | — |  |
 | `act_on` | list of string (min 1 items) | no | — | Labels whose decision counts as acting; each must be one of labels or criteria. Adds `act` (accepted and the label is in act_on) and `reason` to the result. |
 | `minimum` | integer (0..100) | no | — | Confidence percentage required for `accepted` to be true; ranges from 0 to 100 and defaults to 0, independent of the label or yes/no decision. |
 | `max_bytes` | integer (1..16777216) | no | — |  |

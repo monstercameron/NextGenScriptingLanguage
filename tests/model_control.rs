@@ -1081,11 +1081,18 @@ fn cancelled_native_model_call_closes_socket_requires_retry_and_completed_resume
     std::fs::create_dir(&manifests).unwrap();
     let mut manifest: Value =
         serde_json::from_str(include_str!("../manifests/jev.classify.json")).unwrap();
-    manifest["parameters"]["endpoint"] = json!({ "type": "string" });
-    manifest["arguments"].as_array_mut().unwrap().push(json!({
-        "when_present": "endpoint",
-        "append": [{ "literal": "--endpoint" }, { "parameter": "endpoint" }]
-    }));
+    if manifest["parameters"].get("endpoint").is_none() {
+        manifest["parameters"]["endpoint"] = json!({ "type": "string" });
+    }
+    let has_endpoint_arg = manifest["arguments"]
+        .as_array()
+        .is_some_and(|args| args.iter().any(|arg| arg["when_present"] == "endpoint"));
+    if !has_endpoint_arg {
+        manifest["arguments"].as_array_mut().unwrap().push(json!({
+            "when_present": "endpoint",
+            "append": [{ "literal": "--endpoint" }, { "parameter": "endpoint" }]
+        }));
+    }
     std::fs::write(
         manifests.join("jev.classify.json"),
         serde_json::to_vec(&manifest).unwrap(),

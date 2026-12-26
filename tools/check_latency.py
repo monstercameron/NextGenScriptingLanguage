@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import statistics
 import subprocess
@@ -32,6 +33,19 @@ import time
 from pathlib import Path
 
 RATIO_MAX_REGRESSION = 0.10  # same limit as check_bash_ratio_regression.MAX_REGRESSION
+
+SMAPS_ROLLUP_FIELDS = (
+    "Rss",
+    "Pss",
+    "Pss_Anon",
+    "Pss_File",
+    "Pss_Shmem",
+    "Private_Clean",
+    "Private_Dirty",
+)
+PAGE_FAULT_FIELDS = ("minflt", "majflt")
+_SMAPS_LINE_RE = re.compile(r"^([A-Za-z_]+):\s*(\d+)\s*(?:kB|KiB)?\s*$")
+_PROC_STAT_MARKER = "---EXECUTE-PROC-STAT---"
 
 ONE_LINE = 'run printf with message "one"\n'
 TEN_STEPS = "".join(f'run printf with message "step {n}"\n' for n in range(1, 11))
@@ -50,6 +64,324 @@ def percentile(values, fraction):
     ordered = sorted(values)
     index = min(len(ordered) - 1, max(0, round(fraction * (len(ordered) - 1))))
     return ordered[index]
+
+
+def parse_smaps_rollup(text):
+    """Parse key KiB contributors from Linux /proc/<pid>/smaps_rollup text.
+
+    Returns a dict containing every field in SMAPS_ROLLUP_FIELDS mapped to an
+    int (KiB) or None when absent on an older kernel, or None when no known
+    fields could be parsed.
+    """
+    if not text:
+        return None
+    parsed = {}
+    target_fields = set(SMAPS_ROLLUP_FIELDS)
+    for line in text.splitlines():
+        match = _SMAPS_LINE_RE.match(line.strip())
+        if match and match.group(1) in target_fields:
+            parsed[match.group(1)] = int(match.group(2))
+    if not parsed:
+        return None
+    return {field: parsed.get(field) for field in SMAPS_ROLLUP_FIELDS}
+
+
+def parse_proc_stat_faults(text):
+    """Parse minor and major page faults from Linux /proc/<pid>/stat text.
+
+    Handles spaces and nested parentheses inside field 2 (comm) by slicing
+    after the final ')'. Fields 10 and 12 (indices 7 and 9 after comm) are
+    minflt and majflt. Returns {"minflt": int, "majflt": int} or None.
+    """
+    if not text:
+        return None
+    close_index = text.rfind(")")
+    if close_index == -1:
+        return None
+    after_comm = text[close_index + 1:].split()
+    if len(after_comm) <= 9:
+        return None
+    try:
+        return {"minflt": int(after_comm[7]), "majflt": int(after_comm[9])}
+    except ValueError:
+        return None
+
+
+def read_proc_rss_breakdown(pid=None, proc_root="/proc"):
+    """Read smaps_rollup and stat page faults for pid under proc_root.
+
+    Missing, unreadable, or unparseable procfs files degrade cleanly to None
+    per section; returns None if neither source yielded data.
+    """
+    target = "self" if pid is None else str(pid)
+    base = Path(proc_root) / target
+    smaps = None
+    faults = None
+    try:
+        smaps = parse_smaps_rollup((base / "smaps_rollup").read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        smaps = None
+    try:
+        faults = parse_proc_stat_faults((base / "stat").read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        faults = None
+    if smaps is None and faults is None:
+        return None
+    return {"smaps_rollup_kb": smaps, "page_faults": faults}
+
+
+def measure_process_rss_breakdown(command, proc_root="/proc"):
+    """Run command on Linux and capture best-effort smaps_rollup and page faults.
+
+    Reads /proc/<pid>/smaps_rollup and /proc/<pid>/stat while the child runs
+    and falls back to per-child wait4 ru_minflt/ru_majflt if the child exits
+    before /proc/<pid>/stat can be read. Returns None off Linux or when no
+    measurement succeeds.
+    """
+    if sys.platform != "linux" and proc_root == "/proc":
+        return None
+    if not command:
+        return None
+    current_python = os.path.realpath(sys.executable)
+    expected_exe = None
+    try:
+        candidate = Path(command[0])
+        if candidate.is_file():
+            expected_exe = os.path.realpath(str(candidate))
+    except OSError:
+        expected_exe = None
+    try:
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+
+    last_smaps = None
+    last_faults = None
+    rusage = None
+    first_poll = True
+    try:
+        while True:
+            skip_pre_exec = False
+            if expected_exe is not None and expected_exe != current_python:
+                try:
+                    live_exe = os.path.realpath(os.readlink(f"{proc_root}/{proc.pid}/exe"))
+                    if live_exe == current_python:
+                        skip_pre_exec = True
+                except OSError:
+                    pass
+            if not skip_pre_exec:
+                snapshot = read_proc_rss_breakdown(proc.pid, proc_root=proc_root)
+                if snapshot is not None:
+                    if snapshot.get("smaps_rollup_kb") is not None:
+                        last_smaps = snapshot["smaps_rollup_kb"]
+                    if snapshot.get("page_faults") is not None:
+                        last_faults = snapshot["page_faults"]
+            if hasattr(os, "wait4"):
+                try:
+                    waited_pid, status, rusage = os.wait4(proc.pid, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if waited_pid != 0:
+                    proc.returncode = os.waitstatus_to_exitcode(status)
+                    break
+            elif proc.poll() is not None:
+                break
+            if first_poll:
+                first_poll = False
+            else:
+                time.sleep(0.0005)
+    finally:
+        if proc.returncode is None:
+            proc.wait()
+
+    smaps = last_smaps
+    faults = last_faults
+    if faults is None and rusage is not None:
+        faults = {"minflt": int(rusage.ru_minflt), "majflt": int(rusage.ru_majflt)}
+    if smaps is None and faults is None:
+        return None
+    return {"smaps_rollup_kb": smaps, "page_faults": faults}
+
+
+def measure_bash_rss_breakdown(bash_binary=None, proc_root="/proc"):
+    """Measure bash --norc --noprofile startup smaps_rollup and page faults.
+
+    Uses shell builtins only so no extra child process is forked before reading
+    /proc/$$/smaps_rollup and /proc/$$/stat. Returns None when unavailable.
+    """
+    if sys.platform != "linux" and proc_root == "/proc":
+        return None
+    resolved = bash_binary or shutil.which("bash")
+    if not resolved:
+        return None
+    script = (
+        'if [ -r "$1/$$/smaps_rollup" ]; then '
+        'while IFS= read -r _l || [ -n "$_l" ]; do printf "%s\\n" "$_l"; done < "$1/$$/smaps_rollup"; '
+        'fi; '
+        f'printf -- "{_PROC_STAT_MARKER}\\n"; '
+        'if [ -r "$1/$$/stat" ]; then '
+        'IFS= read -r _s < "$1/$$/stat" && printf "%s\\n" "$_s"; '
+        'fi'
+    )
+    try:
+        completed = subprocess.run(
+            [resolved, "--norc", "--noprofile", "-c", script, "_", str(proc_root)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if completed.returncode != 0:
+        return None
+    if _PROC_STAT_MARKER in completed.stdout:
+        smaps_text, stat_text = completed.stdout.split(_PROC_STAT_MARKER, 1)
+    else:
+        smaps_text, stat_text = completed.stdout, ""
+    smaps = parse_smaps_rollup(smaps_text)
+    faults = parse_proc_stat_faults(stat_text)
+    if smaps is None and faults is None:
+        return None
+    return {"smaps_rollup_kb": smaps, "page_faults": faults}
+
+
+def compare_rss_breakdowns(execute_breakdown, bash_breakdown):
+    """Compare execute and bash startup RSS breakdown dicts.
+
+    Computes delta (execute - bash) and ratio (execute / bash) for every field
+    in SMAPS_ROLLUP_FIELDS and PAGE_FAULT_FIELDS, leaving unavailable metrics
+    as None, and ranks the largest component contributors by delta descending.
+    """
+    exec_smaps = (execute_breakdown or {}).get("smaps_rollup_kb") or {}
+    bash_smaps = (bash_breakdown or {}).get("smaps_rollup_kb") or {}
+    smaps_comparison = {}
+    component_deltas = {}
+    for field in SMAPS_ROLLUP_FIELDS:
+        exec_val = exec_smaps.get(field)
+        bash_val = bash_smaps.get(field)
+        delta = (exec_val - bash_val) if (exec_val is not None and bash_val is not None) else None
+        ratio = (
+            (exec_val / bash_val)
+            if (exec_val is not None and bash_val is not None and bash_val > 0)
+            else None
+        )
+        smaps_comparison[field] = {
+            "execute_kb": exec_val,
+            "bash_kb": bash_val,
+            "delta_kb": delta,
+            "ratio": ratio,
+        }
+        if delta is not None:
+            component_deltas[field] = delta
+
+    exec_faults = (execute_breakdown or {}).get("page_faults") or {}
+    bash_faults = (bash_breakdown or {}).get("page_faults") or {}
+    fault_comparison = {}
+    for field in PAGE_FAULT_FIELDS:
+        exec_val = exec_faults.get(field)
+        bash_val = bash_faults.get(field)
+        delta = (exec_val - bash_val) if (exec_val is not None and bash_val is not None) else None
+        ratio = (
+            (exec_val / bash_val)
+            if (exec_val is not None and bash_val is not None and bash_val > 0)
+            else None
+        )
+        fault_comparison[field] = {
+            "execute": exec_val,
+            "bash": bash_val,
+            "delta": delta,
+            "ratio": ratio,
+        }
+
+    preferred = [
+        (field, component_deltas[field])
+        for field in ("Pss_Anon", "Pss_File", "Pss_Shmem")
+        if field in component_deltas
+    ]
+    if not preferred:
+        preferred = [
+            (field, component_deltas[field])
+            for field in ("Private_Dirty", "Private_Clean")
+            if field in component_deltas
+        ]
+    preferred.sort(key=lambda item: item[1], reverse=True)
+
+    return {
+        "smaps_rollup_kb": smaps_comparison,
+        "page_faults": fault_comparison,
+        "top_contributors": [
+            {"field": field, "delta_kb": delta} for field, delta in preferred
+        ],
+    }
+
+
+def collect_rss_breakdown_report(
+    command,
+    bash_binary=None,
+    proc_root="/proc",
+    process_measurer=None,
+    bash_measurer=None,
+):
+    """Collect execute and bash startup RSS breakdowns and their comparison."""
+    measure_exec = process_measurer or measure_process_rss_breakdown
+    measure_bash = bash_measurer or measure_bash_rss_breakdown
+    execute_breakdown = measure_exec(command, proc_root=proc_root)
+    bash_breakdown = measure_bash(bash_binary=bash_binary, proc_root=proc_root)
+    return {
+        "execute": execute_breakdown,
+        "bash": bash_breakdown,
+        "comparison": compare_rss_breakdowns(execute_breakdown, bash_breakdown),
+    }
+
+
+def format_rss_breakdown(comparison, execute_label="execute", bash_label="bash"):
+    """Format a compare_rss_breakdowns() result as concise human-readable text."""
+    lines = [f"RSS breakdown ({execute_label} vs {bash_label}):"]
+    smaps = comparison.get("smaps_rollup_kb", {})
+    for field in SMAPS_ROLLUP_FIELDS:
+        entry = smaps.get(field, {})
+        exec_val = entry.get("execute_kb")
+        bash_val = entry.get("bash_kb")
+        delta = entry.get("delta_kb")
+        ratio = entry.get("ratio")
+        if exec_val is None and bash_val is None:
+            lines.append(f"  {field}: unavailable")
+            continue
+        exec_text = "n/a" if exec_val is None else f"{exec_val} KiB"
+        bash_text = "n/a" if bash_val is None else f"{bash_val} KiB"
+        suffix = ""
+        if delta is not None:
+            suffix += f", delta {delta:+d} KiB"
+        if ratio is not None:
+            suffix += f" ({ratio:.2f}x)"
+        lines.append(f"  {field}: {execute_label} {exec_text}, {bash_label} {bash_text}{suffix}")
+    faults = comparison.get("page_faults", {})
+    for field in PAGE_FAULT_FIELDS:
+        entry = faults.get(field, {})
+        exec_val = entry.get("execute")
+        bash_val = entry.get("bash")
+        delta = entry.get("delta")
+        ratio = entry.get("ratio")
+        if exec_val is None and bash_val is None:
+            lines.append(f"  {field}: unavailable")
+            continue
+        exec_text = "n/a" if exec_val is None else f"{exec_val}"
+        bash_text = "n/a" if bash_val is None else f"{bash_val}"
+        suffix = ""
+        if delta is not None:
+            suffix += f", delta {delta:+d}"
+        if ratio is not None:
+            suffix += f" ({ratio:.2f}x)"
+        lines.append(f"  {field}: {execute_label} {exec_text}, {bash_label} {bash_text}{suffix}")
+    top = comparison.get("top_contributors") or []
+    if top:
+        summary = ", ".join(f"{item['field']} ({item['delta_kb']:+d} KiB)" for item in top)
+        lines.append(f"  top contributors: {summary}")
+    return "\n".join(lines)
 
 
 @functools.lru_cache(maxsize=1)
@@ -239,6 +571,11 @@ def main(argv=None):
         action="store_true",
         help="fail unless Linux GNU time reports per-child RSS for every workload",
     )
+    parser.add_argument(
+        "--rss-breakdown",
+        action="store_true",
+        help="report opt-in Linux /proc smaps_rollup and page-fault breakdown vs bash",
+    )
     parser.add_argument("--runs", type=int, default=20)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--json-out", type=Path, help="retain per-workload samples for budget regeneration")
@@ -265,6 +602,7 @@ def main(argv=None):
     budget = json.loads(args.budget.read_text(encoding="utf-8"))
 
     results = {}
+    rss_breakdown_report = None
     with tempfile.TemporaryDirectory(prefix="execute-latency-") as directory, stage_installed_binary(
         args.binary
     ) as installed:
@@ -292,6 +630,8 @@ def main(argv=None):
                 "runs": len(samples),
                 "max_rss_kb": peak,
             }
+        if args.rss_breakdown:
+            rss_breakdown_report = collect_rss_breakdown_report([str(installed), "--version"])
 
     if args.json_out is not None:
         source_revision = subprocess.run(
@@ -302,34 +642,32 @@ def main(argv=None):
             binary_digest = hashlib.sha256(args.binary.read_bytes()).hexdigest()
         except OSError:
             binary_digest = None
+        payload = {
+            "metadata": {
+                "source_revision": source_revision.stdout.strip() if source_revision.returncode == 0 else None,
+                "run_id": args.run_id or os.environ.get("GITHUB_RUN_ID", "local"),
+                "platform": platform.platform(),
+                "machine": platform.machine(),
+                "python": platform.python_version(),
+                "binary_sha256": binary_digest,
+                "manifest_dir": str(args.manifest_dir) if args.manifest_dir else None,
+                "staged_installed_layout": True,
+            },
+            "results": {
+                key: {
+                    "median_ms": measured["median_ms"],
+                    "p95_ms": measured["p95_ms"],
+                    "runs": measured["runs"],
+                    "max_rss_kb": measured["max_rss_kb"],
+                }
+                for key, measured in results.items()
+            },
+        }
+        if rss_breakdown_report is not None:
+            payload["rss_breakdown"] = rss_breakdown_report
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(
-            json.dumps(
-                {
-                    "metadata": {
-                        "source_revision": source_revision.stdout.strip() if source_revision.returncode == 0 else None,
-                        "run_id": args.run_id or os.environ.get("GITHUB_RUN_ID", "local"),
-                        "platform": platform.platform(),
-                        "machine": platform.machine(),
-                        "python": platform.python_version(),
-                        "binary_sha256": binary_digest,
-                        "manifest_dir": str(args.manifest_dir) if args.manifest_dir else None,
-                        "staged_installed_layout": True,
-                    },
-                    "results": {
-                        key: {
-                            "median_ms": measured["median_ms"],
-                            "p95_ms": measured["p95_ms"],
-                            "runs": measured["runs"],
-                            "max_rss_kb": measured["max_rss_kb"],
-                        }
-                        for key, measured in results.items()
-                    },
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
 
@@ -392,6 +730,8 @@ def main(argv=None):
                 )
             else:
                 print(f"  RSS within budget: {measured['max_rss_kb']:.0f} <= {rss_limit} KiB")
+    if rss_breakdown_report is not None:
+        print(format_rss_breakdown(rss_breakdown_report["comparison"]))
     for failure in failures:
         print(f"error: {failure}", file=sys.stderr)
     return 1 if failures else 0

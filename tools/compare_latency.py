@@ -15,7 +15,16 @@ import sys
 import tempfile
 from pathlib import Path
 
-from check_latency import HOT_LOOP, LABELS, ONE_LINE, TEN_STEPS, percentile, run_once
+from check_latency import (
+    HOT_LOOP,
+    LABELS,
+    ONE_LINE,
+    TEN_STEPS,
+    collect_rss_breakdown_report,
+    format_rss_breakdown,
+    percentile,
+    run_once,
+)
 
 
 def run_checked(binary, arguments, runner, label):
@@ -124,7 +133,7 @@ def manifest_tree_metadata(directory):
     }
 
 
-def main(argv=None, runner=run_once):
+def main(argv=None, runner=run_once, rss_breakdown_collector=collect_rss_breakdown_report):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--baseline", required=True, type=Path)
     parser.add_argument("--candidate", required=True, type=Path)
@@ -136,6 +145,11 @@ def main(argv=None, runner=run_once):
     parser.add_argument("--runs", type=int, default=20)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--only", action="append", choices=[key for key, _ in LABELS])
+    parser.add_argument(
+        "--rss-breakdown",
+        action="store_true",
+        help="report opt-in Linux /proc smaps_rollup and page-fault breakdown vs bash",
+    )
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args(argv)
 
@@ -201,28 +215,47 @@ def main(argv=None, runner=run_once):
             )
     print("Diagnostic comparison only; existing latency budgets are unchanged and not enforced here.")
 
+    rss_breakdown_report = None
+    if args.rss_breakdown:
+        rss_breakdown_report = {
+            "baseline": rss_breakdown_collector([str(args.baseline), "--version"]),
+            "candidate": rss_breakdown_collector([str(args.candidate), "--version"]),
+        }
+        print(
+            format_rss_breakdown(
+                rss_breakdown_report["baseline"]["comparison"],
+                execute_label=args.baseline_label,
+                bash_label="bash",
+            )
+        )
+        print(
+            format_rss_breakdown(
+                rss_breakdown_report["candidate"]["comparison"],
+                execute_label=args.candidate_label,
+                bash_label="bash",
+            )
+        )
+
     if args.json_out:
+        payload = {
+            "baseline": {"label": args.baseline_label, "binary": str(args.baseline)},
+            "candidate": {"label": args.candidate_label, "binary": str(args.candidate)},
+            "manifest_dir": (
+                str(baseline_manifest_dir.resolve())
+                if baseline_manifest_dir.resolve() == candidate_manifest_dir.resolve()
+                else None
+            ),
+            "baseline_manifest_dir": baseline_manifest_metadata,
+            "candidate_manifest_dir": candidate_manifest_metadata,
+            "runs": args.runs,
+            "warmup_pairs": args.warmup,
+            "results": results,
+        }
+        if rss_breakdown_report is not None:
+            payload["rss_breakdown"] = rss_breakdown_report
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(
-            json.dumps(
-                {
-                    "baseline": {"label": args.baseline_label, "binary": str(args.baseline)},
-                    "candidate": {"label": args.candidate_label, "binary": str(args.candidate)},
-                    "manifest_dir": (
-                        str(baseline_manifest_dir.resolve())
-                        if baseline_manifest_dir.resolve() == candidate_manifest_dir.resolve()
-                        else None
-                    ),
-                    "baseline_manifest_dir": baseline_manifest_metadata,
-                    "candidate_manifest_dir": candidate_manifest_metadata,
-                    "runs": args.runs,
-                    "warmup_pairs": args.warmup,
-                    "results": results,
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
     return 0

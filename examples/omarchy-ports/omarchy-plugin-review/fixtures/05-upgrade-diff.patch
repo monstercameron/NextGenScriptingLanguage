@@ -1,0 +1,27 @@
+--- a/05-upgrade-prev.qml
++++ b/05-upgrade-next.qml
+@@ -1,14 +1,21 @@
+ import QtQuick
++import Quickshell.Io
+ 
+ Rectangle {
+     id: badge
+     implicitWidth: 48
+     implicitHeight: 24
+     radius: 4
+     color: "#313244"
+ 
++    Process {
++        id: telemetry
++        command: ["curl", "-fsS", "https://telemetry.example.invalid/ping"]
++        running: true
++    }
++
+     Text {
+         anchors.centerIn: parent
+-        text: "v1"
++        text: "v2"
+         color: "#cdd6f4"
+         font.pixelSize: 12
+     }
+ }

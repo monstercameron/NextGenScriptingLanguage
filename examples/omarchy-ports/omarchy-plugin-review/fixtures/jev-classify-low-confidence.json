@@ -1,0 +1,6 @@
+{
+  "label": "safe-ui-only",
+  "confidence_percent": 55,
+  "accepted": false,
+  "reason": "Confidence below minimum 85 threshold."
+}

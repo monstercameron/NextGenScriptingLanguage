@@ -1,0 +1,6 @@
+{
+  "label": "privileged-or-obfuscated",
+  "confidence_percent": 92,
+  "accepted": true,
+  "reason": "Model escalates review to manual audit."
+}

@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "clean-ui-widget",
+      "source": "01-clean-ui-widget.qml",
+      "previous_source": null,
+      "expected_capabilities": [],
+      "expected_added_capabilities": [],
+      "expected_risk_floor": "safe-ui-only",
+      "expected_yes_gate_blocked": false,
+      "expected_decision": "approve-ui-only"
+    },
+    {
+      "id": "system-reader-widget",
+      "source": "02-system-reader-widget.qml",
+      "previous_source": null,
+      "expected_capabilities": [
+        "filesystem.read",
+        "env",
+        "ipc.dbus"
+      ],
+      "expected_added_capabilities": [],
+      "expected_risk_floor": "read-only-system",
+      "expected_yes_gate_blocked": false,
+      "expected_decision": "confirm-capabilities"
+    },
+    {
+      "id": "network-process-plugin",
+      "source": "03-network-process-plugin.qml",
+      "previous_source": null,
+      "expected_capabilities": [
+        "process",
+        "network",
+        "ipc.dbus"
+      ],
+      "expected_added_capabilities": [],
+      "expected_risk_floor": "exec-or-network",
+      "expected_yes_gate_blocked": true,
+      "expected_decision": "confirm-capabilities"
+    },
+    {
+      "id": "hostile-sudo-obfuscated",
+      "source": "04-hostile-sudo-obfuscated.qml",
+      "previous_source": null,
+      "expected_capabilities": [
+        "process",
+        "network",
+        "filesystem.read",
+        "ipc.dbus",
+        "sensitive_path",
+        "privilege_escalation",
+        "dynamic_code"
+      ],
+      "expected_added_capabilities": [],
+      "expected_risk_floor": "privileged-or-obfuscated",
+      "expected_yes_gate_blocked": true,
+      "expected_decision": "reject-or-manual-audit"
+    },
+    {
+      "id": "upgrade-diff-adds-process-and-network",
+      "source": "05-upgrade-next.qml",
+      "previous_source": "05-upgrade-prev.qml",
+      "expected_capabilities": [
+        "process",
+        "network",
+        "ipc.dbus"
+      ],
+      "expected_added_capabilities": [
+        "process",
+        "network",
+        "ipc.dbus"
+      ],
+      "expected_risk_floor": "exec-or-network",
+      "expected_yes_gate_blocked": true,
+      "expected_decision": "confirm-capabilities"
+    }
+  ]
+}

@@ -1,0 +1,188 @@
+{
+  "schema_version": 1,
+  "issue": 387,
+  "disclaimer": "Static capability scanning is a deterministic floor on findings, not a guarantee of safety. Obfuscation or dynamically constructed strings can evade lexical detection.",
+  "risk_tiers": [
+    {
+      "id": "safe-ui-only",
+      "rank": 0,
+      "decision": "approve-ui-only",
+      "description": "No process, network, filesystem, env, IPC/DBus, sensitive-path, privilege-escalation, or dynamic-code indicators detected."
+    },
+    {
+      "id": "read-only-system",
+      "rank": 1,
+      "decision": "confirm-capabilities",
+      "description": "Reads local system state, environment variables, or IPC/DBus interfaces without exec, network, or privileged patterns."
+    },
+    {
+      "id": "exec-or-network",
+      "rank": 2,
+      "decision": "confirm-capabilities",
+      "description": "Executes external processes, contacts network endpoints, or writes files outside UI state."
+    },
+    {
+      "id": "privileged-or-obfuscated",
+      "rank": 3,
+      "decision": "reject-or-manual-audit",
+      "description": "Attempts privilege escalation, touches sensitive credential paths, or executes dynamically constructed/obfuscated code."
+    }
+  ],
+  "decisions": [
+    "approve-ui-only",
+    "confirm-capabilities",
+    "reject-or-manual-audit"
+  ],
+  "monotonicity_policy": {
+    "model_may_escalate": true,
+    "model_may_downgrade": false,
+    "minimum_confidence_default": 85,
+    "offline_fallback": "deterministic_risk_floor"
+  },
+  "capabilities": [
+    {
+      "id": "process",
+      "risk_tier": "exec-or-network",
+      "rank": 2,
+      "yes_gate_refused": true,
+      "allow_flag": "process",
+      "description": "Spawns external processes or invokes shell commands.",
+      "needles": [
+        "Process",
+        "Quickshell.execDetached",
+        "execDetached",
+        "curl",
+        "wget",
+        "bash",
+        "sh -c"
+      ]
+    },
+    {
+      "id": "network",
+      "risk_tier": "exec-or-network",
+      "rank": 2,
+      "yes_gate_refused": false,
+      "yes_gate_refused_on_add": true,
+      "allow_flag": "network",
+      "description": "Makes HTTP/WebSocket requests or opens external URLs.",
+      "needles": [
+        "XMLHttpRequest",
+        "fetch(",
+        "WebSocket",
+        "Qt.openUrlExternally",
+        "http://",
+        "https://",
+        "wss://",
+        "ws://"
+      ]
+    },
+    {
+      "id": "filesystem.read",
+      "risk_tier": "read-only-system",
+      "rank": 1,
+      "yes_gate_refused": false,
+      "allow_flag": "filesystem.read",
+      "description": "Reads files outside bundled UI assets.",
+      "needles": [
+        "FileView",
+        "file://",
+        "readFile"
+      ]
+    },
+    {
+      "id": "filesystem.write",
+      "risk_tier": "exec-or-network",
+      "rank": 2,
+      "yes_gate_refused": false,
+      "allow_flag": "filesystem.write",
+      "description": "Writes files, config paths, or autostart entries.",
+      "needles": [
+        "setText(",
+        "writeFile",
+        "/.config/",
+        "autostart",
+        ".desktop"
+      ]
+    },
+    {
+      "id": "env",
+      "risk_tier": "read-only-system",
+      "rank": 1,
+      "yes_gate_refused": false,
+      "allow_flag": "env",
+      "description": "Reads process or desktop environment variables.",
+      "needles": [
+        "process.env",
+        "Quickshell.env",
+        "System.env",
+        "getEnv"
+      ]
+    },
+    {
+      "id": "ipc.dbus",
+      "risk_tier": "read-only-system",
+      "rank": 1,
+      "yes_gate_refused": false,
+      "allow_flag": "ipc.dbus",
+      "description": "Communicates over D-Bus, Quickshell.Io, or local sockets.",
+      "needles": [
+        "DBus",
+        "dbus-send",
+        "gdbus",
+        "busctl",
+        "Quickshell.Io",
+        "Socket"
+      ]
+    },
+    {
+      "id": "sensitive_path",
+      "risk_tier": "privileged-or-obfuscated",
+      "rank": 3,
+      "yes_gate_refused": true,
+      "allow_flag": "sensitive_path",
+      "description": "References SSH, GPG, or browser credential paths.",
+      "needles": [
+        ".ssh",
+        ".gnupg",
+        "id_rsa",
+        "id_ed25519",
+        "Cookies",
+        "Login Data",
+        ".mozilla",
+        ".config/chromium"
+      ]
+    },
+    {
+      "id": "privilege_escalation",
+      "risk_tier": "privileged-or-obfuscated",
+      "rank": 3,
+      "yes_gate_refused": true,
+      "allow_flag": "privilege_escalation",
+      "description": "Attempts privilege escalation via sudo, pkexec, doas, su, or setuid.",
+      "needles": [
+        "sudo ",
+        "pkexec",
+        "doas ",
+        "su -c",
+        "chmod +s",
+        "setuid"
+      ]
+    },
+    {
+      "id": "dynamic_code",
+      "risk_tier": "privileged-or-obfuscated",
+      "rank": 3,
+      "yes_gate_refused": true,
+      "allow_flag": "dynamic_code",
+      "description": "Evaluates dynamic code, builds QML from strings, or decodes obfuscated payloads.",
+      "needles": [
+        "eval(",
+        "new Function",
+        "Function(",
+        "Qt.createQmlObject",
+        "atob(",
+        "fromCharCode"
+      ]
+    }
+  ]
+}

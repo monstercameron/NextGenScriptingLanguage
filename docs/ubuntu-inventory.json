@@ -1,0 +1,1715 @@
+{
+  "codename": "noble",
+  "count": 65,
+  "format": "ubuntu-target-corpus",
+  "provenance": {
+    "case_json_ports_completed": 0,
+    "live_container_verified": false,
+    "method": "Spec-pinned Ubuntu 24.04 LTS (noble) target catalog; no Ubuntu 24.04 rootfs was hashed or executed in this environment.",
+    "sha256_populated": false,
+    "target_sample_size": 20
+  },
+  "release": "24.04",
+  "schema": 1,
+  "status": "spec-pinned-unexecuted",
+  "targets": [
+    {
+      "execution_status": "unexecuted",
+      "family": "apt-dpkg-hooks",
+      "first_sample": false,
+      "id": "apt-dpkg-maintscript-helper",
+      "missing_capabilities": [
+        "dpkg.conffile-state-machine"
+      ],
+      "package_version": null,
+      "path": "/usr/bin/dpkg-maintscript-helper",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "dpkg.list",
+        "fs.chmod",
+        "fs.move",
+        "fs.remove",
+        "fs.test",
+        "hash.sha256"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "dpkg",
+        "pipeline"
+      ],
+      "source_package": "dpkg",
+      "summary": "Shared POSIX helper managing conffile renames, removals, and symlink-to-dir transitions in maintainer scripts.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "apt-dpkg-hooks",
+      "first_sample": false,
+      "id": "apt-key-wrapper",
+      "missing_capabilities": [
+        "gpg.keyring-management"
+      ],
+      "package_version": null,
+      "path": "/usr/bin/apt-key",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "fs.copy",
+        "fs.list",
+        "fs.read",
+        "fs.remove",
+        "fs.test"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "apt",
+        "command_substitution",
+        "heredoc",
+        "pipeline",
+        "trap"
+      ],
+      "source_package": "apt",
+      "summary": "Legacy apt keyring management shell script (deprecated in 24.04 in favor of signed-by keyrings).",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "apt-dpkg-hooks",
+      "first_sample": false,
+      "id": "apt-needrestart-pinvoke",
+      "missing_capabilities": [
+        "needrestart.interactive-prompt"
+      ],
+      "package_version": null,
+      "path": "/usr/share/needrestart/apt-pinvoke",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "env.load",
+        "exec.which",
+        "proc.find",
+        "system.restart_required",
+        "systemd.list_failed"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "apt",
+        "command_substitution",
+        "pipeline"
+      ],
+      "source_package": "needrestart",
+      "summary": "DPkg::Post-Invoke hook invoking needrestart to detect outdated libraries and services requiring restart.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "apt-dpkg-hooks",
+      "first_sample": true,
+      "id": "apt-systemd-daily",
+      "missing_capabilities": [
+        "apt.execute-mutation",
+        "apt.unattended-upgrades-bridge"
+      ],
+      "package_version": null,
+      "path": "/usr/lib/apt/apt.systemd.daily",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "apt.autoremove",
+        "apt.ensure",
+        "fs.stat",
+        "lock.try",
+        "log.emit",
+        "state.value_load",
+        "state.value_store",
+        "time.now"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "apt",
+        "apt-get",
+        "command_substitution",
+        "dpkg",
+        "pipeline",
+        "trap"
+      ],
+      "source_package": "apt",
+      "summary": "Daily apt update, download, autoclean, and unattended-upgrade scheduler script with stamp and lock gating.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "apt-dpkg-hooks",
+      "first_sample": false,
+      "id": "apt-update-motd-reboot",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/usr/lib/update-notifier/update-motd-reboot-required",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "fs.read",
+        "fs.test",
+        "system.restart_required"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [],
+      "source_package": "update-notifier-common",
+      "summary": "Helper invoked by update-motd to emit localized reboot-required notices from /var/run/reboot-required.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "apt-dpkg-hooks",
+      "first_sample": false,
+      "id": "apt-update-motd-updates",
+      "missing_capabilities": [
+        "apt.update-notifier-stamp-writer"
+      ],
+      "package_version": null,
+      "path": "/usr/lib/update-notifier/update-motd-updates-available",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "apt.policy",
+        "dpkg.list",
+        "fs.read",
+        "fs.stat",
+        "fs.write_atomic",
+        "lock.try",
+        "time.now"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "apt",
+        "command_substitution",
+        "pipeline"
+      ],
+      "source_package": "update-notifier-common",
+      "summary": "Refreshes and prints pending update counts using apt-check cache stamps and flock-style locking.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "cloud-init",
+      "first_sample": true,
+      "id": "cloud-init-ds-identify",
+      "missing_capabilities": [
+        "cloud-init.dmi-smbios-probe",
+        "cloud-init.kernel-cmdline-parse"
+      ],
+      "package_version": null,
+      "path": "/usr/lib/cloud-init/ds-identify",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "fs.glob",
+        "fs.read",
+        "fs.test",
+        "fs.write_atomic",
+        "ini.parse",
+        "log.emit",
+        "sys.facts",
+        "yaml.parse"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline"
+      ],
+      "source_package": "cloud-init",
+      "summary": "Fast POSIX boot-time probe detecting active cloud datasources before starting Python cloud-init.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "cloud-init",
+      "first_sample": false,
+      "id": "cloud-init-growpart",
+      "missing_capabilities": [
+        "block.gpt-mbr-resize"
+      ],
+      "package_version": null,
+      "path": "/usr/bin/growpart",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "exec.require",
+        "fs.read",
+        "fs.test",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline",
+        "trap"
+      ],
+      "source_package": "cloud-guest-utils",
+      "summary": "Rewrites GPT or MBR partition tables and invokes kernel reread to expand cloud root volumes.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "cloud-init",
+      "first_sample": false,
+      "id": "cloud-init-hook-hotplug",
+      "missing_capabilities": [
+        "udev.hotplug-event-bridge"
+      ],
+      "package_version": null,
+      "path": "/usr/lib/cloud-init/hook-hotplug",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "env.load",
+        "fs.test",
+        "log.emit",
+        "systemd.unit_state"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "cloud-init",
+      "summary": "Udev network hotplug hook forwarding interface add/remove events into cloud-init.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "cloud-init",
+      "first_sample": true,
+      "id": "cloud-init-per",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/usr/bin/cloud-init-per",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "fs.ensure_dir",
+        "fs.ensure_file",
+        "fs.test",
+        "hash.sha256",
+        "state.flag_is_set",
+        "state.flag_set"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "cloud-init",
+      "summary": "Runs a command with once, instance, or always frequency gating using state semaphore files.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "cloud-init",
+      "first_sample": false,
+      "id": "cloud-init-ssh-fingerprints",
+      "missing_capabilities": [
+        "ssh.keygen-fingerprint"
+      ],
+      "package_version": null,
+      "path": "/usr/lib/cloud-init/write-ssh-key-fingerprints",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "fs.glob",
+        "fs.read",
+        "fs.test",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline"
+      ],
+      "source_package": "cloud-init",
+      "summary": "Emits SSH host key fingerprints to the serial console during first-boot cloud provisioning.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "cron",
+      "first_sample": false,
+      "id": "cron-daily-apport",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/cron.daily/apport",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "fs.find",
+        "fs.remove",
+        "fs.test",
+        "time.now"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "apport",
+      "summary": "Prunes stale crash reports older than 7 days from /var/crash.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "cron",
+      "first_sample": true,
+      "id": "cron-daily-apt-compat",
+      "missing_capabilities": [
+        "apt.execute-mutation"
+      ],
+      "package_version": null,
+      "path": "/etc/cron.daily/apt-compat",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "fs.test",
+        "systemd.unit_state",
+        "time.sleep"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "apt",
+        "command_substitution"
+      ],
+      "source_package": "apt",
+      "summary": "Compat cron wrapper that exits early when systemd manages apt-daily.timer, else runs apt.systemd.daily.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "cron",
+      "first_sample": true,
+      "id": "cron-daily-dpkg",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/cron.daily/dpkg",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "dpkg.list",
+        "fs.copy",
+        "fs.test",
+        "hash.sha256",
+        "lock.try"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "dpkg"
+      ],
+      "source_package": "dpkg",
+      "summary": "Creates daily compressed backups of /var/lib/dpkg/status and dpkg database metadata when changed.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "cron",
+      "first_sample": false,
+      "id": "cron-daily-logrotate",
+      "missing_capabilities": [
+        "logrotate.state-rotation"
+      ],
+      "package_version": null,
+      "path": "/etc/cron.daily/logrotate",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "fs.test",
+        "log.emit",
+        "systemd.unit_state"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "logrotate",
+      "summary": "Skips cron execution when systemd logrotate.timer is active, else runs /usr/sbin/logrotate.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "cron",
+      "first_sample": false,
+      "id": "cron-daily-man-db",
+      "missing_capabilities": [
+        "mandb.index-rebuild"
+      ],
+      "package_version": null,
+      "path": "/etc/cron.daily/man-db",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "fs.test",
+        "systemd.unit_state"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "man-db",
+      "summary": "Updates the manual page index cache unless systemd man-db.timer is active.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "cron",
+      "first_sample": false,
+      "id": "cron-weekly-man-db",
+      "missing_capabilities": [
+        "mandb.index-rebuild"
+      ],
+      "package_version": null,
+      "path": "/etc/cron.weekly/man-db",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "fs.test",
+        "systemd.unit_state"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "man-db",
+      "summary": "Performs full weekly manual page cache regeneration unless delegated to man-db.timer.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "firewall-network",
+      "first_sample": false,
+      "id": "fw-ethtool-ifup",
+      "missing_capabilities": [
+        "netlink.ethtool-tuning"
+      ],
+      "package_version": null,
+      "path": "/etc/network/if-up.d/ethtool",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "env.load",
+        "exec.which",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline"
+      ],
+      "source_package": "ethtool",
+      "summary": "Applies interface link speed, duplex, and offload settings via ethtool on ifup.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "firewall-network",
+      "first_sample": true,
+      "id": "fw-ufw-init",
+      "missing_capabilities": [
+        "netfilter.iptables-nft-apply",
+        "ufw.rule-apply"
+      ],
+      "package_version": null,
+      "path": "/lib/ufw/ufw-init",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "exec.require",
+        "fs.read",
+        "fs.test",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline"
+      ],
+      "source_package": "ufw",
+      "summary": "Low-level ufw boot initializer loading kernel modules and restoring iptables/nftables rule chains.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "firewall-network",
+      "first_sample": false,
+      "id": "fw-ufw-init-functions",
+      "missing_capabilities": [
+        "netfilter.iptables-nft-apply",
+        "ufw.rule-apply"
+      ],
+      "package_version": null,
+      "path": "/lib/ufw/ufw-init-functions",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "fs.read",
+        "fs.test",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline"
+      ],
+      "source_package": "ufw",
+      "summary": "Shared shell library implementing ufw chain flushing, rule validation, and status reporting.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "firewall-network",
+      "first_sample": false,
+      "id": "fw-ufw-initd",
+      "missing_capabilities": [
+        "ufw.rule-apply"
+      ],
+      "package_version": null,
+      "path": "/etc/init.d/ufw",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "exec.require",
+        "fs.test",
+        "systemd.unit_state"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "systemctl"
+      ],
+      "source_package": "ufw",
+      "summary": "LSB init wrapper delegating firewall start, stop, reload, and status to /lib/ufw/ufw-init.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "gnome-desktop",
+      "first_sample": false,
+      "id": "gnome-gdm3-postsession",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/gdm3/PostSession/Default",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "env.load",
+        "fs.test",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [],
+      "source_package": "gdm3",
+      "summary": "Display manager hook run after a GNOME user session terminates for session teardown.",
+      "surface": "desktop"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "gnome-desktop",
+      "first_sample": false,
+      "id": "gnome-gdm3-presession",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/gdm3/PreSession/Default",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "env.load",
+        "exec.which",
+        "fs.test",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "gdm3",
+      "summary": "Display manager hook executed before starting the GNOME session to configure session defaults.",
+      "surface": "desktop"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "gnome-desktop",
+      "first_sample": false,
+      "id": "gnome-gdm3-xsession",
+      "missing_capabilities": [
+        "x11.session-exec-handshake"
+      ],
+      "package_version": null,
+      "path": "/etc/gdm3/Xsession",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "env.load",
+        "fs.list",
+        "fs.read",
+        "fs.test",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline"
+      ],
+      "source_package": "gdm3",
+      "summary": "GDM session launcher sourcing profile files and /etc/X11/Xsession.d fragments before exec.",
+      "surface": "desktop"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "gnome-desktop",
+      "first_sample": false,
+      "id": "gnome-vte-profile",
+      "missing_capabilities": [
+        "shell.prompt-command-osc7"
+      ],
+      "package_version": null,
+      "path": "/etc/profile.d/vte-2.91.sh",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "env.load",
+        "terminal.info",
+        "text.format"
+      ],
+      "sha256": null,
+      "shell_dialect": "bash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "libvte-2.91-common",
+      "summary": "Installs OSC-7 working-directory reporting and command-done hooks for GNOME Terminal tabs.",
+      "surface": "desktop"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "gnome-desktop",
+      "first_sample": true,
+      "id": "gnome-xsession-gnomerc",
+      "missing_capabilities": [
+        "gnome.session-env-export"
+      ],
+      "package_version": null,
+      "path": "/etc/X11/Xsession.d/55gnome-session_gnomerc",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "dconf.dump",
+        "env.load",
+        "fs.test",
+        "gsettings.get"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "gnome-session-common",
+      "summary": "Exports GNOME session environment variables and loads user gnomerc customizations during login.",
+      "surface": "desktop"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "gnome-desktop",
+      "first_sample": false,
+      "id": "gnome-xsession-process-args",
+      "missing_capabilities": [
+        "x11.session-exec-handshake"
+      ],
+      "package_version": null,
+      "path": "/etc/X11/Xsession.d/20x11-common_process-args",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "env.load",
+        "exec.which",
+        "fs.test",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "x11-common",
+      "summary": "Validates and normalizes requested desktop session startup arguments for Xsession.",
+      "surface": "desktop"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "kernel-boot",
+      "first_sample": true,
+      "id": "kernel-postinst-apt-autoremoval",
+      "missing_capabilities": [
+        "apt.kernel-pin-config-writer"
+      ],
+      "package_version": null,
+      "path": "/etc/kernel/postinst.d/apt-auto-removal",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "apt.autoremove",
+        "dpkg.list",
+        "fs.write_atomic",
+        "text.lines"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "apt",
+        "command_substitution",
+        "dpkg",
+        "heredoc",
+        "pipeline"
+      ],
+      "source_package": "apt",
+      "summary": "Generates /etc/apt/apt.conf.d/01autoremove-kernels to protect running and latest kernel packages.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "kernel-boot",
+      "first_sample": false,
+      "id": "kernel-postinst-initramfs",
+      "missing_capabilities": [
+        "initramfs.image-build"
+      ],
+      "package_version": null,
+      "path": "/etc/kernel/postinst.d/initramfs-tools",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "exec.require",
+        "fs.test",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "initramfs-tools",
+      "summary": "Builds or updates /boot/initrd.img-<version> after a kernel package installation.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "kernel-boot",
+      "first_sample": false,
+      "id": "kernel-postinst-update-grub",
+      "missing_capabilities": [
+        "grub.mkconfig-generation"
+      ],
+      "package_version": null,
+      "path": "/etc/kernel/postinst.d/zz-update-grub",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "exec.which",
+        "fs.test",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [],
+      "source_package": "grub2-common",
+      "summary": "Invokes update-grub after kernel install or removal to regenerate boot menu entries.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "kernel-boot",
+      "first_sample": false,
+      "id": "kernel-postrm-initramfs",
+      "missing_capabilities": [
+        "initramfs.image-build"
+      ],
+      "package_version": null,
+      "path": "/etc/kernel/postrm.d/initramfs-tools",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "fs.remove",
+        "fs.test"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "initramfs-tools",
+      "summary": "Removes obsolete initramfs image files during kernel package purge or removal.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "kernel-boot",
+      "first_sample": false,
+      "id": "kernel-update-grub",
+      "missing_capabilities": [
+        "grub.mkconfig-generation"
+      ],
+      "package_version": null,
+      "path": "/usr/sbin/update-grub",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "exec.require",
+        "fs.test"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [],
+      "source_package": "grub2-common",
+      "summary": "Thin POSIX wrapper calling grub-mkconfig -o /boot/grub/grub.cfg.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "system-maintenance",
+      "first_sample": false,
+      "id": "maint-rsyslog-rotate",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/usr/lib/rsyslog/rsyslog-rotate",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "fs.test",
+        "proc.find",
+        "proc.signal",
+        "systemd.reload"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "systemctl"
+      ],
+      "source_package": "rsyslog",
+      "summary": "Logrotate postrotate script signaling rsyslogd via systemctl kill or HUP after log rotation.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "system-maintenance",
+      "first_sample": false,
+      "id": "maint-sensible-browser",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/usr/bin/sensible-browser",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "desktop.default_for",
+        "env.load",
+        "exec.which"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "sensible-utils",
+      "summary": "Selects the user's preferred web browser via $BROWSER or x-www-browser fallback.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "system-maintenance",
+      "first_sample": false,
+      "id": "maint-sensible-editor",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/usr/bin/sensible-editor",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "env.load",
+        "exec.which",
+        "state.value_load",
+        "state.value_store"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline"
+      ],
+      "source_package": "sensible-utils",
+      "summary": "Launches the configured $VISUAL/$EDITOR or persists the user's first-run editor selection.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "system-maintenance",
+      "first_sample": true,
+      "id": "maint-update-ca-certs",
+      "missing_capabilities": [
+        "tls.openssl-rehash"
+      ],
+      "package_version": null,
+      "path": "/usr/sbin/update-ca-certificates",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "conf.set",
+        "fs.ensure_symlink",
+        "fs.find",
+        "fs.read",
+        "fs.remove",
+        "fs.write_atomic",
+        "hash.sha256",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline",
+        "trap"
+      ],
+      "source_package": "ca-certificates",
+      "summary": "Rebuilds /etc/ssl/certs symlinks and ca-certificates.crt bundle from trusted anchor directories.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "update-motd",
+      "first_sample": true,
+      "id": "motd-00-header",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/update-motd.d/00-header",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "fs.read",
+        "sys.facts",
+        "text.format"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline"
+      ],
+      "source_package": "base-files",
+      "summary": "Prints Ubuntu release greeting, kernel version, and architecture from /etc/lsb-release and uname.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "update-motd",
+      "first_sample": false,
+      "id": "motd-10-help-text",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/update-motd.d/10-help-text",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "text.format"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [],
+      "source_package": "base-files",
+      "summary": "Emits static documentation, management, and support URLs at login.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "update-motd",
+      "first_sample": true,
+      "id": "motd-50-motd-news",
+      "missing_capabilities": [
+        "http.tls-system-ca-verification"
+      ],
+      "package_version": null,
+      "path": "/etc/update-motd.d/50-motd-news",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "env.load",
+        "fs.read",
+        "fs.write_atomic",
+        "http.get",
+        "lock.try",
+        "systemd.unit_state",
+        "time.now"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline",
+        "trap"
+      ],
+      "source_package": "base-files",
+      "summary": "Fetches and caches optional Ubuntu MOTD news over HTTPS using systemd timer and curl-compatible bounds.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "update-motd",
+      "first_sample": false,
+      "id": "motd-85-fwupd",
+      "missing_capabilities": [
+        "fwupd.motd-cache-contract"
+      ],
+      "package_version": null,
+      "path": "/etc/update-motd.d/85-fwupd",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "fs.read",
+        "fs.test",
+        "text.lines"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "fwupd",
+      "summary": "Displays cached firmware update count written by fwupd refresh service when present.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "update-motd",
+      "first_sample": false,
+      "id": "motd-90-updates-available",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/update-motd.d/90-updates-available",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "apt.policy",
+        "fs.read",
+        "fs.test",
+        "time.now"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "update-notifier-common",
+      "summary": "Reports pending regular and ESM/security package updates from update-notifier stamp files.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "update-motd",
+      "first_sample": true,
+      "id": "motd-98-reboot-required",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/update-motd.d/98-reboot-required",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "fs.read",
+        "fs.test",
+        "system.restart_required"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [],
+      "source_package": "update-notifier-common",
+      "summary": "Prints reboot-required notice when /var/run/reboot-required exists.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "network-dispatchers",
+      "first_sample": true,
+      "id": "net-ifup-openssh-server",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/network/if-up.d/openssh-server",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "exec.which",
+        "fs.test",
+        "systemd.try_restart",
+        "systemd.unit_state"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "systemctl"
+      ],
+      "source_package": "openssh-server",
+      "summary": "Reloads or restarts sshd when a network interface transitions up and loopback is excluded.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "network-dispatchers",
+      "first_sample": false,
+      "id": "net-ifup-resolved",
+      "missing_capabilities": [
+        "resolved.resolvectl-push"
+      ],
+      "package_version": null,
+      "path": "/etc/network/if-up.d/resolved",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "env.load",
+        "exec.which",
+        "systemd.unit_state"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline"
+      ],
+      "source_package": "systemd-resolved",
+      "summary": "Pushes per-interface DNS servers and search domains to systemd-resolved on ifupdown transitions.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "network-dispatchers",
+      "first_sample": false,
+      "id": "net-networkd-ifup-hooks",
+      "missing_capabilities": [
+        "networkd.dispatcher-env-contract"
+      ],
+      "package_version": null,
+      "path": "/etc/networkd-dispatcher/routable.d/50-ifup-hooks",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "env.load",
+        "fs.list",
+        "fs.test",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "networkd-dispatcher",
+      "summary": "Bridges systemd-networkd routable events to legacy /etc/network/if-up.d hook scripts.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "network-dispatchers",
+      "first_sample": true,
+      "id": "net-nm-dispatcher-ifupdown",
+      "missing_capabilities": [
+        "networkmanager.dispatcher-event-model"
+      ],
+      "package_version": null,
+      "path": "/etc/NetworkManager/dispatcher.d/01-ifupdown",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "env.load",
+        "fs.test",
+        "log.emit",
+        "systemd.unit_state"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "network-manager",
+      "summary": "Runs /etc/network/if-*.d hooks on NetworkManager interface up, down, and connectivity events.",
+      "surface": "desktop"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "network-dispatchers",
+      "first_sample": false,
+      "id": "net-nm-dispatcher-nowait",
+      "missing_capabilities": [
+        "networkmanager.dispatcher-event-model"
+      ],
+      "package_version": null,
+      "path": "/etc/NetworkManager/dispatcher.d/no-wait.d/01-ifupdown",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "env.load",
+        "fs.test",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "network-manager",
+      "summary": "Non-blocking NetworkManager dispatcher entry forwarding asynchronous interface lifecycle events.",
+      "surface": "desktop"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "shell-profile-bootstrap",
+      "first_sample": false,
+      "id": "profile-01-locale-fix",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/profile.d/01-locale-fix.sh",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "env.load",
+        "fs.read",
+        "fs.test"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "base-files",
+      "summary": "Normalizes LC_ALL/LANG environment variables using /etc/default/locale when unset.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "shell-profile-bootstrap",
+      "first_sample": false,
+      "id": "profile-bash-completion",
+      "missing_capabilities": [
+        "bash.programmable-completion-runtime"
+      ],
+      "package_version": null,
+      "path": "/etc/profile.d/bash_completion.sh",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "env.load",
+        "fs.test"
+      ],
+      "sha256": null,
+      "shell_dialect": "bash",
+      "signals": [],
+      "source_package": "bash-completion",
+      "summary": "Sources /usr/share/bash-completion/bash_completion for interactive bash shells.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "shell-profile-bootstrap",
+      "first_sample": true,
+      "id": "profile-cloud-locale-test",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/profile.d/Z99-cloud-locale-test.sh",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "env.load",
+        "fs.read",
+        "text.lines"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline"
+      ],
+      "source_package": "cloud-init",
+      "summary": "Checks installed system locales against SSH-forwarded locale env vars and warns on mismatches.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "shell-profile-bootstrap",
+      "first_sample": false,
+      "id": "profile-cloudinit-warnings",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/profile.d/Z99-cloudinit-warnings.sh",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "fs.read",
+        "fs.test",
+        "text.lines"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [],
+      "source_package": "cloud-init",
+      "summary": "Prints /run/cloud-init/status warning notices on interactive SSH login.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "shell-profile-bootstrap",
+      "first_sample": false,
+      "id": "profile-skel-bashrc",
+      "missing_capabilities": [
+        "bash.interactive-rc-runtime"
+      ],
+      "package_version": null,
+      "path": "/etc/skel/.bashrc",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "env.load",
+        "fs.test",
+        "terminal.info"
+      ],
+      "sha256": null,
+      "shell_dialect": "bash",
+      "signals": [
+        "command_substitution"
+      ],
+      "source_package": "bash",
+      "summary": "Default interactive bash startup template configuring history, prompt color, aliases, and completion.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "snap",
+      "first_sample": true,
+      "id": "snap-apps-bin-path",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/profile.d/apps-bin-path.sh",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "env.load",
+        "fs.test",
+        "text.concat"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [],
+      "source_package": "snapd",
+      "summary": "Prepends /snap/bin to PATH and adds snap desktop directories to XDG_DATA_DIRS at login.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "snap",
+      "first_sample": false,
+      "id": "snap-complete-sh",
+      "missing_capabilities": [
+        "bash.programmable-completion-runtime"
+      ],
+      "package_version": null,
+      "path": "/usr/lib/snapd/complete.sh",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "exec.which",
+        "snap.list"
+      ],
+      "sha256": null,
+      "shell_dialect": "bash",
+      "signals": [
+        "command_substitution",
+        "pipeline",
+        "snap"
+      ],
+      "source_package": "snapd",
+      "summary": "Bash programmable completion helper delegating interactive completions to snap run/complete.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "snap",
+      "first_sample": false,
+      "id": "snap-core-fixup",
+      "missing_capabilities": [
+        "snapd.core-mount-recovery"
+      ],
+      "package_version": null,
+      "path": "/usr/lib/snapd/snapd.core-fixup.sh",
+      "porting_readiness": "blocked",
+      "required_applets": [
+        "fs.ensure_dir",
+        "fs.ensure_symlink",
+        "fs.list",
+        "fs.test",
+        "log.emit"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline",
+        "snap"
+      ],
+      "source_package": "snapd",
+      "summary": "Boot-time repair script reconciling snap core mount units and legacy symlink layouts.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "snap",
+      "first_sample": true,
+      "id": "snap-mgmt",
+      "missing_capabilities": [
+        "snap.execute-mutation",
+        "snapd.loop-unmount"
+      ],
+      "package_version": null,
+      "path": "/usr/lib/snapd/snap-mgmt",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "fs.glob",
+        "fs.remove",
+        "fs.test",
+        "snap.list",
+        "snap.refresh_plan",
+        "systemd.daemon_reload",
+        "systemd.unit_state"
+      ],
+      "sha256": null,
+      "shell_dialect": "bash",
+      "signals": [
+        "command_substitution",
+        "pipeline",
+        "snap",
+        "systemctl"
+      ],
+      "source_package": "snapd",
+      "summary": "Maintenance and purge helper unmounting snap loops, removing units, and cleaning snapd state.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "systemd-admin",
+      "first_sample": false,
+      "id": "systemd-initd-cron",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/init.d/cron",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "env.load",
+        "fs.test",
+        "proc.find",
+        "systemd.ensure",
+        "systemd.unit_state"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "systemctl"
+      ],
+      "source_package": "cron",
+      "summary": "LSB init script for cron daemon with start, stop, restart, reload, and status actions.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "systemd-admin",
+      "first_sample": false,
+      "id": "systemd-initd-rsyslog",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/init.d/rsyslog",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "env.load",
+        "fs.test",
+        "proc.find",
+        "systemd.reload",
+        "systemd.unit_state"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "systemctl"
+      ],
+      "source_package": "rsyslog",
+      "summary": "LSB init script managing rsyslogd lifecycle and log rotation reload signaling.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "systemd-admin",
+      "first_sample": false,
+      "id": "systemd-initd-ssh",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/etc/init.d/ssh",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "env.load",
+        "exec.require",
+        "fs.test",
+        "systemd.ensure",
+        "systemd.reload",
+        "systemd.unit_state"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "systemctl"
+      ],
+      "source_package": "openssh-server",
+      "summary": "LSB init script wrapping sshd configuration checks, start/stop, reload, and status.",
+      "surface": "server"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "systemd-admin",
+      "first_sample": false,
+      "id": "systemd-invoke-rc-d",
+      "missing_capabilities": [
+        "sysv.policy-rc-d-evaluation"
+      ],
+      "package_version": null,
+      "path": "/usr/sbin/invoke-rc.d",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "exec.which",
+        "fs.test",
+        "systemd.ensure",
+        "systemd.reload",
+        "systemd.unit_state"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline",
+        "systemctl"
+      ],
+      "source_package": "init-system-helpers",
+      "summary": "Evaluates policy-rc.d constraints before dispatching service actions via systemctl or init scripts.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "systemd-admin",
+      "first_sample": true,
+      "id": "systemd-service-wrapper",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/usr/sbin/service",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "env.load",
+        "exec.which",
+        "systemd.daemon_reload",
+        "systemd.ensure",
+        "systemd.list_failed",
+        "systemd.reload",
+        "systemd.try_restart",
+        "systemd.unit_state"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline",
+        "systemctl"
+      ],
+      "source_package": "init-system-helpers",
+      "summary": "Unified service management wrapper delegating start/stop/restart/status/list-all to systemctl.",
+      "surface": "shared"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "xdg-desktop",
+      "first_sample": false,
+      "id": "xdg-mime",
+      "missing_capabilities": [],
+      "package_version": null,
+      "path": "/usr/bin/xdg-mime",
+      "porting_readiness": "ready",
+      "required_applets": [
+        "desktop.default_for",
+        "desktop.entry_read",
+        "desktop.set_default",
+        "env.load",
+        "fs.read",
+        "fs.test"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline",
+        "trap"
+      ],
+      "source_package": "xdg-utils",
+      "summary": "Queries and updates default MIME-type .desktop associations across XDG config directories.",
+      "surface": "desktop"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "xdg-desktop",
+      "first_sample": false,
+      "id": "xdg-open",
+      "missing_capabilities": [
+        "desktop.portal-uri-open"
+      ],
+      "package_version": null,
+      "path": "/usr/bin/xdg-open",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "app.launch",
+        "desktop.default_for",
+        "desktop.exec_argv",
+        "env.load",
+        "exec.which",
+        "notify.send"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline"
+      ],
+      "source_package": "xdg-utils",
+      "summary": "Dispatches files and URLs to the active desktop environment's default handler application.",
+      "surface": "desktop"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "xdg-desktop",
+      "first_sample": true,
+      "id": "xdg-screensaver",
+      "missing_capabilities": [
+        "desktop.screensaver-x11-fallback"
+      ],
+      "package_version": null,
+      "path": "/usr/bin/xdg-screensaver",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "dbus.call",
+        "env.load",
+        "inhibit.acquire",
+        "inhibit.list",
+        "inhibit.release",
+        "proc.find",
+        "state.flag_set"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline",
+        "trap"
+      ],
+      "source_package": "xdg-utils",
+      "summary": "Suspends, resumes, or locks the desktop screensaver via D-Bus or logind inhibitor handles.",
+      "surface": "desktop"
+    },
+    {
+      "execution_status": "unexecuted",
+      "family": "xdg-desktop",
+      "first_sample": true,
+      "id": "xdg-settings",
+      "missing_capabilities": [
+        "desktop.browser-scheme-verification"
+      ],
+      "package_version": null,
+      "path": "/usr/bin/xdg-settings",
+      "porting_readiness": "partial",
+      "required_applets": [
+        "dconf.dump",
+        "dconf.load",
+        "desktop.default_for",
+        "desktop.set_default",
+        "gsettings.get",
+        "gsettings.reset",
+        "gsettings.set"
+      ],
+      "sha256": null,
+      "shell_dialect": "dash",
+      "signals": [
+        "command_substitution",
+        "pipeline"
+      ],
+      "source_package": "xdg-utils",
+      "summary": "Reads and updates desktop defaults such as default web browser and URL scheme handlers via gsettings/dconf.",
+      "surface": "desktop"
+    }
+  ]
+}

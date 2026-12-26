@@ -143,5 +143,114 @@ class UbuntuInventoryTest(unittest.TestCase):
         self.assertIsNone(ubuntu_inventory.shebang_of("echo no shebang\n"))
 
 
+class UbuntuCorpusInventoryTest(unittest.TestCase):
+    INVENTORY_PATH = ROOT / "docs" / "ubuntu-inventory.json"
+    MANIFESTS_DIR = ROOT / "manifests"
+
+    def _load(self) -> dict:
+        return json.loads(self.INVENTORY_PATH.read_text(encoding="utf-8"))
+
+    def test_checked_in_corpus_passes_verification(self) -> None:
+        errors = ubuntu_inventory.verify_inventory(
+            str(self.INVENTORY_PATH),
+            manifests_dir=str(self.MANIFESTS_DIR),
+        )
+        self.assertEqual(errors, [])
+
+    def test_corpus_size_stratification_and_honesty_invariants(self) -> None:
+        inv = self._load()
+        summary = ubuntu_inventory.summarize_inventory(inv)
+        self.assertEqual(inv["release"], "24.04")
+        self.assertEqual(inv["codename"], "noble")
+        self.assertEqual(inv["status"], "spec-pinned-unexecuted")
+        self.assertGreaterEqual(summary["total_targets"], 50)
+        self.assertEqual(summary["first_sample_count"], 20)
+        self.assertEqual(summary["live_verified_count"], 0)
+        self.assertFalse(inv["provenance"]["live_container_verified"])
+        self.assertFalse(inv["provenance"]["sha256_populated"])
+        self.assertEqual(inv["provenance"]["case_json_ports_completed"], 0)
+
+        # Stratified across surfaces, dialects, readiness, and every family.
+        self.assertGreater(summary["by_surface"]["server"], 0)
+        self.assertGreater(summary["by_surface"]["desktop"], 0)
+        self.assertGreater(summary["by_surface"]["shared"], 0)
+        self.assertGreater(summary["by_dialect"]["dash"], 0)
+        self.assertGreater(summary["by_dialect"]["bash"], 0)
+        self.assertGreater(summary["by_readiness"]["ready"], 0)
+        self.assertGreater(summary["by_readiness"]["partial"], 0)
+        self.assertGreater(summary["by_readiness"]["blocked"], 0)
+        self.assertGreaterEqual(len(summary["by_family"]), 10)
+        for family, counts in summary["by_family"].items():
+            self.assertGreaterEqual(
+                counts["first_sample"],
+                1,
+                f"family {family!r} should have at least one first_sample target",
+            )
+
+    def test_all_required_applets_exist_in_manifests(self) -> None:
+        manifest_names = ubuntu_inventory.load_manifest_names(str(self.MANIFESTS_DIR))
+        inv = self._load()
+        for target in inv["targets"]:
+            for applet in target["required_applets"]:
+                self.assertIn(applet, manifest_names, f"{target['id']} references unknown applet {applet}")
+
+    def test_checked_in_corpus_is_canonical_and_deterministic(self) -> None:
+        raw = self.INVENTORY_PATH.read_text(encoding="utf-8")
+        inv = json.loads(raw)
+        self.assertEqual(raw, ubuntu_inventory.render(inv))
+        report_a = ubuntu_inventory.markdown_report(inv)
+        report_b = ubuntu_inventory.markdown_report(inv)
+        self.assertEqual(report_a, report_b)
+        self.assertIn("spec-pinned-unexecuted", report_a)
+        self.assertIn("First Sample (20 Targets)", report_a)
+
+    def test_verify_inventory_rejects_fabricated_unexecuted_hash_and_unknown_applet(self) -> None:
+        inv = self._load()
+        inv["targets"][0]["sha256"] = "0" * 64
+        inv["targets"][0]["required_applets"] = sorted(
+            set(inv["targets"][0]["required_applets"]) | {"does.not.exist"}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.json"
+            bad.write_text(ubuntu_inventory.render(inv), encoding="utf-8")
+            errors = ubuntu_inventory.verify_inventory(str(bad), manifests_dir=str(self.MANIFESTS_DIR))
+        joined = "\n".join(errors)
+        self.assertIn("sha256=null", joined)
+        self.assertIn("does.not.exist", joined)
+
+    def test_cli_check_mode_passes_and_fails_cleanly(self) -> None:
+        stdout = StringIO()
+        stderr = StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = ubuntu_inventory.main(
+                ["--check", str(self.INVENTORY_PATH), "--manifests", str(self.MANIFESTS_DIR)]
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertIn("Ubuntu inventory passed:", stdout.getvalue())
+        self.assertIn("20 first-sample", stdout.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.json"
+            bad.write_text('{"format": "wrong"}\n', encoding="utf-8")
+            err_buf = StringIO()
+            with redirect_stderr(err_buf):
+                bad_code = ubuntu_inventory.main(["--check", str(bad)])
+        self.assertEqual(bad_code, 1)
+        self.assertIn("format must be", err_buf.getvalue())
+
+    def test_cli_markdown_mode_is_deterministic(self) -> None:
+        out_a = StringIO()
+        out_b = StringIO()
+        with redirect_stdout(out_a):
+            code_a = ubuntu_inventory.main(["--markdown", str(self.INVENTORY_PATH)])
+        with redirect_stdout(out_b):
+            code_b = ubuntu_inventory.main(["--markdown", str(self.INVENTORY_PATH)])
+        self.assertEqual(code_a, 0)
+        self.assertEqual(code_b, 0)
+        self.assertEqual(out_a.getvalue(), out_b.getvalue())
+        self.assertIn("# Ubuntu 24.04 LTS (noble) Target Corpus Report", out_a.getvalue())
+        self.assertIn("## Open Capability Gaps", out_a.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

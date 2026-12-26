@@ -1,8 +1,12 @@
 //! Health probes, fault classes and recovery policy rows (issue #332).
 //!
-//! This module is declarative data plus one pure selector. Nothing here runs
-//! a probe, calls an applet or writes a run record: the runtime loop does that
-//! and feeds probe states and attempt counts into `select_recovery`.
+//! This module holds declarative health/recovery contracts, the pure selector
+//! `select_recovery`, and injectable runtime-ready helpers for evaluating probe
+//! outputs (`evaluate_probe_output`), aggregating probe runs into a structured
+//! `HealthReport` (`run_health_probes`), and driving a deterministic recovery
+//! loop (`execute_recovery_loop`). Nothing here spawns processes or touches the
+//! filesystem: callers inject invokers so both the runtime and tests use the
+//! exact same code paths.
 //!
 //! Fault codes and classes are the symbolic values a failure record already
 //! carries: `code` is the sysexits-style name from `exit_status_code`, and
@@ -308,11 +312,14 @@ impl FaultMatch {
 
 /// Whether a named health probe passed on its last run. A probe the runtime
 /// has not run yet has no state, and a row that needs it failing does not match.
+/// `Unknown` indicates the probe could not be evaluated conclusively (for
+/// example, an invalid pointer/expectation or an inconclusive invoker result).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeState {
     Passing,
     Failing,
+    Unknown,
 }
 
 /// What to do when no row applies.
@@ -590,6 +597,664 @@ pub struct ProbeFailure {
     pub name: String,
     /// Why it did not pass, for example `/state is "down", expected "up"`.
     pub evidence: String,
+}
+
+/// Structured result of evaluating one [`HealthProbe`] expectation against a
+/// JSON output value via RFC 6901 JSON Pointer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeEvaluation {
+    /// The probe's declared name.
+    pub probe: String,
+    /// RFC 6901 JSON Pointer inspected by the probe expectation.
+    pub pointer: String,
+    /// Resulting probe state (`Passing`, `Failing`, or `Unknown` for invalid
+    /// unvalidated pointers or non-scalar expected literals).
+    pub state: ProbeState,
+    /// Human-readable diagnostic describing the match or mismatch.
+    pub detail: String,
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Evaluate a single [`HealthProbe`]'s expectation against `output_json` using
+/// RFC 6901 JSON Pointer lookup.
+///
+/// Returns [`ProbeState::Passing`] when the expectation holds,
+/// [`ProbeState::Failing`] on missing paths, value mismatches, or type
+/// mismatches (with clear diagnostics), and [`ProbeState::Unknown`] when the
+/// probe itself has an invalid pointer or non-scalar `equals` expectation.
+pub fn evaluate_probe_output(probe: &HealthProbe, output_json: &Value) -> ProbeEvaluation {
+    match &probe.expect {
+        ProbeExpectation::Equals { pointer, value } => {
+            if !valid_pointer(pointer) {
+                return ProbeEvaluation {
+                    probe: probe.name.clone(),
+                    pointer: pointer.clone(),
+                    state: ProbeState::Unknown,
+                    detail: format!("{pointer:?} is not a valid RFC 6901 JSON pointer"),
+                };
+            }
+            if !matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_)) {
+                return ProbeEvaluation {
+                    probe: probe.name.clone(),
+                    pointer: pointer.clone(),
+                    state: ProbeState::Unknown,
+                    detail: format!(
+                        "expected value at {pointer} must be a string, number, or boolean, got {}",
+                        json_type_name(value)
+                    ),
+                };
+            }
+            let (state, detail) = match output_json.pointer(pointer) {
+                Some(found) if found == value => {
+                    (ProbeState::Passing, format!("{pointer} equals {value}"))
+                }
+                Some(found) if json_type_name(found) != json_type_name(value) => (
+                    ProbeState::Failing,
+                    format!(
+                        "{pointer} has type {} ({found}), expected {} ({value})",
+                        json_type_name(found),
+                        json_type_name(value)
+                    ),
+                ),
+                Some(found) => (
+                    ProbeState::Failing,
+                    format!("{pointer} is {found}, expected {value}"),
+                ),
+                None => (ProbeState::Failing, format!("{pointer} is missing")),
+            };
+            ProbeEvaluation {
+                probe: probe.name.clone(),
+                pointer: pointer.clone(),
+                state,
+                detail,
+            }
+        }
+        ProbeExpectation::Present { pointer } => {
+            if !valid_pointer(pointer) {
+                return ProbeEvaluation {
+                    probe: probe.name.clone(),
+                    pointer: pointer.clone(),
+                    state: ProbeState::Unknown,
+                    detail: format!("{pointer:?} is not a valid RFC 6901 JSON pointer"),
+                };
+            }
+            let (state, detail) = match output_json.pointer(pointer) {
+                Some(found) => (
+                    ProbeState::Passing,
+                    format!("{pointer} is present ({})", json_type_name(found)),
+                ),
+                None => (ProbeState::Failing, format!("{pointer} is missing")),
+            };
+            ProbeEvaluation {
+                probe: probe.name.clone(),
+                pointer: pointer.clone(),
+                state,
+                detail,
+            }
+        }
+    }
+}
+
+/// Successful output returned by an injected health-probe invoker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeInvocationOutput {
+    /// Typed JSON value produced by the probe applet.
+    pub output: Value,
+    /// Measured or simulated probe duration in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// Error returned by an injected health-probe invoker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProbeInvocationError {
+    /// The probe exceeded its timeout budget.
+    Timeout {
+        message: String,
+        #[serde(default)]
+        duration_ms: u64,
+    },
+    /// The probe failed to execute or returned an error payload.
+    Error {
+        message: String,
+        #[serde(default)]
+        duration_ms: u64,
+    },
+    /// The probe could not produce a conclusive health verdict.
+    Unknown {
+        message: String,
+        #[serde(default)]
+        duration_ms: u64,
+    },
+}
+
+/// Recorded status of one probe execution inside a [`HealthReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeStatus {
+    /// Declared probe name.
+    pub name: String,
+    /// Applet implementing the probe.
+    pub applet: String,
+    /// Evaluated state after running the probe and checking its expectation.
+    pub state: ProbeState,
+    /// Measured or simulated execution duration in milliseconds.
+    pub duration_ms: u64,
+    /// Diagnostic detail explaining the outcome.
+    pub details: String,
+}
+
+/// Aggregated, deterministically ordered result of executing health probes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthReport {
+    /// True only when every executed probe reported [`ProbeState::Passing`].
+    pub overall_healthy: bool,
+    /// Number of probes in [`ProbeState::Passing`].
+    pub passing_count: usize,
+    /// Number of probes in [`ProbeState::Failing`].
+    pub failing_count: usize,
+    /// Number of probes in [`ProbeState::Unknown`].
+    pub unknown_count: usize,
+    /// Saturating sum of per-probe durations in milliseconds.
+    pub total_duration_ms: u64,
+    /// Per-probe statuses in declaration order.
+    pub probes: Vec<ProbeStatus>,
+}
+
+impl HealthReport {
+    /// Build a sorted map of probe name to state for feeding into
+    /// [`select_recovery`].
+    pub fn probe_states(&self) -> BTreeMap<String, ProbeState> {
+        self.probes
+            .iter()
+            .map(|status| (status.name.clone(), status.state))
+            .collect()
+    }
+}
+
+/// Execute `probes` in declaration order via `invoker`, evaluate each probe's
+/// expectation against its JSON output, map timeouts/errors into
+/// [`ProbeState`], and aggregate results into a deterministic [`HealthReport`].
+pub fn run_health_probes<F>(probes: &[HealthProbe], mut invoker: F) -> HealthReport
+where
+    F: FnMut(&HealthProbe) -> std::result::Result<ProbeInvocationOutput, ProbeInvocationError>,
+{
+    let mut statuses = Vec::with_capacity(probes.len());
+    let mut passing_count = 0usize;
+    let mut failing_count = 0usize;
+    let mut unknown_count = 0usize;
+    let mut total_duration_ms = 0u64;
+
+    for probe in probes {
+        let (state, duration_ms, details) = match invoker(probe) {
+            Ok(invocation) if invocation.duration_ms > probe.timeout_ms => (
+                ProbeState::Failing,
+                invocation.duration_ms,
+                format!(
+                    "probe {:?} exceeded timeout_ms ({}ms > {}ms)",
+                    probe.name, invocation.duration_ms, probe.timeout_ms
+                ),
+            ),
+            Ok(invocation) => {
+                let evaluation = evaluate_probe_output(probe, &invocation.output);
+                (evaluation.state, invocation.duration_ms, evaluation.detail)
+            }
+            Err(ProbeInvocationError::Timeout {
+                message,
+                duration_ms,
+            }) => (
+                ProbeState::Failing,
+                duration_ms,
+                format!("probe timed out: {message}"),
+            ),
+            Err(ProbeInvocationError::Error {
+                message,
+                duration_ms,
+            }) => (
+                ProbeState::Failing,
+                duration_ms,
+                format!("probe error: {message}"),
+            ),
+            Err(ProbeInvocationError::Unknown {
+                message,
+                duration_ms,
+            }) => (
+                ProbeState::Unknown,
+                duration_ms,
+                format!("probe state unknown: {message}"),
+            ),
+        };
+
+        match state {
+            ProbeState::Passing => passing_count += 1,
+            ProbeState::Failing => failing_count += 1,
+            ProbeState::Unknown => unknown_count += 1,
+        }
+        total_duration_ms = total_duration_ms.saturating_add(duration_ms);
+        statuses.push(ProbeStatus {
+            name: probe.name.clone(),
+            applet: probe.applet.clone(),
+            state,
+            duration_ms,
+            details,
+        });
+    }
+
+    HealthReport {
+        overall_healthy: failing_count == 0 && unknown_count == 0,
+        passing_count,
+        failing_count,
+        unknown_count,
+        total_duration_ms,
+        probes: statuses,
+    }
+}
+
+/// Injectable execution surface for [`execute_recovery_loop`].
+///
+/// The runtime implements this against applet dispatch; tests pass an in-memory
+/// fake to verify recovery convergence, retries, backoff, and escalation
+/// deterministically.
+pub trait RecoveryInvoker {
+    /// Invoke a single declared health probe and return its JSON output or error.
+    fn run_probe(
+        &mut self,
+        probe: &HealthProbe,
+    ) -> std::result::Result<ProbeInvocationOutput, ProbeInvocationError>;
+
+    /// Execute a selected recovery action. Returning `Ok(())` indicates the
+    /// action completed without raising a new fault; returning `Err(fault)`
+    /// supplies the new active fault for the next recovery step.
+    fn run_action(
+        &mut self,
+        action: &str,
+        row: usize,
+        attempt: u32,
+        backoff_ms: u64,
+    ) -> std::result::Result<(), Fault>;
+}
+
+/// Terminal disposition of one [`execute_recovery_loop`] run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RecoveryOutcome {
+    /// All declared health probes passed after executing `actions_taken` actions.
+    Recovered { actions_taken: usize },
+    /// Recovery escalated to a human operator with a deterministic reason.
+    Escalated {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        row: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effect: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rank_candidates: Vec<String>,
+        fault: Fault,
+    },
+    /// No applicable row remained and `policy.unmatched` is [`Unmatched::Fail`].
+    Failed { reason: String, fault: Fault },
+}
+
+/// Recorded decision for a single step inside [`RecoveryLoopReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum RecoveryDecisionRecord {
+    /// Selected and executed a policy action.
+    Act {
+        row: usize,
+        action: String,
+        attempt: u32,
+        backoff_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_fault: Option<Fault>,
+    },
+    /// Escalated instead of executing an action.
+    Escalate {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        row: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effect: Option<String>,
+    },
+    /// Stopped with no escalation because `policy.unmatched` is `fail`.
+    Fail { reason: String },
+    /// Deferred to the ranking core because `policy.unmatched` is `rank`.
+    Rank { candidates: Vec<String> },
+}
+
+/// Trace record for one iteration of [`execute_recovery_loop`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryStepRecord {
+    /// 1-based step index.
+    pub step: usize,
+    /// Fault evaluated by [`select_recovery`] on this step.
+    pub fault: Fault,
+    /// Probe health report visible before [`select_recovery`].
+    pub probes_before: HealthReport,
+    /// Decision returned and, for `Act`, its execution outcome.
+    pub decision: RecoveryDecisionRecord,
+    /// Probe health report observed after executing an action, if one ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes_after: Option<HealthReport>,
+}
+
+/// Deterministic, JSON-serializable report of an [`execute_recovery_loop`] run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryLoopReport {
+    /// Fault that initiated the incident.
+    pub initial_fault: Fault,
+    /// Final disposition of the incident.
+    pub outcome: RecoveryOutcome,
+    /// Chronological per-step trace.
+    pub steps: Vec<RecoveryStepRecord>,
+    /// Most recent probe health report observed when the loop terminated.
+    pub final_health: HealthReport,
+    /// Cumulative retry backoff scheduled across all executed actions (ms).
+    pub total_backoff_ms: u64,
+    /// Attempts consumed per policy row index.
+    pub attempts_by_row: BTreeMap<usize, u32>,
+}
+
+/// Find the first matching reversible/confirmable row for `fault` whose retry
+/// budget has already been exhausted.
+fn exhausted_row_for_fault<'a>(
+    contract: &'a AppletContract,
+    policy: &'a RecoveryPolicy,
+    fault: Fault,
+    probe_states: &BTreeMap<String, ProbeState>,
+    attempts: &BTreeMap<usize, u32>,
+) -> Option<(usize, &'a str)> {
+    for (index, row) in policy.rows.iter().enumerate() {
+        if !row.on.matches(fault) {
+            continue;
+        }
+        if let Some(probe) = row.when_failing.as_deref() {
+            if probe_states.get(probe) != Some(&ProbeState::Failing) {
+                continue;
+            }
+        }
+        if row.action == ESCALATE {
+            continue;
+        }
+        let Some(effect) = row.effect.as_deref() else {
+            continue;
+        };
+        if !matches!(
+            contract.effect_reversibility(effect),
+            EffectReversibilityStatus::Reversible { .. }
+                | EffectReversibilityStatus::Confirmable { .. }
+        ) {
+            continue;
+        }
+        let used = attempts.get(&index).copied().unwrap_or(0);
+        if row.retries > 0 && used >= row.retries {
+            return Some((index, row.action.as_str()));
+        }
+    }
+    None
+}
+
+/// Execute the deterministic recovery loop for `initial_fault`:
+///
+/// 1. Run `probes` via `invoker` (reusing the previous step's post-recovery
+///    probe report on subsequent iterations).
+/// 2. Feed the fault, probe states, and attempt counts into [`select_recovery`].
+/// 3. For [`RecoveryStep::Act`], track retry attempt and backoff, dispatch the
+///    action through `invoker`, and run post-recovery probe verification.
+///    If the action succeeds and all probes pass, terminate with
+///    [`RecoveryOutcome::Recovered`].
+/// 4. For [`RecoveryStep::Escalate`], [`RecoveryStep::Fail`], or
+///    [`RecoveryStep::Rank`], terminate deterministically with structured
+///    reason and evidence.
+/// 5. If `max_steps` is exhausted without converging, terminate with
+///    [`RecoveryOutcome::Escalated`] (`reason = "max_steps_exhausted"`).
+pub fn execute_recovery_loop<I: RecoveryInvoker>(
+    contract: &AppletContract,
+    policy: &RecoveryPolicy,
+    probes: &[HealthProbe],
+    initial_fault: Fault,
+    invoker: &mut I,
+    max_steps: usize,
+) -> RecoveryLoopReport {
+    let mut current_fault = initial_fault;
+    let mut attempts: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut steps: Vec<RecoveryStepRecord> = Vec::new();
+    let mut total_backoff_ms = 0u64;
+    let mut actions_taken = 0usize;
+
+    let mut latest_health = run_health_probes(probes, |probe| invoker.run_probe(probe));
+
+    for step_index in 1..=max_steps {
+        let probes_before = latest_health.clone();
+        let probe_states = probes_before.probe_states();
+        let selected = select_recovery(contract, policy, current_fault, &probe_states, &attempts);
+
+        match selected {
+            RecoveryStep::Act {
+                row,
+                action,
+                backoff_ms,
+                attempt,
+            } => {
+                attempts.insert(row, attempt);
+                total_backoff_ms = total_backoff_ms.saturating_add(backoff_ms);
+                actions_taken += 1;
+
+                let action_fault = invoker.run_action(action, row, attempt, backoff_ms).err();
+                let probes_after = run_health_probes(probes, |probe| invoker.run_probe(probe));
+                latest_health = probes_after.clone();
+
+                let converged = action_fault.is_none() && probes_after.overall_healthy;
+                steps.push(RecoveryStepRecord {
+                    step: step_index,
+                    fault: current_fault,
+                    probes_before,
+                    decision: RecoveryDecisionRecord::Act {
+                        row,
+                        action: action.to_owned(),
+                        attempt,
+                        backoff_ms,
+                        action_fault,
+                    },
+                    probes_after: Some(probes_after),
+                });
+
+                if converged {
+                    return RecoveryLoopReport {
+                        initial_fault,
+                        outcome: RecoveryOutcome::Recovered { actions_taken },
+                        steps,
+                        final_health: latest_health,
+                        total_backoff_ms,
+                        attempts_by_row: attempts,
+                    };
+                }
+                if let Some(new_fault) = action_fault {
+                    current_fault = new_fault;
+                }
+            }
+            RecoveryStep::Escalate(reason) => {
+                let (reason_code, row, action, effect) = match reason {
+                    EscalationReason::Declared { row } => ("declared", Some(row), None, None),
+                    EscalationReason::Irreversible {
+                        row,
+                        action,
+                        effect,
+                    } => (
+                        "irreversible",
+                        Some(row),
+                        Some(action.to_owned()),
+                        Some(effect.to_owned()),
+                    ),
+                    EscalationReason::Undeclared {
+                        row,
+                        action,
+                        effect,
+                    } => (
+                        "undeclared",
+                        Some(row),
+                        Some(action.to_owned()),
+                        effect.map(str::to_owned),
+                    ),
+                    EscalationReason::Unmatched => {
+                        match exhausted_row_for_fault(
+                            contract,
+                            policy,
+                            current_fault,
+                            &probe_states,
+                            &attempts,
+                        ) {
+                            Some((row, action)) => (
+                                "retries_exhausted",
+                                Some(row),
+                                Some(action.to_owned()),
+                                None,
+                            ),
+                            None => ("unmatched", None, None, None),
+                        }
+                    }
+                };
+
+                steps.push(RecoveryStepRecord {
+                    step: step_index,
+                    fault: current_fault,
+                    probes_before,
+                    decision: RecoveryDecisionRecord::Escalate {
+                        reason: reason_code.to_owned(),
+                        row,
+                        action: action.clone(),
+                        effect: effect.clone(),
+                    },
+                    probes_after: None,
+                });
+
+                return RecoveryLoopReport {
+                    initial_fault,
+                    outcome: RecoveryOutcome::Escalated {
+                        reason: reason_code.to_owned(),
+                        row,
+                        action,
+                        effect,
+                        rank_candidates: Vec::new(),
+                        fault: current_fault,
+                    },
+                    steps,
+                    final_health: latest_health,
+                    total_backoff_ms,
+                    attempts_by_row: attempts,
+                };
+            }
+            RecoveryStep::Fail => {
+                let reason_code = if exhausted_row_for_fault(
+                    contract,
+                    policy,
+                    current_fault,
+                    &probe_states,
+                    &attempts,
+                )
+                .is_some()
+                {
+                    "retries_exhausted"
+                } else {
+                    "unmatched_fail"
+                };
+
+                steps.push(RecoveryStepRecord {
+                    step: step_index,
+                    fault: current_fault,
+                    probes_before,
+                    decision: RecoveryDecisionRecord::Fail {
+                        reason: reason_code.to_owned(),
+                    },
+                    probes_after: None,
+                });
+
+                return RecoveryLoopReport {
+                    initial_fault,
+                    outcome: RecoveryOutcome::Failed {
+                        reason: reason_code.to_owned(),
+                        fault: current_fault,
+                    },
+                    steps,
+                    final_health: latest_health,
+                    total_backoff_ms,
+                    attempts_by_row: attempts,
+                };
+            }
+            RecoveryStep::Rank { candidates } => {
+                let candidate_names: Vec<String> = candidates
+                    .iter()
+                    .map(|candidate| candidate.action.to_owned())
+                    .collect();
+                let exhausted = exhausted_row_for_fault(
+                    contract,
+                    policy,
+                    current_fault,
+                    &probe_states,
+                    &attempts,
+                );
+                let (row, action) = match exhausted {
+                    Some((row, action)) => (Some(row), Some(action.to_owned())),
+                    None => (None, None),
+                };
+
+                steps.push(RecoveryStepRecord {
+                    step: step_index,
+                    fault: current_fault,
+                    probes_before,
+                    decision: RecoveryDecisionRecord::Rank {
+                        candidates: candidate_names.clone(),
+                    },
+                    probes_after: None,
+                });
+
+                return RecoveryLoopReport {
+                    initial_fault,
+                    outcome: RecoveryOutcome::Escalated {
+                        reason: "rank_required".to_owned(),
+                        row,
+                        action,
+                        effect: None,
+                        rank_candidates: candidate_names,
+                        fault: current_fault,
+                    },
+                    steps,
+                    final_health: latest_health,
+                    total_backoff_ms,
+                    attempts_by_row: attempts,
+                };
+            }
+        }
+    }
+
+    RecoveryLoopReport {
+        initial_fault,
+        outcome: RecoveryOutcome::Escalated {
+            reason: "max_steps_exhausted".to_owned(),
+            row: None,
+            action: None,
+            effect: None,
+            rank_candidates: Vec::new(),
+            fault: current_fault,
+        },
+        steps,
+        final_health: latest_health,
+        total_backoff_ms,
+        attempts_by_row: attempts,
+    }
 }
 
 impl ProbeExpectation {

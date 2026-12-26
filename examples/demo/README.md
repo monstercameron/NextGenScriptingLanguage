@@ -16,40 +16,58 @@ author intends to use: the program reads templates, writes files and starts a pr
 anything; approvals come only from `--allow`. The direct commands
 `hyprctl` and `printf` state no effects of their own, so the gate counts them as
 `undeclared`, and the header declares them openly. The reload fails until
-the config is fixed, so a run stops there, and the run record lets the run continue after a repair.
+the config is fixed, so a run stops there, and the run record and checkpoint let the run
+continue after a repair without duplicating already-committed work.
 
 ## Run the whole loop
 
 ```sh
-sh examples/demo/walkthrough.sh
+bash examples/demo/walkthrough.sh
 ```
 
 The script uses the `execute` on your `PATH`; set `EXECUTE` to choose another binary.
-It works in a scratch folder, prints one numbered heading per step, and exits non-zero
+It runs with `set -euo pipefail` in a private scratch directory (cleaned up on success,
+never mutating host files), prints one numbered heading per step, and exits non-zero
 at the first step that does not behave as expected. It walks:
 
-1. **write**: the program, with its policy header, goes into the work folder.
-2. **validate**: `execute check` runs the static checks with no effects.
+1. **write**: the program, with its policy header, goes into the work folder, and
+   `execute inspect` reports its five declared inputs.
+2. **validate**: `execute check --json`, `execute fmt --check`, and `execute explain --json`
+   validate syntax, formatting, and the resolved effect plan with no side effects.
 3. **what-if**: `execute run --what-if` prints the plan and its fingerprint. Nothing runs.
 4. **confirm**: `execute run --confirm FINGERPRINT --record DIR` runs exactly the plan
-   that was reviewed and writes a run record to `DIR`. The reload fails, and the link
-   already points at the new theme.
+   that was reviewed and writes a run record to `DIR`. A second isolated run combines
+   `--checkpoint CKPT --record DIR` to link the run record to a checkpoint lineage. Both
+   stop deterministically at `hyprctl reload`, after the link already points at the new theme.
+4b. **inspect**: `execute show-run` diagnoses the failed step (and shows the linked
+   checkpoint lineage on the combined run), `execute checkpoint status` reports
+   `status: failed` and `retry_safe=false`, and `execute repair CKPT --suggest` gives a
+   read-only recovery recommendation (`nothing was written`).
 5. **repair**: `execute repair --from-record DIR --program FILE --op 'replace-command LINE ...'`
-   retries the reload with `--recover`. The repair is a text edit to the program,
-   validated, and logged in `DIR/repairs.jsonl`. The run record itself is not changed.
-   Only the failed step and the steps after it may change.
-6. **resume**: `execute resume FILE --from-record DIR` continues from the failed step.
-   The completed steps before it are replayed from the record. The record takes the
-   inputs of the original run, so the resume passes no `--input` flags.
-7. **verify**: the link, the rendered template and the two reload calls are checked.
+   (and `execute repair CKPT --op 'replace-command LINE ...'` for the checkpointed run)
+   retries the reload with `--recover`. Each repair is a validated text edit logged in
+   `repairs.jsonl`. Only the failed step and the steps after it may change.
+6. **resume**: `execute resume FILE --from-record DIR` replays the completed prefix from
+   the record without re-running it (taking inputs from the record), and
+   `execute resume FILE --checkpoint CKPT --retry-uncertain` finishes the checkpointed
+   run from the failed reload.
+7. **verify**: both symlinks, both rendered templates (`alacritty.toml` and `mako.conf`),
+   and the compositor call logs (exactly 2 reload calls per flow: the failing reload and
+   the `--recover` retry) are checked.
 
 The fake compositor accepts `reload --recover`, which is the repair the walkthrough
 applies. Setting `DEMO_RELOAD_OK=1` also makes it succeed, as a hand fix would.
 
-`--record` and `--checkpoint` cannot be combined. The walkthrough uses `--record`
-because the record keeps the run's inputs, plan fingerprint and captured output, and
-the repair and resume read them from there. The checkpoint form is described under
-"What exists and what does not".
+> Note on running straight from a Cargo build tree: Cargo hard-links
+> `target/{debug,release}/execute-applet` to `deps/`, which the trusted-input gate
+> refuses when running `--checkpoint` (`has extra hardlinks; only a single link is trusted`).
+> Installed binaries have single-link helpers. In CI, `tests/demo_walkthrough.rs` passes
+> `EXECUTE_CHECKPOINT` pointing at single-link copies staged in a temporary directory
+> (matching `tests/common/staged_helpers.rs`), and keeps `EXECUTE` on the default binary
+> because unstripped debug builds of `execute-applet` exceed the 64 MiB record binary-identity
+> limit (`repair --from-record` refuses `oversize:<bytes>` markers). In the combined
+> `--checkpoint` + `--record` flow, `walkthrough.sh` repairs via `execute repair CKPT` and
+> resumes via `execute resume --checkpoint --retry-uncertain`.
 
 ## Inputs
 
@@ -69,8 +87,9 @@ Run these from the repository root. `PATH` gets the fake tools first, and `DEMO_
 records their calls.
 
 ```sh
-export PATH="$PWD/examples/demo/fixtures/bin:$PATH" DEMO_LOG=/tmp/demo.log
+export PATH="$PWD/examples/demo/fixtures/bin:$PATH"
 demo_root=$(mktemp -d "${TMPDIR:-/tmp}/execute-demo-manual.XXXXXX")
+export DEMO_LOG="$demo_root/demo.log"
 mkdir -p "$demo_root/themes" "$demo_root/current"
 program="$demo_root/theme-refresh.program"
 cp examples/demo/theme-refresh.program "$program"
@@ -88,9 +107,13 @@ with_demo_inputs() {
     --input "values_json=$values_json"
 }
 
-with_demo_inputs execute check "$program"
+execute inspect "$program"
+with_demo_inputs execute check "$program" --json
+execute fmt --check "$program"
+with_demo_inputs execute explain "$program" --json
 with_demo_inputs execute run "$program" --what-if
 with_demo_inputs execute run "$program" --confirm FINGERPRINT --record "$demo_root/record"
+execute show-run "$demo_root/record"
 execute repair --from-record "$demo_root/record" --program "$program" \
   --op 'replace-command 23 run "hyprctl" with arguments ["reload", "--recover"]'
 execute resume "$program" --from-record "$demo_root/record"
@@ -99,19 +122,34 @@ execute resume "$program" --from-record "$demo_root/record"
 Replace `FINGERPRINT` with the fingerprint that `--what-if` printed. The line number in
 the repair is the `run "hyprctl"` line of the program. The walkthrough finds it with `grep`.
 
+To also attach a checkpoint lineage on a fresh copy, pass `--checkpoint "$demo_root/checkpoint"`
+alongside `--record "$demo_root/ckpt-record"`, then inspect with:
+
+```sh
+execute show-run "$demo_root/ckpt-record"
+execute checkpoint status "$demo_root/checkpoint" --json
+execute repair "$demo_root/checkpoint" --suggest --format json
+execute repair "$demo_root/checkpoint" \
+  --op 'replace-command 23 run "hyprctl" with arguments ["reload", "--recover"]'
+with_demo_inputs execute resume "$program" --checkpoint "$demo_root/checkpoint" --retry-uncertain
+```
+
 ## What exists and what does not
 
 - `check` validates the program. `check --json` prints the diagnostic record, and each
-  diagnostic may carry suggested fixes.
+  diagnostic may carry suggested fixes. `fmt --check` verifies canonical formatting.
 - `explain` prints one line per resolved step. `explain --json` gives the same plan as
-  JSON, and `--policy-header` makes the program's policy header a declaration: any category it does not declare is a violation.
-- `run --record DIR` writes a run record. `repair --from-record DIR` edits the failed
-  suffix of the program, and `resume --from-record DIR` restarts from the failed step.
-  The record keeps the program text, the inputs and the plan fingerprint. A repair may
-  change only the failed or unexecuted suffix, so completed steps keep their fingerprints.
-- `run --checkpoint` and `resume --checkpoint` are the older form of the same loop. They
-  record completed steps in a checkpoint folder, and they accept `--retry-uncertain`,
-  which the record form does not. The walkthrough does not use them.
+  JSON, and `--policy-header` makes the program's policy header a declaration: any category
+  it does not declare is a violation.
+- `run --record DIR` writes a run record. `run --checkpoint CKPT --record DIR` combines both
+  and links the record to the checkpoint directory and lineage digest.
+- `show-run DIR [--json]` inspects a run record (failed step, timing, policy decisions, and
+  any linked checkpoint lineage). `checkpoint status DIR [--json]` inspects a checkpoint
+  journal. `repair CKPT --suggest [--format text|json]` emits a read-only recovery strategy.
+- `repair --from-record DIR` edits the failed suffix of the program, and
+  `resume --from-record DIR` restarts from the failed step while replaying completed steps.
+  `repair CKPT` and `resume --checkpoint CKPT --retry-uncertain` perform the same loop
+  against a checkpoint directory.
 - The fake `hyprctl` stands in for the compositor. A real reload needs a running
   Hyprland session, which CI does not have.
 - The CI tests run the walkthrough (`tests/demo_walkthrough.rs`) and the step-by-step

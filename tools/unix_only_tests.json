@@ -2,7 +2,6 @@
   "_comment": "Checked list of integration test files that stay Unix-only for #521. Each entry names the Unix-only mechanism that still blocks a Windows port (real signal delivery, Unix-domain sockets, PTYs, unix file metadata, or the direct native-execution trust model). Converted files are removed from this list. tools/test_unix_only_tests.py refuses any #![cfg(...unix...)] test file that is not listed here, and refuses stale entries.",
   "applet_executable_pinning.rs": "shell applets plus symlink confinement and PATH executable-bit assertions; tests/applet_executable_pinning_windows.rs covers Windows natively with native-fixture PE binaries",
   "daemon_cli.rs": "product daemon has no Windows transport (imp::serve/stop bail: this build has none); 35/36 tests need a running daemon over AF_UNIX plus unix metadata",
-  "demo_walkthrough.rs": "fake compositor is a shell script the runtime executes directly (no Windows equivalent), plus program-created symlinks asserted via readlink",
   "fs_deadlines.rs": "POSIX mkfifo utility plus unix file-type assertions",
   "issue_447_daemon_reload.rs": "daemon hot-reload over AF_UNIX with Unix executable metadata; product daemon has no Windows transport",
   "issue_519_soak_leaks.rs": "live-control AF_UNIX client/server fd-leak soak test with Unix mode assertions",

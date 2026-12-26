@@ -198,6 +198,8 @@ fn default_bundled_registry_enforces_filesystem_and_transaction_timeout_bounds()
                 result_binding: None,
                 retry: None,
                 timeout_ms: None,
+                kill_after_ms: None,
+                timeout_signal: None,
             };
             manifest.validate(&invocation).unwrap_or_else(|error| {
                 panic!("bundled registry rejected {operation} timeout {timeout}: {error}")
@@ -218,6 +220,8 @@ fn default_bundled_registry_enforces_filesystem_and_transaction_timeout_bounds()
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         let error = manifest.validate(&invalid).unwrap_err();
         assert!(

@@ -4601,6 +4601,10 @@ fn execute_streamed_tty_group_from(
         signals,
     } = request;
     validate_kill_grace(options.kill_grace)?;
+    let timeout_policy = spawn::group_timeout_policy(calls, options.command_timeout);
+    if let Some(kill_after_ms) = timeout_policy.kill_after_ms {
+        validate_kill_grace(std::time::Duration::from_millis(kill_after_ms))?;
+    }
     let mut writer = InputWriter::default();
     let mut children = Children(
         Vec::with_capacity(calls.len()),
@@ -4691,7 +4695,13 @@ fn execute_streamed_tty_group_from(
         }
     }
     for (index, (call, manifest, line)) in calls.iter().enumerate() {
-        spawn::check_native_abort(calls, &children, &observed_stages, signals)?;
+        spawn::check_native_abort_with_timeout(
+            calls,
+            &children,
+            &observed_stages,
+            signals,
+            timeout_policy,
+        )?;
         let argv = arguments_for_group_call(call, manifest, bindings)?;
         let binary = binary_path_for_launch(manifest, call, cwd, registry).map_err(|error| {
             spawn::native_spawn_failure(
@@ -4760,7 +4770,13 @@ fn execute_streamed_tty_group_from(
             }
         };
         command.stdin(stdin);
-        spawn::check_native_abort(calls, &children, &observed_stages, signals)?;
+        spawn::check_native_abort_with_timeout(
+            calls,
+            &children,
+            &observed_stages,
+            signals,
+            timeout_policy,
+        )?;
         let mut child = command.spawn().map_err(|error| {
             let failure = spawn::native_spawn_failure(
                 format!("line {line}: spawning {}: {error}", binary.display()),
@@ -4872,7 +4888,13 @@ fn execute_streamed_tty_group_from(
     let mut escaper = crate::terminal_text::TerminalEscaper::default();
     let mut chunk = [0u8; 32768];
     loop {
-        spawn::check_native_abort(calls, &children, &observed_stages, signals)?;
+        spawn::check_native_abort_with_timeout(
+            calls,
+            &children,
+            &observed_stages,
+            signals,
+            timeout_policy,
+        )?;
         spawn::check_terminal_stops(calls, &children, &observed_stages, signals)?;
         if let Err(error) = scan_child_statuses(
             &mut children,
@@ -4913,11 +4935,23 @@ fn execute_streamed_tty_group_from(
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(error).context("reading terminal pipe"),
                 }
-                spawn::check_native_abort(calls, &children, &observed_stages, signals)?;
+                spawn::check_native_abort_with_timeout(
+                    calls,
+                    &children,
+                    &observed_stages,
+                    signals,
+                    timeout_policy,
+                )?;
             }
         }
         if reached_eof && children.0.iter().any(|child| !child.reaped) {
-            spawn::check_native_abort(calls, &children, &observed_stages, signals)?;
+            spawn::check_native_abort_with_timeout(
+                calls,
+                &children,
+                &observed_stages,
+                signals,
+                timeout_policy,
+            )?;
             if let Err(error) = scan_child_statuses(
                 &mut children,
                 StatusScan {

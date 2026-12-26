@@ -580,6 +580,8 @@ fn custom_manifest_alternatives_are_checked_again_after_resolution() {
         result_binding: None,
         retry: None,
         timeout_ms: None,
+        kill_after_ms: None,
+        timeout_signal: None,
     };
     assert!(manifest.validate(&invocation).is_ok());
     assert!(manifest
@@ -637,6 +639,8 @@ fn conditional_string_requirements_defer_references_and_project_to_schema() {
         result_binding: None,
         retry: None,
         timeout_ms: None,
+        kill_after_ms: None,
+        timeout_signal: None,
     };
     assert!(manifest
         .validate(&invocation(Value::String("ordinary".into()), None))

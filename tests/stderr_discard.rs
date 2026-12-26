@@ -296,6 +296,8 @@ fn listener_source_cannot_silently_drop_the_stderr_modifier() {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         }),
         binding: "event".into(),
         line: 1,

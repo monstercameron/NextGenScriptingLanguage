@@ -337,6 +337,8 @@ pub(super) fn preflight_group(
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         let manifest = registry
             .resolve_call(&resolved)
@@ -973,6 +975,8 @@ pub(super) fn run_each(
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         let manifest = registry
             .resolve_call(&call)

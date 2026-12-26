@@ -5142,6 +5142,8 @@ pub fn invoke_applet(
         result_binding: None,
         retry: None,
         timeout_ms: None,
+        kill_after_ms: None,
+        timeout_signal: None,
     };
     let module_session = Arc::new(crate::modules::ProgramModuleSession::preload_invocations(
         registry,
@@ -5182,6 +5184,8 @@ pub fn invoke_applet_with_module_session(
         result_binding: None,
         retry: None,
         timeout_ms: None,
+        kill_after_ms: None,
+        timeout_signal: None,
     };
     let manifest = registry.resolve_call(&call)?;
     let cwd = fs::canonicalize(&options.working_directory)?;
@@ -5276,6 +5280,8 @@ pub(crate) fn invoke_call_with_context(
         result_binding: None,
         retry: None,
         timeout_ms: None,
+        kill_after_ms: None,
+        timeout_signal: None,
     };
     let manifest = registry.resolve_call(&call)?;
     manifest.validate(&call)?;
@@ -5863,6 +5869,8 @@ mod argv_construction_tests {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         match arguments_for_group_call(&literal, manifest, &bindings).unwrap() {
             GroupArguments::Borrowed(arguments) => {
@@ -6987,6 +6995,8 @@ mod resolved_json_argument_tests {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         }
     }
 

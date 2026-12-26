@@ -793,6 +793,9 @@ pub struct ExecutionFailure {
     pub(crate) io: Option<IoErrorDetail>,
     /// Milliseconds from spawn to reap for a timeout outcome (issue #310). Unset otherwise.
     pub(crate) elapsed_ms: Option<u64>,
+    /// Declared/effective timeout policy details for a timeout outcome (issue #310).
+    /// Kept beside the result like `io` and `elapsed_ms`.
+    pub(crate) timeout: Option<TimeoutDetail>,
     /// Structured HTTP error metadata when a failure came from an HTTP response
     /// (issue #238). Kept beside the result like `io` and `elapsed_ms`.
     pub(crate) http: Option<crate::contracts::HttpErrorInfo>,
@@ -804,6 +807,7 @@ impl ExecutionFailure {
             result,
             io: None,
             elapsed_ms: None,
+            timeout: None,
             http: None,
         }
     }
@@ -814,8 +818,24 @@ impl ExecutionFailure {
             insert_io_fields(fields, self.io);
             insert_http_fields(fields, self.http);
             insert_elapsed_field(fields, self.elapsed_ms);
+            insert_timeout_fields(fields, self.timeout);
         }
         value
+    }
+}
+
+/// Timeout policy metadata surfaced on a timeout failure record (issue #310).
+/// Kept beside `ExecutionResult` so non-timeout records keep their exact shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct TimeoutDetail {
+    pub(crate) timeout_ms: Option<u64>,
+    pub(crate) kill_after_ms: Option<u64>,
+    pub(crate) timeout_signal: Option<crate::ast::TimeoutSignal>,
+}
+
+impl TimeoutDetail {
+    pub(crate) const fn is_empty(self) -> bool {
+        self.timeout_ms.is_none() && self.kill_after_ms.is_none() && self.timeout_signal.is_none()
     }
 }
 
@@ -836,6 +856,31 @@ fn insert_elapsed_field(fields: &mut BTreeMap<String, Value>, elapsed_ms: Option
         fields.insert(
             "elapsed_ms".into(),
             Value::Integer(i64::try_from(elapsed_ms).unwrap_or(i64::MAX)),
+        );
+    }
+}
+
+/// Add `timeout_ms`, `kill_after_ms`, and `timeout_signal` to a timeout record when set.
+fn insert_timeout_fields(fields: &mut BTreeMap<String, Value>, timeout: Option<TimeoutDetail>) {
+    let Some(detail) = timeout else {
+        return;
+    };
+    if let Some(timeout_ms) = detail.timeout_ms {
+        fields.insert(
+            "timeout_ms".into(),
+            Value::Integer(i64::try_from(timeout_ms).unwrap_or(i64::MAX)),
+        );
+    }
+    if let Some(kill_after_ms) = detail.kill_after_ms {
+        fields.insert(
+            "kill_after_ms".into(),
+            Value::Integer(i64::try_from(kill_after_ms).unwrap_or(i64::MAX)),
+        );
+    }
+    if let Some(signal) = detail.timeout_signal {
+        fields.insert(
+            "timeout_signal".into(),
+            Value::String(signal.as_str().into()),
         );
     }
 }
@@ -1021,6 +1066,10 @@ pub fn error_value(error: &anyhow::Error) -> Value {
             .downcast_ref::<ExecutionFailure>()
             .and_then(|failure| failure.elapsed_ms);
         insert_elapsed_field(fields, elapsed_ms);
+        let timeout = error
+            .downcast_ref::<ExecutionFailure>()
+            .and_then(|failure| failure.timeout);
+        insert_timeout_fields(fields, timeout);
     }
     if let (Value::Record(fields), Some(failure)) = (
         &mut value,
@@ -2680,6 +2729,44 @@ mod tests {
             started,
         );
         assert!(!fields(error_value(&error)).contains_key("elapsed_ms"));
+    }
+
+    #[test]
+    fn timeout_record_reports_timeout_detail_fields_and_other_failures_do_not() {
+        let mut timeout = ExecutionResult::runtime_failure(
+            ExecutionKind::Timeout,
+            "command pipeline timed out",
+            EffectCertainty::Uncertain,
+        );
+        timeout.signal = Some(9);
+        let mut failure = ExecutionFailure::new(timeout);
+        failure.timeout = Some(TimeoutDetail {
+            timeout_ms: Some(1_000),
+            kill_after_ms: Some(250),
+            timeout_signal: Some(crate::ast::TimeoutSignal::Int),
+        });
+        let direct = fields(failure.error_value());
+        let caught = fields(error_value(&anyhow::Error::new(failure)));
+        for record in [direct, caught] {
+            assert_eq!(record.get("kind"), Some(&Value::String("timeout".into())));
+            assert_eq!(record.get("signal"), Some(&Value::Integer(9)));
+            assert_eq!(record.get("timeout_ms"), Some(&Value::Integer(1_000)));
+            assert_eq!(record.get("kill_after_ms"), Some(&Value::Integer(250)));
+            assert_eq!(
+                record.get("timeout_signal"),
+                Some(&Value::String("INT".into()))
+            );
+        }
+
+        let other = ExecutionFailure::new(ExecutionResult::runtime_failure(
+            ExecutionKind::Cancelled,
+            "workflow cancelled by signal",
+            EffectCertainty::Uncertain,
+        ));
+        let other_fields = fields(other.error_value());
+        assert!(!other_fields.contains_key("timeout_ms"));
+        assert!(!other_fields.contains_key("kill_after_ms"));
+        assert!(!other_fields.contains_key("timeout_signal"));
     }
 
     #[test]

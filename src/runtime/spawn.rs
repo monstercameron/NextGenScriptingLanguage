@@ -2,6 +2,8 @@
 //! output capture, and the classification of a finished group into a step result.
 
 #[cfg(windows)]
+use super::child_exited;
+#[cfg(windows)]
 use super::execute_group_with_sink;
 #[cfg(windows)]
 use super::observe;
@@ -15,7 +17,7 @@ use super::{
     execution_result, invocation_io, terminal, Children, CommandFailed, Input, RunOptions, Signals,
     FORCE_STDERR_CAPTURE, INHERIT_TERMINAL_STDOUT,
 };
-use crate::ast::{Invocation, Value};
+use crate::ast::{Invocation, TimeoutSignal, Value};
 use crate::contracts::AppletBackend;
 use crate::manifest::{Manifest, Registry};
 use anyhow::Result;
@@ -430,11 +432,182 @@ pub(super) fn native_output_limit_failure(
     execution_result::ExecutionFailure::new(result)
 }
 
+/// Effective per-group timeout policy resolved from the pipeline's calls and
+/// `--command-timeout-ms` (issue #310).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct GroupTimeoutPolicy {
+    pub(super) timeout_ms: Option<u64>,
+    pub(super) kill_after_ms: Option<u64>,
+    pub(super) signal: Option<TimeoutSignal>,
+}
+
+/// Resolve the winning timeout bound, initial signal, and kill-after grace for
+/// a pipeline group. The smaller of `--command-timeout-ms` and the shortest
+/// per-command `and timeout` wins for `timeout_ms`; `kill_after_ms` and
+/// `signal` come from the shortest-timeout stage that declares one.
+pub(super) fn group_timeout_policy(
+    calls: &[(&Invocation, &Manifest, usize)],
+    command_timeout: Option<std::time::Duration>,
+) -> GroupTimeoutPolicy {
+    let shortest_stage = calls
+        .iter()
+        .filter_map(|(call, _, _)| call.timeout_ms.map(|ms| (ms, *call)))
+        .min_by_key(|(ms, _)| *ms);
+    let per_command_ms = shortest_stage.map(|(ms, _)| ms);
+    let command_ms =
+        command_timeout.map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+    let timeout_ms = command_ms.into_iter().chain(per_command_ms).min();
+    let kill_after_ms = shortest_stage
+        .and_then(|(_, call)| call.kill_after_ms)
+        .or_else(|| calls.iter().find_map(|(call, _, _)| call.kill_after_ms));
+    let signal = shortest_stage
+        .and_then(|(_, call)| call.timeout_signal)
+        .or_else(|| calls.iter().find_map(|(call, _, _)| call.timeout_signal));
+    GroupTimeoutPolicy {
+        timeout_ms,
+        kill_after_ms,
+        signal,
+    }
+}
+
+/// Escalate every unreaped group on timeout using the declared signal and
+/// kill-after grace (issue #310). Returns the Unix signal actually sent
+/// (`SIGKILL` if any live group required escalation after grace expired).
+#[cfg(unix)]
+fn escalate_unreaped_for_timeout(
+    children: &Children,
+    policy: GroupTimeoutPolicy,
+    default_grace: std::time::Duration,
+) -> Option<i32> {
+    let first = policy
+        .signal
+        .map_or(libc::SIGTERM, TimeoutSignal::as_libc_signal);
+    let grace = policy
+        .kill_after_ms
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(default_grace);
+    let live: Vec<u32> = children
+        .0
+        .iter()
+        .filter(|child| !child.reaped)
+        .map(|child| child.child.id())
+        .filter(|pid| !group_exited(*pid))
+        .collect();
+    if live.is_empty() {
+        return None;
+    }
+    for pid in &live {
+        signal_group(*pid, first);
+    }
+    if first == libc::SIGKILL {
+        return Some(libc::SIGKILL);
+    }
+    let deadline = if grace.is_zero() {
+        None
+    } else {
+        Instant::now().checked_add(grace)
+    };
+    let Some(deadline) = deadline else {
+        let mut escalated = false;
+        for pid in &live {
+            if !group_exited(*pid) {
+                signal_group(*pid, libc::SIGKILL);
+                escalated = true;
+            }
+        }
+        return Some(if escalated { libc::SIGKILL } else { first });
+    };
+    loop {
+        if live.iter().all(|pid| group_exited(*pid)) {
+            return Some(first);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let mut escalated = false;
+    for pid in &live {
+        if !group_exited(*pid) {
+            signal_group(*pid, libc::SIGKILL);
+            escalated = true;
+        }
+    }
+    Some(if escalated { libc::SIGKILL } else { first })
+}
+
+/// Escalate every unreaped Windows group on timeout (issue #310).
+/// `TimeoutSignal::Kill` skips the polite `CTRL_BREAK_EVENT` and grace wait so
+/// the `Children` drop immediately terminates the job objects. Other signals
+/// map to `CTRL_BREAK_EVENT`, wait up to `kill_after_ms` (or `default_grace`),
+/// and then let the `Children` drop terminate any remaining job objects.
+#[cfg(windows)]
+fn windows_escalate_unreaped_for_timeout(
+    children: &Children,
+    policy: GroupTimeoutPolicy,
+    default_grace: std::time::Duration,
+) -> Option<i32> {
+    if policy.signal == Some(TimeoutSignal::Kill) {
+        return None;
+    }
+    let grace = policy
+        .kill_after_ms
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(default_grace);
+    let live: Vec<u32> = children
+        .0
+        .iter()
+        .filter(|child| !child.reaped && !child_exited(&child.child))
+        .map(|child| child.child.id())
+        .collect();
+    for pid in &live {
+        crate::platform::windows::Job::send_ctrl_break(*pid);
+    }
+    if live.is_empty() || grace.is_zero() {
+        return None;
+    }
+    let Some(deadline) = Instant::now().checked_add(grace) else {
+        return None;
+    };
+    loop {
+        if children
+            .0
+            .iter()
+            .filter(|child| !child.reaped)
+            .all(|child| child_exited(&child.child))
+        {
+            return None;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    None
+}
+
+#[allow(dead_code)]
 pub(super) fn check_native_abort(
     calls: &[(&Invocation, &Manifest, usize)],
     children: &Children,
     observed: &[Option<execution_result::StageResult>],
     signals: &Signals,
+) -> Result<()> {
+    check_native_abort_with_timeout(
+        calls,
+        children,
+        observed,
+        signals,
+        GroupTimeoutPolicy::default(),
+    )
+}
+
+pub(super) fn check_native_abort_with_timeout(
+    calls: &[(&Invocation, &Manifest, usize)],
+    children: &Children,
+    observed: &[Option<execution_result::StageResult>],
+    signals: &Signals,
+    timeout_policy: GroupTimeoutPolicy,
 ) -> Result<()> {
     if signals.is_cancelled() {
         #[cfg(unix)]
@@ -465,18 +638,29 @@ pub(super) fn check_native_abort(
         .is_some_and(|deadline| Instant::now() >= deadline)
     {
         #[cfg(unix)]
-        escalate_unreaped_for_abort(children, signals);
+        let sent_signal =
+            escalate_unreaped_for_timeout(children, timeout_policy, signals.kill_grace);
         #[cfg(windows)]
-        windows_escalate_unreaped_for_abort(children, signals);
-        return Err(native_execution_failure(
+        let sent_signal =
+            windows_escalate_unreaped_for_timeout(children, timeout_policy, signals.kill_grace);
+        let mut failure = native_execution_failure(
             execution_result::ExecutionKind::Timeout,
             "command pipeline timed out; external effects may be incomplete",
             calls,
             children,
             observed,
             signals,
-        )
-        .into());
+        );
+        failure.result.signal = sent_signal;
+        let detail = execution_result::TimeoutDetail {
+            timeout_ms: timeout_policy.timeout_ms,
+            kill_after_ms: timeout_policy.kill_after_ms,
+            timeout_signal: timeout_policy.signal,
+        };
+        if !detail.is_empty() {
+            failure.timeout = Some(detail);
+        }
+        return Err(failure.into());
     }
     Ok(())
 }
@@ -794,6 +978,10 @@ fn execute_group_from(
         signals,
     } = request;
     validate_kill_grace(options.kill_grace)?;
+    let timeout_policy = group_timeout_policy(calls, options.command_timeout);
+    if let Some(kill_after_ms) = timeout_policy.kill_after_ms {
+        validate_kill_grace(std::time::Duration::from_millis(kill_after_ms))?;
+    }
     let mut writer = InputWriter::default();
     // Declared before `children` so reverse drop order kills and reaps every
     // child before clearing its durable checkpoint active-process record.
@@ -937,7 +1125,13 @@ fn execute_group_from(
     // Assigned for each command before its first use, so it needs no initial value.
     let mut terminal_foreground: Option<TerminalForeground>;
     for (index, (call, manifest, line)) in calls.iter().enumerate() {
-        check_native_abort(calls, &children, &observed_stages, signals)?;
+        check_native_abort_with_timeout(
+            calls,
+            &children,
+            &observed_stages,
+            signals,
+            timeout_policy,
+        )?;
         let binary;
         let mut command = if let Some(prepared) = &signals.prepared_job_commands {
             let prepared = prepared
@@ -1067,7 +1261,13 @@ fn execute_group_from(
             }
         };
         command.stdin(stdin);
-        check_native_abort(calls, &children, &observed_stages, signals)?;
+        check_native_abort_with_timeout(
+            calls,
+            &children,
+            &observed_stages,
+            signals,
+            timeout_policy,
+        )?;
         let model_lease = crate::capabilities::begin_model_call(
             &model_budget,
             manifest.binary == "@execute-model",
@@ -1220,8 +1420,14 @@ fn execute_group_from(
     // failure record shows what it printed, as `keep result` would.
     let attach_stdout = sink.is_none() && terminal_io.captures_terminal_stdout();
     loop {
-        check_native_abort(calls, &children, &observed_stages, signals)
-            .map_err(|error| attach_abort_stdout(error, &output))?;
+        check_native_abort_with_timeout(
+            calls,
+            &children,
+            &observed_stages,
+            signals,
+            timeout_policy,
+        )
+        .map_err(|error| attach_abort_stdout(error, &output))?;
         check_terminal_stops(calls, &children, &observed_stages, signals)
             .map_err(|error| attach_abort_stdout(error, &output))?;
         scan_child_statuses(
@@ -1360,15 +1566,27 @@ fn execute_group_from(
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(error).context("reading terminal pipe"),
                 }
-                check_native_abort(calls, &children, &observed_stages, signals)
-                    .map_err(|error| attach_abort_stdout(error, &output))?;
+                check_native_abort_with_timeout(
+                    calls,
+                    &children,
+                    &observed_stages,
+                    signals,
+                    timeout_policy,
+                )
+                .map_err(|error| attach_abort_stdout(error, &output))?;
             }
         }
         if reached_eof && children.0.iter().any(|child| !child.reaped) {
             // stdout EOF can precede child exit. Recheck once before falling
             // back to the short no-descriptor poll for cancellation/deadline.
-            check_native_abort(calls, &children, &observed_stages, signals)
-                .map_err(|error| attach_abort_stdout(error, &output))?;
+            check_native_abort_with_timeout(
+                calls,
+                &children,
+                &observed_stages,
+                signals,
+                timeout_policy,
+            )
+            .map_err(|error| attach_abort_stdout(error, &output))?;
             scan_child_statuses(
                 &mut children,
                 StatusScan {

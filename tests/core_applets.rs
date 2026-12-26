@@ -253,6 +253,8 @@ fn arithmetic_contracts_refine_json_parameters_to_number() {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         let decimal = AstValue::Number(serde_json::Number::from_f64(2.5).unwrap());
         manifest
@@ -292,6 +294,8 @@ fn arithmetic_contracts_refine_json_parameters_to_number() {
         result_binding: None,
         retry: None,
         timeout_ms: None,
+        kill_after_ms: None,
+        timeout_signal: None,
     };
     formatter.validate(&valid).unwrap();
     for invalid in [

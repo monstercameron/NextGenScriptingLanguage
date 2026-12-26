@@ -413,6 +413,10 @@ fn execute_group_from(
         signals,
     } = request;
     validate_kill_grace(options.kill_grace)?;
+    let timeout_policy = spawn::group_timeout_policy(calls, options.command_timeout);
+    if let Some(kill_after_ms) = timeout_policy.kill_after_ms {
+        validate_kill_grace(std::time::Duration::from_millis(kill_after_ms))?;
+    }
     let launch_cwd = cwd;
     let cwd: &Path = cwd;
     let mut children = Children(
@@ -574,7 +578,13 @@ fn execute_group_from(
         // console relay below instead of inherited from a console.
         let mut console_relay = false;
         for (index, (call, manifest, line)) in calls.iter().enumerate() {
-            check_native_abort(calls, &children, &observed_stages, signals)?;
+            spawn::check_native_abort_with_timeout(
+                calls,
+                &children,
+                &observed_stages,
+                signals,
+                timeout_policy,
+            )?;
             let binary;
             let mut command = if let Some(prepared) = &signals.prepared_job_commands {
                 let prepared = prepared.get(index).with_context(|| {
@@ -816,8 +826,14 @@ fn execute_group_from(
         // failure record shows what it printed, as `keep result` would.
         let attach_stdout = sink.is_none() && terminal_io.captures_terminal_stdout();
         loop {
-            check_native_abort(calls, &children, &observed_stages, signals)
-                .map_err(|error| attach_abort_stdout(error, &output))?;
+            spawn::check_native_abort_with_timeout(
+                calls,
+                &children,
+                &observed_stages,
+                signals,
+                timeout_policy,
+            )
+            .map_err(|error| attach_abort_stdout(error, &output))?;
             let stderr_busy = windows_statuses(
                 &mut children,
                 calls,

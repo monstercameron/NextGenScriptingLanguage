@@ -65,6 +65,8 @@ fn graph_replay_requires_a_declared_read_only_contract() {
         result_binding: None,
         retry: None,
         timeout_ms: None,
+        kill_after_ms: None,
+        timeout_signal: None,
     };
     let node = GraphNode::applet("node", call, BTreeMap::new(), BTreeMap::new());
     let plan = GraphPlan::new("test");

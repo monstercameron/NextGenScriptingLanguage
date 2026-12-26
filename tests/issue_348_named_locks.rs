@@ -377,6 +377,8 @@ fn lock_invocation(operation: &str, params: &[(&str, AstValue)]) -> Invocation {
         result_binding: None,
         retry: None,
         timeout_ms: None,
+        kill_after_ms: None,
+        timeout_signal: None,
     }
 }
 

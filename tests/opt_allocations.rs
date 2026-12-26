@@ -175,6 +175,8 @@ fn report_release_allocation_counts() {
         result_binding: None,
         retry: None,
         timeout_ms: None,
+        kill_after_ms: None,
+        timeout_signal: None,
     };
 
     let directory = tempfile::tempdir().unwrap();

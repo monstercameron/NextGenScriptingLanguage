@@ -67,15 +67,15 @@ fn fixture() -> tempfile::TempDir {
         dir.path().join("manifests/cat.json"),
     )
     .unwrap();
-    fs::write(dir.path().join("worker"), "#!/usr/bin/env python3\nimport os, sys, time\nopen('pid', 'w').write(str(os.getpid()))\nopen('effect', 'ab').write(b'started\\n')\nif sys.argv[1] == 'closed':\n os.close(1)\n time.sleep(30)\nelif sys.argv[1] == 'grandchild':\n import subprocess\n child = subprocess.Popen(['sleep', '30'])\n open('grandchild_pid', 'w').write(str(child.pid))\n time.sleep(30)\nelse:\n while True:\n  os.write(1, b'x' * 1000)\n  time.sleep(.01)\n").unwrap();
+    fs::write(dir.path().join("manifests/worker"), "#!/usr/bin/env python3\nimport os, sys, time\nopen('pid', 'w').write(str(os.getpid()))\nopen('effect', 'ab').write(b'started\\n')\nif sys.argv[1] == 'closed':\n os.close(1)\n time.sleep(30)\nelif sys.argv[1] == 'grandchild':\n import subprocess\n child = subprocess.Popen(['sleep', '30'])\n open('grandchild_pid', 'w').write(str(child.pid))\n time.sleep(30)\nelse:\n while True:\n  os.write(1, b'x' * 1000)\n  time.sleep(.01)\n").unwrap();
     #[cfg(unix)]
-    fs::set_permissions(dir.path().join("worker"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(dir.path().join("manifests/worker"), fs::Permissions::from_mode(0o700)).unwrap();
     // The worker runs through the pinned interpreter on Windows; direct
     // execution with a shebang needs an executable bit it cannot provide.
     let manifest = if cfg!(windows) {
         let script = dir
             .path()
-            .join("worker")
+            .join("manifests/worker")
             .to_string_lossy()
             .replace('\\', "/");
         serde_json::json!({
@@ -319,6 +319,7 @@ fn per_command_timeout_is_retried_only_with_the_opt_in() {
     assert_eq!(observed_effect(dir.path()).unwrap(), b"started\n");
 
     // With the opt-in the timeout runs again, then exhausts.
+    let dir = fixture();
     fs::write(
         dir.path().join("case.program"),
         "run worker with mode \"closed\" and timeout 1 seconds and retry up to 1 times even if uncertain\n",

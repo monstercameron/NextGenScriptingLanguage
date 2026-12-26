@@ -141,6 +141,10 @@ struct Row {
     /// The declared `and timeout` bound in milliseconds, shown on the
     /// command it applies to. `None` renders as JSON null.
     timeout_ms: Option<u64>,
+    /// Optional escalation grace after `timeout_ms` before `SIGKILL`.
+    kill_after_ms: Option<u64>,
+    /// Optional initial timeout signal name (`TERM`, `INT`, `HUP`, `KILL`).
+    timeout_signal: Option<&'static str>,
     program_stdout: Option<&'static str>,
     binding: Option<String>,
     status_binding: Option<String>,
@@ -242,6 +246,12 @@ impl Row {
         }
         if let Some(audit) = &self.elevated_audit {
             row["elevated_audit"] = audit.clone();
+        }
+        if let Some(kill_after_ms) = self.kill_after_ms {
+            row["kill_after_ms"] = json!(kill_after_ms);
+        }
+        if let Some(timeout_signal) = self.timeout_signal {
+            row["timeout_signal"] = json!(timeout_signal);
         }
         if let Some(condition) = &self.condition {
             row["condition"] = condition.clone();
@@ -1964,6 +1974,8 @@ impl Walker<'_> {
         // A declared retry is shown whether or not the command resolves. `idempotent`
         // reflects the manifest-level retry-safety rule used for replay.
         row.timeout_ms = call.timeout_ms;
+        row.kill_after_ms = call.kill_after_ms;
+        row.timeout_signal = call.timeout_signal.map(crate::ast::TimeoutSignal::as_str);
         row.retry = call.retry.map(|policy| {
             let idempotent = !call.direct
                 && self

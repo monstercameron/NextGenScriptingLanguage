@@ -52,6 +52,63 @@ pub struct Invocation {
     /// The smaller of this bound and `--command-timeout-ms` wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// `and [then] kill after DURATION`: grace period after the initial timeout
+    /// signal before escalating to `SIGKILL` (or job termination on Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_after_ms: Option<u64>,
+    /// `with signal NAME`: signal sent first when `and timeout` expires
+    /// (`TERM`, `INT`, `HUP`, or `KILL`). Defaults to `TERM`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_signal: Option<TimeoutSignal>,
+}
+
+/// Signal sent first when a per-command `and timeout` expires (issue #310).
+/// Accepted names are `TERM`, `INT`, `HUP`, and `KILL` (with optional `SIG`
+/// prefix, ASCII case-insensitive when parsed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum TimeoutSignal {
+    Term,
+    Int,
+    Hup,
+    Kill,
+}
+
+impl TimeoutSignal {
+    /// Parse a signal name (`TERM`, `INT`, `HUP`, `KILL`, with optional `SIG`
+    /// prefix, ASCII case-insensitive).
+    pub fn parse(name: &str) -> Option<Self> {
+        let normalized = name.to_ascii_uppercase();
+        let stripped = normalized.strip_prefix("SIG").unwrap_or(&normalized);
+        match stripped {
+            "TERM" => Some(Self::Term),
+            "INT" => Some(Self::Int),
+            "HUP" => Some(Self::Hup),
+            "KILL" => Some(Self::Kill),
+            _ => None,
+        }
+    }
+
+    /// Canonical short uppercase signal name (e.g. `"TERM"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Term => "TERM",
+            Self::Int => "INT",
+            Self::Hup => "HUP",
+            Self::Kill => "KILL",
+        }
+    }
+
+    /// Unix signal number corresponding to this choice.
+    #[cfg(unix)]
+    pub const fn as_libc_signal(self) -> libc::c_int {
+        match self {
+            Self::Term => libc::SIGTERM,
+            Self::Int => libc::SIGINT,
+            Self::Hup => libc::SIGHUP,
+            Self::Kill => libc::SIGKILL,
+        }
+    }
 }
 
 /// A declared retry for one command. Retries happen only for outcomes the

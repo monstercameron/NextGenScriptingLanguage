@@ -6094,6 +6094,8 @@ mod tests {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         }
     }
 
@@ -6551,6 +6553,8 @@ mod tests {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         let bytes = BTreeMap::from([("raw".into(), InputType::Bytes)]);
         let error = manifest
@@ -6653,6 +6657,8 @@ mod tests {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         assert!(manifest.validate(&invocation).is_ok());
         for value in ["", " \t\n", "\u{0085}"] {
@@ -6776,6 +6782,8 @@ mod tests {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         let bytes = BTreeMap::from([("raw".into(), InputType::Bytes)]);
         assert!(manifest
@@ -7223,6 +7231,8 @@ mod tests {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         assert!(manifest.validate(&invocation).is_ok());
         let values = BTreeMap::from([
@@ -7283,6 +7293,8 @@ mod tests {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         assert!(manifest.validate(&missing).is_err());
         let wrong = Invocation {
@@ -7297,6 +7309,8 @@ mod tests {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         assert!(manifest.validate(&wrong).is_err());
     }
@@ -7329,6 +7343,8 @@ mod tests {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         assert!(manifest.validate(&invocation).is_ok());
         assert!(manifest
@@ -7370,6 +7386,8 @@ mod tests {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
 
         assert!(manifest
@@ -7607,6 +7625,8 @@ mod tests {
                 result_binding: None,
                 retry: None,
                 timeout_ms: None,
+                kill_after_ms: None,
+                timeout_signal: None,
             };
             assert!(manifest.validate(&invocation).is_err());
             assert!(manifest
@@ -8031,6 +8051,8 @@ mod first_token_rule_tests {
                 result_binding: None,
                 retry: None,
                 timeout_ms: None,
+                kill_after_ms: None,
+                timeout_signal: None,
             })
         };
         for valid in ["0", "0644", "7777"] {
@@ -8082,6 +8104,8 @@ mod first_token_rule_tests {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         assert!(mode.validate(&dynamic_mode).is_ok());
         let dynamic_hex = Invocation {
@@ -8099,6 +8123,8 @@ mod first_token_rule_tests {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         assert!(hex.validate(&dynamic_hex).is_ok());
     }

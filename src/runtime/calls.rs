@@ -273,6 +273,8 @@ pub(super) fn preflight(
                 result_binding: call.result_binding.clone(),
                 retry: None,
                 timeout_ms: None,
+                kill_after_ms: None,
+                timeout_signal: None,
             })
         } else {
             Cow::Borrowed(call)
@@ -731,6 +733,8 @@ mod tests {
                     result_binding: call.result_binding.clone(),
                     retry: None,
                     timeout_ms: None,
+                    kill_after_ms: None,
+                    timeout_signal: None,
                 })
             } else {
                 Cow::Borrowed(call)

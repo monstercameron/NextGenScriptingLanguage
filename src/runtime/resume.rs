@@ -1529,6 +1529,8 @@ mod tests {
             result_binding: None,
             retry: None,
             timeout_ms: None,
+            kill_after_ms: None,
+            timeout_signal: None,
         };
         let program = Program {
             definitions: Default::default(),

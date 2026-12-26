@@ -4042,6 +4042,8 @@ fn invoke_for_graph(
         result_binding: None,
         retry: None,
         timeout_ms: None,
+        kill_after_ms: None,
+        timeout_signal: None,
     };
     let session = match context.module_session {
         Some(session) => Arc::clone(session),

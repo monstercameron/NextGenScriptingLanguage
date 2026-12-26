@@ -1,7 +1,7 @@
 use crate::ast::{
     Condition, ConditionOperator, Connection, InputDeclaration, InputSource, InputType, Invocation,
     ListenSource, LoopKind, OutputDeclaration, OutputType, Program, RedirectTarget, RetryPolicy,
-    Step, StepKind, Trigger, Value,
+    Step, StepKind, TimeoutSignal, Trigger, Value,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use std::borrow::Cow;
@@ -2621,6 +2621,8 @@ pub(crate) fn parse_line(tokens: &[Token<'_>]) -> Result<StepKind> {
                 result_binding: None,
                 retry: None,
                 timeout_ms: None,
+                kill_after_ms: None,
+                timeout_signal: None,
             },
             connection: Connection::Then,
         });
@@ -2655,6 +2657,8 @@ pub(crate) fn parse_line(tokens: &[Token<'_>]) -> Result<StepKind> {
                 result_binding: None,
                 retry: None,
                 timeout_ms: None,
+                kill_after_ms: None,
+                timeout_signal: None,
             },
             connection: Connection::Then,
         });
@@ -3843,11 +3847,15 @@ fn parse_invocation_with_layout(
     } else {
         false
     };
-    let timeout_ms = if is_timeout_suffix(tokens, cursor) {
+    let timeout = if is_timeout_suffix(tokens, cursor) {
         cursor += 2;
         Some(parse_timeout_suffix(tokens, &mut cursor)?)
     } else {
         None
+    };
+    let (timeout_ms, kill_after_ms, timeout_signal) = match timeout {
+        Some((ms, kill_after, signal)) => (Some(ms), kill_after, signal),
+        None => (None, None, None),
     };
     let status_binding = if is_status_suffix(tokens, cursor) {
         if !word_is(tokens.get(cursor + 2), "status") || !word_is(tokens.get(cursor + 3), "as") {
@@ -3929,6 +3937,8 @@ fn parse_invocation_with_layout(
             result_binding,
             retry,
             timeout_ms,
+            kill_after_ms,
+            timeout_signal,
         },
         connection,
     })
@@ -4135,9 +4145,31 @@ fn is_timeout_suffix(tokens: &[Token<'_>], cursor: usize) -> bool {
     word_is(tokens.get(cursor), "and") && word_is(tokens.get(cursor + 1), "timeout")
 }
 
-/// Length of a syntactically valid `and timeout AMOUNT UNIT` suffix starting
-/// at `cursor` (`and` included), or `None` when the words do not form a valid
-/// timeout suffix. Reuses the duration units of `with backoff`.
+fn is_kill_after_clause(tokens: &[Token<'_>], cursor: usize) -> Option<usize> {
+    if word_is(tokens.get(cursor), "and")
+        && word_is(tokens.get(cursor + 1), "then")
+        && word_is(tokens.get(cursor + 2), "kill")
+        && word_is(tokens.get(cursor + 3), "after")
+    {
+        Some(4)
+    } else if word_is(tokens.get(cursor), "and")
+        && word_is(tokens.get(cursor + 1), "kill")
+        && word_is(tokens.get(cursor + 2), "after")
+    {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+fn is_timeout_signal_clause(tokens: &[Token<'_>], cursor: usize) -> bool {
+    word_is(tokens.get(cursor), "with") && word_is(tokens.get(cursor + 1), "signal")
+}
+
+/// Length of a syntactically valid `and timeout AMOUNT UNIT [and [then] kill
+/// after AMOUNT UNIT] [with signal NAME]` suffix starting at `cursor` (`and`
+/// included), or `None` when the words do not form a valid timeout suffix.
+/// Reuses the duration units of `with backoff`.
 fn timeout_suffix_len(tokens: &[Token<'_>], cursor: usize) -> Option<usize> {
     if !is_timeout_suffix(tokens, cursor) {
         return None;
@@ -4155,35 +4187,110 @@ fn timeout_suffix_len(tokens: &[Token<'_>], cursor: usize) -> Option<usize> {
     if delay == 0 {
         return None;
     }
-    Some(4)
+    let mut len = 4;
+    let mut saw_kill_after = false;
+    let mut saw_signal = false;
+    loop {
+        if let Some(prefix_len) = is_kill_after_clause(tokens, cursor + len) {
+            if saw_kill_after {
+                return None;
+            }
+            let grace_amount = match tokens.get(cursor + len + prefix_len) {
+                Some(Token::Word(amount)) => amount.parse::<u64>().ok()?,
+                _ => return None,
+            };
+            let grace_unit = match tokens.get(cursor + len + prefix_len + 1) {
+                Some(Token::Word(unit)) => *unit,
+                _ => return None,
+            };
+            let grace_factor = duration_unit_ms(grace_unit)?;
+            let grace = grace_amount.checked_mul(grace_factor)?;
+            if grace == 0 {
+                return None;
+            }
+            saw_kill_after = true;
+            len += prefix_len + 2;
+        } else if is_timeout_signal_clause(tokens, cursor + len) {
+            if saw_signal {
+                return None;
+            }
+            let name = match tokens.get(cursor + len + 2) {
+                Some(Token::Word(name)) => *name,
+                _ => return None,
+            };
+            TimeoutSignal::parse(name)?;
+            saw_signal = true;
+            len += 3;
+        } else {
+            break;
+        }
+    }
+    Some(len)
 }
 
-/// The words after `and timeout`: `AMOUNT UNIT` with the duration units of
-/// `with backoff` (milliseconds, seconds, minutes, or hours).
-fn parse_timeout_suffix(tokens: &[Token<'_>], cursor: &mut usize) -> Result<u64> {
+/// The words after `and timeout`: `AMOUNT UNIT`, optionally followed in either
+/// order by `and [then] kill after AMOUNT UNIT` and `with signal NAME`.
+fn parse_timeout_duration(tokens: &[Token<'_>], cursor: &mut usize, label: &str) -> Result<u64> {
     let amount = match tokens.get(*cursor) {
         Some(Token::Word(amount)) => amount.parse::<u64>().ok(),
         _ => None,
     }
-    .context("timeout must be a whole number of a time unit")?;
+    .with_context(|| format!("{label} must be a whole number of a time unit"))?;
     let unit = match tokens.get(*cursor + 1) {
         Some(Token::Word(unit)) => *unit,
-        _ => bail!("expected a timeout unit: milliseconds, seconds, minutes, or hours"),
+        _ => bail!("expected a {label} unit: milliseconds, seconds, minutes, or hours"),
     };
     let factor =
-        duration_unit_ms(unit).with_context(|| format!("unsupported timeout unit `{unit}`"))?;
-    let delay = amount.checked_mul(factor).context("timeout is too large")?;
+        duration_unit_ms(unit).with_context(|| format!("unsupported {label} unit `{unit}`"))?;
+    let delay = amount
+        .checked_mul(factor)
+        .with_context(|| format!("{label} is too large"))?;
     if delay == 0 {
-        bail!("timeout must be greater than zero");
+        bail!("{label} must be greater than zero");
     }
     *cursor += 2;
     Ok(delay)
 }
 
+fn parse_timeout_suffix(
+    tokens: &[Token<'_>],
+    cursor: &mut usize,
+) -> Result<(u64, Option<u64>, Option<TimeoutSignal>)> {
+    let timeout_ms = parse_timeout_duration(tokens, cursor, "timeout")?;
+    let mut kill_after_ms = None;
+    let mut signal = None;
+    loop {
+        if let Some(prefix_len) = is_kill_after_clause(tokens, *cursor) {
+            if kill_after_ms.is_some() {
+                bail!("duplicate `kill after` clause on `and timeout`");
+            }
+            *cursor += prefix_len;
+            kill_after_ms = Some(parse_timeout_duration(tokens, cursor, "kill after")?);
+        } else if is_timeout_signal_clause(tokens, *cursor) {
+            if signal.is_some() {
+                bail!("duplicate `with signal` clause on `and timeout`");
+            }
+            *cursor += 2;
+            let name = match tokens.get(*cursor) {
+                Some(Token::Word(name)) => *name,
+                _ => bail!("expected a timeout signal name: TERM, INT, HUP, or KILL"),
+            };
+            let parsed = TimeoutSignal::parse(name).with_context(|| {
+                format!("unsupported timeout signal `{name}`; expected TERM, INT, HUP, or KILL")
+            })?;
+            *cursor += 1;
+            signal = Some(parsed);
+        } else {
+            break;
+        }
+    }
+    Ok((timeout_ms, kill_after_ms, signal))
+}
+
 /// Refuse `and timeout` where the command's invocation runs without a native
 /// pipeline group to bound, so a declared bound is never silently ignored.
 pub(crate) fn forbid_timeout(call: &Invocation, context: &str) -> Result<()> {
-    if call.timeout_ms.is_some() {
+    if call.timeout_ms.is_some() || call.kill_after_ms.is_some() || call.timeout_signal.is_some() {
         bail!("{context} cannot use `and timeout`");
     }
     Ok(())
@@ -5444,7 +5551,95 @@ mod tests {
             panic!("expected an invocation");
         };
         assert_eq!(call.timeout_ms, Some(1_000));
+        assert_eq!(call.kill_after_ms, None);
+        assert_eq!(call.timeout_signal, None);
         assert_eq!(call.status_binding.as_deref(), Some("st"));
+    }
+
+    #[test]
+    fn per_command_timeout_parses_kill_after_and_signal_in_either_order() {
+        for (source, expected_ms, expected_grace, expected_signal) in [
+            (
+                "run \"sleep\" with arguments [5] and timeout 2 seconds and kill after 500 milliseconds\n",
+                2_000,
+                Some(500),
+                None,
+            ),
+            (
+                "run \"sleep\" with arguments [5] and timeout 2 seconds and then kill after 1 second\n",
+                2_000,
+                Some(1_000),
+                None,
+            ),
+            (
+                "run \"sleep\" with arguments [5] and timeout 2 seconds with signal INT\n",
+                2_000,
+                None,
+                Some(TimeoutSignal::Int),
+            ),
+            (
+                "run \"sleep\" with arguments [5] and timeout 2 seconds with signal sighup and kill after 300 milliseconds\n",
+                2_000,
+                Some(300),
+                Some(TimeoutSignal::Hup),
+            ),
+            (
+                "run \"sleep\" with arguments [5] and timeout 1 seconds and then kill after 200 milliseconds with signal KILL and keep status as st\n",
+                1_000,
+                Some(200),
+                Some(TimeoutSignal::Kill),
+            ),
+        ] {
+            let program = parse(source).unwrap();
+            let StepKind::Invoke { call, .. } = &program.steps[0].kind else {
+                panic!("expected an invocation for {source}");
+            };
+            assert_eq!(call.timeout_ms, Some(expected_ms), "{source}");
+            assert_eq!(call.kill_after_ms, expected_grace, "{source}");
+            assert_eq!(call.timeout_signal, expected_signal, "{source}");
+        }
+    }
+
+    #[test]
+    fn per_command_timeout_rejects_bad_kill_after_and_signal_clauses() {
+        for (source, expected) in [
+            (
+                "run \"x\" and timeout 1 seconds and kill after 0 milliseconds\n",
+                "greater than zero",
+            ),
+            (
+                "run \"x\" and timeout 1 seconds and kill after fast seconds\n",
+                "whole number",
+            ),
+            (
+                "run \"x\" and timeout 1 seconds and kill after 1\n",
+                "expected a kill after unit",
+            ),
+            (
+                "run \"x\" and timeout 1 seconds and kill after 1 epochs\n",
+                "unsupported kill after unit",
+            ),
+            (
+                "run \"x\" and timeout 1 seconds with signal\n",
+                "expected a timeout signal name",
+            ),
+            (
+                "run \"x\" and timeout 1 seconds with signal USR1\n",
+                "unsupported timeout signal",
+            ),
+            (
+                "run \"x\" and timeout 1 seconds and kill after 1 seconds and kill after 2 seconds\n",
+                "duplicate `kill after`",
+            ),
+            (
+                "run \"x\" and timeout 1 seconds with signal TERM with signal INT\n",
+                "duplicate `with signal`",
+            ),
+        ] {
+            let error = parse(source).expect_err(source);
+            let message = format!("{error:#}");
+            assert!(message.contains(expected), "{source}: {message}");
+        }
     }
 
     #[test]

@@ -1001,4 +1001,81 @@ mod tests {
         assert!(!text.contains("5ec2e7aa"), "{text}");
         assert!(!text.contains("c0ffee11"), "{text}");
     }
+
+    #[test]
+    fn timeout_fields_change_fingerprint_and_report_step_diff() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory
+            .path()
+            .join(if cfg!(windows) { "tool.exe" } else { "tool" });
+        fs::write(&executable, b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let resolved_path = fs::canonicalize(&executable).unwrap();
+        let declarations = [];
+        let inputs = BTreeMap::new();
+        let context = RunSettings {
+            declarations: &declarations,
+            inputs: &inputs,
+            cwd: directory.path(),
+            capability_policy: None,
+            data_flow_policy: None,
+            manifest_dir: None,
+            manifest_catalog: None,
+            max_loop_iterations: crate::runtime::DEFAULT_MAX_LOOP_ITERATIONS,
+            loop_budget_scope: crate::runtime::LoopBudgetScope::PerLoop,
+        };
+        let make_plan = |timeout_ms: u64, kill_after_ms: Option<u64>, signal: Option<&str>| {
+            let mut row = json!({
+                "id": "s1",
+                "line": 1,
+                "binary": executable.to_string_lossy(),
+                "process": true,
+                "argv": ["5"],
+                "resolved_path": resolved_path,
+                "effective_path_hmac_sha256": "a",
+                "timeout_ms": timeout_ms,
+            });
+            if let Some(kill_after_ms) = kill_after_ms {
+                row["kill_after_ms"] = json!(kill_after_ms);
+            }
+            if let Some(signal) = signal {
+                row["timeout_signal"] = json!(signal);
+            }
+            json!({ "steps": [row] })
+        };
+        let base_plan = make_plan(1000, None, None);
+        let (base_fp, base_settings) = fingerprint(&base_plan, &context).unwrap();
+        let base_report = super::report("plan.program", &base_fp, base_plan, base_settings);
+
+        let longer_plan = make_plan(2000, None, None);
+        let (longer_fp, longer_settings) = fingerprint(&longer_plan, &context).unwrap();
+        let longer_report = super::report("plan.program", &longer_fp, longer_plan, longer_settings);
+        assert_ne!(base_fp, longer_fp);
+        assert_eq!(
+            describe_changes(&diff_reports(&base_report, &longer_report)),
+            vec!["step s1: timeout_ms changed".to_owned()]
+        );
+
+        let grace_plan = make_plan(1000, Some(250), None);
+        let (grace_fp, grace_settings) = fingerprint(&grace_plan, &context).unwrap();
+        let grace_report = super::report("plan.program", &grace_fp, grace_plan, grace_settings);
+        assert_ne!(base_fp, grace_fp);
+        assert_eq!(
+            describe_changes(&diff_reports(&base_report, &grace_report)),
+            vec!["step s1: kill_after_ms changed".to_owned()]
+        );
+
+        let signal_plan = make_plan(1000, Some(250), Some("INT"));
+        let (signal_fp, signal_settings) = fingerprint(&signal_plan, &context).unwrap();
+        let signal_report = super::report("plan.program", &signal_fp, signal_plan, signal_settings);
+        assert_ne!(grace_fp, signal_fp);
+        assert_eq!(
+            describe_changes(&diff_reports(&grace_report, &signal_report)),
+            vec!["step s1: timeout_signal changed".to_owned()]
+        );
+    }
 }

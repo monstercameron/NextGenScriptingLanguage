@@ -292,6 +292,10 @@ struct RecorderState {
     /// Lineage digest of the checkpoint this run executes under, if any. Set once the
     /// journal is open; a run without a checkpoint never sets it.
     checkpoint: Option<String>,
+    /// Pinned (and redacted) path to the checkpoint directory for this run, if any.
+    checkpoint_directory: Option<String>,
+    /// Whether this record was created by resuming an existing checkpoint.
+    resumed_from_checkpoint: Option<bool>,
     steps: usize,
     blob_bytes: usize,
     truncated: bool,
@@ -1345,6 +1349,8 @@ impl Recorder {
                 loop_limit: None,
                 loop_scope: None,
                 checkpoint: None,
+                checkpoint_directory: None,
+                resumed_from_checkpoint: None,
                 steps: 0,
                 blob_bytes: 0,
                 truncated: false,
@@ -1383,6 +1389,26 @@ impl Recorder {
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.checkpoint = Some(digest.to_owned());
+        self.write_run_document_locked(&mut state, false, None)
+    }
+
+    /// Record the pinned path of the checkpoint directory this run executes
+    /// under (#544). Redacted before storage; omitted when unset so records
+    /// without checkpoint metadata keep their exact schema shape.
+    pub fn set_checkpoint_directory(&self, directory: &Path) -> Result<()> {
+        let pinned = pin_working_directory(directory);
+        let redacted = self.redactor.redact_text(&pinned);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.checkpoint_directory = Some(redacted);
+        self.write_run_document_locked(&mut state, false, None)
+    }
+
+    /// Mark whether this record resumes an existing checkpoint (#544). Only
+    /// written when `true`, so initial and non-checkpointed records keep their
+    /// exact schema shape.
+    pub fn set_resumed_from_checkpoint(&self, resumed: bool) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.resumed_from_checkpoint = resumed.then_some(true);
         self.write_run_document_locked(&mut state, false, None)
     }
 
@@ -1506,6 +1532,12 @@ impl Recorder {
         // Present only for a checkpointed run, so every other record keeps its exact bytes.
         if let Some(digest) = &state.checkpoint {
             document["checkpoint"] = json!(digest);
+        }
+        if let Some(directory) = &state.checkpoint_directory {
+            document["checkpoint_directory"] = json!(directory);
+        }
+        if state.resumed_from_checkpoint == Some(true) {
+            document["resumed_from_checkpoint"] = json!(true);
         }
         // Seal the whole record after every other field is set: the seal
         // covers the run document itself plus the recorded program copy, the
@@ -2171,6 +2203,20 @@ impl StoredRecord {
         self.trace_events_of_kind(RESOLUTION_EVENT)
     }
 
+    /// Read the `checkpoint_reused` events in the trace, in order, as written
+    /// (#544). They are not steps: they never count toward `steps` or the
+    /// step-count checks.
+    pub fn checkpoint_reused_events(&self) -> Result<Vec<Json>> {
+        self.trace_events_of_kind(CHECKPOINT_REUSED_EVENT)
+    }
+
+    /// Read the `control_session` events in the trace, in order, as written
+    /// (#544). They are not steps: they never count toward `steps` or the
+    /// step-count checks.
+    pub fn control_session_events(&self) -> Result<Vec<Json>> {
+        self.trace_events_of_kind(CONTROL_SESSION_EVENT)
+    }
+
     fn trace_events_of_kind(&self, kind: &str) -> Result<Vec<Json>> {
         #[cfg(unix)]
         let trace_bytes = read_regular_no_follow_at(&self._directory_handle, TRACE_FILE)
@@ -2700,7 +2746,19 @@ pub fn show_run_with_key(directory: &Path, as_json: bool, seal_key: SealKey<'_>)
         .get("checkpoint")
         .and_then(Json::as_str)
         .map(str::to_owned);
+    let checkpoint_directory = record
+        .run
+        .get("checkpoint_directory")
+        .and_then(Json::as_str)
+        .map(str::to_owned);
+    let resumed_from_checkpoint = record
+        .run
+        .get("resumed_from_checkpoint")
+        .and_then(Json::as_bool)
+        .filter(|resumed| *resumed);
     let resolutions = record.resolution_events()?;
+    let checkpoint_reused = record.checkpoint_reused_events()?;
+    let control_sessions = record.control_session_events()?;
     if as_json {
         let mut document = json!({
             "protocol": "execute.show-run/1",
@@ -2733,10 +2791,22 @@ pub fn show_run_with_key(directory: &Path, as_json: bool, seal_key: SealKey<'_>)
         if let Some(digest) = &checkpoint {
             document["checkpoint"] = json!(digest);
         }
+        if let Some(dir) = &checkpoint_directory {
+            document["checkpoint_directory"] = json!(dir);
+        }
+        if resumed_from_checkpoint == Some(true) {
+            document["resumed_from_checkpoint"] = json!(true);
+        }
         // Omit `resolutions` when empty so records without resolutions keep
         // conforming to `docs/schemas/show-run.v1.schema.json`.
         if !resolutions.is_empty() {
             document["resolutions"] = Json::Array(resolutions);
+        }
+        if !checkpoint_reused.is_empty() {
+            document["checkpoint_reused"] = Json::Array(checkpoint_reused);
+        }
+        if !control_sessions.is_empty() {
+            document["control_sessions"] = Json::Array(control_sessions);
         }
         return Ok(
             crate::terminal_text::escape_json_for_terminal(&serde_json::to_string_pretty(
@@ -2752,6 +2822,15 @@ pub fn show_run_with_key(directory: &Path, as_json: bool, seal_key: SealKey<'_>)
     ));
     if let Some(digest) = &checkpoint {
         text.push_str(&format!("checkpoint lineage: {digest}\n"));
+    }
+    if let Some(dir) = &checkpoint_directory {
+        text.push_str(&format!(
+            "checkpoint directory: {}\n",
+            crate::terminal_text::escape_terminal_field(dir)
+        ));
+    }
+    if resumed_from_checkpoint == Some(true) {
+        text.push_str("resumed from checkpoint: true\n");
     }
     // The record seal covers the run document, the recorded program copy,
     // the trace and every kept blob; the audit seal covers policy
@@ -2784,6 +2863,8 @@ pub fn show_run_with_key(directory: &Path, as_json: bool, seal_key: SealKey<'_>)
     }
     text.push_str(&model_decisions_text(&record.model_decisions));
     text.push_str(&resolutions_text(&resolutions));
+    text.push_str(&checkpoint_reused_text(&checkpoint_reused));
+    text.push_str(&control_sessions_text(&control_sessions));
     text.push_str(&policy_summary_text(&record.run));
     // The record warning comes first: it qualifies the whole record,
     // including the audit below it.
@@ -3189,6 +3270,13 @@ pub const LOG_EVENT: &str = "log";
 /// The trace event kind an operator checkpoint resolution is written under
 /// (#536). Readers that count steps skip it, and `show-run` lists it.
 pub const RESOLUTION_EVENT: &str = "resolution";
+/// The trace event kind a skipped/reused checkpoint node is written under
+/// (#544). Readers that count steps skip it, and `show-run` lists it.
+pub const CHECKPOINT_REUSED_EVENT: &str = "checkpoint_reused";
+/// The trace event kind a live-control session attach/lifecycle note is
+/// written under (#544). Readers that count steps skip it, and `show-run`
+/// lists it.
+pub const CONTROL_SESSION_EVENT: &str = "control_session";
 /// Domain string for the model request hash. Changing it retires old hashes.
 const MODEL_REQUEST_DOMAIN: &str = "execute.model-request/1";
 /// Longest returned model id a decision event keeps.
@@ -3497,7 +3585,47 @@ impl Recorder {
                 redacted[field] = Json::String(self.redactor.redact_text(text));
             }
         }
-        let mut line = serde_json::to_vec(&redacted)?;
+        self.append_trace_event_locked(&mut state, &redacted)
+    }
+
+    /// Append one structured `checkpoint_reused` event to the trace (#544). It
+    /// is not a step: it never moves the step count, and the record seal covers
+    /// its bytes with the rest of the trace. `fingerprint` and `step_id` go
+    /// through the secret redactor before they are written.
+    pub fn record_checkpoint_reused(&self, event: &Json) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if event.get("event").and_then(Json::as_str) != Some(CHECKPOINT_REUSED_EVENT) {
+            bail!("only a checkpoint_reused event can be recorded as one");
+        }
+        let mut redacted = event.clone();
+        for field in ["fingerprint", "step_id"] {
+            if let Some(text) = event.get(field).and_then(Json::as_str) {
+                redacted[field] = Json::String(self.redactor.redact_text(text));
+            }
+        }
+        self.append_trace_event_locked(&mut state, &redacted)
+    }
+
+    /// Append one structured `control_session` event to the trace (#544). It is
+    /// not a step: it never moves the step count, and the record seal covers
+    /// its bytes with the rest of the trace. `socket` and `detail` go through
+    /// the secret redactor before they are written.
+    pub fn record_control_session(&self, event: &Json) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if event.get("event").and_then(Json::as_str) != Some(CONTROL_SESSION_EVENT) {
+            bail!("only a control_session event can be recorded as one");
+        }
+        let mut redacted = event.clone();
+        for field in ["socket", "detail"] {
+            if let Some(text) = event.get(field).and_then(Json::as_str) {
+                redacted[field] = Json::String(self.redactor.redact_text(text));
+            }
+        }
+        self.append_trace_event_locked(&mut state, &redacted)
+    }
+
+    fn append_trace_event_locked(&self, state: &mut RecorderState, event: &Json) -> Result<()> {
+        let mut line = serde_json::to_vec(event)?;
         line.push(b'\n');
         if state.trace_truncated || state.trace_bytes.saturating_add(line.len()) > MAX_TRACE_BYTES {
             state.trace_truncated = true;
@@ -3527,6 +3655,18 @@ impl Recorder {
             self.record_resolution(&event)?;
         }
         Ok(records.len())
+    }
+
+    /// Read already-committed nodes from a checkpoint directory and append one
+    /// `checkpoint_reused` event per node to the trace (#544). Call before a
+    /// resumed run starts executing so the trace captures the exact prefix
+    /// reused from the checkpoint journal. Returns the number of events written.
+    pub fn record_checkpoint_reused_nodes(&self, checkpoint_dir: &Path) -> Result<usize> {
+        let nodes = read_checkpoint_completed_nodes(checkpoint_dir)?;
+        for node in &nodes {
+            self.record_checkpoint_reused(node)?;
+        }
+        Ok(nodes.len())
     }
 }
 
@@ -3565,6 +3705,179 @@ pub fn resolution_event(
         event["element"] = json!(index);
     }
     Ok(event)
+}
+
+/// Build a structured `checkpoint_reused` trace event (#544) for one node
+/// already committed in the checkpoint journal and skipped/reused on resume.
+/// Callers pass the result to [`Recorder::record_checkpoint_reused`], which
+/// redacts `fingerprint` and `step_id` before writing to `trace.jsonl`.
+pub fn checkpoint_reused_event(
+    fingerprint: &str,
+    start: usize,
+    end: usize,
+    step_id: Option<&str>,
+    line: Option<usize>,
+) -> Result<Json> {
+    if fingerprint.is_empty() {
+        bail!("checkpoint_reused event requires a non-empty fingerprint");
+    }
+    if start >= end {
+        bail!("checkpoint_reused event requires start < end (got {start}..{end})");
+    }
+    let mut event = json!({
+        "event": CHECKPOINT_REUSED_EVENT,
+        "fingerprint": fingerprint,
+        "start": start,
+        "end": end,
+    });
+    if let Some(step_id) = step_id {
+        event["step_id"] = json!(step_id);
+    }
+    if let Some(line) = line {
+        event["line"] = json!(line);
+    }
+    Ok(event)
+}
+
+/// Build a structured `control_session` trace event (#544) describing a
+/// live-control session attached to a recorded run. Callers pass the result to
+/// [`Recorder::record_control_session`], which redacts `socket` and `detail`
+/// before writing to `trace.jsonl`.
+pub fn control_session_event(
+    phase: &str,
+    socket: Option<&str>,
+    breakpoints: &[usize],
+    detail: Option<&str>,
+) -> Result<Json> {
+    if !matches!(
+        phase,
+        "attached" | "configured" | "paused" | "stepped" | "resumed" | "detached"
+    ) {
+        bail!("invalid control_session event phase {phase:?}");
+    }
+    let mut event = json!({
+        "event": CONTROL_SESSION_EVENT,
+        "phase": phase,
+        "breakpoints": breakpoints,
+    });
+    if let Some(socket) = socket {
+        event["socket"] = json!(socket);
+    }
+    if let Some(detail) = detail {
+        event["detail"] = json!(detail);
+    }
+    Ok(event)
+}
+
+/// Read completed nodes from a checkpoint directory's `journal.json` (inline
+/// legacy arrays or v3+ `completed.jsonl` log) and convert each node into a
+/// `checkpoint_reused` trace event (#544).
+fn read_checkpoint_completed_nodes(checkpoint_dir: &Path) -> Result<Vec<Json>> {
+    #[cfg(unix)]
+    let (journal_bytes, pinned_dir) = {
+        let dir = crate::runtime::checkpoint::open_pinned_directory(checkpoint_dir).with_context(
+            || format!("opening checkpoint directory {}", checkpoint_dir.display()),
+        )?;
+        let bytes = read_regular_no_follow_at(&dir, "journal.json").with_context(|| {
+            format!("reading checkpoint journal in {}", checkpoint_dir.display())
+        })?;
+        (bytes, dir)
+    };
+    #[cfg(not(unix))]
+    let journal_bytes = read_regular_no_follow(&checkpoint_dir.join("journal.json"))
+        .with_context(|| format!("reading checkpoint journal in {}", checkpoint_dir.display()))?;
+    let journal: Json = serde_json::from_slice(&journal_bytes)
+        .context("checkpoint journal.json is not valid JSON")?;
+    let data = journal
+        .get("data")
+        .and_then(Json::as_object)
+        .ok_or_else(|| anyhow!("checkpoint journal has no data object"))?;
+
+    let raw_nodes: Vec<Json> = if let Some(inline) = data.get("completed").and_then(Json::as_array)
+    {
+        inline.clone()
+    } else {
+        let count = data
+            .get("completed_count")
+            .and_then(Json::as_u64)
+            .ok_or_else(|| anyhow!("checkpoint journal has no completed count"))?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let count = usize::try_from(count).context("checkpoint completed count overflows usize")?;
+        #[cfg(unix)]
+        let file = crate::runtime::checkpoint::open_regular_at(
+            &pinned_dir,
+            "completed.jsonl",
+            "checkpoint completed log",
+            false,
+        )
+        .context("opening checkpoint completed.jsonl")?;
+        #[cfg(not(unix))]
+        let file = {
+            let log_path = checkpoint_dir.join("completed.jsonl");
+            let metadata = std::fs::symlink_metadata(&log_path)
+                .context("inspecting checkpoint completed.jsonl")?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                bail!("checkpoint completed.jsonl is not a regular file");
+            }
+            File::open(&log_path).context("opening checkpoint completed.jsonl")?
+        };
+        let mut reader = std::io::BufReader::new(file);
+        let mut nodes = Vec::with_capacity(count.min(4096));
+        let mut line = Vec::new();
+        for _ in 0..count {
+            line.clear();
+            let read = crate::runtime::checkpoint::read_bounded_line(
+                &mut reader,
+                &mut line,
+                MAX_TRACE_BYTES,
+            )
+            .context("reading checkpoint completed.jsonl")?;
+            if read == 0 || line.last() != Some(&b'\n') {
+                bail!("checkpoint completed log is shorter than its journal records");
+            }
+            line.pop();
+            let node: Json = serde_json::from_slice(&line)
+                .context("checkpoint completed.jsonl contains malformed JSON")?;
+            nodes.push(node);
+        }
+        nodes
+    };
+
+    let mut events = Vec::with_capacity(raw_nodes.len());
+    for node in &raw_nodes {
+        let fingerprint = node
+            .get("fingerprint")
+            .and_then(Json::as_str)
+            .ok_or_else(|| anyhow!("checkpoint completed node is missing fingerprint"))?;
+        let start = node
+            .get("start")
+            .and_then(Json::as_u64)
+            .ok_or_else(|| anyhow!("checkpoint completed node is missing start index"))?;
+        let end = node
+            .get("end")
+            .and_then(Json::as_u64)
+            .ok_or_else(|| anyhow!("checkpoint completed node is missing end index"))?;
+        let start =
+            usize::try_from(start).context("checkpoint node start index overflows usize")?;
+        let end = usize::try_from(end).context("checkpoint node end index overflows usize")?;
+        let step_id = node.get("step_id").and_then(Json::as_str);
+        let line = match node.get("line").and_then(Json::as_u64) {
+            Some(line) => {
+                Some(usize::try_from(line).context("checkpoint node line overflows usize")?)
+            }
+            None => None,
+        };
+        events.push(checkpoint_reused_event(
+            fingerprint,
+            start,
+            end,
+            step_id,
+            line,
+        )?);
+    }
+    Ok(events)
 }
 
 /// Build a structured `log` trace event (#357) with level, message, optional
@@ -3681,6 +3994,107 @@ fn resolutions_text(resolutions: &[Json]) -> String {
             field(resolution.get("timestamp")),
             fingerprint,
             field(resolution.get("reason")),
+        ));
+    }
+    text
+}
+
+/// The reused checkpoint nodes section of `show-run`, one line per skipped
+/// node (#544). Empty for a record that holds none.
+fn checkpoint_reused_text(events: &[Json]) -> String {
+    if events.is_empty() {
+        return String::new();
+    }
+    fn field(value: Option<&Json>) -> String {
+        match value {
+            Some(Json::String(text)) => crate::terminal_text::escape_terminal_field(text),
+            Some(other) => other.to_string(),
+            None => "unknown".to_owned(),
+        }
+    }
+    let mut text = format!("checkpoint reused: {}\n", events.len());
+    for event in events {
+        let step_id = event
+            .get("step_id")
+            .and_then(Json::as_str)
+            .map_or(String::new(), |id| {
+                format!(
+                    " step_id={}",
+                    crate::terminal_text::escape_terminal_field(id)
+                )
+            });
+        let line = event
+            .get("line")
+            .and_then(Json::as_u64)
+            .map_or(String::new(), |line| format!(" line={line}"));
+        text.push_str(&format!(
+            "  steps={}..{}{}{} fingerprint={}\n",
+            field(event.get("start")),
+            field(event.get("end")),
+            step_id,
+            line,
+            field(event.get("fingerprint")),
+        ));
+    }
+    text
+}
+
+/// The live-control session events section of `show-run` (#544). Empty for a
+/// record that holds none.
+fn control_sessions_text(events: &[Json]) -> String {
+    if events.is_empty() {
+        return String::new();
+    }
+    fn field(value: Option<&Json>) -> String {
+        match value {
+            Some(Json::String(text)) => crate::terminal_text::escape_terminal_field(text),
+            Some(other) => other.to_string(),
+            None => "unknown".to_owned(),
+        }
+    }
+    let mut text = format!("control sessions: {}\n", events.len());
+    for event in events {
+        let socket = event
+            .get("socket")
+            .and_then(Json::as_str)
+            .map_or(String::new(), |socket| {
+                format!(
+                    " socket={}",
+                    crate::terminal_text::escape_terminal_field(socket)
+                )
+            });
+        let detail = event
+            .get("detail")
+            .and_then(Json::as_str)
+            .map_or(String::new(), |detail| {
+                format!(
+                    " detail={}",
+                    crate::terminal_text::escape_terminal_field(detail)
+                )
+            });
+        let breakpoints = event
+            .get("breakpoints")
+            .and_then(Json::as_array)
+            .map(|items| {
+                let list = items
+                    .iter()
+                    .filter_map(Json::as_u64)
+                    .map(|line| line.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if list.is_empty() {
+                    String::new()
+                } else {
+                    format!(" breakpoints=[{list}]")
+                }
+            })
+            .unwrap_or_default();
+        text.push_str(&format!(
+            "  {}{}{}{}\n",
+            field(event.get("phase")),
+            socket,
+            breakpoints,
+            detail,
         ));
     }
     text

@@ -43,9 +43,8 @@ pub fn run_recorded(
 
 /// Run a finite program through the checkpointed runner and keep its record in `directory`.
 /// A fresh checkpoint writes the first record of its lineage; a resume (`checkpoint.resume`)
-/// writes a further record for the same checkpoint. Each header carries the checkpoint's
-/// lineage digest, so the records of one lineage link to each other.
-// Unused until main.rs routes `--record` with `--checkpoint` here (#544 NEEDS).
+/// delegates to [`resume_recorded_checkpointed`], writing a further record linked to the same
+/// checkpoint directory and lineage digest along with reused-node and resolution trace events.
 #[allow(dead_code)]
 pub fn run_recorded_checkpointed(
     directory: &Path,
@@ -56,6 +55,17 @@ pub fn run_recorded_checkpointed(
     checkpoint: &runtime::CheckpointOptions,
     provenance: record::RecordProvenance<'_>,
 ) -> Result<RunResult> {
+    if checkpoint.resume {
+        return resume_recorded_checkpointed(
+            directory,
+            source_path,
+            program,
+            registry,
+            options,
+            checkpoint,
+            provenance,
+        );
+    }
     let recorder = start_recording(
         directory,
         source_path,
@@ -64,25 +74,170 @@ pub fn run_recorded_checkpointed(
         options,
         provenance,
     )?;
+    let checkpoint_dir = options.working_directory.join(&checkpoint.directory);
+    recorder.set_checkpoint_directory(&checkpoint_dir)?;
     let sink_recorder = recorder.clone();
     let sink: record::CheckpointSink =
         Arc::new(move |digest: &str| sink_recorder.set_checkpoint(digest));
     let guard = runtime::observe::install(recorder.clone())?;
     let result = runtime::with_streamed_stdout(|| {
         record::with_checkpoint_sink(sink, || {
-            // Capture resolutions before running so `retry` records consumed at
-            // attempt start are still preserved in this run's trace (#536).
-            if checkpoint.resume {
-                recorder.record_checkpoint_resolutions(
-                    &checkpoint.directory,
-                    options.max_output_bytes,
-                )?;
-            }
             runtime::run_checkpointed(program, registry, options, checkpoint)
         })
     });
     drop(guard);
     finish_recording(&recorder, directory, source_path, result)
+}
+
+/// Resume a checkpointed finite program while writing a new run record linked
+/// to the checkpoint lineage (#544). Preserves `checkpoint_directory`, marks
+/// `resumed_from_checkpoint`, records operator resolutions consumed at attempt
+/// start (#536), and appends `checkpoint_reused` events for nodes already
+/// committed before this resume begins.
+#[allow(dead_code)]
+pub fn resume_recorded_checkpointed(
+    directory: &Path,
+    source_path: &Path,
+    program: &Program,
+    registry: &flow::manifest::Registry,
+    options: &RunOptions,
+    checkpoint: &runtime::CheckpointOptions,
+    provenance: record::RecordProvenance<'_>,
+) -> Result<RunResult> {
+    let mut resume_checkpoint = checkpoint.clone();
+    resume_checkpoint.resume = true;
+    let recorder = start_recording(
+        directory,
+        source_path,
+        program,
+        registry,
+        options,
+        provenance,
+    )?;
+    let checkpoint_dir = options.working_directory.join(&resume_checkpoint.directory);
+    recorder.set_checkpoint_directory(&checkpoint_dir)?;
+    recorder.set_resumed_from_checkpoint(true)?;
+    let sink_recorder = recorder.clone();
+    let sink: record::CheckpointSink =
+        Arc::new(move |digest: &str| sink_recorder.set_checkpoint(digest));
+    let guard = runtime::observe::install(recorder.clone())?;
+    let result = runtime::with_streamed_stdout(|| {
+        record::with_checkpoint_sink(sink, || {
+            // Capture resolutions and already-committed nodes before running so
+            // `retry` records consumed at attempt start (#536) and skipped/reused
+            // nodes (#544) are preserved in this resume's trace.
+            recorder.record_checkpoint_resolutions(&checkpoint_dir, options.max_output_bytes)?;
+            recorder.record_checkpoint_reused_nodes(&checkpoint_dir)?;
+            runtime::run_checkpointed(program, registry, options, &resume_checkpoint)
+        })
+    });
+    drop(guard);
+    finish_recording(&recorder, directory, source_path, result)
+}
+
+/// Combined `--record`, `--checkpoint`, and `--control` configuration for a
+/// single finite run (#544). Keeps observability and durability composable
+/// without breaking [`run_recorded_checkpointed`]'s existing signature.
+#[allow(dead_code)]
+pub struct RecordedCheckpointedControl<'a> {
+    pub record_directory: &'a Path,
+    pub source_path: &'a Path,
+    pub checkpoint: Option<&'a runtime::CheckpointOptions>,
+    /// Optional live-control endpoint path (for example the socket created by
+    /// `run --control`).
+    pub control_socket: Option<&'a str>,
+    /// Initial `--break-at` line breakpoints attached to the control session.
+    pub breakpoints: &'a [usize],
+    /// Optional detail recorded on the control attach event (redacted before
+    /// persistence).
+    pub control_detail: Option<&'a str>,
+    pub drain_timeout: std::time::Duration,
+    pub provenance: record::RecordProvenance<'a>,
+}
+
+/// Execute a finite program with combined `--record`, optional `--checkpoint`
+/// (fresh or resume), and optional live-control session metadata (#544).
+///
+/// When `checkpoint` is provided, its directory and lineage digest are linked
+/// on the record; on resume, previously committed nodes and operator
+/// resolutions are captured in `trace.jsonl` before execution continues. When
+/// any control metadata is provided, `control_session` (`attached` and
+/// `detached`) events are written and sealed under `record_mac`.
+#[allow(dead_code)]
+pub fn run_recorded_checkpointed_with_control(
+    program: &Program,
+    registry: &flow::manifest::Registry,
+    options: &RunOptions,
+    config: &RecordedCheckpointedControl<'_>,
+) -> Result<RunResult> {
+    let recorder = start_recording(
+        config.record_directory,
+        config.source_path,
+        program,
+        registry,
+        options,
+        config.provenance,
+    )?;
+    let has_control = config.control_socket.is_some()
+        || !config.breakpoints.is_empty()
+        || config.control_detail.is_some();
+    if has_control {
+        let attached = record::control_session_event(
+            "attached",
+            config.control_socket,
+            config.breakpoints,
+            config.control_detail,
+        )?;
+        recorder.record_control_session(&attached)?;
+    }
+    let guard = runtime::observe::install(recorder.clone())?;
+    let result = match config.checkpoint {
+        Some(checkpoint) => {
+            let checkpoint_dir = options.working_directory.join(&checkpoint.directory);
+            recorder.set_checkpoint_directory(&checkpoint_dir)?;
+            if checkpoint.resume {
+                recorder.set_resumed_from_checkpoint(true)?;
+            }
+            let sink_recorder = recorder.clone();
+            let sink: record::CheckpointSink =
+                Arc::new(move |digest: &str| sink_recorder.set_checkpoint(digest));
+            runtime::with_streamed_stdout(|| {
+                record::with_checkpoint_sink(sink, || {
+                    if checkpoint.resume {
+                        recorder.record_checkpoint_resolutions(
+                            &checkpoint_dir,
+                            options.max_output_bytes,
+                        )?;
+                        recorder.record_checkpoint_reused_nodes(&checkpoint_dir)?;
+                    }
+                    runtime::run_checkpointed(program, registry, options, checkpoint)
+                })
+            })
+        }
+        None => runtime::with_streamed_stdout(|| {
+            runtime::run_with_drain_timeout(program, registry, options, config.drain_timeout)
+        }),
+    };
+    drop(guard);
+    if has_control {
+        let outcome = match &result {
+            Ok(run) if run.exit.as_ref().is_none_or(|exit| exit.status == 0) => "ok",
+            _ => "failed",
+        };
+        let detached = record::control_session_event(
+            "detached",
+            config.control_socket,
+            config.breakpoints,
+            Some(outcome),
+        )?;
+        recorder.record_control_session(&detached)?;
+    }
+    finish_recording(
+        &recorder,
+        config.record_directory,
+        config.source_path,
+        result,
+    )
 }
 
 /// Create the record for a run: the program copy, the plan, the inputs and the loop budget.

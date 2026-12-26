@@ -1,0 +1,48 @@
+# syntax=docker/dockerfile:1.7
+# Ubuntu 24.04 OCI image for Execute with common server automation tools.
+# Expected build context: a staged release tree containing:
+#   bin/execute, bin/execute-model, bin/execute-applet,
+#   bin/execute-model.sha256, bin/execute-applet.sha256,
+#   manifests/, LICENSE
+ARG BASE_IMAGE=ubuntu:24.04
+ARG VERSION=dev
+
+FROM ${BASE_IMAGE}
+
+ARG VERSION
+LABEL org.opencontainers.image.title="Execute (Ubuntu 24.04)" \
+      org.opencontainers.image.description="Execute runtime on Ubuntu 24.04 with dash and common server utilities" \
+      org.opencontainers.image.source="https://github.com/monstercameron/NextGenScriptingLanguage" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${VERSION}"
+
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates \
+        coreutils \
+        curl \
+        dash \
+        gawk \
+        git \
+        grep \
+        gzip \
+        jq \
+        procps \
+        sed \
+        tar \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 65532 execute \
+    && useradd --uid 65532 --gid 65532 --create-home --home-dir /home/execute --shell /bin/sh execute \
+    && mkdir -p /srv/execute /var/lib/execute \
+    && chown 65532:65532 /srv/execute /var/lib/execute
+
+COPY --chmod=0755 bin/execute bin/execute-model bin/execute-applet /usr/bin/
+COPY --chmod=0644 bin/execute-model.sha256 bin/execute-applet.sha256 /usr/bin/
+COPY manifests /usr/share/execute/manifests
+COPY LICENSE /usr/share/execute/LICENSE
+
+WORKDIR /srv/execute
+USER 65532:65532
+
+ENTRYPOINT ["/usr/bin/execute"]
+CMD ["--version"]

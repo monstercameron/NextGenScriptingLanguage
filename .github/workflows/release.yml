@@ -76,3 +76,125 @@ jobs:
         run: python3 tools/publish_release.py
         env:
           GH_TOKEN: ${{ github.token }}
+  oci:
+    name: OCI images (${{ matrix.oci_arch }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            label: linux-x64
+            oci_arch: amd64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            label: linux-arm64
+            oci_arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages-${{ matrix.target }}
+          path: dist
+      - name: Stage release payload and build both OCI images
+        id: build
+        env:
+          LABEL: ${{ matrix.label }}
+          OCI_ARCH: ${{ matrix.oci_arch }}
+        run: |
+          set -euo pipefail
+          version="$(python3 tools/release.py version)"
+          owner_lc="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          musl_image="ghcr.io/${owner_lc}/execute:${version}-${OCI_ARCH}"
+          ubuntu_image="ghcr.io/${owner_lc}/execute-ubuntu:${version}-${OCI_ARCH}"
+          rm -rf oci-stage
+          mkdir -p oci-stage
+          tar -xzf "dist/execute-${version}-${LABEL}.tar.gz" -C oci-stage --strip-components=1
+          docker build \
+            --file packaging/oci/Containerfile.musl \
+            --build-arg "VERSION=${version}" \
+            --tag "${musl_image}" \
+            oci-stage
+          docker build \
+            --file packaging/oci/Containerfile.ubuntu \
+            --build-arg "VERSION=${version}" \
+            --tag "${ubuntu_image}" \
+            oci-stage
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "musl_image=${musl_image}" >> "$GITHUB_OUTPUT"
+          echo "ubuntu_image=${ubuntu_image}" >> "$GITHUB_OUTPUT"
+      - name: Smoke-verify musl and Ubuntu OCI images (including dash -n)
+        env:
+          VERSION: ${{ steps.build.outputs.version }}
+          MUSL_IMAGE: ${{ steps.build.outputs.musl_image }}
+          UBUNTU_IMAGE: ${{ steps.build.outputs.ubuntu_image }}
+        run: |
+          set -euo pipefail
+          test "$(docker run --rm "${MUSL_IMAGE}" --version)" = "execute ${VERSION}"
+          test "$(docker image inspect --format '{{.Config.User}}' "${MUSL_IMAGE}")" = "65532:65532"
+          test "$(docker run --rm "${MUSL_IMAGE}" model --version)" = "execute-model ${VERSION}"
+          test "$(docker run --rm --entrypoint /usr/bin/execute-applet "${MUSL_IMAGE}" --version)" = "execute-applet ${VERSION}"
+          docker run --rm -v "${PWD}/examples/cloud-init:/work:ro" "${MUSL_IMAGE}" check /work/user-data.program
+          test "$(docker run --rm "${UBUNTU_IMAGE}" --version)" = "execute ${VERSION}"
+          test "$(docker run --rm --entrypoint id "${UBUNTU_IMAGE}" -u)" = "65532"
+          docker run --rm -v "${PWD}/examples/cloud-init:/work:ro" "${UBUNTU_IMAGE}" \
+            run /work/user-data.program --record /tmp/record --checkpoint /tmp/checkpoint
+          docker run --rm -v "${PWD}/examples/cloud-init:/work:ro" --entrypoint sh "${UBUNTU_IMAGE}" \
+            -ec 'execute compile --to sh /work/user-data.program > /tmp/user-data.sh && dash -n /tmp/user-data.sh && dash /tmp/user-data.sh'
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+      - name: Push and sign per-arch OCI images on tagged release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        env:
+          MUSL_IMAGE: ${{ steps.build.outputs.musl_image }}
+          UBUNTU_IMAGE: ${{ steps.build.outputs.ubuntu_image }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          for image in "${MUSL_IMAGE}" "${UBUNTU_IMAGE}"; do
+            docker push "${image}"
+            digest="$(docker inspect --format '{{index .RepoDigests 0}}' "${image}")"
+            cosign sign --yes "${digest}"
+          done
+  oci-manifest:
+    name: OCI multi-arch manifests
+    needs: oci
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Publish and sign multi-arch OCI manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(python3 tools/release.py version)"
+          owner_lc="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          for repo in execute execute-ubuntu; do
+            base="ghcr.io/${owner_lc}/${repo}"
+            docker buildx imagetools create \
+              --tag "${base}:${version}" \
+              "${base}:${version}-amd64" \
+              "${base}:${version}-arm64"
+            digest="$(docker buildx imagetools inspect "${base}:${version}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+            cosign sign --yes "${base}@${digest}"
+          done

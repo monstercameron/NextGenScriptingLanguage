@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1.7
+# Minimal static musl OCI image for Execute.
+# Expected build context: a staged release tree containing:
+#   bin/execute, bin/execute-model, bin/execute-applet,
+#   bin/execute-model.sha256, bin/execute-applet.sha256,
+#   manifests/, LICENSE
+ARG VERSION=dev
+
+FROM scratch
+
+ARG VERSION
+LABEL org.opencontainers.image.title="Execute (static musl)" \
+      org.opencontainers.image.description="Minimal static Execute runtime with bundled applet manifests" \
+      org.opencontainers.image.source="https://github.com/monstercameron/NextGenScriptingLanguage" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${VERSION}"
+
+COPY --chmod=0755 bin/execute bin/execute-model bin/execute-applet /usr/bin/
+COPY --chmod=0644 bin/execute-model.sha256 bin/execute-applet.sha256 /usr/bin/
+COPY manifests /usr/share/execute/manifests
+COPY LICENSE /usr/share/execute/LICENSE
+
+ENV PATH="/usr/bin"
+USER 65532:65532
+
+ENTRYPOINT ["/usr/bin/execute"]
+CMD ["--version"]

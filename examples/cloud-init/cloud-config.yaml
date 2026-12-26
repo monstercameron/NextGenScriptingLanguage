@@ -1,0 +1,36 @@
+#cloud-config
+# Execute cloud-init user-data template for Ubuntu servers (issue #416).
+# Replace 0.9.0-rc.5 with the published release tag you want to install.
+#
+# Planned signed apt repository (tracked in issue #417; NOT published yet):
+# apt:
+#   sources:
+#     execute.list:
+#       source: "deb [signed-by=/etc/apt/keyrings/execute.gpg] https://REPO_HOST/apt stable main"
+#       key: |
+#         -----BEGIN PGP PUBLIC KEY BLOCK-----
+#         ...replace with the published repository signing key once #417 ships...
+#         -----END PGP PUBLIC KEY BLOCK-----
+# packages:
+#   - execute
+
+write_files:
+  - path: /srv/execute/user-data.program
+    permissions: "0644"
+    content: |
+      # Purpose: Record a first-boot snapshot of an Ubuntu server during unattended provisioning.
+      # Input: none; reads the kernel name and the root filesystem usage of this host.
+      # Output: One kernel line and one disk usage table on standard output, kept in the run record.
+      run "uname" with arguments ["-a"]
+      then "df" with arguments ["-h", "/"]
+
+runcmd:
+  # 1. Install Execute from the release tarball with SHA-256 verification.
+  #    For releases that also ship SHA256SUMS.sigstore.json, verify the Cosign
+  #    bundle before extraction (see docs/releases.md).
+  - [ sh, -c, "set -eu; VERSION=0.9.0-rc.5; BASE=https://github.com/monstercameron/NextGenScriptingLanguage/releases/download/v$VERSION; cd /tmp; curl -fsSLO $BASE/execute-$VERSION-linux-x64.tar.gz; curl -fsSLO $BASE/SHA256SUMS; sha256sum --check SHA256SUMS --ignore-missing; tar -xzf execute-$VERSION-linux-x64.tar.gz -C /opt" ]
+  # 2. Run the program with a durable run record and checkpoint directory.
+  - [ sh, -c, "set -eu; VERSION=0.9.0-rc.5; mkdir -p /var/lib/execute; /opt/execute-$VERSION/bin/execute run /srv/execute/user-data.program --record /var/lib/execute/record --checkpoint /var/lib/execute/checkpoint" ]
+  # 3. Optional POSIX sh/dash bootstrap path: compile the program to /bin/sh
+  #    and verify its syntax under dash (Ubuntu's default /bin/sh).
+  - [ sh, -c, "set -eu; VERSION=0.9.0-rc.5; /opt/execute-$VERSION/bin/execute compile --to sh /srv/execute/user-data.program > /srv/execute/user-data.sh; dash -n /srv/execute/user-data.sh" ]

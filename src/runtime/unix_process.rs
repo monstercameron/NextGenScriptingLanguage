@@ -1,3 +1,30 @@
+// Unix child-process management, parent-death containment, and terminal handoff.
+// (This file is pulled into `src/runtime.rs` via `include!`, so keep plain comments.)
+//
+// `posix_spawn` vs `pre_exec` (issue #573):
+//
+// `std::process::Command` uses `posix_spawn` only when no `pre_exec` hook is attached:
+//
+// - Working directory (`src/working_dir.rs`): `WorkingDirectory::apply` avoids `pre_exec`
+//   on Linux by passing `/proc/self/fd/{fd}` to `Command::current_dir` when `/proc/self/fd`
+//   is available, preserving inode pinning across renames and symlink swaps while keeping
+//   `Command` eligible for `posix_spawn` (`posix_spawn_file_actions_addchdir_np`). It falls
+//   back to `pre_exec(fchdir)` only when `/proc/self/fd` is absent or on non-Linux Unix
+//   targets.
+// - Parent-death signal (`bind_parent_death_signal_with` below): Linux-only `pre_exec`
+//   calling `prctl(PR_SET_PDEATHSIG, signal)` and verifying `getppid() != parent`
+//   (issue #523). `std::process::Command` exposes no parent-death spawn attribute, so this
+//   intentionally forces `fork+exec` where attached (`src/runtime/unix_listener.rs` and
+//   currently also native stages in `src/runtime/spawn.rs`).
+// - Interactive terminal handoff (`TerminalForeground::begin` below): installs `pre_exec`
+//   only when `interactively` is requested AND `isatty(STDIN_FILENO) == 1`. Non-terminal
+//   launches return `None` with no `pre_exec`. For real terminals, `pre_exec` atomically
+//   runs `setpgid(0, 0)`, `tcsetpgrp(STDIN_FILENO, getpid())`, and resets `SIGTTOU` to
+//   `SIG_DFL` (the parent holds `SIGTTOU` ignored across the handoff). Removing it would
+//   require a raw `posix_spawn` path with Linux/glibc 2.35+ `posix_spawnattr_tcsetpgrp_np`
+//   plus `POSIX_SPAWN_SETPGROUP`/`POSIX_SPAWN_SETSIGDEF`; interactive commands run at human
+//   speed and are off the spawn hot path.
+
 /// Ask the kernel to SIGKILL a long-lived child when this interpreter dies, so a SIGKILLed
 /// or aborted `execute` cannot leave a listener producer running (issue #523). Linux only;
 /// other Unix targets keep the Drop-time group kill (see the macOS `kqueue` and pipe-EOF
@@ -1347,7 +1374,11 @@ struct TerminalForeground {
 
 impl TerminalForeground {
     /// Prepare `command` for the handoff. Returns `None` when stdin is not a
-    /// terminal; the command then runs like any other native command.
+    /// terminal; the command then runs like any other native command without
+    /// installing a `pre_exec` hook (staying `posix_spawn`-eligible, issue #573).
+    /// When stdin is a terminal, `pre_exec` is intentionally retained so group
+    /// creation, foreground handoff, and `SIGTTOU` reset happen atomically before
+    /// `exec`; interactive launches run at human speed rather than in spawn loops.
     fn begin(command: &mut std::process::Command) -> Option<Self> {
         // SAFETY: isatty only inspects descriptor 0.
         if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {

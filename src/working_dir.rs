@@ -1,9 +1,37 @@
 //! The working directory of a run. A `UseFolder` step opens the directory once and keeps
 //! that handle. The path the directory was authorized under is taken from the handle, and
-//! launched children enter the directory through the handle. On Linux, the spawn action changes
-//! into the descriptor path, so a link swapped in after the check cannot move them and `Command`
-//! can keep its `posix_spawn` fast path. Other Unix platforms use `fchdir` before `exec`; on
-//! non-Unix platforms the directory is a path, as before.
+//! launched children enter the directory through the handle.
+//!
+//! # `posix_spawn` vs `pre_exec` (issue #573)
+//!
+//! `std::process::Command` uses `posix_spawn` only when no `pre_exec` hook is attached:
+//!
+//! - [`WorkingDirectory::plain`]: calls `Command::current_dir(&self.path)`. No `pre_exec`;
+//!   eligible for `posix_spawn`.
+//! - [`WorkingDirectory::open`] on Linux with `/proc/self/fd`: calls
+//!   `Command::current_dir("/proc/self/fd/{fd}")`. No `pre_exec`; glibc's
+//!   `posix_spawn_file_actions_addchdir_np` runs in the spawn helper before `O_CLOEXEC`
+//!   descriptors close at `execve`, so the child enters the pinned directory inode even if
+//!   its original pathname is renamed, unlinked, or replaced after authorization. Opening
+//!   duplicates any descriptor below fd 3 so stdio redirections never overwrite it.
+//! - [`WorkingDirectory::open`] on Linux without `/proc/self/fd` (for example, a container
+//!   without procfs) or on other Unix targets (macOS, BSDs): installs a `pre_exec` hook that
+//!   calls `fchdir(fd)` because `std::process::Command` does not expose
+//!   `posix_spawn_file_actions_addfchdir_np`.
+//! - Non-Unix targets: calls `Command::current_dir(&self.path)`.
+//!
+//! ## Security invariant
+//!
+//! [`WorkingDirectory::open`] intentionally does **not** pass `O_NOFOLLOW`, because
+//! `use folder` permits following a symlink whose resolved target is authorized. Instead,
+//! [`enter_directory`] opens the directory once with `O_DIRECTORY | O_CLOEXEC`, resolves the
+//! path from the open handle (`readlink("/proc/self/fd/{fd}")` on Linux, `fcntl(F_GETPATH)`
+//! on macOS), authorizes that resolved path, and checks `(dev, ino)` equality via
+//! [`WorkingDirectory::same_directory_as`] before returning.
+//!
+//! Related `pre_exec` hooks live in `src/runtime/unix_process.rs`:
+//! `bind_parent_death_signal_with` (issue #523) and `TerminalForeground::begin`
+//! (`interactively` when stdin is a terminal).
 //!
 //! The type dereferences to `Path`, so code that only reads the directory is unchanged.
 
@@ -124,19 +152,17 @@ impl WorkingDirectory {
                 let fd = handle.as_raw_fd();
                 #[cfg(target_os = "linux")]
                 {
-                    let descriptor_path = PathBuf::from(format!("/proc/self/fd/{fd}"));
                     // The spawn chdir action runs before close-on-exec descriptors are closed.
                     // Thus this path names the held directory itself, even if its original
                     // pathname is replaced after authorization. Fall back below on systems
                     // where the descriptor filesystem is unavailable.
-                    if descriptor_path.exists() {
+                    if let Some(descriptor_path) = descriptor_path_if_available(fd) {
                         command.current_dir(descriptor_path);
                         return;
                     }
                 }
                 use std::os::unix::process::CommandExt;
-                // SAFETY: fchdir is async-signal-safe and is the only call in the hook. The
-                // descriptor is owned by `self`, which outlives the spawn.
+                // SAFETY: fchdir is async-signal-safe and is the only call in the hook; `self` owns `fd` for the duration of the spawn.
                 unsafe {
                     command.pre_exec(move || {
                         if libc::fchdir(fd) == -1 {
@@ -179,6 +205,16 @@ impl Deref for WorkingDirectory {
     fn deref(&self) -> &Path {
         &self.path
     }
+}
+
+#[cfg(target_os = "linux")]
+fn descriptor_path_if_available(fd: std::os::fd::RawFd) -> Option<PathBuf> {
+    let descriptor_path = PathBuf::from(format!("/proc/self/fd/{fd}"));
+    // Use lstat (`symlink_metadata`) rather than stat (`exists`) so we verify `/proc/self/fd`
+    // is mounted and exposes `fd` without traversing the target directory's filesystem.
+    std::fs::symlink_metadata(&descriptor_path)
+        .is_ok()
+        .then_some(descriptor_path)
 }
 
 #[cfg(target_os = "linux")]

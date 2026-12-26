@@ -871,6 +871,8 @@ struct RegistryData {
 /// The manifests of one registry, in resolution order. A file load or an extension
 /// keeps them parsed. A bundled registry shares the immutable build-time index and
 /// parses each entry into its own cell on first use, with origin under `root`.
+/// An overlay registry reuses bundled entries for byte-matching files and parses
+/// only extra or modified manifests from disk.
 #[derive(Clone)]
 enum Manifests {
     Parsed(Vec<Manifest>),
@@ -882,6 +884,34 @@ enum Manifests {
         /// results can leak across registries for different manifest directories.
         cells: Vec<OnceLock<std::result::Result<Manifest, String>>>,
     },
+    Overlay {
+        index: &'static bundled_manifests::BundledIndex,
+        root: PathBuf,
+        /// Active entries in sorted filename order (matching `Registry::load`).
+        entries: Vec<OverlayEntry>,
+        /// True when every entry in `index` is active at its exact index position,
+        /// allowing direct `index.lookup` without populating a `BTreeMap`.
+        exact_bundled: bool,
+    },
+}
+
+#[derive(Clone)]
+enum OverlayEntry {
+    /// Verified against the bundled index at load time; body inflates lazily on first use.
+    BundledVerified {
+        bundled_index: usize,
+        cell: OnceLock<std::result::Result<Manifest, String>>,
+    },
+    /// Filename matches a bundled entry; trust, size, and SHA-256 verification (and body
+    /// inflation or disk override parse) are deferred until first use (`ManifestCheck::Lazy`).
+    /// The boolean records whether the cached manifest came from the bundled index (`true`)
+    /// or fell back to parsing a modified disk file (`false`).
+    BundledLazy {
+        bundled_index: usize,
+        cell: OnceLock<std::result::Result<(Manifest, bool), String>>,
+    },
+    /// Extra or modified user manifest parsed and validated from disk.
+    Custom(Manifest),
 }
 
 /// Freshness rule used for the default manifest directory.
@@ -990,6 +1020,46 @@ fn read_trusted_manifest_file(path: &Path, label: &str) -> Result<String> {
     Ok(raw)
 }
 
+/// Read a trusted manifest through its already-verified canonical path into
+/// `buffer`, enforcing descriptor trust checks and a bounded growth check,
+/// and return `(size, sha256)`. Reusing `buffer` avoids per-file allocation
+/// when scanning a directory overlay.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_trusted_manifest_bytes_into(
+    path: &Path,
+    label: &str,
+    buffer: &mut Vec<u8>,
+) -> Result<(u64, [u8; 32])> {
+    let file = open_regular_manifest(path, true)
+        .with_context(|| format!("reading {label} {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("reading {label} metadata {}", path.display()))?;
+    crate::security::verify_trusted_fd(
+        path,
+        &file,
+        &metadata,
+        crate::security::TrustedInputKind::File,
+        label,
+    )?;
+    let size = metadata.len();
+    let limit = size
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("{label} {} is too large", path.display()))?;
+    buffer.clear();
+    if let Ok(capacity) = usize::try_from(size) {
+        buffer.reserve(capacity);
+    }
+    file.take(limit)
+        .read_to_end(buffer)
+        .with_context(|| format!("reading {label} {}", path.display()))?;
+    if buffer.len() as u64 != size {
+        bail!("{label} {} changed while being read", path.display());
+    }
+    let digest: [u8; 32] = Sha256::digest(&*buffer).into();
+    Ok((size, digest))
+}
+
 /// Hash exactly `size` bytes, reading at most one extra byte to detect growth.
 #[doc(hidden)]
 pub fn fingerprint_exact(reader: &mut impl Read, size: u64) -> std::io::Result<[u8; 32]> {
@@ -1028,13 +1098,111 @@ fn entry_matches(root: &Path, entry: &bundled_manifests::BundledEntry) -> bool {
     {
         return false;
     }
-    fingerprint_exact(&mut file, entry.bytes()).is_ok_and(|digest| {
-        digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-            == entry.sha256()
-    })
+    fingerprint_exact(&mut file, entry.bytes()).is_ok_and(|digest| entry.sha256_matches(&digest))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_overlay_entry_from_disk(
+    root: &Path,
+    index: &'static bundled_manifests::BundledIndex,
+    bundled_index: usize,
+) -> Result<(Manifest, bool)> {
+    let entry = &index.entries()[bundled_index];
+    let origin = root.join(entry.file());
+    crate::security::verify_trusted_file_in_verified_dir(root, &origin, "manifest")
+        .with_context(|| format!("trusting manifest {}", origin.display()))?;
+    let mut buffer = Vec::new();
+    let (size, digest) = read_trusted_manifest_bytes_into(&origin, "manifest", &mut buffer)?;
+    if size == entry.bytes() && entry.sha256_matches(&digest) {
+        let mut manifest = parse_manifest(index.body(bundled_index)?)
+            .with_context(|| format!("invalid bundled manifest {}", entry.file()))?;
+        manifest.origin = Some(origin);
+        return Ok((manifest, true));
+    }
+    let raw = std::str::from_utf8(&buffer)
+        .with_context(|| format!("reading manifest {}", origin.display()))?;
+    let mut manifest =
+        parse_manifest(raw).with_context(|| format!("invalid manifest {}", origin.display()))?;
+    manifest.origin = Some(origin);
+    Ok((manifest, false))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_overlay_entry_from_disk(
+    root: &Path,
+    _index: &'static bundled_manifests::BundledIndex,
+    _bundled_index: usize,
+) -> Result<(Manifest, bool)> {
+    bail!(
+        "trusted manifest loading is unavailable on wasm, refusing {}",
+        root.display()
+    );
+}
+
+fn overlay_entry_name<'a>(
+    index: &'static bundled_manifests::BundledIndex,
+    entry: &'a OverlayEntry,
+) -> &'a str {
+    match entry {
+        OverlayEntry::BundledVerified { bundled_index, .. } => {
+            index.entries()[*bundled_index].name()
+        }
+        OverlayEntry::BundledLazy {
+            bundled_index,
+            cell,
+        } => match cell.get() {
+            Some(Ok((manifest, _))) => manifest.name.as_str(),
+            _ => index.entries()[*bundled_index].name(),
+        },
+        OverlayEntry::Custom(manifest) => manifest.name.as_str(),
+    }
+}
+
+fn insert_overlay_keys(
+    names: &mut BTreeMap<String, usize>,
+    index: &'static bundled_manifests::BundledIndex,
+    entries: &[OverlayEntry],
+    slot: usize,
+    canonical_name: &str,
+    phrases: &[&str],
+) -> Result<()> {
+    for key in std::iter::once(canonical_name).chain(phrases.iter().copied()) {
+        if let Some(previous) = names.insert(key.to_owned(), slot) {
+            let previous_name = overlay_entry_name(index, &entries[previous]);
+            bail!(
+                "duplicate manifest name or phrase {key:?} (used by {previous_name:?} and {canonical_name:?})"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn populate_overlay_names(
+    names: &mut BTreeMap<String, usize>,
+    index: &'static bundled_manifests::BundledIndex,
+    entries: &[OverlayEntry],
+) -> Result<()> {
+    for (slot, entry) in entries.iter().enumerate() {
+        match entry {
+            OverlayEntry::BundledVerified { bundled_index, .. }
+            | OverlayEntry::BundledLazy { bundled_index, .. } => {
+                let bundled = &index.entries()[*bundled_index];
+                insert_overlay_keys(
+                    names,
+                    index,
+                    entries,
+                    slot,
+                    bundled.name(),
+                    bundled.phrases(),
+                )?;
+            }
+            OverlayEntry::Custom(manifest) => {
+                let phrases: Vec<&str> = manifest.phrases.iter().map(String::as_str).collect();
+                insert_overlay_keys(names, index, entries, slot, &manifest.name, &phrases)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn manifest_mismatch_message(root: &Path, entry: &bundled_manifests::BundledEntry) -> String {
@@ -1051,6 +1219,7 @@ impl Manifests {
         match self {
             Self::Parsed(list) => list.len(),
             Self::Bundled { index, .. } => index.entries().len(),
+            Self::Overlay { entries, .. } => entries.len(),
         }
     }
 
@@ -1080,6 +1249,49 @@ impl Manifests {
                 })
                 .as_ref()
                 .map_err(|message| anyhow!("{message}"))
+            }
+            Self::Overlay {
+                index,
+                root,
+                entries,
+                ..
+            } => {
+                let entry = entries
+                    .get(position)
+                    .ok_or_else(|| anyhow!("manifest {position} is out of range"))?;
+                match entry {
+                    OverlayEntry::BundledVerified {
+                        bundled_index,
+                        cell,
+                    } => {
+                        let bundled = &index.entries()[*bundled_index];
+                        cell.get_or_init(|| {
+                            let load = || -> Result<Manifest> {
+                                let mut manifest = parse_manifest(index.body(*bundled_index)?)
+                                    .with_context(|| {
+                                        format!("invalid bundled manifest {}", bundled.file())
+                                    })?;
+                                manifest.origin = Some(root.join(bundled.file()));
+                                Ok(manifest)
+                            };
+                            load().map_err(|error| format!("{error:#}"))
+                        })
+                        .as_ref()
+                        .map_err(|message| anyhow!("{message}"))
+                    }
+                    OverlayEntry::BundledLazy {
+                        bundled_index,
+                        cell,
+                    } => cell
+                        .get_or_init(|| {
+                            load_overlay_entry_from_disk(root, index, *bundled_index)
+                                .map_err(|error| format!("{error:#}"))
+                        })
+                        .as_ref()
+                        .map(|(manifest, _)| manifest)
+                        .map_err(|message| anyhow!("{message}")),
+                    OverlayEntry::Custom(manifest) => Ok(manifest),
+                }
             }
         }
     }
@@ -1255,7 +1467,18 @@ impl Registry {
             module_root,
             ..RegistryData::default()
         };
-        let mut fingerprint = Vec::new();
+        let mut fingerprint = Vec::with_capacity(paths.len());
+        let bundled_index = if canonical_dir.is_some() {
+            bundled_manifests::index().ok()
+        } else {
+            None
+        };
+        let mut exact_bundled_so_far =
+            bundled_index.is_some_and(|idx| paths.len() == idx.entries().len());
+        let mut overlay_entries: Vec<OverlayEntry> = Vec::with_capacity(paths.len());
+        let mut overlay_names: BTreeMap<String, usize> = BTreeMap::new();
+        let mut bundled_count = 0usize;
+        let mut buffer: Vec<u8> = Vec::new();
         for (path, plain) in paths {
             if !plain {
                 if fs::symlink_metadata(&path)
@@ -1292,20 +1515,356 @@ impl Registry {
                 _ => crate::security::verify_trusted_input_file(&origin, "manifest"),
             }
             .with_context(|| format!("trusting manifest {}", path.display()))?;
-            let raw = read_trusted_manifest_file(&origin, "manifest")
+            let (size, digest) = read_trusted_manifest_bytes_into(&origin, "manifest", &mut buffer)
                 .with_context(|| format!("reading manifest {}", path.display()))?;
-            fingerprint.push((
-                path.file_name().unwrap_or_default().to_owned(),
-                origin.clone(),
-                Sha256::digest(raw.as_bytes()).into(),
-            ));
-            Self::insert_source(&mut data, &raw, Some(origin))
-                .with_context(|| format!("invalid manifest {}", path.display()))?;
+            let file_name = path.file_name().unwrap_or_default().to_owned();
+            let bundled_match = bundled_index.and_then(|idx| {
+                let name = file_name.to_str()?;
+                let pos = idx.lookup_file(name)?;
+                let entry = &idx.entries()[pos];
+                (size == entry.bytes() && entry.sha256_matches(&digest)).then_some((idx, pos))
+            });
+            fingerprint.push((file_name, origin.clone(), digest));
+            if let Some((idx, pos)) = bundled_match {
+                let slot = overlay_entries.len();
+                if exact_bundled_so_far && pos == slot {
+                    overlay_entries.push(OverlayEntry::BundledVerified {
+                        bundled_index: pos,
+                        cell: OnceLock::new(),
+                    });
+                    bundled_count += 1;
+                    continue;
+                }
+                if exact_bundled_so_far {
+                    populate_overlay_names(&mut overlay_names, idx, &overlay_entries)?;
+                    exact_bundled_so_far = false;
+                }
+                let entry = &idx.entries()[pos];
+                insert_overlay_keys(
+                    &mut overlay_names,
+                    idx,
+                    &overlay_entries,
+                    slot,
+                    entry.name(),
+                    entry.phrases(),
+                )?;
+                overlay_entries.push(OverlayEntry::BundledVerified {
+                    bundled_index: pos,
+                    cell: OnceLock::new(),
+                });
+                bundled_count += 1;
+            } else {
+                if exact_bundled_so_far {
+                    if let Some(idx) = bundled_index {
+                        populate_overlay_names(&mut overlay_names, idx, &overlay_entries)?;
+                    }
+                    exact_bundled_so_far = false;
+                }
+                let raw = std::str::from_utf8(&buffer)
+                    .with_context(|| format!("reading manifest {}", path.display()))?;
+                let mut manifest = parse_manifest(raw)
+                    .with_context(|| format!("invalid manifest {}", path.display()))?;
+                if manifest.execution_backend() == AppletBackend::ProgramModule
+                    && data.module_root.is_none()
+                {
+                    bail!(
+                        "invalid manifest {}: program_module manifests require a file-loaded registry with a module root",
+                        path.display()
+                    );
+                }
+                manifest.origin = Some(origin);
+                if let Some(idx) = bundled_index {
+                    let slot = overlay_entries.len();
+                    let phrases: Vec<&str> = manifest.phrases.iter().map(String::as_str).collect();
+                    insert_overlay_keys(
+                        &mut overlay_names,
+                        idx,
+                        &overlay_entries,
+                        slot,
+                        &manifest.name,
+                        &phrases,
+                    )?;
+                }
+                overlay_entries.push(OverlayEntry::Custom(manifest));
+            }
+        }
+        if bundled_count > 0 {
+            let index = bundled_index.expect("bundled_count > 0 requires bundled index");
+            let root = canonical_dir.expect("overlay loading requires canonical directory");
+            data.manifests = Arc::new(Manifests::Overlay {
+                index,
+                root,
+                entries: overlay_entries,
+                exact_bundled: exact_bundled_so_far,
+            });
+            data.names = Arc::new(overlay_names);
+        } else {
+            let mut list: Vec<Manifest> = Vec::with_capacity(overlay_entries.len());
+            let mut names = BTreeMap::new();
+            for entry in overlay_entries {
+                let OverlayEntry::Custom(manifest) = entry else {
+                    unreachable!("bundled_count == 0 contains only custom entries");
+                };
+                let slot = list.len();
+                for key in std::iter::once(&manifest.name).chain(manifest.phrases.iter()) {
+                    if let Some(previous) = names.insert(key.clone(), slot) {
+                        let previous_name = &list[previous].name;
+                        bail!(
+                            "duplicate manifest name or phrase {key:?} (used by {previous_name:?} and {:?})",
+                            manifest.name
+                        );
+                    }
+                }
+                list.push(manifest);
+            }
+            data.manifests = Arc::new(Manifests::Parsed(list));
+            data.names = Arc::new(names);
         }
         data.loaded_file_fingerprint = Some(fingerprint);
         Ok(Self {
             data: Arc::new(data),
         })
+    }
+
+    /// Load a manifest directory as an overlay over the compiled-in bundled index.
+    ///
+    /// With [`ManifestCheck::Full`] (or for a single file), every file is verified
+    /// and fingerprinted immediately (delegating to [`Registry::load`]), reusing
+    /// bundled entries for byte-matching files and parsing only extra or modified ones.
+    ///
+    /// With [`ManifestCheck::Lazy`], files whose names match bundled entries defer
+    /// trust, size, and SHA-256 verification until first use; extra manifests are
+    /// trusted, read, and parsed up front. A modified bundled-named file is parsed
+    /// from disk on first use rather than trusting bundled bytes, and `loaded_file_fingerprint`
+    /// returns `None` so callers never cache an unverified directory stamp.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_overlay(path: &Path, check: ManifestCheck) -> Result<Self> {
+        if check == ManifestCheck::Full || !path.is_dir() {
+            return Self::load(path);
+        }
+        let canonical = fs::canonicalize(path)
+            .with_context(|| format!("canonicalizing manifest root {}", path.display()))?;
+        crate::security::verify_trusted_input_dir(&canonical, "manifest directory")
+            .with_context(|| format!("trusting manifest directory {}", path.display()))?;
+        let mut raw_entries = fs::read_dir(&canonical)
+            .with_context(|| format!("reading manifest directory {}", path.display()))?
+            .map(|entry| {
+                entry.map(|e| {
+                    let plain = e.file_type().is_ok_and(|kind| kind.is_file());
+                    (e.path(), plain)
+                })
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        raw_entries.retain(|(p, _)| p.extension().is_some_and(|ext| ext == "json"));
+        raw_entries.sort();
+        if raw_entries.is_empty() {
+            bail!("no JSON manifests found in {}", path.display());
+        }
+
+        let index = bundled_manifests::index()?;
+        let mut exact_bundled_so_far = raw_entries.len() == index.entries().len();
+        let mut entries: Vec<OverlayEntry> = Vec::with_capacity(raw_entries.len());
+        let mut names: BTreeMap<String, usize> = BTreeMap::new();
+        let mut bundled_count = 0usize;
+        let mut buffer: Vec<u8> = Vec::new();
+        for (entry_path, plain) in raw_entries {
+            if !plain {
+                if fs::symlink_metadata(&entry_path)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    bail!(
+                        "manifest {} is a symbolic link; symlinked manifests are refused, pass the real file",
+                        entry_path.display()
+                    );
+                }
+                #[cfg(windows)]
+                if fs::symlink_metadata(&entry_path)
+                    .is_ok_and(|metadata| crate::platform::windows::is_reparse(&metadata))
+                {
+                    bail!(
+                        "manifest {} is a reparse point; pass the real file",
+                        entry_path.display()
+                    );
+                }
+            }
+            let file_name = entry_path.file_name().unwrap_or_default().to_owned();
+            if let Some(pos) = file_name.to_str().and_then(|name| index.lookup_file(name)) {
+                let slot = entries.len();
+                if exact_bundled_so_far && pos == slot {
+                    entries.push(OverlayEntry::BundledLazy {
+                        bundled_index: pos,
+                        cell: OnceLock::new(),
+                    });
+                    bundled_count += 1;
+                    continue;
+                }
+                if exact_bundled_so_far {
+                    populate_overlay_names(&mut names, index, &entries)?;
+                    exact_bundled_so_far = false;
+                }
+                let bundled = &index.entries()[pos];
+                let collides_with_existing = std::iter::once(bundled.name())
+                    .chain(bundled.phrases().iter().copied())
+                    .any(|key| names.contains_key(key));
+                if collides_with_existing {
+                    let (resolved, from_bundle) =
+                        load_overlay_entry_from_disk(&canonical, index, pos)?;
+                    if !from_bundle {
+                        let phrases: Vec<&str> =
+                            resolved.phrases.iter().map(String::as_str).collect();
+                        insert_overlay_keys(
+                            &mut names,
+                            index,
+                            &entries,
+                            slot,
+                            &resolved.name,
+                            &phrases,
+                        )?;
+                        entries.push(OverlayEntry::Custom(resolved));
+                        continue;
+                    }
+                    let cell = OnceLock::new();
+                    let _ = cell.set(Ok((resolved, true)));
+                    insert_overlay_keys(
+                        &mut names,
+                        index,
+                        &entries,
+                        slot,
+                        bundled.name(),
+                        bundled.phrases(),
+                    )?;
+                    entries.push(OverlayEntry::BundledLazy {
+                        bundled_index: pos,
+                        cell,
+                    });
+                    bundled_count += 1;
+                    continue;
+                }
+                insert_overlay_keys(
+                    &mut names,
+                    index,
+                    &entries,
+                    slot,
+                    bundled.name(),
+                    bundled.phrases(),
+                )?;
+                entries.push(OverlayEntry::BundledLazy {
+                    bundled_index: pos,
+                    cell: OnceLock::new(),
+                });
+                bundled_count += 1;
+                continue;
+            }
+            if exact_bundled_so_far {
+                populate_overlay_names(&mut names, index, &entries)?;
+                exact_bundled_so_far = false;
+            }
+            let origin = match (entry_path.file_name(), plain) {
+                (Some(name), true) => canonical.join(name),
+                _ => entry_path.clone(),
+            };
+            if plain {
+                crate::security::verify_trusted_file_in_verified_dir(
+                    &canonical, &origin, "manifest",
+                )
+            } else {
+                crate::security::verify_trusted_input_file(&origin, "manifest")
+            }
+            .with_context(|| format!("trusting manifest {}", entry_path.display()))?;
+            read_trusted_manifest_bytes_into(&origin, "manifest", &mut buffer)
+                .with_context(|| format!("reading manifest {}", entry_path.display()))?;
+            let raw = std::str::from_utf8(&buffer)
+                .with_context(|| format!("reading manifest {}", entry_path.display()))?;
+            let mut manifest = parse_manifest(raw)
+                .with_context(|| format!("invalid manifest {}", entry_path.display()))?;
+            manifest.origin = Some(origin);
+            let slot = entries.len();
+            // If an extra manifest collides with an unverified lazy bundled slot, verify that
+            // single colliding slot right now so renamed overrides do not cause false conflicts
+            // and genuine duplicates still fail immediately.
+            let keys: Vec<String> = std::iter::once(manifest.name.clone())
+                .chain(manifest.phrases.iter().cloned())
+                .collect();
+            for key in &keys {
+                if let Some(&existing_slot) = names.get(key) {
+                    let lazy_bundled_index = match &entries[existing_slot] {
+                        OverlayEntry::BundledLazy {
+                            bundled_index,
+                            cell,
+                        } if cell.get().is_none() => Some(*bundled_index),
+                        _ => None,
+                    };
+                    if let Some(bundled_index) = lazy_bundled_index {
+                        let (resolved, from_bundle) =
+                            load_overlay_entry_from_disk(&canonical, index, bundled_index)?;
+                        if !from_bundle {
+                            let stale_entry = &index.entries()[bundled_index];
+                            for stale_key in std::iter::once(stale_entry.name())
+                                .chain(stale_entry.phrases().iter().copied())
+                            {
+                                if names.get(stale_key) == Some(&existing_slot) {
+                                    names.remove(stale_key);
+                                }
+                            }
+                            let new_phrases: Vec<String> = resolved.phrases.clone();
+                            let new_name = resolved.name.clone();
+                            entries[existing_slot] = OverlayEntry::Custom(resolved);
+                            bundled_count -= 1;
+                            let new_phrase_refs: Vec<&str> =
+                                new_phrases.iter().map(String::as_str).collect();
+                            insert_overlay_keys(
+                                &mut names,
+                                index,
+                                &entries,
+                                existing_slot,
+                                &new_name,
+                                &new_phrase_refs,
+                            )?;
+                        }
+                    }
+                }
+            }
+            let phrases: Vec<&str> = manifest.phrases.iter().map(String::as_str).collect();
+            insert_overlay_keys(&mut names, index, &entries, slot, &manifest.name, &phrases)?;
+            entries.push(OverlayEntry::Custom(manifest));
+        }
+
+        let manifests = if bundled_count > 0 {
+            Manifests::Overlay {
+                index,
+                root: canonical.clone(),
+                entries,
+                exact_bundled: exact_bundled_so_far,
+            }
+        } else {
+            let list = entries
+                .into_iter()
+                .map(|entry| match entry {
+                    OverlayEntry::Custom(manifest) => manifest,
+                    _ => unreachable!("bundled_count == 0 contains only custom entries"),
+                })
+                .collect();
+            Manifests::Parsed(list)
+        };
+        Ok(Self {
+            data: Arc::new(RegistryData {
+                manifests: Arc::new(manifests),
+                names: Arc::new(names),
+                module_root: Some(canonical),
+                loaded_file_fingerprint: None,
+                ..RegistryData::default()
+            }),
+        })
+    }
+
+    /// Fail closed on wasm: without host ownership/permission checks,
+    /// file-backed overlay loading is refused.
+    #[cfg(target_arch = "wasm32")]
+    pub fn load_overlay(path: &Path, _check: ManifestCheck) -> Result<Self> {
+        bail!(
+            "trusted manifest loading is unavailable on wasm: host ownership and permission checks have no browser equivalent, refusing {}",
+            path.display()
+        );
     }
 
     /// Fail closed on wasm: without host ownership/permission checks,
@@ -1421,10 +1980,22 @@ impl Registry {
         let base_len = self.data.manifests.len();
         let mut manifests = self.data.manifests.to_parsed()?;
         let mut names = (*self.data.names).clone();
-        if let Manifests::Bundled { index, .. } = self.data.manifests.as_ref() {
-            for (key, position) in index.names() {
-                names.insert((*key).to_owned(), usize::from(*position));
+        match self.data.manifests.as_ref() {
+            Manifests::Bundled { index, .. }
+            | Manifests::Overlay {
+                index,
+                exact_bundled: true,
+                ..
+            } => {
+                for (key, position) in index.names() {
+                    names.insert((*key).to_owned(), usize::from(*position));
+                }
             }
+            Manifests::Parsed(_)
+            | Manifests::Overlay {
+                exact_bundled: false,
+                ..
+            } => {}
         }
         let mut data = RegistryData {
             manifests: Arc::new(Manifests::default()),
@@ -1638,11 +2209,33 @@ impl Registry {
 
     pub fn resolve(&self, name_or_phrase: &str) -> Result<&Manifest> {
         let index = match self.data.manifests.as_ref() {
-            Manifests::Bundled { index, .. } => index.lookup(name_or_phrase),
-            Manifests::Parsed(_) => self.data.names.get(name_or_phrase).copied(),
+            Manifests::Bundled { index, .. }
+            | Manifests::Overlay {
+                index,
+                exact_bundled: true,
+                ..
+            } => index.lookup(name_or_phrase),
+            Manifests::Parsed(_)
+            | Manifests::Overlay {
+                exact_bundled: false,
+                ..
+            } => self.data.names.get(name_or_phrase).copied(),
         };
         match index {
-            Some(index) => self.data.manifests.get(index),
+            Some(index) => {
+                let manifest = self.data.manifests.get(index)?;
+                if let Manifests::Overlay { entries, .. } = self.data.manifests.as_ref() {
+                    if let Some(OverlayEntry::BundledLazy { cell, .. }) = entries.get(index) {
+                        if matches!(cell.get(), Some(Ok((_, false))))
+                            && manifest.name != name_or_phrase
+                            && !manifest.phrases.iter().any(|p| p == name_or_phrase)
+                        {
+                            bail!("unknown applet {name_or_phrase:?}");
+                        }
+                    }
+                }
+                Ok(manifest)
+            }
             None => bail!("unknown applet {name_or_phrase:?}"),
         }
     }
@@ -1690,7 +2283,7 @@ impl Registry {
     }
 
     /// Canonical applet names in resolution order, without parsing any manifest. A
-    /// bundled registry reads them from its index.
+    /// bundled or overlay registry reads unmodified names from its index.
     pub fn applet_names(&self) -> Vec<&str> {
         match self.data.manifests.as_ref() {
             Manifests::Parsed(list) => list.iter().map(|manifest| manifest.name.as_str()).collect(),
@@ -1699,6 +2292,30 @@ impl Registry {
                 .iter()
                 .map(bundled_manifests::BundledEntry::name)
                 .collect(),
+            Manifests::Overlay { index, entries, .. } => entries
+                .iter()
+                .map(|entry| overlay_entry_name(index, entry))
+                .collect(),
+        }
+    }
+
+    /// Number of entries in this registry backed by the compiled-in bundled index
+    /// (verified against disk bytes rather than parsed from disk JSON).
+    #[doc(hidden)]
+    pub fn bundled_reuse_count(&self) -> usize {
+        match self.data.manifests.as_ref() {
+            Manifests::Parsed(_) => 0,
+            Manifests::Bundled { index, .. } => index.entries().len(),
+            Manifests::Overlay { entries, .. } => entries
+                .iter()
+                .filter(|entry| match entry {
+                    OverlayEntry::BundledVerified { .. } => true,
+                    OverlayEntry::BundledLazy { cell, .. } => {
+                        matches!(cell.get(), None | Some(Ok((_, true))))
+                    }
+                    OverlayEntry::Custom(_) => false,
+                })
+                .count(),
         }
     }
 
@@ -3045,9 +3662,9 @@ fn list_item_accepts_reference(item_type: Option<ParameterType>, actual: InputTy
     if actual == InputType::Never {
         return true;
     }
-    if item_type == Some(ParameterType::Json) {
+    if matches!(item_type, None | Some(ParameterType::Json)) {
         // Every declared input except raw bytes has a JSON representation. A
-        // JSON list item may be any of those values, including nested arrays.
+        // JSON or untyped list item may be any of those values, including nested arrays.
         return actual != InputType::Bytes;
     }
     if actual == InputType::Json {

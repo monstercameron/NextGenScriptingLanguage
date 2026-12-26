@@ -61,7 +61,7 @@ pub(super) fn apply(
     state_dir: &Path,
 ) -> Result<Value, AppletError> {
     let _scope = parse_scope(args, operation)?;
-    let target: PathBuf = match optional_str(args, "namespace")? {
+    let target: std::path::PathBuf = match optional_str(args, "namespace")? {
         Some(ns) => {
             named_state::validate_namespace(ns).map_err(|error| state_err(error, operation))?;
             state_dir.join(ns)

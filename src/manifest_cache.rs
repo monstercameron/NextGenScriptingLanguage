@@ -856,4 +856,66 @@ mod tests {
         assert!(reloaded, "ABA change during preloaded warm must not cache");
         assert_eq!(names(&loaded), vec!["alpha".to_owned(), "beta".to_owned()]);
     }
+
+    #[test]
+    fn bundled_overlay_directory_caches_and_invalidates_on_edit_or_extra() {
+        enable();
+        let directory = tempfile::tempdir().unwrap();
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests");
+        let mut shipped_count = 0usize;
+        for entry in fs::read_dir(&shipped).unwrap() {
+            let entry = entry.unwrap();
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                fs::copy(entry.path(), directory.path().join(entry.file_name())).unwrap();
+                shipped_count += 1;
+            }
+        }
+        write_manifest(directory.path(), "overlay_extra");
+        let source = directory_source(&directory);
+
+        let mut builds = 0usize;
+        let first = load(source.clone(), || {
+            builds += 1;
+            Registry::load(directory.path())
+        })
+        .unwrap();
+        assert_eq!(builds, 1);
+        assert_eq!(first.bundled_reuse_count(), shipped_count);
+        assert_eq!(
+            first.resolve("overlay_extra").unwrap().name,
+            "overlay_extra"
+        );
+
+        let second = load(source.clone(), || {
+            builds += 1;
+            Registry::load(directory.path())
+        })
+        .unwrap();
+        assert_eq!(builds, 1, "unchanged overlay directory must hit cache");
+        assert_eq!(second.bundled_reuse_count(), shipped_count);
+
+        // Same-size edit with restored mtime on a bundled file invalidates the cached overlay
+        // and falls back to parsing the modified file from disk.
+        let awk = directory.path().join("awk.json");
+        let before_mtime = fs::metadata(&awk).unwrap().modified().unwrap();
+        let original = fs::read_to_string(&awk).unwrap();
+        let changed = original.replace("\"binary\": \"awk\"", "\"binary\": \"sed\"");
+        assert_eq!(original.len(), changed.len());
+        fs::write(&awk, changed).unwrap();
+        restore_modified_time(&awk, before_mtime);
+
+        let third = load(source, || {
+            builds += 1;
+            Registry::load(directory.path())
+        })
+        .unwrap();
+        assert_eq!(builds, 2, "modified bundled file must rebuild cache");
+        assert_eq!(third.bundled_reuse_count(), shipped_count - 1);
+        assert_eq!(third.resolve("awk").unwrap().binary, "sed");
+        assert_eq!(third.resolve("cat").unwrap().name, "cat");
+    }
 }

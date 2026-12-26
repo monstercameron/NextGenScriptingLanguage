@@ -8,7 +8,7 @@ installed binary runs: `default_manifest_dir` discovery plus the bundled-index
 registry, with no manifest flags passed. `--version` measures the process floor
 alone through the same staged copy. Passing `--manifest-dir` adds a second set
 of rows that run the given binary with that explicit directory (the
-file-loaded registry path). The script prints median and 95th-percentile wall
+manifest overlay / file-loaded registry path). The script prints median and 95th-percentile wall
 time and, on Linux with GNU time, each child's peak resident set size.
 With --ratio-baseline and --ratio-candidate, the tool instead compares two
 stored tools/bash_compare.py reports and exits without timing anything: it
@@ -367,6 +367,12 @@ def main(argv=None):
             print("  peak RSS: not measured on this platform")
         else:
             print(f"  peak RSS {measured['max_rss_kb']:.0f} KiB")
+        if key == "one_line_manifest_dir" and "one_line" in results:
+            default_median = results["one_line"]["median_ms"]
+            if default_median > 0:
+                delta = measured["median_ms"] - default_median
+                pct = (delta / default_median) * 100.0
+                print(f"  vs default: {delta:+.1f} ms ({pct:+.1f}%)")
         limit = budget_limit(budget, key, "median_ms")
         if limit is None:
             print(f"  no {key}_median_ms budget recorded; reported, not enforced")

@@ -60,6 +60,34 @@ impl BundledEntry {
         self.sha256
     }
 
+    /// Whether `digest` matches this entry's hexadecimal SHA-256 without allocating.
+    pub fn sha256_matches(&self, digest: &[u8; 32]) -> bool {
+        let hex = self.sha256.as_bytes();
+        if hex.len() != 64 {
+            return false;
+        }
+        fn nibble(byte: u8) -> Option<u8> {
+            match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            }
+        }
+        for (idx, &byte) in digest.iter().enumerate() {
+            let Some(high) = nibble(hex[idx * 2]) else {
+                return false;
+            };
+            let Some(low) = nibble(hex[idx * 2 + 1]) else {
+                return false;
+            };
+            if (high << 4) | low != byte {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn phrases(&self) -> &[&'static str] {
         self.phrases
     }
@@ -83,6 +111,14 @@ impl BundledIndex {
             .binary_search_by_key(&name, |(key, _)| *key)
             .ok()
             .map(|position| usize::from(self.names[position].1))
+    }
+
+    /// Look up a bundled entry position by its exact JSON filename (e.g. `"awk.json"`).
+    /// `entries` is generated in sorted filename order.
+    pub fn lookup_file(&self, file: &str) -> Option<usize> {
+        self.entries
+            .binary_search_by(|entry| entry.file().cmp(file))
+            .ok()
     }
 
     pub fn names(&self) -> &[(&'static str, u16)] {
@@ -521,5 +557,22 @@ mod tests {
         let entry = probe.names[0].clone();
         let _ = probe.metadata_len(&entry).expect("count metadata call");
         assert_eq!(probe.metadata_calls, 1);
+    }
+
+    #[test]
+    fn lookup_file_and_sha256_matches_match_entries() {
+        let index = index().expect("index");
+        for (expected, entry) in index.entries().iter().enumerate() {
+            assert_eq!(index.lookup_file(entry.file()), Some(expected));
+        }
+        assert_eq!(index.lookup_file("nonexistent-overlay-entry.json"), None);
+        let awk_pos = index.lookup_file("awk.json").expect("awk.json indexed");
+        let awk = &index.entries()[awk_pos];
+        let raw = fs::read(manifests_dir().join("awk.json")).expect("read awk.json");
+        let digest: [u8; 32] = sha2::Sha256::digest(&raw).into();
+        assert!(awk.sha256_matches(&digest));
+        let mut tampered = digest;
+        tampered[0] ^= 0x01;
+        assert!(!awk.sha256_matches(&tampered));
     }
 }

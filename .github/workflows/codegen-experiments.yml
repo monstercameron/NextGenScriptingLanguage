@@ -101,7 +101,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install LLVM profile tools
-        run: sudo apt-get install -y --no-install-recommends llvm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm
       - name: Train and compare release PGO
         shell: bash
         run: |
@@ -109,11 +111,13 @@ jobs:
           mkdir -p target/pgo-data
           cargo build --locked --release --bin execute
           cp target/release/execute target/execute-pgo-baseline
+          size -A target/execute-pgo-baseline
           python3 tools/bash_compare.py target/execute-pgo-baseline --manifest-dir manifests --runs 7 --warmup 1 --only startup --only builtin_loop --only spawn_loop --only text_upper --only json_get --only pipeline_5 --json-out target/pgo-baseline.json
           RUSTFLAGS="-Cprofile-generate=$PWD/target/pgo-data" cargo build --locked --release --bin execute
           python3 tools/bash_compare.py target/release/execute --manifest-dir manifests --runs 5 --warmup 1 --only startup --only builtin_loop --only spawn_loop --only text_upper --only json_get --only pipeline_5 --json-out target/pgo-training.json
           for program in examples/*.program; do target/release/execute check "$program"; done
           printf '{"sample":{"name":"profile","items":[1,2,3]}}\n' | target/release/execute run examples/json-compact.program >/dev/null
+          test -n "$(find target/pgo-data -name '*.profraw' -print -quit)"
           llvm-profdata merge -o target/execute.profdata target/pgo-data
           cp target/release/execute target/execute-pgo-instrumented
           RUSTFLAGS="-Cprofile-use=$PWD/target/execute.profdata -Cllvm-args=-pgo-warn-missing-function" cargo build --locked --release --bin execute
@@ -121,6 +125,19 @@ jobs:
           size -A target/execute-pgo
           python3 tools/bash_compare.py target/execute-pgo --manifest-dir manifests --runs 7 --warmup 1 --only startup --only builtin_loop --only spawn_loop --only text_upper --only json_get --only pipeline_5 --json-out target/pgo-trained.json
           for program in examples/*.program; do target/execute-pgo check "$program"; done
+          python3 tools/compare_latency.py --baseline target/execute-pgo-baseline --candidate target/execute-pgo --baseline-label baseline --candidate-label pgo --manifest-dir manifests --runs 7 --warmup 1 --json-out target/pgo-paired-latency.json
+          python3 tools/bolt_profile.py evaluate \
+            --baseline-json target/pgo-baseline.json \
+            --candidate-json target/pgo-trained.json \
+            --paired-json target/pgo-paired-latency.json \
+            --baseline-binary target/execute-pgo-baseline \
+            --candidate-binary target/execute-pgo \
+            --baseline-label baseline \
+            --candidate-label pgo \
+            --min-speedup-pct 5.0 \
+            --max-size-growth-pct 10.0 \
+            --json-out target/pgo-decision.json \
+            ${GITHUB_STEP_SUMMARY:+--summary-out "$GITHUB_STEP_SUMMARY"}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -141,26 +158,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install BOLT and perf tools
-        run: sudo apt-get install -y --no-install-recommends bolt linux-tools-common linux-tools-generic
-      - name: Collect workload profile and compare layouts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bolt linux-tools-common linux-tools-generic
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" || true
+      - name: Collect workload profile, reorder with BOLT, and evaluate decision
         shell: bash
         run: |
           set -euo pipefail
           RUSTFLAGS='-C link-arg=-Wl,--emit-relocs' CARGO_PROFILE_RELEASE_DEBUG=true cargo build --locked --release --bin execute
-          cp target/release/execute target/execute-unmodified
-          cat > target/profile-execute <<'SH'
-          #!/bin/sh
-          exec perf record --append -o target/execute.perf.data -- "$PWD/target/execute-unmodified" "$@"
-          SH
-          chmod +x target/profile-execute
-          python3 tools/bash_compare.py target/profile-execute --manifest-dir manifests --runs 5 --warmup 1 --only startup --only builtin_loop --only spawn_loop --only text_upper --only json_get --only pipeline_5 --json-out target/bolt-training.json
-          perf2bolt target/execute-unmodified -p target/execute.perf.data -o target/execute.fdata
-          llvm-bolt target/execute-unmodified -o target/execute-bolt -data=target/execute.fdata -reorder-blocks=cache+ -reorder-functions=hfsort+ -split-functions -split-all-cold
-          chmod +x target/execute-bolt
-          for bin in target/execute-unmodified target/execute-bolt; do
-            size -A "$bin"
-            python3 tools/bash_compare.py "$bin" --manifest-dir manifests --runs 7 --warmup 1 --only startup --only builtin_loop --only text_upper --only json_get --json-out "$bin.json"
-          done
+          python3 tools/bolt_profile.py probe --json-out target/bolt-tools.json
+          python3 tools/bolt_profile.py run \
+            --binary target/release/execute \
+            --output-dir target \
+            --manifest-dir manifests \
+            --training-runs 5 \
+            --compare-runs 7 \
+            --warmup 1 \
+            --min-speedup-pct 5.0 \
+            --max-size-growth-pct 10.0 \
+            --allow-missing-tools \
+            --json-out target/bolt-decision.json \
+            ${GITHUB_STEP_SUMMARY:+--summary-out "$GITHUB_STEP_SUMMARY"}
+          if [ -x target/execute-bolt ]; then
+            for program in examples/*.program; do target/execute-bolt check "$program"; done
+            diff -u \
+              <(printf '{"sample":{"name":"profile","items":[1,2,3]}}\n' | target/execute-unmodified run examples/json-compact.program) \
+              <(printf '{"sample":{"name":"profile","items":[1,2,3]}}\n' | target/execute-bolt run examples/json-compact.program)
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

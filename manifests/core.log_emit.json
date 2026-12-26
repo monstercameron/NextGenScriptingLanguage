@@ -1,0 +1,358 @@
+{
+  "name": "log.emit",
+  "description": "Redacts secrets, frames one structured systemd Journal Native Protocol datagram with EXECUTE_RUN_ID, EXECUTE_STEP_ID, and EXECUTE_PROGRAM_FINGERPRINT correlation fields, and sends it to a Unix SOCK_DGRAM socket (default /run/systemd/journal/socket). Falls back to writing one redacted JSONL line to fallback_path or stderr when the socket is unavailable, or returns without side effects when dry_run is true.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "message": {
+      "type": "string",
+      "required": true,
+      "description": "Log message text. Redacted before framing and encoded with the binary-safe length-prefixed rule when it contains newlines or NUL bytes."
+    },
+    "priority": {
+      "type": "string",
+      "enum": [
+        "emerg",
+        "alert",
+        "crit",
+        "err",
+        "warning",
+        "notice",
+        "info",
+        "debug"
+      ],
+      "description": "Syslog priority level name from emerg (0) through debug (7). Defaults to info (6)."
+    },
+    "identifier": {
+      "type": "string",
+      "description": "Value written to SYSLOG_IDENTIFIER. Defaults to execute and must not contain newlines or NUL bytes."
+    },
+    "fields": {
+      "type": "record",
+      "fields": {},
+      "additional_properties": {
+        "type": "string"
+      },
+      "description": "Additional structured journal fields keyed by uppercase names matching [A-Z][A-Z0-9_]*. Reserved names MESSAGE, PRIORITY, and SYSLOG_IDENTIFIER are rejected."
+    },
+    "run_id": {
+      "type": "string",
+      "description": "Optional correlation identifier written to EXECUTE_RUN_ID. Defaults to the EXECUTE_RUN_ID environment variable when not in dry_run mode."
+    },
+    "step_id": {
+      "type": "string",
+      "description": "Optional stable step identifier written to EXECUTE_STEP_ID. Defaults to the EXECUTE_STEP_ID environment variable when not in dry_run mode."
+    },
+    "program_fingerprint": {
+      "type": "string",
+      "description": "Optional program fingerprint written to EXECUTE_PROGRAM_FINGERPRINT. Defaults to the EXECUTE_PROGRAM_FINGERPRINT environment variable when not in dry_run mode."
+    },
+    "redact_literals": {
+      "type": "list",
+      "items": "string",
+      "description": "Exact secret strings to redact in addition to built-in credential, key, email, IP, and MAC detectors before framing."
+    },
+    "socket_path": {
+      "type": "string",
+      "description": "Optional Unix datagram socket path override; defaults to /run/systemd/journal/socket."
+    },
+    "fallback_path": {
+      "type": "string",
+      "description": "Optional JSONL file path used when sending to the journald socket fails. When omitted, fallback writes one redacted JSONL line to stderr."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "When true, validates, redacts, and frames the datagram without opening any socket, writing a file, or writing to stderr. Defaults to false."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "log.emit"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "ok": {
+          "type": "boolean"
+        },
+        "sink": {
+          "type": "text",
+          "enum": [
+            "journald",
+            "file",
+            "stderr",
+            "dry_run"
+          ]
+        },
+        "sent": {
+          "type": "boolean"
+        },
+        "priority": {
+          "type": "text",
+          "enum": [
+            "emerg",
+            "alert",
+            "crit",
+            "err",
+            "warning",
+            "notice",
+            "info",
+            "debug"
+          ]
+        },
+        "priority_number": {
+          "type": "integer"
+        },
+        "identifier": {
+          "type": "text"
+        },
+        "bytes": {
+          "type": "integer"
+        },
+        "redacted": {
+          "type": "boolean"
+        },
+        "redacted_count": {
+          "type": "integer"
+        },
+        "fields": {
+          "type": "record",
+          "fields": {},
+          "additionalProperties": {
+            "type": "text"
+          }
+        },
+        "fallback_reason": {
+          "type": "text",
+          "nullable": true
+        }
+      },
+      "required": [
+        "ok",
+        "sink",
+        "sent",
+        "priority",
+        "priority_number",
+        "identifier",
+        "bytes",
+        "redacted",
+        "redacted_count",
+        "fields",
+        "fallback_reason"
+      ]
+    },
+    "capabilities": [
+      "network.loopback",
+      "filesystem.write"
+    ],
+    "effects": [
+      "network.loopback",
+      "filesystem.write"
+    ],
+    "ports": {
+      "inputs": {
+        "message": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "priority": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "emerg",
+              "alert",
+              "crit",
+              "err",
+              "warning",
+              "notice",
+              "info",
+              "debug"
+            ]
+          },
+          "delivery": "single"
+        },
+        "identifier": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "fields": {
+          "schema": {
+            "type": "record",
+            "fields": {},
+            "additionalProperties": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "run_id": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "step_id": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "program_fingerprint": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "redact_literals": {
+          "schema": {
+            "type": "list",
+            "items": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "socket_path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "fallback_path": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "dry_run": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "ok": {
+                "type": "boolean"
+              },
+              "sink": {
+                "type": "text",
+                "enum": [
+                  "journald",
+                  "file",
+                  "stderr",
+                  "dry_run"
+                ]
+              },
+              "sent": {
+                "type": "boolean"
+              },
+              "priority": {
+                "type": "text",
+                "enum": [
+                  "emerg",
+                  "alert",
+                  "crit",
+                  "err",
+                  "warning",
+                  "notice",
+                  "info",
+                  "debug"
+                ]
+              },
+              "priority_number": {
+                "type": "integer"
+              },
+              "identifier": {
+                "type": "text"
+              },
+              "bytes": {
+                "type": "integer"
+              },
+              "redacted": {
+                "type": "boolean"
+              },
+              "redacted_count": {
+                "type": "integer"
+              },
+              "fields": {
+                "type": "record",
+                "fields": {},
+                "additionalProperties": {
+                  "type": "text"
+                }
+              },
+              "fallback_reason": {
+                "type": "text",
+                "nullable": true
+              }
+            },
+            "required": [
+              "ok",
+              "sink",
+              "sent",
+              "priority",
+              "priority_number",
+              "identifier",
+              "bytes",
+              "redacted",
+              "redacted_count",
+              "fields",
+              "fallback_reason"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "emit log",
+    "write journal log"
+  ],
+  "examples": [
+    {
+      "program": "run log.emit with message \"started\" and priority \"info\" and dry_run true as result",
+      "expected_output": {
+        "ok": true,
+        "sink": "dry_run",
+        "sent": false,
+        "priority": "info",
+        "priority_number": 6,
+        "identifier": "execute",
+        "bytes": 53,
+        "redacted": false,
+        "redacted_count": 0,
+        "fields": {
+          "MESSAGE": "started",
+          "PRIORITY": "6",
+          "SYSLOG_IDENTIFIER": "execute"
+        },
+        "fallback_reason": null
+      }
+    }
+  ]
+}

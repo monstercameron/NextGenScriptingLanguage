@@ -2158,6 +2158,40 @@ impl StoredRecord {
         })
     }
 
+    /// Read the `log` events in the trace, in order, as written. They are not
+    /// steps: they never count toward `steps` or the step-count checks.
+    pub fn log_events(&self) -> Result<Vec<Json>> {
+        #[cfg(unix)]
+        let trace_bytes = read_regular_no_follow_at(&self._directory_handle, TRACE_FILE)
+            .context("reading trace.jsonl")?;
+        #[cfg(not(unix))]
+        let trace_bytes = read_regular_no_follow(&self.directory.join(TRACE_FILE))
+            .context("reading trace.jsonl")?;
+        let trace = String::from_utf8(trace_bytes).context("reading trace.jsonl")?;
+        let trace_line_count = trace.lines().count();
+        let has_torn_final_line = self.run["finished"] == false && !trace.ends_with('\n');
+        let mut events = Vec::new();
+        for (number, line) in trace.lines().enumerate() {
+            if line.len() > MAX_TRACE_BYTES {
+                bail!(
+                    "trace.jsonl line {} exceeds the {MAX_TRACE_BYTES}-byte record trace limit",
+                    number + 1
+                );
+            }
+            let value: Json = match serde_json::from_str(line) {
+                Ok(value) => value,
+                Err(_) if number + 1 == trace_line_count && has_torn_final_line => break,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("trace.jsonl line {}", number + 1));
+                }
+            };
+            if value["event"] == LOG_EVENT {
+                events.push(value);
+            }
+        }
+        Ok(events)
+    }
+
     /// Return the canonical source identity captured when this record directory
     /// was opened. The path is for parsing and location defaults; source bytes are
     /// always read through the retained directory handle on Unix.
@@ -3131,6 +3165,9 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 /// The trace event kind a model decision is written under. Readers that count
 /// steps skip it, and `show-run` lists it.
 pub const MODEL_DECISION_EVENT: &str = "model_decision";
+/// The trace event kind a structured log entry is written under (#357).
+/// Readers that count steps skip it.
+pub const LOG_EVENT: &str = "log";
 /// Domain string for the model request hash. Changing it retires old hashes.
 const MODEL_REQUEST_DOMAIN: &str = "execute.model-request/1";
 /// Longest returned model id a decision event keeps.
@@ -3384,6 +3421,74 @@ impl Recorder {
         state.trace.flush()?;
         Ok(())
     }
+
+    /// Append one structured `log` event to the trace, in order with the steps
+    /// (#357). It is not a step: it never moves the step count, and the record
+    /// seal covers its bytes with the rest of the trace. `message`, `step_id`,
+    /// and every string value inside `fields` go through the same redactor as
+    /// argv before they are written. Bounds match step lines: past the trace
+    /// limit the event is dropped and the record is marked truncated.
+    pub fn record_log_event(&self, event: &Json) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if event.get("event").and_then(Json::as_str) != Some(LOG_EVENT) {
+            bail!("only a log event can be recorded as one");
+        }
+        let mut redacted = event.clone();
+        for field in ["message", "step_id"] {
+            if let Some(text) = event.get(field).and_then(Json::as_str) {
+                redacted[field] = Json::String(self.redactor.redact_text(text));
+            }
+        }
+        if let Some(fields) = redacted.get_mut("fields").and_then(Json::as_object_mut) {
+            for value in fields.values_mut() {
+                if let Some(text) = value.as_str() {
+                    *value = Json::String(self.redactor.redact_text(text));
+                }
+            }
+        }
+        let mut line = serde_json::to_vec(&redacted)?;
+        line.push(b'\n');
+        if state.trace_truncated || state.trace_bytes.saturating_add(line.len()) > MAX_TRACE_BYTES {
+            state.trace_truncated = true;
+            state.truncated = true;
+            return Ok(());
+        }
+        state.trace.write_all(&line)?;
+        state.trace_bytes += line.len();
+        state.trace.flush()?;
+        Ok(())
+    }
+}
+
+/// Build a structured `log` trace event (#357) with level, message, optional
+/// step id, and optional string fields. Callers pass the result to
+/// [`Recorder::record_log_event`], which redacts message, step id, and field
+/// values before writing to `trace.jsonl`.
+pub fn log_event(
+    level: &str,
+    message: &str,
+    step_id: Option<&str>,
+    fields: Option<&BTreeMap<String, String>>,
+) -> Result<Json> {
+    if !matches!(
+        level,
+        "emerg" | "alert" | "crit" | "err" | "warning" | "notice" | "info" | "debug" | "progress"
+    ) {
+        bail!("invalid log event level {level:?}");
+    }
+    let mut field_map = serde_json::Map::new();
+    if let Some(entries) = fields {
+        for (name, value) in entries {
+            field_map.insert(name.clone(), Json::String(value.clone()));
+        }
+    }
+    Ok(json!({
+        "event": LOG_EVENT,
+        "level": level,
+        "message": message,
+        "step_id": step_id,
+        "fields": field_map,
+    }))
 }
 
 /// The model decisions section of `show-run`, one line per decision. Empty for

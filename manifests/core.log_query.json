@@ -1,0 +1,354 @@
+{
+  "name": "log.query",
+  "description": "Queries structured systemd journal entries via journalctl -o json (or parses a recorded raw JSONL fixture in memory), returning typed records with timestamp, priority, identifier, unit, message, EXECUTE_* correlation fields, and raw stringified fields.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "cacheable": false,
+  "parameters": {
+    "identifier": {
+      "type": "string",
+      "description": "Optional SYSLOG_IDENTIFIER filter passed to journalctl as -t and applied to raw fixtures."
+    },
+    "unit": {
+      "type": "string",
+      "description": "Optional _SYSTEMD_UNIT filter passed to journalctl as -u and applied to raw fixtures."
+    },
+    "priority": {
+      "type": "string",
+      "enum": [
+        "emerg",
+        "alert",
+        "crit",
+        "err",
+        "warning",
+        "notice",
+        "info",
+        "debug"
+      ],
+      "description": "Optional maximum syslog severity threshold (entries with numeric priority less than or equal to this level match)."
+    },
+    "since": {
+      "type": "string",
+      "description": "Optional lower time bound passed to journalctl via --since when querying the live journal."
+    },
+    "until": {
+      "type": "string",
+      "description": "Optional upper time bound passed to journalctl via --until when querying the live journal."
+    },
+    "fields": {
+      "type": "record",
+      "fields": {},
+      "additional_properties": {
+        "type": "string"
+      },
+      "description": "Optional exact-match journal field filters keyed by names matching [A-Z_][A-Z0-9_]*."
+    },
+    "limit": {
+      "type": "integer",
+      "description": "Maximum number of matching entries to return, from 0 through 10000; defaults to 100."
+    },
+    "raw": {
+      "type": "string",
+      "description": "Optional journalctl -o json output fixture (one JSON object per line) parsed in memory instead of spawning journalctl."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "log.query"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "entries": {
+          "type": "list",
+          "items": {
+            "type": "record",
+            "fields": {
+              "timestamp_us": {
+                "type": "integer",
+                "nullable": true
+              },
+              "priority": {
+                "type": "text",
+                "nullable": true
+              },
+              "priority_number": {
+                "type": "integer",
+                "nullable": true
+              },
+              "identifier": {
+                "type": "text",
+                "nullable": true
+              },
+              "unit": {
+                "type": "text",
+                "nullable": true
+              },
+              "message": {
+                "type": "text",
+                "nullable": true
+              },
+              "run_id": {
+                "type": "text",
+                "nullable": true
+              },
+              "step_id": {
+                "type": "text",
+                "nullable": true
+              },
+              "program_fingerprint": {
+                "type": "text",
+                "nullable": true
+              },
+              "fields": {
+                "type": "record",
+                "fields": {},
+                "additionalProperties": {
+                  "type": "text"
+                }
+              }
+            },
+            "required": [
+              "timestamp_us",
+              "priority",
+              "priority_number",
+              "identifier",
+              "unit",
+              "message",
+              "run_id",
+              "step_id",
+              "program_fingerprint",
+              "fields"
+            ]
+          }
+        },
+        "count": {
+          "type": "integer"
+        },
+        "malformed": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "entries",
+        "count",
+        "malformed",
+        "truncated"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "process.spawn"
+    ],
+    "effects": [
+      "filesystem.read",
+      "process.spawn"
+    ],
+    "ports": {
+      "inputs": {
+        "identifier": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "unit": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "priority": {
+          "schema": {
+            "type": "text",
+            "enum": [
+              "emerg",
+              "alert",
+              "crit",
+              "err",
+              "warning",
+              "notice",
+              "info",
+              "debug"
+            ]
+          },
+          "delivery": "single"
+        },
+        "since": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "until": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        },
+        "fields": {
+          "schema": {
+            "type": "record",
+            "fields": {},
+            "additionalProperties": {
+              "type": "text"
+            }
+          },
+          "delivery": "single"
+        },
+        "limit": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "raw": {
+          "schema": {
+            "type": "text"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "entries": {
+                "type": "list",
+                "items": {
+                  "type": "record",
+                  "fields": {
+                    "timestamp_us": {
+                      "type": "integer",
+                      "nullable": true
+                    },
+                    "priority": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "priority_number": {
+                      "type": "integer",
+                      "nullable": true
+                    },
+                    "identifier": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "unit": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "message": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "run_id": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "step_id": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "program_fingerprint": {
+                      "type": "text",
+                      "nullable": true
+                    },
+                    "fields": {
+                      "type": "record",
+                      "fields": {},
+                      "additionalProperties": {
+                        "type": "text"
+                      }
+                    }
+                  },
+                  "required": [
+                    "timestamp_us",
+                    "priority",
+                    "priority_number",
+                    "identifier",
+                    "unit",
+                    "message",
+                    "run_id",
+                    "step_id",
+                    "program_fingerprint",
+                    "fields"
+                  ]
+                }
+              },
+              "count": {
+                "type": "integer"
+              },
+              "malformed": {
+                "type": "integer"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "entries",
+              "count",
+              "malformed",
+              "truncated"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "query logs",
+    "query journal"
+  ],
+  "examples": [
+    {
+      "program": "run log.query with raw \"{\\\"__REALTIME_TIMESTAMP\\\":\\\"1700000000000000\\\",\\\"PRIORITY\\\":\\\"6\\\",\\\"SYSLOG_IDENTIFIER\\\":\\\"execute\\\",\\\"MESSAGE\\\":\\\"started\\\",\\\"EXECUTE_RUN_ID\\\":\\\"run-1\\\",\\\"EXECUTE_STEP_ID\\\":\\\"step-1\\\"}\" as result",
+      "expected_output": {
+        "entries": [
+          {
+            "timestamp_us": 1700000000000000,
+            "priority": "info",
+            "priority_number": 6,
+            "identifier": "execute",
+            "unit": null,
+            "message": "started",
+            "run_id": "run-1",
+            "step_id": "step-1",
+            "program_fingerprint": null,
+            "fields": {
+              "__REALTIME_TIMESTAMP": "1700000000000000",
+              "PRIORITY": "6",
+              "SYSLOG_IDENTIFIER": "execute",
+              "MESSAGE": "started",
+              "EXECUTE_RUN_ID": "run-1",
+              "EXECUTE_STEP_ID": "step-1"
+            }
+          }
+        ],
+        "count": 1,
+        "malformed": 0,
+        "truncated": false
+      }
+    }
+  ]
+}

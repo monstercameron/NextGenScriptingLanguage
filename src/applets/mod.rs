@@ -23,8 +23,6 @@ mod hash;
 mod hypr;
 mod i18n;
 mod ini;
-// #357: nothing calls the encoder until the journald socket send (NEEDS) lands.
-#[allow(dead_code)]
 mod journal;
 mod jsonc;
 mod list;
@@ -456,6 +454,8 @@ pub fn execute_with_context(
         "unix.request" => unix_socket::request(args, cwd, context),
         "hypr.request" => hypr::request(args, cwd, context),
         "hypr.events" => hypr::events(args, cwd, context),
+        "log.emit" => journal::emit(args, cwd, context),
+        "log.query" => journal::query(args, cwd, context),
         "dbus.call" => dbus::call(args, context),
         "dbus.wait_name" => dbus::wait_name(args, context),
         "notify.send.payload" => dbus::notify_payload(args, context),

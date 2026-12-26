@@ -272,8 +272,13 @@ fn apply_with_fault(
         entries,
         error: None,
     };
-    persist_journal(&stage, &data, context)?;
-    sync_directory(&stage).map_err(|error| {
+    persist_journal_at(
+        &stage,
+        &data,
+        context,
+        "transaction.journal.stage.file_sync",
+    )?;
+    sync_directory_at("transaction.journal.stage.sync", &stage).map_err(|error| {
         super::io_error(
             error,
             format!("syncing transaction journal {}", stage.display()),
@@ -291,6 +296,7 @@ fn apply_with_fault(
         // published-but-unsynced; only a failed rename keeps `io_error`.
         crate::platform::replace_file(&stage, &published).map_err(|error| {
             if error.published {
+                cleanup.0 = None;
                 failed(
                     "uncertain_effect",
                     format!(
@@ -308,7 +314,11 @@ fn apply_with_fault(
         })?;
         cleanup.0 = None;
         let lock = lock_published_prepared_journal(&published, &data, timeout, context)?;
-        sync_directory(published.parent().unwrap_or_else(|| Path::new("."))).map_err(|error| {
+        sync_directory_at(
+            "transaction.journal.publish.sync",
+            published.parent().unwrap_or_else(|| Path::new(".")),
+        )
+        .map_err(|error| {
             failed(
                 "uncertain_effect",
                 format!(
@@ -327,6 +337,7 @@ fn apply_with_fault(
         // is a plain rename with unchanged failure codes.
         crate::platform::replace_file(&stage, &published).map_err(|error| {
             if error.published {
+                cleanup.0 = None;
                 failed(
                     "uncertain_effect",
                     format!(
@@ -343,7 +354,11 @@ fn apply_with_fault(
             }
         })?;
         cleanup.0 = None;
-        sync_directory(published.parent().unwrap_or_else(|| Path::new("."))).map_err(|error| {
+        sync_directory_at(
+            "transaction.journal.publish.sync",
+            published.parent().unwrap_or_else(|| Path::new(".")),
+        )
+        .map_err(|error| {
             failed(
                 "uncertain_effect",
                 format!(
@@ -1426,6 +1441,20 @@ fn persist_journal(
     data: &JournalData,
     context: &ExecutionContext<'_>,
 ) -> Result<(), AppletError> {
+    persist_journal_at(
+        directory,
+        data,
+        context,
+        "transaction.journal.progress.sync",
+    )
+}
+
+fn persist_journal_at(
+    directory: &Path,
+    data: &JournalData,
+    context: &ExecutionContext<'_>,
+    sync_point: &str,
+) -> Result<(), AppletError> {
     context.checkpoint()?;
     let envelope = EnvelopeRef {
         checksum: serialized_digest(data, context)?,
@@ -1482,7 +1511,7 @@ fn persist_journal(
         ));
     }
     context.checkpoint()?;
-    sync_directory(directory).map_err(|error| {
+    sync_directory_at(sync_point, directory).map_err(|error| {
         failed(
             "uncertain_effect",
             format!("journal update was published but directory sync failed: {error}"),
@@ -1851,6 +1880,17 @@ fn check_private_metadata(metadata: &fs::Metadata, label: &str) -> Result<(), Ap
     #[cfg(not(any(unix, windows)))]
     let _ = (metadata, label);
     Ok(())
+}
+
+/// Sync a transaction journal directory after hitting an optional test-only
+/// failpoint seam (`src/failpoint.rs`). Without the `failpoints` feature this
+/// compiles directly to [`sync_directory`].
+fn sync_directory_at(point: &str, path: &Path) -> std::io::Result<()> {
+    #[cfg(feature = "failpoints")]
+    crate::failpoint::hit(point)?;
+    #[cfg(not(feature = "failpoints"))]
+    let _ = point;
+    sync_directory(path)
 }
 
 fn sync_directory(path: &Path) -> std::io::Result<()> {

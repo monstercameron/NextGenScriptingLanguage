@@ -262,7 +262,8 @@ fn open_directory_no_reparse(path: &Path) -> std::io::Result<File> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .open(path)?;
-    if !directory.metadata()?.file_type().is_dir() {
+    let metadata = directory.metadata()?;
+    if !metadata.file_type().is_dir() || is_reparse(&metadata) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(

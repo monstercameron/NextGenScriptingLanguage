@@ -744,6 +744,54 @@ lock and rechecks target contents under the target locks before writing.
 A conflict or lock failure in this phase can leave a `prepared` journal;
 the diagnostic names it for inspection and explicit recovery. Retrying with
 the same journal path requires settling that retained journal first.
+
+### Transaction journal durability and platform limits
+
+Staged blobs (`*.before`, `*.after`) and each `journal.json` temporary are
+synced (`sync_all`) before publication or replacement. Journal directory
+publication and journal progress updates then flush the parent directory,
+reporting `uncertain_effect` (exit status 76) rather than a clean failure or
+durable success whenever a rename may already have landed without a completed
+directory flush. A published-but-unsynced journal is kept in place for
+explicit inspection and recovery with `fs.transaction.recover`.
+
+- **Windows:** Journal directory publication and journal progress replacements
+  use the pinned-parent publish backend (`FILE_RENAME_FLAG_POSIX_SEMANTICS` fast
+  path, or `MoveFileExW` with `MOVEFILE_WRITE_THROUGH` fallback), followed by
+  `FlushFileBuffers` on a parent directory handle opened before the rename with
+  `GENERIC_READ | GENERIC_WRITE` and
+  `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`. A trailing
+  reparse point (checked via `FILE_ATTRIBUTE_REPARSE_POINT`) is refused.
+  Volumes or redirectors that reject directory flushes (FAT/exFAT and some
+  network mounts returning `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`, or
+  `ERROR_INVALID_PARAMETER`) fail closed with `uncertain_effect` naming the
+  local NTFS requirement; there is no silent degraded mode. Residual limits:
+  the handle pin covers the post-rename flush, not the path-based rename
+  itself; only the trailing directory component is checked for reparse points
+  (intermediate junctions in ancestor paths are still followed);
+  `MOVEFILE_WRITE_THROUGH` is documented for copy-and-delete moves rather than
+  same-volume renames; and a successful flush proves the OS accepted the call,
+  not that the entry survives abrupt power loss.
+- **Unix:** Journal directory publication and journal progress updates rename
+  via path-based `std::fs::rename` and then sync the parent directory with
+  `File::open(parent)?.sync_all()`. A sync failure after publication or a
+  progress update returns `uncertain_effect` and retains the journal for
+  explicit recovery. Residual limits: both the rename and parent directory sync
+  are path-based rather than descriptor-pinned (`renameat`/`dirfd`), so a
+  concurrent parent swap is not excluded by `fs.transaction`; metadata ordering
+  and durability depend on the underlying filesystem (for example, local
+  journaling filesystems versus network mounts such as NFS or FUSE filesystems
+  that may defer or ignore `fsync`).
+- **Hardware and testing limits:** On both Windows and Unix, software flush
+  calls cannot guarantee survival across power loss on storage devices or
+  virtual disks with volatile write-back caches that ignore flush/FUA barriers.
+  Builds compiled with `--features failpoints` expose journal sync fault
+  seams via `EXECUTE_FAILPOINT` (`transaction.journal.stage.file_sync`,
+  `transaction.journal.stage.sync`, `transaction.journal.publish.sync`, and
+  `transaction.journal.progress.sync`). Those fault-injection tests verify
+  ordering, `uncertain_effect` reporting, and recovery consistency; they do
+  not substitute for hard power-loss testing.
+
 The transaction locks targets in sorted order, records checksummed private
 before/after state and durable intent/progress, then atomically replaces files
 one by one. On an error it attempts reverse compensation using hash checks.

@@ -1,17 +1,127 @@
 # Execute
 
-> Execute runs controlled-English `.program` files that glue native command-line
-> tools together. Programs are plain text with lowercase keywords, explicit argv
-> and no shell. Computation belongs in applets, not in the grammar.
+> Execute runs controlled-English `.program` files that compose native
+> command-line tools and typed applets. Programs use lowercase keywords,
+> explicit argv, indented blocks, and no shell. Computation belongs in applets,
+> not in the grammar.
 
-## Agent guidance
+## Agent onboarding pack
 
-- [Agent card](docs/agents/execute.md): grammar forms, common idioms, the review loop and pitfalls.
-- [Porting skill](docs/agents/execute-port-skill.md): how to port a shell script to a `.program` file and check it.
+- [Agent card and AGENTS.md snippet](docs/agents/execute.md): drop-in `AGENTS.md` snippet, grammar cheatsheet, Wave 5–9 applet families, `# execute-modules:`, `act_on`, binding rules, review loop, and pitfalls.
+- [Porting skill](docs/agents/execute-port-skill.md): step-by-step workflow for porting Bash scripts to Execute (`scan -> port -> check -> test -> compare -> shim`).
+- [Evaluation protocol](docs/agents/measurement.md): model-free baseline table and reproducible A/B agent-authoring evaluation protocol (external LLM runs marked pending).
+- [Agent protocol](docs/agent-protocol.md): structured agent execution, review, approval, and attach protocol.
 
-## Reference
+## Guides and getting started
 
-- [Language reference](docs/language.md): behavior, restrictions and runtime contracts.
-- [Grammar](docs/grammar.md): EBNF of accepted program forms, with examples parsed by the test suite.
-- [Project README](README.md): installation and runnable examples.
-- [Stability](docs/stability.md): which language and output versions are compatibility promises.
+- [Project README](README.md): installation, quickstart, and runnable examples.
+- [Documentation index](docs/README.md): full docs map grouped by tutorials, how-to guides, reference, and evidence.
+- [Practical guide](docs/guide.md): inputs, composition, scheduling, service generation, terminal apps, AI routing, and recovery.
+- [Migrating from Bash](docs/migrating-from-bash.md): Bash idioms mapped to Execute forms or applets with status indicators.
+- [Omarchy quickstart](docs/omarchy-quickstart.md): source build, Hyprland toggle, fake-tool test, and user service on Omarchy.
+- [Sourced shell contract](docs/sourced-shell.md): `execute env`, `flow::env_export` formats, escaping guarantees, and why parent shells are never mutated.
+- [Writing applets](docs/writing-applets.md): authoring typed applets and using the Python worker SDK v2.
+- [Install channels](docs/install-channels.md): Nix flake, Homebrew formula, release archives, and package channels.
+- [Cloud-init guide](docs/cloud-init.md): OCI container images and cloud-config provisioning.
+
+## Language and runtime reference
+
+- [Language reference](docs/language.md): behavior, restrictions, control flow, and runtime contracts.
+- [Grammar](docs/grammar.md): EBNF of accepted program forms with parser-tested examples.
+- [Runtime reference](docs/runtime-reference.md): CLI interfaces, environment variables, warm daemon, recovery, and limits.
+- [Applet contracts](docs/applet-contracts.md): manifest discovery, typed boundaries, ports, outcomes, effects, and lifecycle rules.
+- [Core applet reference](docs/applets/core.md): catalog documentation for built-in core applets.
+- [Language server](docs/language-server.md): LSP diagnostics, `# execute-modules:` resolution, completion, and discovery.
+- [Program modules](docs/program-modules.md): importable `.program` modules, package manifests, locks, and source hash pinning.
+- [Typed applet graphs](docs/graph.md): validated applet nodes, typed ports, bounded queues, and checkpoints.
+- [Model operations](docs/models.md): `jev.*` and `llm.*` applets, `act_on` single-condition gates, offline fixtures, and budgets.
+- [CSV applets](docs/csv.md): finite UTF-8 CSV parsing and stringifying with typed table contracts.
+- [Persistent streams](docs/streaming.md): framing, byte transport, buffering, cancellation, and producer lifetimes.
+- [Live-control API](docs/live-control.md): runtime and widget CRUD, revisions, events, and lifecycle controls.
+- [Data-flow policy](docs/security-dataflow.md): sensitivity labels, origin grants, persistence controls, and secret redaction.
+- [Stability](docs/stability.md): language, CLI, and JSON output compatibility promises.
+- [Threat model](docs/threat-model.md): assets, trust boundaries, controls, and known holes.
+- [Widget catalog](docs/tui-catalog.md): implemented terminal widget elements and design inventory.
+- [Checkpoint format](docs/internals/checkpoint-format.md): on-disk checkpoint layout for recovery.
+- [Record durability](docs/internals/record-durability.md): durability guarantees for recorded runs.
+- [Manual page](docs/man/execute.1): `execute` command-line manual.
+
+## JSON schemas
+
+- [Check result schema](docs/check-result.schema.json): JSON schema for `execute check --json`.
+- [Error v1](docs/schemas/error.v1.schema.json): structured error output.
+- [Explain v1](docs/schemas/explain.v1.schema.json): legacy explain output schema.
+- [Explain v2](docs/schemas/explain.v2.schema.json): default explain plan and effect schema.
+- [What-if v1](docs/schemas/what-if.v1.schema.json): legacy dry-run fingerprint schema.
+- [What-if v2](docs/schemas/what-if.v2.schema.json): default dry-run plan and fingerprint schema.
+- [Test v1](docs/schemas/test.v1.schema.json): `execute test --json` output schema.
+- [Doctor v1](docs/schemas/doctor.v1.schema.json): `execute doctor --json` output schema.
+- [Migrate scan v1](docs/schemas/migrate-scan.v1.schema.json): `execute migrate scan --json` output schema.
+- [Applet v1](docs/schemas/applet.v1.schema.json): `execute applets inspect` output schema.
+- [Applets v1](docs/schemas/applets.v1.schema.json): `execute applets list` output schema.
+- [Applet search v1](docs/schemas/applet-search.v1.schema.json): `execute applets search --json` output schema.
+- [Applet matches v1](docs/schemas/applet-matches.v1.schema.json): `execute applets match --json` output schema.
+- [Applets discovery v1](docs/schemas/applets-discovery.v1.schema.json): `execute applets discover` output schema.
+- [Elevated applet v1](docs/schemas/elevated-applet.v1.schema.json): elevated applet execution schema.
+- [Checkpoint status v1](docs/schemas/checkpoint-status.v1.schema.json): checkpoint inspection and resolution schema.
+- [Attach v1](docs/schemas/attach.v1.schema.json): live attach session schema.
+- [Daemon v1](docs/schemas/daemon.v1.schema.json): warm daemon protocol schema.
+- [Desktop v2](docs/schemas/desktop-v2.schema.json): desktop UI/widget schema.
+- [Event source v1](docs/schemas/event-source.v1.schema.json): event source descriptor schema.
+- [Gate v1](docs/schemas/gate.v1.schema.json): approval gate schema.
+- [Graph v1](docs/schemas/graph.v1.schema.json): typed applet graph schema.
+- [Graph event v1](docs/schemas/graph-event.v1.schema.json): graph event stream schema.
+- [Graph run v1](docs/schemas/graph-run.v1.schema.json): graph run output schema.
+- [Help v1](docs/schemas/help.v1.schema.json): `execute help --json` output schema.
+- [Inspect v1](docs/schemas/inspect.v1.schema.json): `execute inspect` output schema.
+- [Live v1](docs/schemas/live.v1.schema.json): live-control API schema.
+- [Model v1](docs/schemas/model.v1.schema.json): model helper invocation schema.
+- [Model eval report v1](docs/schemas/model-eval-report.v1.schema.json): model evaluation and comparison report schema.
+- [Modules v1](docs/schemas/modules.v1.schema.json): `execute modules inspect` output schema.
+- [Panic v1](docs/schemas/panic.v1.schema.json): panic report schema.
+- [Record v1](docs/schemas/record.v1.schema.json): recorded run schema.
+- [Repair v1](docs/schemas/repair.v1.schema.json): checkpoint repair schema.
+- [Repl v1](docs/schemas/repl.v1.schema.json): interactive REPL schema.
+- [Run parts v1](docs/schemas/run-parts.v1.schema.json): `execute run-parts` output schema.
+- [Show run v1](docs/schemas/show-run.v1.schema.json): `execute show-run` output schema.
+
+## Examples and recipes
+
+- [Omarchy ports](examples/omarchy-ports/README.md): ten primary interface ports plus twenty additional Omarchy script ports.
+- [Omarchy rewrites](examples/omarchy-rewrites/01-notification-time.program): idiomatic Omarchy rewrites and helper ports.
+- [Omarchy triage](examples/omarchy-triage/triage.program): triage workflow with detectors, remediations, and fixtures.
+- [Utility ladder](examples/ladder/README.md): 150 utility workflows with local fixtures and exact outputs.
+- [Model workflows](examples/models/README.md): 100 model workflows with `act_on` and offline fixtures.
+- [AI gauntlet](examples/ai-gauntlet/README.md): model-assisted workflows using single-condition `act_on` gates.
+- [Applet template](examples/applet-template/README.md): starter applet manifest and Python worker SDK v2 template.
+- [Desktop examples](examples/desktop/README.md): desktop UI and widget examples.
+- [Live examples](examples/live/README.md): editable runtime and widget state.
+- [Remote examples](examples/remote/README.md): typed endpoint descriptors and origin authorization.
+- [Task groups](examples/tasks/README.md): finite `parallel` and `race` operations with cancellation and reaping.
+- [Module caller example](examples/modules/caller.program): minimal `# execute-modules:` catalog example.
+- [Graph runtime example](examples/composition/graph-runtime/graph.program): typed graph example with relative module catalog.
+- [Cloud-init template](examples/cloud-init/cloud-config.yaml): OCI container image provisioning template.
+
+## Optional
+
+- [Design and architecture](DESIGN.md): interpreter design and process supervision.
+- [Security policy](SECURITY.md): security boundaries and vulnerability reporting.
+- [Contributing](CONTRIBUTING.md): toolchains, build features, and change discipline.
+- [Changelog](CHANGELOG.md): published releases and unreleased work.
+- [Releases](docs/releases.md): platform packages, checksums, and provenance.
+- [Platforms](docs/platforms.md): platform support and limitations.
+- [Windows](docs/windows.md): native Windows support and platform differences.
+- [Playground](docs/playground.md): browser playground and WebAssembly host.
+- [Site](docs/site.md): browser showcase and GitHub Pages documentation.
+- [Top CPU](docs/top-cpu.md): complete single-file terminal app.
+- [GitHub stars](docs/github-stars.md): complete single-file terminal app.
+- [Production readiness](docs/production-readiness.md): production gates and CI evidence.
+- [Replacement challenge](docs/replacement-challenge.md): fifteen proof gates for replacing Bash scripts.
+- [Thesis ledger](docs/thesis-progress.md): original goals, implemented capabilities, and open requirements.
+- [Red-team findings](docs/red-team-findings.md): security audit findings and verified fixes.
+- [Unsafe audit](docs/unsafe-audit.md): audit of `unsafe` in the repository.
+- [Port compare tool](tools/port_compare.py): differential Bash-vs-Execute comparison runner.
+- [Docs link checker](tools/check_docs.py): local link and fragment checker for maintained docs.
+- [Agent pack tests](tests/issue_432_agent_pack.rs): parser, link, and size-budget tests for this pack.
+- [Measurement tests](tests/issue_432_measurement.rs): verifies the model-free static check table.
+- [Compare CLI tests](tests/issue_403_compare_cli.rs): integration tests for `flow::compare::cli`.

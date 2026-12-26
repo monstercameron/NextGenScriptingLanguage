@@ -2730,6 +2730,861 @@ impl Drop for TempCleanup {
     }
 }
 
+fn validate_nonempty_path_arg<'a>(
+    args: &'a Map<String, Value>,
+    name: &str,
+) -> Result<&'a str, AppletError> {
+    let raw = required_string(args, name)?;
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(invalid(format!(
+            "args.{name} must be nonempty and contain no NUL"
+        )));
+    }
+    Ok(raw)
+}
+
+fn parse_optional_string<'a>(
+    args: &'a Map<String, Value>,
+    name: &str,
+) -> Result<Option<&'a str>, AppletError> {
+    match args.get(name) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(invalid(format!("args.{name} must be a string"))),
+    }
+}
+
+fn parse_optional_u32(args: &Map<String, Value>, name: &str) -> Result<Option<u32>, AppletError> {
+    match args.get(name) {
+        None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .map(Some)
+            .ok_or_else(|| invalid(format!("args.{name} must be a u32 integer"))),
+    }
+}
+
+fn parse_unix_mode_value(value: &Value, name: &str) -> Result<u32, AppletError> {
+    match value {
+        Value::String(text) => {
+            if text.is_empty()
+                || text.len() > 4
+                || !text.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
+            {
+                return Err(invalid(format!(
+                    "args.{name} {text:?} must be 1 to 4 octal digits such as \"0755\" or \"755\""
+                )));
+            }
+            u32::from_str_radix(text, 8)
+                .map_err(|_| invalid(format!("args.{name} {text:?} is not a valid octal mode")))
+        }
+        Value::Number(number) => {
+            let mode = number.as_u64().ok_or_else(|| {
+                invalid(format!(
+                    "args.{name} must be octal text such as \"0755\" or an integer from 0 through 4095"
+                ))
+            })?;
+            if mode > 0o7777 {
+                return Err(invalid(format!(
+                    "args.{name} must be from 0 through 0o7777 (4095); received {mode}"
+                )));
+            }
+            Ok(mode as u32)
+        }
+        _ => Err(invalid(format!(
+            "args.{name} must be octal text such as \"0755\" or an integer from 0 through 4095"
+        ))),
+    }
+}
+
+fn parse_optional_unix_mode(
+    args: &Map<String, Value>,
+    name: &str,
+) -> Result<Option<u32>, AppletError> {
+    match args.get(name) {
+        None => Ok(None),
+        Some(value) => parse_unix_mode_value(value, name).map(Some),
+    }
+}
+
+#[cfg(unix)]
+fn path_to_cstr(path: &Path) -> Result<std::ffi::CString, AppletError> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| invalid(format!("path contains NUL byte: {}", path.display())))
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+fn is_root_path(path: &Path) -> bool {
+    use std::path::Component;
+    let normalized = lexical_normalize(path);
+    let mut saw_root = false;
+    for component in normalized.components() {
+        match component {
+            Component::Prefix(_) => {}
+            Component::RootDir => saw_root = true,
+            _ => return false,
+        }
+    }
+    saw_root
+}
+
+/// `fs.free_space`: report filesystem capacity in bytes for the filesystem
+/// containing `path` using `statvfs` on Unix.
+pub(super) fn free_space(
+    args: &Map<String, Value>,
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let raw = validate_nonempty_path_arg(args, "path")?;
+    let path = resolve_path(raw, cwd);
+    let path_str = result_path(&path)?.to_owned();
+    #[cfg(unix)]
+    {
+        let c_path = path_to_cstr(&path)?;
+        let mut stat: libc::statvfs = {
+            // SAFETY: `libc::statvfs` is a plain-old-data C struct where all-zero bytes are valid.
+            unsafe { std::mem::zeroed() }
+        };
+        let rc = {
+            // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a writable `statvfs` buffer.
+            unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) }
+        };
+        if rc != 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(io_error(
+                error,
+                format!("checking free space for {}", path.display()),
+            ));
+        }
+        let block_size = if stat.f_frsize > 0 {
+            stat.f_frsize as u128
+        } else {
+            stat.f_bsize as u128
+        };
+        let total_bytes =
+            u64::try_from((stat.f_blocks as u128).saturating_mul(block_size)).unwrap_or(u64::MAX);
+        let free_bytes =
+            u64::try_from((stat.f_bfree as u128).saturating_mul(block_size)).unwrap_or(u64::MAX);
+        let available_bytes =
+            u64::try_from((stat.f_bavail as u128).saturating_mul(block_size)).unwrap_or(u64::MAX);
+        Ok(serde_json::json!({
+            "path": path_str,
+            "available_bytes": available_bytes,
+            "free_bytes": free_bytes,
+            "total_bytes": total_bytes,
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path_str;
+        Err(failed(
+            "unsupported",
+            "fs.free_space is not supported on this platform",
+        ))
+    }
+}
+
+fn check_remove_within(
+    target: &Path,
+    within_path: &Path,
+    exists_meta: Option<&fs::Metadata>,
+) -> Result<(), AppletError> {
+    let canonical_within = fs::canonicalize(within_path).map_err(|error| {
+        io_error(
+            error,
+            format!("resolving within boundary {}", within_path.display()),
+        )
+    })?;
+    let within_meta = fs::metadata(&canonical_within).map_err(|error| {
+        io_error(
+            error,
+            format!("inspecting within boundary {}", canonical_within.display()),
+        )
+    })?;
+    if !within_meta.is_dir() {
+        return Err(invalid(format!(
+            "args.within must be an existing directory: {}",
+            within_path.display()
+        )));
+    }
+    let normalized_target = lexical_normalize(target);
+    let normalized_within = lexical_normalize(within_path);
+    if !normalized_target.starts_with(&normalized_within)
+        && !normalized_target.starts_with(&canonical_within)
+    {
+        return Err(invalid(format!(
+            "path escapes within boundary: {}",
+            target.display()
+        )));
+    }
+    if let Some(meta) = exists_meta {
+        if normalized_target == normalized_within || normalized_target == canonical_within {
+            return Ok(());
+        }
+        let raw_parent = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canonical_parent = fs::canonicalize(raw_parent).map_err(|error| {
+            io_error(error, format!("resolving parent of {}", target.display()))
+        })?;
+        let file_name = target
+            .file_name()
+            .ok_or_else(|| invalid("refusing to remove filesystem root"))?;
+        let candidate = canonical_parent.join(file_name);
+        if !candidate.starts_with(&canonical_within) {
+            return Err(invalid(format!(
+                "path escapes within boundary: {}",
+                target.display()
+            )));
+        }
+        if is_root_path(&candidate) {
+            return Err(invalid("refusing to remove filesystem root"));
+        }
+        if meta.file_type().is_symlink() {
+            let link_target = fs::read_link(target).map_err(|error| {
+                io_error(error, format!("reading symlink {}", target.display()))
+            })?;
+            let resolved_link = if link_target.is_absolute() {
+                link_target
+            } else {
+                canonical_parent.join(link_target)
+            };
+            let normalized_link = lexical_normalize(&resolved_link);
+            if !normalized_link.starts_with(&canonical_within) {
+                return Err(invalid(format!(
+                    "symlink escapes within boundary: {}",
+                    target.display()
+                )));
+            }
+            if let Ok(canonical_link) = fs::canonicalize(&resolved_link) {
+                if !canonical_link.starts_with(&canonical_within) {
+                    return Err(invalid(format!(
+                        "symlink escapes within boundary: {}",
+                        target.display()
+                    )));
+                }
+            }
+        }
+    } else {
+        let mut probe = normalized_target.as_path();
+        loop {
+            match fs::symlink_metadata(probe) {
+                Ok(_) => {
+                    let canonical_ancestor = fs::canonicalize(probe).map_err(|error| {
+                        io_error(error, format!("resolving ancestor of {}", target.display()))
+                    })?;
+                    if !canonical_ancestor.starts_with(&canonical_within) {
+                        return Err(invalid(format!(
+                            "path escapes within boundary: {}",
+                            target.display()
+                        )));
+                    }
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(parent) = probe.parent() else {
+                        return Err(invalid(format!(
+                            "path escapes within boundary: {}",
+                            target.display()
+                        )));
+                    };
+                    if parent == probe {
+                        return Err(invalid(format!(
+                            "path escapes within boundary: {}",
+                            target.display()
+                        )));
+                    }
+                    probe = parent;
+                }
+                Err(error) => {
+                    return Err(io_error(
+                        error,
+                        format!("inspecting ancestor of {}", target.display()),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_dir_no_follow(
+    dir: &Path,
+    context: &ExecutionContext<'_>,
+    entries_removed: &mut u64,
+) -> Result<(), AppletError> {
+    let read_dir = fs::read_dir(dir)
+        .map_err(|error| io_error(error, format!("reading directory {}", dir.display())))?;
+    for (index, item) in read_dir.enumerate() {
+        checkpoint_work(context, index)?;
+        let entry =
+            item.map_err(|error| io_error(error, format!("reading entry in {}", dir.display())))?;
+        let entry_path = entry.path();
+        // `DirEntry::file_type` does not follow symbolic links.
+        let file_type = entry
+            .file_type()
+            .map_err(|error| io_error(error, format!("inspecting {}", entry_path.display())))?;
+        if file_type.is_symlink() || !file_type.is_dir() {
+            fs::remove_file(&entry_path)
+                .map_err(|error| io_error(error, format!("removing {}", entry_path.display())))?;
+            *entries_removed += 1;
+        } else {
+            remove_dir_no_follow(&entry_path, context, entries_removed)?;
+        }
+    }
+    fs::remove_dir(dir)
+        .map_err(|error| io_error(error, format!("removing directory {}", dir.display())))?;
+    *entries_removed += 1;
+    Ok(())
+}
+
+/// `fs.remove`: guarded removal that always refuses the filesystem root,
+/// enforces an optional `within` containment directory (including refusing
+/// traversal and symlinks escaping `within`), and never follows symbolic links
+/// during recursive deletion.
+pub(super) fn remove(
+    args: &Map<String, Value>,
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let raw_path = validate_nonempty_path_arg(args, "path")?;
+    let recursive = optional_bool(args, "recursive", false)?;
+    let missing_ok = optional_bool(args, "missing_ok", false)?;
+    let within_raw = parse_optional_string(args, "within")?;
+    let target = resolve_path(raw_path, cwd);
+    let _ = result_path(&target)?;
+    if is_root_path(&target) {
+        return Err(invalid("refusing to remove filesystem root"));
+    }
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(io_error(error, format!("inspecting {}", target.display()))),
+    };
+    if let Some(within_str) = within_raw {
+        if within_str.is_empty() || within_str.contains('\0') {
+            return Err(invalid("args.within must be nonempty and contain no NUL"));
+        }
+        let within_path = resolve_path(within_str, cwd);
+        let _ = result_path(&within_path)?;
+        check_remove_within(&target, &within_path, meta.as_ref())?;
+    }
+    let Some(meta) = meta else {
+        if missing_ok {
+            return Ok(serde_json::json!({
+                "removed": false,
+                "entries_removed": 0,
+            }));
+        }
+        return Err(super::absence(
+            "not_found",
+            format!("path does not exist: {}", target.display()),
+        ));
+    };
+    let mut entries_removed = 0u64;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        fs::remove_file(&target)
+            .map_err(|error| io_error(error, format!("removing {}", target.display())))?;
+        entries_removed += 1;
+    } else {
+        if !recursive {
+            return Err(invalid(format!(
+                "path is a directory; pass recursive: true to remove it: {}",
+                target.display()
+            )));
+        }
+        remove_dir_no_follow(&target, context, &mut entries_removed)?;
+    }
+    sync_directory(parent_dir(&target))?;
+    Ok(serde_json::json!({
+        "removed": true,
+        "entries_removed": entries_removed,
+    }))
+}
+
+/// `fs.chmod`: set Unix permission mode bits on `path`. Accepts octal text
+/// (such as `"0755"` or `"755"`) or an integer (`0..=0o7777`). Refuses
+/// symbolic links unless `follow_symlinks` is true, and reports `changed: false`
+/// when the mode already matches.
+pub(super) fn chmod(
+    args: &Map<String, Value>,
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let raw_path = validate_nonempty_path_arg(args, "path")?;
+    let path = resolve_path(raw_path, cwd);
+    let path_str = result_path(&path)?.to_owned();
+    let mode_value = args
+        .get("mode")
+        .ok_or_else(|| invalid("missing required parameter args.mode"))?;
+    let target_mode = parse_unix_mode_value(mode_value, "mode")?;
+    let follow = optional_bool(args, "follow_symlinks", false)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let link_meta = fs::symlink_metadata(&path)
+            .map_err(|error| io_error(error, format!("inspecting {}", path.display())))?;
+        if link_meta.file_type().is_symlink() && !follow {
+            return Err(invalid(format!(
+                "refusing to chmod symbolic link (pass follow_symlinks: true to follow): {}",
+                path.display()
+            )));
+        }
+        let effective_meta = if follow {
+            fs::metadata(&path)
+                .map_err(|error| io_error(error, format!("inspecting {}", path.display())))?
+        } else {
+            link_meta
+        };
+        let current_mode = effective_meta.permissions().mode() & 0o7777;
+        if current_mode == target_mode {
+            return Ok(serde_json::json!({
+                "path": path_str,
+                "changed": false,
+                "mode": current_mode,
+            }));
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(target_mode))
+            .map_err(|error| io_error(error, format!("setting mode on {}", path.display())))?;
+        Ok(serde_json::json!({
+            "path": path_str,
+            "changed": true,
+            "mode": target_mode,
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path_str, target_mode, follow);
+        Err(failed(
+            "unsupported",
+            "fs.chmod is not supported on this platform",
+        ))
+    }
+}
+
+/// `fs.chown`: set Unix `uid` and/or `gid` on `path`. Uses `lchown` by default
+/// (never follows a trailing symlink) and `chown` when `follow_symlinks` is
+/// true. Returns `{changed, uid, gid}` idempotently.
+pub(super) fn chown(
+    args: &Map<String, Value>,
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let raw_path = validate_nonempty_path_arg(args, "path")?;
+    let path = resolve_path(raw_path, cwd);
+    let _ = result_path(&path)?;
+    let requested_uid = parse_optional_u32(args, "uid")?;
+    let requested_gid = parse_optional_u32(args, "gid")?;
+    if requested_uid.is_none() && requested_gid.is_none() {
+        return Err(invalid(
+            "fs.chown requires at least one of args.uid or args.gid",
+        ));
+    }
+    let follow = optional_bool(args, "follow_symlinks", false)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = if follow {
+            fs::metadata(&path)
+                .map_err(|error| io_error(error, format!("inspecting {}", path.display())))?
+        } else {
+            fs::symlink_metadata(&path)
+                .map_err(|error| io_error(error, format!("inspecting {}", path.display())))?
+        };
+        let current_uid = metadata.uid();
+        let current_gid = metadata.gid();
+        let next_uid = requested_uid.unwrap_or(current_uid);
+        let next_gid = requested_gid.unwrap_or(current_gid);
+        if next_uid == current_uid && next_gid == current_gid {
+            return Ok(serde_json::json!({
+                "changed": false,
+                "uid": current_uid,
+                "gid": current_gid,
+            }));
+        }
+        let c_path = path_to_cstr(&path)?;
+        let rc = if follow {
+            // SAFETY: `c_path` is a valid NUL-terminated path string.
+            unsafe {
+                libc::chown(
+                    c_path.as_ptr(),
+                    next_uid as libc::uid_t,
+                    next_gid as libc::gid_t,
+                )
+            }
+        } else {
+            // SAFETY: `c_path` is a valid NUL-terminated path string.
+            unsafe {
+                libc::lchown(
+                    c_path.as_ptr(),
+                    next_uid as libc::uid_t,
+                    next_gid as libc::gid_t,
+                )
+            }
+        };
+        if rc != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EPERM) {
+                return Err(failed(
+                    "permission_denied",
+                    format!("changing ownership of {}: {error}", path.display()),
+                ));
+            }
+            return Err(io_error(
+                error,
+                format!("changing ownership of {}", path.display()),
+            ));
+        }
+        Ok(serde_json::json!({
+            "changed": true,
+            "uid": next_uid,
+            "gid": next_gid,
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (requested_uid, requested_gid, follow);
+        Err(failed(
+            "unsupported",
+            "fs.chown is not supported on this platform",
+        ))
+    }
+}
+
+/// `fs.swap`: atomically exchange `left` and `right` (directories, files, or
+/// symlinks) using `renameat2(RENAME_EXCHANGE)` on Linux or
+/// `renamex_np(RENAME_SWAP)` on macOS. Verifies both paths exist and refuses
+/// equal paths or the filesystem root.
+pub(super) fn swap(
+    args: &Map<String, Value>,
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let left_raw = validate_nonempty_path_arg(args, "left")?;
+    let right_raw = validate_nonempty_path_arg(args, "right")?;
+    let left = resolve_path(left_raw, cwd);
+    let right = resolve_path(right_raw, cwd);
+    let left_str = result_path(&left)?.to_owned();
+    let right_str = result_path(&right)?.to_owned();
+    if is_root_path(&left) || is_root_path(&right) {
+        return Err(invalid("fs.swap refuses to swap filesystem root"));
+    }
+    if lexical_normalize(&left) == lexical_normalize(&right) {
+        return Err(invalid("fs.swap refuses to swap a path with itself"));
+    }
+    let left_meta = fs::symlink_metadata(&left)
+        .map_err(|error| io_error(error, format!("inspecting {}", left.display())))?;
+    let right_meta = fs::symlink_metadata(&right)
+        .map_err(|error| io_error(error, format!("inspecting {}", right.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino() {
+            return Err(invalid("fs.swap refuses to swap a path with itself"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (left_meta, right_meta);
+
+    #[cfg(target_os = "linux")]
+    {
+        const RENAME_EXCHANGE: libc::c_uint = 2;
+        let left_c = path_to_cstr(&left)?;
+        let right_c = path_to_cstr(&right)?;
+        let rc = {
+            // SAFETY: `left_c` and `right_c` are valid NUL-terminated path strings.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    libc::AT_FDCWD,
+                    left_c.as_ptr(),
+                    libc::AT_FDCWD,
+                    right_c.as_ptr(),
+                    RENAME_EXCHANGE,
+                )
+            }
+        };
+        if rc != 0 {
+            let error = std::io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+            ) {
+                return Err(failed(
+                    "unsupported",
+                    format!(
+                        "atomic swap is not supported for {} and {}: {error}",
+                        left.display(),
+                        right.display()
+                    ),
+                ));
+            }
+            return Err(io_error(
+                error,
+                format!("swapping {} and {}", left.display(), right.display()),
+            ));
+        }
+        sync_move_parents(&left, &right)?;
+        Ok(serde_json::json!({
+            "swapped": true,
+            "left": left_str,
+            "right": right_str,
+            "method": "renameat2",
+        }))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let left_c = path_to_cstr(&left)?;
+        let right_c = path_to_cstr(&right)?;
+        let rc = {
+            // SAFETY: `left_c` and `right_c` are valid NUL-terminated path strings.
+            unsafe { libc::renamex_np(left_c.as_ptr(), right_c.as_ptr(), libc::RENAME_SWAP) }
+        };
+        if rc != 0 {
+            let error = std::io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
+                return Err(failed(
+                    "unsupported",
+                    format!(
+                        "atomic swap is not supported for {} and {}: {error}",
+                        left.display(),
+                        right.display()
+                    ),
+                ));
+            }
+            return Err(io_error(
+                error,
+                format!("swapping {} and {}", left.display(), right.display()),
+            ));
+        }
+        sync_move_parents(&left, &right)?;
+        Ok(serde_json::json!({
+            "swapped": true,
+            "left": left_str,
+            "right": right_str,
+            "method": "renamex_np",
+        }))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (left_str, right_str);
+        Err(failed(
+            "unsupported",
+            "atomic swap requires Linux renameat2(RENAME_EXCHANGE) or macOS renamex_np(RENAME_SWAP) and is not supported on this platform",
+        ))
+    }
+}
+
+/// `fs.touch`: create an empty file at `path` if missing (unless `no_create`
+/// is true), optionally set its modification time via `mtime_unix_ms`, and
+/// refuse symbolic links when `no_follow` is true.
+pub(super) fn touch(
+    args: &Map<String, Value>,
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let raw_path = validate_nonempty_path_arg(args, "path")?;
+    let path = resolve_path(raw_path, cwd);
+    let _ = result_path(&path)?;
+    let no_create = optional_bool(args, "no_create", false)?;
+    let no_follow = optional_bool(args, "no_follow", false)?;
+    let mtime_unix_ms = parse_optional_i64(args, "mtime_unix_ms")?;
+
+    let created = match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if no_follow && meta.file_type().is_symlink() {
+                return Err(invalid(format!(
+                    "refusing to touch symbolic link (no_follow is true): {}",
+                    path.display()
+                )));
+            }
+            false
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if no_create {
+                return Ok(serde_json::json!({
+                    "created": false,
+                    "path": raw_path,
+                }));
+            }
+            match OpenOptions::new().create_new(true).write(true).open(&path) {
+                Ok(_) => true,
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if no_follow {
+                        let meta = fs::symlink_metadata(&path).map_err(|error| {
+                            io_error(error, format!("inspecting {}", path.display()))
+                        })?;
+                        if meta.file_type().is_symlink() {
+                            return Err(invalid(format!(
+                                "refusing to touch symbolic link (no_follow is true): {}",
+                                path.display()
+                            )));
+                        }
+                    }
+                    false
+                }
+                Err(create_err) => {
+                    return Err(io_error(create_err, format!("creating {}", path.display())));
+                }
+            }
+        }
+        Err(error) => return Err(io_error(error, format!("inspecting {}", path.display()))),
+    };
+
+    #[cfg(unix)]
+    if mtime_unix_ms.is_some() || !created {
+        let times = if let Some(ms) = mtime_unix_ms {
+            let secs = ms.div_euclid(1_000);
+            let nsec = ms.rem_euclid(1_000) * 1_000_000;
+            let tv_sec = libc::time_t::try_from(secs)
+                .map_err(|_| invalid(format!("args.mtime_unix_ms is out of range: {ms}")))?;
+            [
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_OMIT,
+                },
+                libc::timespec {
+                    tv_sec,
+                    tv_nsec: nsec as _,
+                },
+            ]
+        } else {
+            [
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_NOW,
+                },
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_NOW,
+                },
+            ]
+        };
+        let c_path = path_to_cstr(&path)?;
+        let flags = if no_follow {
+            libc::AT_SYMLINK_NOFOLLOW
+        } else {
+            0
+        };
+        let rc = {
+            // SAFETY: `c_path` is a valid NUL-terminated path string and `times` points to two initialized `timespec` entries.
+            unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), flags) }
+        };
+        if rc != 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(io_error(
+                error,
+                format!("updating timestamps on {}", path.display()),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    if mtime_unix_ms.is_some() {
+        return Err(failed(
+            "unsupported",
+            "setting mtime_unix_ms is not supported on this platform",
+        ));
+    }
+
+    Ok(serde_json::json!({
+        "created": created,
+        "path": raw_path,
+    }))
+}
+
+/// `fs.mkdir`: create a directory at `path`, optionally creating missing
+/// parents (`parents`, default `true`) and applying an explicit Unix octal or
+/// integer `mode`. Returns `{created: false}` idempotently if the directory
+/// already exists.
+pub(super) fn mkdir(
+    args: &Map<String, Value>,
+    cwd: &Path,
+    context: &ExecutionContext<'_>,
+) -> Result<Value, AppletError> {
+    context.checkpoint()?;
+    let raw_path = validate_nonempty_path_arg(args, "path")?;
+    let path = resolve_path(raw_path, cwd);
+    let _ = result_path(&path)?;
+    let parents = optional_bool(args, "parents", true)?;
+    let mode = parse_optional_unix_mode(args, "mode")?;
+
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            return Ok(serde_json::json!({
+                "created": false,
+                "path": raw_path,
+            }));
+        }
+        Ok(meta) => {
+            let kind = if meta.file_type().is_symlink() {
+                "symbolic link"
+            } else {
+                "non-directory entry"
+            };
+            return Err(failed(
+                "conflict",
+                format!("path already exists as a {kind}: {}", path.display()),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(error, format!("inspecting {}", path.display()))),
+    }
+
+    let create_result = if parents {
+        fs::create_dir_all(&path)
+    } else {
+        fs::create_dir(&path)
+    };
+    create_result
+        .map_err(|error| io_error(error, format!("creating directory {}", path.display())))?;
+
+    #[cfg(unix)]
+    if let Some(mode_bits) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode_bits))
+            .map_err(|error| io_error(error, format!("setting mode on {}", path.display())))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    Ok(serde_json::json!({
+        "created": true,
+        "path": raw_path,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

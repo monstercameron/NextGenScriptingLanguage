@@ -1,0 +1,126 @@
+{
+  "name": "fs.touch",
+  "description": "Creates an empty file if missing (unless no_create is true), optionally sets its modification time from mtime_unix_ms, and refuses symbolic links when no_follow is true.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "path",
+      "required": true,
+      "description": "File path to create or update; relative paths resolve from the program working directory."
+    },
+    "no_create": {
+      "type": "boolean",
+      "description": "Set true to skip creating the file when it does not exist."
+    },
+    "no_follow": {
+      "type": "boolean",
+      "description": "Set true to refuse symbolic links and update timestamps with AT_SYMLINK_NOFOLLOW."
+    },
+    "mtime_unix_ms": {
+      "type": "integer",
+      "description": "Optional modification time in milliseconds since the Unix epoch."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "fs.touch"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "created": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "text"
+        }
+      },
+      "required": [
+        "created",
+        "path"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "filesystem.write"
+    ],
+    "effects": [
+      "filesystem.write"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "no_create": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "no_follow": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "mtime_unix_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "created": {
+                "type": "boolean"
+              },
+              "path": {
+                "type": "text"
+              }
+            },
+            "required": [
+              "created",
+              "path"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "fs touch"
+  ],
+  "examples": [
+    {
+      "program": "run fs.touch with path \"catalog-example-file\" as result",
+      "expected_output": {
+        "created": true,
+        "path": "catalog-example-file"
+      }
+    }
+  ]
+}

@@ -1,0 +1,115 @@
+{
+  "name": "fs.swap",
+  "description": "Atomically exchanges two existing paths (directories, files or symbolic links) using renameat2(RENAME_EXCHANGE) on Linux or renamex_np(RENAME_SWAP) on macOS. Verifies both paths exist and refuses equal paths or the filesystem root.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "left": {
+      "type": "path",
+      "required": true,
+      "description": "First existing path to exchange; relative paths resolve from the program working directory."
+    },
+    "right": {
+      "type": "path",
+      "required": true,
+      "description": "Second existing path to exchange with left; must refer to a different entry."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "fs.swap"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "swapped": {
+          "type": "boolean"
+        },
+        "left": {
+          "type": "text"
+        },
+        "right": {
+          "type": "text"
+        },
+        "method": {
+          "type": "text"
+        }
+      },
+      "required": [
+        "swapped",
+        "left",
+        "right",
+        "method"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "filesystem.write"
+    ],
+    "effects": [
+      "filesystem.write"
+    ],
+    "ports": {
+      "inputs": {
+        "left": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "right": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "swapped": {
+                "type": "boolean"
+              },
+              "left": {
+                "type": "text"
+              },
+              "right": {
+                "type": "text"
+              },
+              "method": {
+                "type": "text"
+              }
+            },
+            "required": [
+              "swapped",
+              "left",
+              "right",
+              "method"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "fs swap"
+  ],
+  "examples": []
+}

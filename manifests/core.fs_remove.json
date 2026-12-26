@@ -1,0 +1,126 @@
+{
+  "name": "fs.remove",
+  "description": "Removes a file, symbolic link or directory tree with safe defaults. Always refuses the filesystem root, refuses paths and symlinks escaping an optional within containment directory, requires recursive true for directories, and never follows symbolic links during recursive deletion.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "path",
+      "required": true,
+      "description": "Target file, symbolic link or directory to remove; relative paths resolve from the program working directory."
+    },
+    "recursive": {
+      "type": "boolean",
+      "description": "Set true to remove a directory and its contents without following symbolic links; omitted or false refuses directories."
+    },
+    "missing_ok": {
+      "type": "boolean",
+      "description": "Set true to return removed false when the target does not exist instead of failing with not_found."
+    },
+    "within": {
+      "type": "path",
+      "description": "Optional containment directory that the target path and any symlink target must stay inside."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "fs.remove"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "removed": {
+          "type": "boolean"
+        },
+        "entries_removed": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "removed",
+        "entries_removed"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "filesystem.write"
+    ],
+    "effects": [
+      "filesystem.write"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "recursive": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "missing_ok": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "within": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "removed": {
+                "type": "boolean"
+              },
+              "entries_removed": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "removed",
+              "entries_removed"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "fs remove"
+  ],
+  "examples": [
+    {
+      "program": "run fs.remove with path \"catalog-example-missing\" and missing_ok true as result",
+      "expected_output": {
+        "removed": false,
+        "entries_removed": 0
+      }
+    }
+  ]
+}

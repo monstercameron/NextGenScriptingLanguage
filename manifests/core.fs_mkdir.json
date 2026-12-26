@@ -1,0 +1,116 @@
+{
+  "name": "fs.mkdir",
+  "description": "Creates a directory with optional parent directory creation (parents defaults to true) and an optional Unix permission mode. Returns created false idempotently when the directory already exists.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "path",
+      "required": true,
+      "description": "Directory path to create; relative paths resolve from the program working directory."
+    },
+    "parents": {
+      "type": "boolean",
+      "description": "Create missing parent directories as needed; defaults to true."
+    },
+    "mode": {
+      "type": "json",
+      "description": "Optional Unix permission mode as octal text (such as \"0755\" or \"755\") or an integer from 0 through 4095."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "fs.mkdir"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "created": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "text"
+        }
+      },
+      "required": [
+        "created",
+        "path"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "filesystem.write"
+    ],
+    "effects": [
+      "filesystem.write"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "parents": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        },
+        "mode": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "created": {
+                "type": "boolean"
+              },
+              "path": {
+                "type": "text"
+              }
+            },
+            "required": [
+              "created",
+              "path"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "fs mkdir"
+  ],
+  "examples": [
+    {
+      "program": "run fs.mkdir with path \"catalog-example-dir\" as result",
+      "expected_output": {
+        "created": true,
+        "path": "catalog-example-dir"
+      }
+    }
+  ]
+}

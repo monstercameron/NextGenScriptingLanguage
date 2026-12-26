@@ -1,0 +1,117 @@
+{
+  "name": "fs.chmod",
+  "description": "Sets Unix permission mode bits on a path from octal text (such as \"0755\" or \"755\") or an integer mode (0 through 4095). Refuses symbolic links unless follow_symlinks is true and returns changed false when the mode already matches.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "path",
+      "required": true,
+      "description": "Target file or directory whose permission bits are updated; relative paths resolve from the program working directory."
+    },
+    "mode": {
+      "type": "json",
+      "required": true,
+      "description": "Unix permission bits as octal text (such as \"0755\" or \"755\") or an integer from 0 through 4095."
+    },
+    "follow_symlinks": {
+      "type": "boolean",
+      "description": "Set true to follow a trailing symbolic link; omitted or false refuses symbolic links."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "fs.chmod"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "path": {
+          "type": "text"
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "mode": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "changed",
+        "mode"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "filesystem.write"
+    ],
+    "effects": [
+      "filesystem.write"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "mode": {
+          "schema": {
+            "type": "json"
+          },
+          "delivery": "single"
+        },
+        "follow_symlinks": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "path": {
+                "type": "text"
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "mode": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "path",
+              "changed",
+              "mode"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "fs chmod"
+  ],
+  "examples": []
+}

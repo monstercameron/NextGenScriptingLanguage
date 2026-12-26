@@ -1,0 +1,126 @@
+{
+  "name": "fs.chown",
+  "description": "Sets Unix user and/or group ownership on a path using lchown by default (without following symbolic links) or chown when follow_symlinks is true. Returns changed false when ownership already matches.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "path",
+      "required": true,
+      "description": "Target file, symbolic link or directory whose ownership is updated; relative paths resolve from the program working directory."
+    },
+    "uid": {
+      "type": "integer",
+      "description": "Numeric Unix user ID to set; omitted leaves the current user ID unchanged."
+    },
+    "gid": {
+      "type": "integer",
+      "description": "Numeric Unix group ID to set; omitted leaves the current group ID unchanged."
+    },
+    "follow_symlinks": {
+      "type": "boolean",
+      "description": "Set true to change the target of a trailing symbolic link via chown; omitted or false uses lchown."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "fs.chown"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "changed": {
+          "type": "boolean"
+        },
+        "uid": {
+          "type": "integer"
+        },
+        "gid": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "changed",
+        "uid",
+        "gid"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read",
+      "filesystem.write"
+    ],
+    "effects": [
+      "filesystem.write"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        },
+        "uid": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "gid": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "follow_symlinks": {
+          "schema": {
+            "type": "boolean"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "changed": {
+                "type": "boolean"
+              },
+              "uid": {
+                "type": "integer"
+              },
+              "gid": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "changed",
+              "uid",
+              "gid"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "fs chown"
+  ],
+  "examples": []
+}

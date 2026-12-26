@@ -1,0 +1,103 @@
+{
+  "name": "fs.free_space",
+  "description": "Reports total, free and available bytes for the filesystem containing path using statvfs on Unix.",
+  "binary": "@execute-applet",
+  "accepts_stdin": false,
+  "parameters": {
+    "path": {
+      "type": "path",
+      "required": true,
+      "description": "Existing path whose filesystem capacity is queried; relative paths resolve from the program working directory."
+    }
+  },
+  "arguments": [
+    {
+      "literal": "fs.free_space"
+    },
+    {
+      "literal": "--args"
+    },
+    {
+      "json_arguments": true
+    }
+  ],
+  "contract": {
+    "version": 1,
+    "backend": "in_process",
+    "lifecycle": {
+      "kind": "oneshot"
+    },
+    "output": {
+      "type": "record",
+      "encoding": "json",
+      "fields": {
+        "path": {
+          "type": "text"
+        },
+        "available_bytes": {
+          "type": "integer"
+        },
+        "free_bytes": {
+          "type": "integer"
+        },
+        "total_bytes": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "available_bytes",
+        "free_bytes",
+        "total_bytes"
+      ]
+    },
+    "capabilities": [
+      "filesystem.read"
+    ],
+    "effects": [
+      "filesystem.read"
+    ],
+    "ports": {
+      "inputs": {
+        "path": {
+          "schema": {
+            "type": "path"
+          },
+          "delivery": "single"
+        }
+      },
+      "outputs": {
+        "value": {
+          "schema": {
+            "type": "record",
+            "fields": {
+              "path": {
+                "type": "text"
+              },
+              "available_bytes": {
+                "type": "integer"
+              },
+              "free_bytes": {
+                "type": "integer"
+              },
+              "total_bytes": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "path",
+              "available_bytes",
+              "free_bytes",
+              "total_bytes"
+            ]
+          },
+          "delivery": "single"
+        }
+      }
+    }
+  },
+  "phrases": [
+    "fs free space"
+  ],
+  "examples": []
+}

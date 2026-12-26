@@ -199,6 +199,17 @@
     "path": "string"
   },
   "false": {},
+  "fs.chmod": {
+    "follow_symlinks": "boolean",
+    "mode": "json",
+    "path": "path"
+  },
+  "fs.chown": {
+    "follow_symlinks": "boolean",
+    "gid": "integer",
+    "path": "path",
+    "uid": "integer"
+  },
   "fs.copy": {
     "follow": "boolean",
     "from": "path",
@@ -237,6 +248,9 @@
     "newer_than_unix_ms": "integer",
     "path": "path"
   },
+  "fs.free_space": {
+    "path": "path"
+  },
   "fs.glob": {
     "include_hidden": "boolean",
     "pattern": "string"
@@ -245,6 +259,11 @@
     "include_hidden": "boolean",
     "kind": "string",
     "max_entries": "integer",
+    "path": "path"
+  },
+  "fs.mkdir": {
+    "mode": "json",
+    "parents": "boolean",
     "path": "path"
   },
   "fs.move": {
@@ -258,6 +277,12 @@
   "fs.realpath": {
     "path": "path"
   },
+  "fs.remove": {
+    "missing_ok": "boolean",
+    "path": "path",
+    "recursive": "boolean",
+    "within": "path"
+  },
   "fs.snapshot": {
     "path": "path"
   },
@@ -266,8 +291,18 @@
     "follow_symlinks": "boolean",
     "path": "path"
   },
+  "fs.swap": {
+    "left": "path",
+    "right": "path"
+  },
   "fs.test": {
     "kind": "string",
+    "path": "path"
+  },
+  "fs.touch": {
+    "mtime_unix_ms": "integer",
+    "no_create": "boolean",
+    "no_follow": "boolean",
     "path": "path"
   },
   "fs.transaction": {
@@ -896,8 +931,83 @@
     "path": "string",
     "suffix": "string"
   },
+  "pkg.ensure": {
+    "absent": "list<string>",
+    "dry_run": "boolean",
+    "installed": "list<string>",
+    "lock_path": "string",
+    "lock_timeout_ms": "integer",
+    "needed": "boolean",
+    "post_installed": "list<string>",
+    "present": "list<string>",
+    "remove_mode": "string",
+    "root": "string"
+  },
+  "pkg.info": {
+    "name": "string",
+    "raw": "string",
+    "root": "string"
+  },
+  "pkg.list": {
+    "explicit": "boolean",
+    "orphans": "boolean",
+    "raw": "string",
+    "root": "string"
+  },
+  "pkg.owner": {
+    "path": "string",
+    "raw": "string",
+    "root": "string"
+  },
+  "pkg.set_load": {
+    "path": "string",
+    "text": "string"
+  },
+  "pkg.sync_set": {
+    "explicit_only": "boolean",
+    "installed": "list<string>",
+    "lock_path": "string",
+    "lock_timeout_ms": "integer",
+    "packages": "list<string>",
+    "path": "string",
+    "remove_extra": "boolean",
+    "remove_mode": "string",
+    "root": "string",
+    "text": "string"
+  },
+  "pkg.upgrade_plan": {
+    "available": "list<string>",
+    "downgrade": "boolean",
+    "ignored": "list<string>",
+    "installed": "list<string>",
+    "overwrite": "list<string>",
+    "raw": "string"
+  },
   "printf": {
     "message": "string"
+  },
+  "proc.find": {
+    "cmdline_contains": "string",
+    "name": "string",
+    "root": "string",
+    "uid": "integer"
+  },
+  "proc.identity": {
+    "pid": "integer",
+    "root": "string"
+  },
+  "proc.signal": {
+    "dry_run": "boolean",
+    "pid": "integer",
+    "root": "string",
+    "signal": "string",
+    "start_time": "unsigned_integer"
+  },
+  "proc.wait_exit": {
+    "pid": "integer",
+    "root": "string",
+    "start_time": "unsigned_integer",
+    "timeout_ms": "integer"
   },
   "ps": {
     "flags": "list<string>"
@@ -943,25 +1053,50 @@
   },
   "state.debounce": {
     "name": "string",
+    "namespace": "string",
+    "scope": "string",
     "window_ms": "integer"
   },
+  "state.delete": {
+    "name": "string",
+    "namespace": "string",
+    "scope": "string"
+  },
   "state.flag_clear": {
-    "name": "string"
+    "name": "string",
+    "namespace": "string",
+    "scope": "string"
   },
   "state.flag_is_set": {
-    "name": "string"
+    "name": "string",
+    "namespace": "string",
+    "scope": "string"
+  },
+  "state.flag_list": {
+    "clear": "boolean",
+    "namespace": "string",
+    "pattern": "string",
+    "scope": "string"
   },
   "state.flag_set": {
-    "name": "string"
+    "name": "string",
+    "namespace": "string",
+    "scope": "string"
   },
   "state.toggle": {
-    "name": "string"
+    "name": "string",
+    "namespace": "string",
+    "scope": "string"
   },
   "state.value_load": {
-    "name": "string"
+    "name": "string",
+    "namespace": "string",
+    "scope": "string"
   },
   "state.value_store": {
     "name": "string",
+    "namespace": "string",
+    "scope": "string",
     "value": "string"
   },
   "sudo.authorize": {

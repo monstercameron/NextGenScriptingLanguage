@@ -256,3 +256,327 @@ fn json_message_drops_the_span_line_prefix_and_the_human_message_keeps_it() {
         assert_eq!(json["span"]["line"], json!(diagnostic.span.line));
     }
 }
+
+fn contains_null_type(schema: &Value) -> bool {
+    match schema {
+        Value::Object(map) => {
+            if let Some(ty) = map.get("type") {
+                match ty {
+                    Value::String(name) if name == "null" => return true,
+                    Value::Array(items)
+                        if items.iter().any(|item| item.as_str() == Some("null")) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            map.values().any(contains_null_type)
+        }
+        Value::Array(items) => items.iter().any(contains_null_type),
+        _ => false,
+    }
+}
+
+#[test]
+fn compact_form_omits_null_false_empty_values_and_keeps_required_defaults() {
+    let full = json!({
+        "protocol": "execute.check/1",
+        "validation": "static",
+        "ok": false,
+        "path": "a.program",
+        "path_bytes": "a.program".as_bytes(),
+        "extra_null": null,
+        "extra_false": false,
+        "extra_empty_array": [],
+        "extra_empty_object": {},
+        "diagnostics": [{
+            "severity": "error",
+            "code": "x.y",
+            "message": "m",
+            "span": {
+                "start_byte": 0, "end_byte": 1, "line": 1, "column": 1,
+                "end_line": 1, "end_column": 2, "precision": "token",
+                "path": null,
+                "path_bytes": null
+            },
+            "fixes": [{
+                "message": "replace",
+                "extra_false": false,
+                "edits": [{
+                    "span": {
+                        "start_byte": 0, "end_byte": 1, "line": 1, "column": 1,
+                        "end_line": 1, "end_column": 2, "precision": "token"
+                    },
+                    "replacement": "",
+                    "note": null
+                }]
+            }],
+            "causes": ["root cause"],
+            "related": []
+        }]
+    });
+    let compact: Value = serde_json::from_str(&render_check_compact(&full)).unwrap();
+    assert_eq!(compact["ok"], json!(false));
+    assert!(compact.get("path_bytes").is_none(), "{compact}");
+    for key in [
+        "extra_null",
+        "extra_false",
+        "extra_empty_array",
+        "extra_empty_object",
+    ] {
+        assert!(compact.get(key).is_none(), "kept {key}: {compact}");
+    }
+    let diagnostic = &compact["diagnostics"][0];
+    assert_eq!(diagnostic["span"]["start_byte"], json!(0));
+    assert!(diagnostic["span"].get("path").is_none(), "{diagnostic}");
+    assert!(
+        diagnostic["span"].get("path_bytes").is_none(),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.get("related").is_none(), "{diagnostic}");
+    assert_eq!(diagnostic["causes"], json!(["root cause"]));
+    let fix = &diagnostic["fixes"][0];
+    assert!(fix.get("extra_false").is_none(), "{fix}");
+    assert_eq!(fix["edits"][0]["replacement"], json!(""));
+    assert!(fix["edits"][0].get("note").is_none(), "{fix}");
+}
+
+#[test]
+fn differing_edit_span_is_kept_and_its_utf8_path_bytes_are_dropped() {
+    let full = json!({
+        "protocol": "execute.check/1",
+        "validation": "static",
+        "ok": false,
+        "path": "main.program",
+        "path_bytes": "main.program".as_bytes(),
+        "diagnostics": [{
+            "severity": "error",
+            "code": "check.undefined_name",
+            "message": "undefined name",
+            "span": {
+                "start_byte": 10, "end_byte": 13, "line": 2, "column": 5,
+                "end_line": 2, "end_column": 8, "precision": "token",
+                "path": "main.program",
+                "path_bytes": "main.program".as_bytes()
+            },
+            "fixes": [{
+                "message": "insert declaration",
+                "edits": [{
+                    "span": {
+                        "start_byte": 0, "end_byte": 0, "line": 1, "column": 1,
+                        "end_line": 1, "end_column": 1, "precision": "token",
+                        "path": "other.program",
+                        "path_bytes": "other.program".as_bytes()
+                    },
+                    "replacement": "accept nme as text\n"
+                }]
+            }]
+        }]
+    });
+    let compact = assert_round_trip("differing edit span", &full);
+    assert!(compact["diagnostics"][0]["span"]
+        .get("path_bytes")
+        .is_none());
+    let edit_span = compact["diagnostics"][0]["fixes"][0]["edits"][0]
+        .get("span")
+        .expect("differing edit span must be preserved");
+    assert_eq!(edit_span["start_byte"], json!(0));
+    assert_eq!(edit_span["path"], json!("other.program"));
+    assert!(edit_span.get("path_bytes").is_none(), "{edit_span}");
+}
+
+#[test]
+fn span_path_bytes_are_dropped_for_utf8_and_kept_for_non_utf8() {
+    let full = json!({
+        "protocol": "execute.check/1",
+        "validation": "static",
+        "ok": false,
+        "path": "caller.program",
+        "path_bytes": "caller.program".as_bytes(),
+        "diagnostics": [
+            {
+                "severity": "error",
+                "code": "check.undefined_name",
+                "message": "utf8 callee",
+                "span": {
+                    "start_byte": 0, "end_byte": 3, "line": 1, "column": 1,
+                    "end_line": 1, "end_column": 4, "precision": "token",
+                    "path": "callee.program",
+                    "path_bytes": "callee.program".as_bytes()
+                }
+            },
+            {
+                "severity": "error",
+                "code": "check.undefined_name",
+                "message": "non-utf8 callee",
+                "span": {
+                    "start_byte": 0, "end_byte": 3, "line": 1, "column": 1,
+                    "end_line": 1, "end_column": 4, "precision": "token",
+                    "path": "bad-\u{fffd}.program",
+                    "path_bytes": [98, 97, 100, 45, 255, 46, 112, 114, 111, 103, 114, 97, 109]
+                }
+            }
+        ]
+    });
+    let compact = assert_round_trip("cross-file span path_bytes", &full);
+    assert!(compact.get("path_bytes").is_none(), "{compact}");
+    let utf8_span = &compact["diagnostics"][0]["span"];
+    assert_eq!(utf8_span["path"], json!("callee.program"));
+    assert!(utf8_span.get("path_bytes").is_none(), "{utf8_span}");
+    let raw_span = &compact["diagnostics"][1]["span"];
+    assert_eq!(
+        raw_span["path_bytes"],
+        json!([98, 97, 100, 45, 255, 46, 112, 114, 111, 103, 114, 97, 109])
+    );
+}
+
+#[test]
+fn stdin_default_path_drops_utf8_path_bytes_and_is_smaller_than_pretty_json() {
+    let full = json!({
+        "protocol": "execute.check/1",
+        "validation": "static",
+        "ok": true,
+        "path": "<stdin>",
+        "path_bytes": "<stdin>".as_bytes(),
+        "diagnostics": []
+    });
+    let compact_text = render_check_compact(&full);
+    let pretty_text = serde_json::to_string_pretty(&full).unwrap();
+    assert!(
+        compact_text.len() < pretty_text.len(),
+        "compact {} bytes should be smaller than pretty {} bytes",
+        compact_text.len(),
+        pretty_text.len()
+    );
+    let compact = assert_round_trip("stdin default", &full);
+    assert_eq!(compact["path"], json!("<stdin>"));
+    assert!(compact.get("path_bytes").is_none(), "{compact}");
+}
+
+#[test]
+fn diagnostic_without_span_keeps_edit_span_and_non_empty_causes() {
+    let full = json!({
+        "protocol": "execute.check/1",
+        "validation": "static",
+        "ok": false,
+        "path": "a.program",
+        "path_bytes": "a.program".as_bytes(),
+        "diagnostics": [{
+            "severity": "error",
+            "code": "check_failed",
+            "message": "failed to load",
+            "causes": ["missing file"],
+            "fixes": [{
+                "message": "insert stub",
+                "edits": [{
+                    "span": {
+                        "start_byte": 0, "end_byte": 0, "line": 1, "column": 1,
+                        "end_line": 1, "end_column": 1, "precision": "line"
+                    },
+                    "replacement": "run \"true\"\n"
+                }]
+            }]
+        }]
+    });
+    let compact = assert_round_trip("diagnostic without span", &full);
+    let diagnostic = &compact["diagnostics"][0];
+    assert!(diagnostic.get("span").is_none(), "{diagnostic}");
+    assert_eq!(diagnostic["causes"], json!(["missing file"]));
+    assert_eq!(
+        diagnostic["fixes"][0]["edits"][0]["span"]["precision"],
+        json!("line")
+    );
+}
+
+#[test]
+fn json_message_keeps_other_line_prefixes_and_empty_remainder_prefixes() {
+    use flow::diagnostics::{Diagnostic, DiagnosticSeverity, SourceSpan, SpanPrecision};
+
+    let make = |line: usize, message: &str| Diagnostic {
+        severity: DiagnosticSeverity::Error,
+        code: "check.scope".to_owned(),
+        message: message.to_owned(),
+        span: SourceSpan {
+            start_byte: 0,
+            end_byte: 1,
+            line,
+            column: 1,
+            end_line: line,
+            end_column: 2,
+            precision: SpanPrecision::Line,
+            path: None,
+            path_bytes: None,
+        },
+        fixes: Vec::new(),
+        related: Vec::new(),
+    };
+
+    let other_line = serde_json::to_value(make(2, "line 5: declared elsewhere")).unwrap();
+    assert_eq!(other_line["message"], json!("line 5: declared elsewhere"));
+
+    let empty_after_prefix = serde_json::to_value(make(2, "line 2: ")).unwrap();
+    assert_eq!(empty_after_prefix["message"], json!("line 2: "));
+
+    let matching = serde_json::to_value(make(2, "line 2: break outside loop")).unwrap();
+    assert_eq!(matching["message"], json!("break outside loop"));
+}
+
+#[test]
+fn check_result_schema_matches_compact_stdin_and_multifile_contract() {
+    let schema_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/check-result.schema.json");
+    let schema: Value =
+        serde_json::from_str(&std::fs::read_to_string(schema_path).unwrap()).unwrap();
+
+    assert_eq!(
+        schema["$schema"],
+        json!("https://json-schema.org/draft/2020-12/schema")
+    );
+    assert!(
+        !contains_null_type(&schema),
+        "check-result.schema.json must not allow null bloat"
+    );
+
+    let variants = schema["oneOf"].as_array().expect("root oneOf");
+    assert_eq!(variants.len(), 2);
+    assert_eq!(variants[0]["$ref"], json!("#/$defs/check_result"));
+    assert_eq!(variants[1]["type"], json!("array"));
+    assert_eq!(variants[1]["minItems"], json!(2));
+    assert_eq!(variants[1]["items"]["$ref"], json!("#/$defs/check_result"));
+
+    let result_def = &schema["$defs"]["check_result"];
+    let required: Vec<&str> = result_def["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        required,
+        vec!["protocol", "validation", "ok", "path", "diagnostics"]
+    );
+    assert!(result_def["properties"].get("path_bytes").is_some());
+    assert_eq!(
+        result_def["allOf"][0]["else"]["properties"]["diagnostics"]["contains"]["properties"]
+            ["severity"]["enum"],
+        json!(["error", "warning"])
+    );
+
+    let diagnostic_props = &schema["$defs"]["diagnostic"]["properties"];
+    for key in ["span", "fixes", "related", "causes"] {
+        assert!(diagnostic_props.get(key).is_some(), "missing {key}");
+    }
+    assert_eq!(
+        schema["$defs"]["diagnostic"]["allOf"][0]["then"]["properties"]["fixes"]["items"]
+            ["properties"]["edits"]["items"]["required"],
+        json!(["span"])
+    );
+
+    let span_props = &schema["$defs"]["span"]["properties"];
+    assert!(span_props.get("path").is_some());
+    assert!(span_props.get("path_bytes").is_some());
+    assert_eq!(
+        schema["$defs"]["fix"]["properties"]["edits"]["items"]["required"],
+        json!(["replacement"])
+    );
+}

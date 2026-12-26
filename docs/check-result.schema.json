@@ -1,126 +1,202 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Execute static check result, protocol 1",
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "protocol",
-    "validation",
-    "ok",
-    "path",
-    "path_bytes",
-    "diagnostics"
-  ],
-  "properties": {
-    "protocol": {
-      "const": "execute.check/1"
+  "description": "Single-file execute check result object (--json, --json=compact, or --stdin / -) or multi-file array envelope (execute check FILE1 FILE2 ... --json). Multi-file --json=compact emits one compact check_result object per line (JSONL). Optional fields are omitted rather than set to null; UTF-8 path_bytes and edit spans matching the parent diagnostic span are omitted by --json=compact.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/check_result"
     },
-    "validation": {
-      "const": "static"
-    },
-    "ok": {
-      "type": "boolean"
-    },
-    "path": {
-      "type": "string"
-    },
-    "path_bytes": {
+    {
       "type": "array",
+      "minItems": 2,
       "items": {
-        "type": "integer",
-        "minimum": 0,
-        "maximum": 255
-      }
-    },
-    "diagnostics": {
-      "type": "array",
-      "maxItems": 10001,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "severity",
-          "code",
-          "message"
-        ],
-        "properties": {
-          "severity": {
-            "enum": [
-              "error",
-              "warning",
-              "information",
-              "hint"
-            ]
-          },
-          "code": {
-            "type": "string",
-            "minLength": 1
-          },
-          "message": {
-            "type": "string"
-          },
-          "span": {
-            "$ref": "#/$defs/span"
-          },
-          "fixes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/fix"
-            }
-          },
-          "causes": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        }
+        "$ref": "#/$defs/check_result"
       }
     }
-  },
-  "allOf": [
-    {
-      "if": {
-        "properties": {
-          "ok": {
-            "const": true
+  ],
+  "$defs": {
+    "check_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "validation",
+        "ok",
+        "path",
+        "diagnostics"
+      ],
+      "properties": {
+        "protocol": {
+          "const": "execute.check/1"
+        },
+        "validation": {
+          "const": "static"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string",
+          "description": "Checked file path, the name supplied to --path, or \"<stdin>\" when checking standard input without --path."
+        },
+        "path_bytes": {
+          "type": "array",
+          "description": "Raw OS-encoded path bytes. Always emitted by --json; omitted by --json=compact when path is valid UTF-8, and retained for non-UTF-8 paths.",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          }
+        },
+        "diagnostics": {
+          "type": "array",
+          "maxItems": 10001,
+          "items": {
+            "$ref": "#/$defs/diagnostic"
           }
         }
       },
-      "then": {
-        "properties": {
-          "diagnostics": {
-            "items": {
-              "properties": {
-                "severity": {
-                  "not": {
-                    "const": "error"
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "ok": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "diagnostics": {
+                "items": {
+                  "properties": {
+                    "severity": {
+                      "not": {
+                        "const": "error"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "diagnostics": {
+                "contains": {
+                  "properties": {
+                    "severity": {
+                      "enum": [
+                        "error",
+                        "warning"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "severity"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "diagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "severity",
+        "code",
+        "message"
+      ],
+      "properties": {
+        "severity": {
+          "enum": [
+            "error",
+            "warning",
+            "information",
+            "hint"
+          ]
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string",
+          "description": "Diagnostic text. JSON serialization drops a leading \"line N: \" prefix when N equals span.line and the remainder is non-empty."
+        },
+        "span": {
+          "$ref": "#/$defs/span"
+        },
+        "fixes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/fix"
+          }
+        },
+        "related": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/related"
+          }
+        },
+        "causes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "not": {
+              "required": [
+                "span"
+              ]
+            }
+          },
+          "then": {
+            "properties": {
+              "fixes": {
+                "items": {
+                  "properties": {
+                    "edits": {
+                      "items": {
+                        "required": [
+                          "span"
+                        ]
+                      }
+                    }
                   }
                 }
               }
             }
           }
         }
-      },
-      "else": {
-        "properties": {
-          "diagnostics": {
-            "contains": {
-              "properties": {
-                "severity": {
-                  "const": "error"
-                }
-              },
-              "required": [
-                "severity"
-              ]
-            }
-          }
+      ]
+    },
+    "related": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "message",
+        "span"
+      ],
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "span": {
+          "$ref": "#/$defs/span"
         }
       }
-    }
-  ],
-  "$defs": {
+    },
     "span": {
       "type": "object",
       "additionalProperties": false,
@@ -163,6 +239,19 @@
             "token",
             "line"
           ]
+        },
+        "path": {
+          "type": "string",
+          "description": "Optional path when the span refers to another file (for example a called program file)."
+        },
+        "path_bytes": {
+          "type": "array",
+          "description": "Optional raw OS-encoded bytes for the span path; omitted by --json=compact when path is valid UTF-8, and retained for non-UTF-8 paths.",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          }
         }
       }
     },
@@ -183,12 +272,12 @@
             "type": "object",
             "additionalProperties": false,
             "required": [
-              "span",
               "replacement"
             ],
             "properties": {
               "span": {
-                "$ref": "#/$defs/span"
+                "$ref": "#/$defs/span",
+                "description": "Always emitted by --json; omitted by --json=compact when equal to the parent diagnostic's span."
               },
               "replacement": {
                 "type": "string"

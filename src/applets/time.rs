@@ -94,6 +94,14 @@ fn epoch_units(secs: i64, nanos: u32) -> Result<(i64, i64), AppletError> {
         .map_err(|_| invalid("epoch milliseconds are outside the signed 64-bit range"))?;
     Ok((epoch_ms, epoch_ns))
 }
+pub(super) fn now_epoch_ms() -> Result<i64, AppletError> {
+    let (secs, nanos) = now(&Map::new())?;
+    epoch_ms_from_parts(secs, nanos)
+}
+fn epoch_ms_from_parts(secs: i64, nanos: u32) -> Result<i64, AppletError> {
+    let ms = i128::from(secs) * 1_000 + i128::from(nanos / 1_000_000);
+    i64::try_from(ms).map_err(|_| invalid("clock is outside supported range"))
+}
 pub(super) fn now(args: &Map<String, Value>) -> Result<(i64, u32), AppletError> {
     if let Some(value) = args.get("epoch_s") {
         return value
@@ -318,6 +326,17 @@ mod tests {
         assert!(run("time.parts", &missing, &ExecutionContext::unrestricted()).is_err());
     }
 
+    #[test]
+    fn epoch_ms_from_parts_handles_negative_and_post_ns_range_timestamps() {
+        assert_eq!(epoch_ms_from_parts(0, 0).unwrap(), 0);
+        assert_eq!(epoch_ms_from_parts(-1, 999_999_999).unwrap(), -1);
+        assert_eq!(
+            epoch_ms_from_parts(10_000_000_000, 250_000_000).unwrap(),
+            10_000_000_000_250
+        );
+        assert!(epoch_ms_from_parts(i64::MAX, 0).is_err());
+        assert!(epoch_ms_from_parts(i64::MIN, 0).is_err());
+    }
     #[test]
     fn epoch_units_check_both_fractional_boundaries() {
         assert_eq!(epoch_units(9_223_372_036, 854_775_807).unwrap().1, i64::MAX);

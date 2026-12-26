@@ -1,4 +1,27 @@
 {
+  "app.launch": {
+    "argv": "list<string>",
+    "backend": "string",
+    "collect": "boolean",
+    "description": "string",
+    "dry_run": "boolean",
+    "environment": "record",
+    "output": "string",
+    "properties": "record",
+    "scope": "boolean",
+    "slice": "string",
+    "unit_name": "string",
+    "working_directory": "string"
+  },
+  "app.list": {
+    "dry_run": "boolean",
+    "pattern": "string",
+    "raw": "string"
+  },
+  "app.stop": {
+    "dry_run": "boolean",
+    "unit": "string"
+  },
   "apt.autoremove": {
     "dry_run": "boolean",
     "lock_path": "string",
@@ -1654,7 +1677,8 @@
   "time.sleep": {
     "deadline_ms": "integer",
     "milliseconds": "integer",
-    "seconds": "json"
+    "seconds": "json",
+    "until_epoch_ms": "integer"
   },
   "toml.parse": {
     "text": "string"
@@ -1691,6 +1715,7 @@
   },
   "upper": {},
   "wait.until": {
+    "deadline_epoch_ms": "integer",
     "deadline_ms": "integer",
     "host": "string",
     "interval_ms": "integer",
@@ -1699,6 +1724,7 @@
     "port": "integer",
     "probe": "string",
     "since_mtime_ms": "integer",
+    "started_at_epoch_ms": "integer",
     "timeout_ms": "integer"
   },
   "wc": {

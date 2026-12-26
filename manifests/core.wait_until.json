@@ -56,6 +56,16 @@
       "type": "integer",
       "required": false,
       "description": "Optional absolute deadline in Unix epoch milliseconds on the time.now clock; the wait becomes the time remaining, or zero when the deadline has passed. Not allowed with timeout_ms."
+    },
+    "deadline_epoch_ms": {
+      "type": "integer",
+      "required": false,
+      "description": "Optional absolute durable deadline in Unix epoch milliseconds on the time.now clock; waits only the remaining duration and returns durable metadata (elapsed_ms, remaining_ms, deadline_epoch_ms, resumed). Not allowed with timeout_ms, deadline_ms, or started_at_epoch_ms."
+    },
+    "started_at_epoch_ms": {
+      "type": "integer",
+      "required": false,
+      "description": "Optional Unix epoch millisecond timestamp recorded when a timeout_ms wait started; requires timeout_ms so a resumed wait computes remaining time until started_at_epoch_ms + timeout_ms and returns durable metadata. Not allowed with deadline_ms or deadline_epoch_ms."
     }
   },
   "arguments": [
@@ -149,6 +159,18 @@
             "type": "integer"
           },
           "delivery": "single"
+        },
+        "deadline_epoch_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "started_at_epoch_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
         }
       },
       "outputs": {
@@ -166,7 +188,7 @@
   ],
   "parameter_alternatives": [
     {
-      "message": "timeout_ms or deadline_ms is required",
+      "message": "timeout_ms, deadline_ms, or deadline_epoch_ms is required",
       "any_of": [
         [
           {
@@ -178,6 +200,12 @@
           {
             "test": "present",
             "parameter": "deadline_ms"
+          }
+        ],
+        [
+          {
+            "test": "present",
+            "parameter": "deadline_epoch_ms"
           }
         ]
       ]
@@ -195,6 +223,56 @@
           {
             "test": "absent",
             "parameter": "timeout_ms"
+          }
+        ]
+      ]
+    },
+    {
+      "message": "provide either deadline_epoch_ms or timeout_ms/deadline_ms/started_at_epoch_ms, not both",
+      "any_of": [
+        [
+          {
+            "test": "absent",
+            "parameter": "deadline_epoch_ms"
+          }
+        ],
+        [
+          {
+            "test": "absent",
+            "parameter": "timeout_ms"
+          },
+          {
+            "test": "absent",
+            "parameter": "deadline_ms"
+          },
+          {
+            "test": "absent",
+            "parameter": "started_at_epoch_ms"
+          }
+        ]
+      ]
+    },
+    {
+      "message": "started_at_epoch_ms requires timeout_ms and is not allowed with deadline_ms or deadline_epoch_ms",
+      "any_of": [
+        [
+          {
+            "test": "absent",
+            "parameter": "started_at_epoch_ms"
+          }
+        ],
+        [
+          {
+            "test": "present",
+            "parameter": "timeout_ms"
+          },
+          {
+            "test": "absent",
+            "parameter": "deadline_ms"
+          },
+          {
+            "test": "absent",
+            "parameter": "deadline_epoch_ms"
           }
         ]
       ]

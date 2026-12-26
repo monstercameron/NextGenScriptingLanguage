@@ -18,6 +18,11 @@
       "type": "integer",
       "required": false,
       "description": "Optional absolute deadline in Unix epoch milliseconds on the time.now clock; the wait becomes the time remaining, or zero when the deadline has passed. Not allowed with milliseconds or seconds."
+    },
+    "until_epoch_ms": {
+      "type": "integer",
+      "required": false,
+      "description": "Optional absolute wall-clock deadline in Unix epoch milliseconds on the time.now clock; waits only the remaining duration and returns immediately when the deadline has already passed. Not allowed with deadline_ms, milliseconds, or seconds."
     }
   },
   "arguments": [
@@ -62,6 +67,12 @@
           "delivery": "single"
         },
         "deadline_ms": {
+          "schema": {
+            "type": "integer"
+          },
+          "delivery": "single"
+        },
+        "until_epoch_ms": {
           "schema": {
             "type": "integer"
           },
@@ -124,6 +135,28 @@
           },
           {
             "test": "absent",
+            "parameter": "until_epoch_ms"
+          },
+          {
+            "test": "absent",
+            "parameter": "milliseconds"
+          },
+          {
+            "test": "absent",
+            "parameter": "seconds"
+          }
+        ],
+        [
+          {
+            "test": "present",
+            "parameter": "until_epoch_ms"
+          },
+          {
+            "test": "absent",
+            "parameter": "deadline_ms"
+          },
+          {
+            "test": "absent",
             "parameter": "milliseconds"
           },
           {
@@ -143,6 +176,31 @@
           }
         ],
         [
+          {
+            "test": "absent",
+            "parameter": "milliseconds"
+          },
+          {
+            "test": "absent",
+            "parameter": "seconds"
+          }
+        ]
+      ]
+    },
+    {
+      "message": "provide either until_epoch_ms or a deadline_ms/milliseconds/seconds delay, not both",
+      "any_of": [
+        [
+          {
+            "test": "absent",
+            "parameter": "until_epoch_ms"
+          }
+        ],
+        [
+          {
+            "test": "absent",
+            "parameter": "deadline_ms"
+          },
           {
             "test": "absent",
             "parameter": "milliseconds"

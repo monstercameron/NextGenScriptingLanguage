@@ -18,59 +18,227 @@ pub(super) fn run(
         _ => Err(invalid("unsupported wait operation")),
     }
 }
+/// Resolved timing plan for one sleep or wait invocation.
+///
+/// Captures both the remaining monotonic wait for this invocation and the
+/// durable wall-clock deadline metadata needed when resuming after a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaitPlan {
+    remaining_ms: u64,
+    deadline_epoch_ms: Option<i64>,
+    resumed: bool,
+    deadline_elapsed: bool,
+    emit_durable_metadata: bool,
+}
+
+/// Computes an absolute deadline from `started_at_epoch_ms + duration_ms`,
+/// failing closed if the sum overflows signed 64-bit epoch milliseconds.
+fn deadline_epoch_ms_from_start(
+    started_at_epoch_ms: i64,
+    duration_ms: u64,
+) -> Result<i64, AppletError> {
+    let sum = i128::from(started_at_epoch_ms) + i128::from(duration_ms);
+    i64::try_from(sum).map_err(|_| invalid("deadline epoch milliseconds overflow supported range"))
+}
+
+/// Builds a durable wait plan from an absolute `deadline_epoch_ms` and the
+/// current epoch millisecond clock reading.
+fn plan_deadline_wait(deadline_epoch_ms: i64, now_ms: i64, resumed: bool) -> WaitPlan {
+    WaitPlan {
+        remaining_ms: remaining_until(deadline_epoch_ms, now_ms),
+        deadline_epoch_ms: Some(deadline_epoch_ms),
+        resumed,
+        deadline_elapsed: deadline_epoch_ms <= now_ms,
+        emit_durable_metadata: true,
+    }
+}
+
+/// Reads an optional integer epoch-millisecond argument.
+fn optional_epoch_ms(args: &Map<String, Value>, name: &str) -> Result<Option<i64>, AppletError> {
+    let Some(value) = args.get(name) else {
+        return Ok(None);
+    };
+    value.as_i64().map(Some).ok_or_else(|| {
+        invalid(format!(
+            "args.{name} must be an integer epoch millisecond timestamp"
+        ))
+    })
+}
+
 /// Reads an optional absolute `deadline_ms` argument (epoch milliseconds) and
 /// returns the milliseconds left until it on the applet clock. A deadline that
 /// has already passed yields zero, so a repeated wait after a resume ends at the
 /// original time instead of starting its full duration again.
+#[cfg(test)]
 fn remaining_to_deadline(
     args: &Map<String, Value>,
     now_ms: impl FnOnce() -> Result<i64, AppletError>,
 ) -> Result<Option<u64>, AppletError> {
-    let Some(value) = args.get("deadline_ms") else {
+    let Some(deadline_ms) = optional_epoch_ms(args, "deadline_ms")? else {
         return Ok(None);
     };
-    let deadline_ms = value.as_i64().ok_or_else(|| {
-        invalid("args.deadline_ms must be an integer epoch millisecond timestamp")
-    })?;
     Ok(Some(remaining_until(deadline_ms, now_ms()?)))
 }
 
-/// The delay `time.sleep` waits for, read from `now_ms` when an absolute deadline is given.
-fn sleep_delay_ms(
+/// Resolves the timing plan for `time.sleep`, reading `now_ms` only when an
+/// absolute deadline (`until_epoch_ms` or `deadline_ms`) is supplied.
+fn sleep_plan(
     args: &Map<String, Value>,
     now_ms: impl FnOnce() -> Result<i64, AppletError>,
-) -> Result<u64, AppletError> {
-    match remaining_to_deadline(args, now_ms)? {
-        Some(remaining) => {
-            if args.contains_key("milliseconds") || args.contains_key("seconds") {
+) -> Result<WaitPlan, AppletError> {
+    let has_relative = args.contains_key("milliseconds") || args.contains_key("seconds");
+    let until_epoch_ms = optional_epoch_ms(args, "until_epoch_ms")?;
+    let deadline_ms = optional_epoch_ms(args, "deadline_ms")?;
+
+    match (until_epoch_ms, deadline_ms) {
+        (Some(_), Some(_)) => Err(invalid(
+            "provide either until_epoch_ms or a deadline_ms/milliseconds/seconds delay, not both",
+        )),
+        (Some(target), None) => {
+            if has_relative {
+                return Err(invalid(
+                    "provide either until_epoch_ms or a deadline_ms/milliseconds/seconds delay, not both",
+                ));
+            }
+            Ok(plan_deadline_wait(target, now_ms()?, true))
+        }
+        (None, Some(target)) => {
+            if has_relative {
                 return Err(invalid(
                     "provide either deadline_ms or a milliseconds/seconds delay, not both",
                 ));
             }
-            Ok(remaining)
+            let now = now_ms()?;
+            Ok(WaitPlan {
+                remaining_ms: remaining_until(target, now),
+                deadline_epoch_ms: Some(target),
+                resumed: true,
+                deadline_elapsed: target <= now,
+                emit_durable_metadata: false,
+            })
         }
-        None => duration_ms(args),
+        (None, None) => Ok(WaitPlan {
+            remaining_ms: duration_ms(args)?,
+            deadline_epoch_ms: None,
+            resumed: false,
+            deadline_elapsed: false,
+            emit_durable_metadata: false,
+        }),
     }
 }
 
-/// The timeout `wait.until` waits for, read from `now_ms` when an absolute deadline is given.
-fn wait_timeout_ms(
+/// The delay `time.sleep` waits for, read from `now_ms` when an absolute deadline is given.
+#[cfg(test)]
+fn sleep_delay_ms(
     args: &Map<String, Value>,
     now_ms: impl FnOnce() -> Result<i64, AppletError>,
 ) -> Result<u64, AppletError> {
-    match remaining_to_deadline(args, now_ms)? {
-        Some(remaining) => {
-            if args.contains_key("timeout_ms") {
+    sleep_plan(args, now_ms).map(|plan| plan.remaining_ms)
+}
+
+/// Resolves the timing plan for `wait.until`, reading `now_ms` when a durable
+/// deadline (`deadline_epoch_ms`), legacy `deadline_ms`, or `started_at_epoch_ms`
+/// is supplied.
+fn wait_plan(
+    args: &Map<String, Value>,
+    now_ms: impl FnOnce() -> Result<i64, AppletError>,
+) -> Result<WaitPlan, AppletError> {
+    let has_timeout = args.contains_key("timeout_ms");
+    let deadline_epoch_ms = optional_epoch_ms(args, "deadline_epoch_ms")?;
+    let deadline_ms = optional_epoch_ms(args, "deadline_ms")?;
+    let started_at_epoch_ms = optional_epoch_ms(args, "started_at_epoch_ms")?;
+
+    match (deadline_epoch_ms, deadline_ms, started_at_epoch_ms) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => Err(invalid(
+            "provide either deadline_epoch_ms or timeout_ms/deadline_ms/started_at_epoch_ms, not both",
+        )),
+        (None, Some(_), Some(_)) => Err(invalid(
+            "started_at_epoch_ms requires timeout_ms and is not allowed with deadline_ms or deadline_epoch_ms",
+        )),
+        (Some(target), None, None) => {
+            if has_timeout {
+                return Err(invalid(
+                    "provide either deadline_epoch_ms or timeout_ms/deadline_ms/started_at_epoch_ms, not both",
+                ));
+            }
+            Ok(plan_deadline_wait(target, now_ms()?, true))
+        }
+        (None, Some(target), None) => {
+            if has_timeout {
                 return Err(invalid(
                     "provide either deadline_ms or timeout_ms, not both",
                 ));
             }
-            Ok(remaining)
+            let now = now_ms()?;
+            Ok(WaitPlan {
+                remaining_ms: remaining_until(target, now),
+                deadline_epoch_ms: Some(target),
+                resumed: true,
+                deadline_elapsed: target <= now,
+                emit_durable_metadata: false,
+            })
         }
-        None => args
-            .get("timeout_ms")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| invalid("args.timeout_ms must be an integer")),
+        (None, None, Some(started_at)) => {
+            let timeout = args
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    invalid(
+                        "started_at_epoch_ms requires timeout_ms and is not allowed with deadline_ms or deadline_epoch_ms",
+                    )
+                })?;
+            if timeout > MAX_WAIT_MS {
+                return Err(invalid(
+                    "timeout_ms must be at most 24 hours and interval_ms must be 1..10000",
+                ));
+            }
+            let target = deadline_epoch_ms_from_start(started_at, timeout)?;
+            let now = now_ms()?;
+            Ok(plan_deadline_wait(target, now, started_at < now))
+        }
+        (None, None, None) => {
+            let timeout = args
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| invalid("args.timeout_ms must be an integer"))?;
+            Ok(WaitPlan {
+                remaining_ms: timeout,
+                deadline_epoch_ms: None,
+                resumed: false,
+                deadline_elapsed: false,
+                emit_durable_metadata: false,
+            })
+        }
+    }
+}
+
+/// The timeout `wait.until` waits for, read from `now_ms` when an absolute deadline is given.
+#[cfg(test)]
+fn wait_timeout_ms(
+    args: &Map<String, Value>,
+    now_ms: impl FnOnce() -> Result<i64, AppletError>,
+) -> Result<u64, AppletError> {
+    wait_plan(args, now_ms).map(|plan| plan.remaining_ms)
+}
+
+/// Attaches durable wait metadata (`elapsed_ms`, `remaining_ms`,
+/// `deadline_epoch_ms`, `resumed`) to a `wait.until` result object while
+/// preserving existing `ready` and `waited_ms` fields.
+fn attach_durable_metadata(output: &mut Value, plan: WaitPlan, elapsed_ms: u64, timed_out: bool) {
+    if let Some(obj) = output.as_object_mut() {
+        let reported_elapsed = if plan.deadline_elapsed { 0 } else { elapsed_ms };
+        let reported_remaining = if timed_out || plan.deadline_elapsed {
+            0
+        } else {
+            plan.remaining_ms.saturating_sub(reported_elapsed)
+        };
+        obj.insert("waited_ms".into(), Value::from(reported_elapsed));
+        obj.insert("elapsed_ms".into(), Value::from(reported_elapsed));
+        obj.insert("remaining_ms".into(), Value::from(reported_remaining));
+        if let Some(deadline) = plan.deadline_epoch_ms {
+            obj.insert("deadline_epoch_ms".into(), Value::from(deadline));
+        }
+        obj.insert("resumed".into(), Value::Bool(plan.resumed));
     }
 }
 
@@ -81,10 +249,7 @@ fn remaining_until(deadline_ms: i64, now_ms: i64) -> u64 {
 
 /// Current epoch milliseconds from the same clock that `time.now` reads.
 fn wall_clock_ms() -> Result<i64, AppletError> {
-    let (secs, nanos) = super::time::now(&Map::new())?;
-    secs.checked_mul(1_000)
-        .and_then(|ms| ms.checked_add(i64::from(nanos / 1_000_000)))
-        .ok_or_else(|| invalid("clock is outside supported range"))
+    super::time::now_epoch_ms()
 }
 
 /// The relative delay from `milliseconds` or `seconds`, in milliseconds.
@@ -115,11 +280,15 @@ fn duration_ms(args: &Map<String, Value>) -> Result<u64, AppletError> {
 }
 
 fn sleep(args: &Map<String, Value>, context: &ExecutionContext<'_>) -> Result<Value, AppletError> {
-    let ms = sleep_delay_ms(args, wall_clock_ms)?;
-    if ms > MAX_WAIT_MS {
+    let plan = sleep_plan(args, wall_clock_ms)?;
+    if plan.remaining_ms > MAX_WAIT_MS {
         return Err(invalid("sleep exceeds the 24-hour bound"));
     }
-    let deadline = Instant::now() + Duration::from_millis(ms);
+    if plan.deadline_elapsed {
+        context.checkpoint()?;
+        return Ok(Value::Bool(true));
+    }
+    let deadline = Instant::now() + Duration::from_millis(plan.remaining_ms);
     loop {
         context.checkpoint()?;
         let now = Instant::now();
@@ -139,17 +308,29 @@ fn wait(
     cwd: &Path,
     context: &ExecutionContext<'_>,
 ) -> Result<Value, AppletError> {
-    let timeout = wait_timeout_ms(args, wall_clock_ms)?;
+    let plan = wait_plan(args, wall_clock_ms)?;
     let interval = optional_u64(args, "interval_ms", 50)?;
-    if timeout > MAX_WAIT_MS || interval == 0 || interval > 10_000 {
+    if plan.remaining_ms > MAX_WAIT_MS || interval == 0 || interval > 10_000 {
         return Err(invalid(
             "timeout_ms must be at most 24 hours and interval_ms must be 1..10000",
         ));
     }
     let kind = required_string(args, "probe")?;
     let probe_state = prepare_probe(kind, args, cwd)?;
+    if plan.deadline_elapsed {
+        context.checkpoint()?;
+        let ready = poll_probe(&probe_state, Duration::ZERO)?;
+        let mut output = serde_json::json!({
+            "ready": ready,
+            "waited_ms": 0,
+        });
+        if plan.emit_durable_metadata {
+            attach_durable_metadata(&mut output, plan, 0, !ready);
+        }
+        return Ok(output);
+    }
     let started = Instant::now();
-    let deadline = started + Duration::from_millis(timeout);
+    let deadline = started + Duration::from_millis(plan.remaining_ms);
     let mut next_probe = started;
     loop {
         context.checkpoint()?;
@@ -157,17 +338,29 @@ fn wait(
         if now >= next_probe {
             let remaining = deadline.saturating_duration_since(now);
             if poll_probe(&probe_state, remaining.min(Duration::from_millis(40)))? {
-                return Ok(
-                    serde_json::json!({"ready":true,"waited_ms":started.elapsed().as_millis()}),
-                );
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let mut output = serde_json::json!({
+                    "ready": true,
+                    "waited_ms": elapsed_ms,
+                });
+                if plan.emit_durable_metadata {
+                    attach_durable_metadata(&mut output, plan, elapsed_ms, false);
+                }
+                return Ok(output);
             }
             next_probe = now + Duration::from_millis(interval);
         }
         let now = Instant::now();
         if now >= deadline {
-            return Ok(
-                serde_json::json!({"ready":false,"waited_ms":started.elapsed().as_millis()}),
-            );
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let mut output = serde_json::json!({
+                "ready": false,
+                "waited_ms": elapsed_ms,
+            });
+            if plan.emit_durable_metadata {
+                attach_durable_metadata(&mut output, plan, elapsed_ms, true);
+            }
+            return Ok(output);
         }
         thread::sleep(
             deadline
@@ -612,6 +805,95 @@ mod tests {
     fn deadline_must_be_an_integer() {
         let args = Map::from_iter([("deadline_ms".into(), Value::String("soon".into()))]);
         assert!(sleep(&args, &ExecutionContext::unrestricted()).is_err());
+        let args = Map::from_iter([("until_epoch_ms".into(), Value::String("soon".into()))]);
+        assert!(sleep(&args, &ExecutionContext::unrestricted()).is_err());
+    }
+    #[test]
+    fn durable_wait_plans_compute_remaining_deadline_and_resumed_state() {
+        // Fresh 1 h sleep persisted with until_epoch_ms = 3_600_000.
+        let sleep_args = Map::from_iter([("until_epoch_ms".into(), Value::from(3_600_000))]);
+        let before = sleep_plan(&sleep_args, || Ok(600_000)).unwrap();
+        assert_eq!(before.remaining_ms, 3_000_000);
+        assert_eq!(before.deadline_epoch_ms, Some(3_600_000));
+        assert!(before.resumed);
+        assert!(!before.deadline_elapsed);
+
+        let exact = sleep_plan(&sleep_args, || Ok(3_600_000)).unwrap();
+        assert_eq!(exact.remaining_ms, 0);
+        assert!(exact.deadline_elapsed);
+        assert!(exact.resumed);
+
+        let past = sleep_plan(&sleep_args, || Ok(4_200_000)).unwrap();
+        assert_eq!(past.remaining_ms, 0);
+        assert!(past.deadline_elapsed);
+        assert!(past.resumed);
+
+        // wait.until with started_at_epoch_ms + timeout_ms computes absolute deadline.
+        let wait_started = Map::from_iter([
+            ("probe".into(), Value::String("file_exists".into())),
+            ("path".into(), Value::String(".".into())),
+            ("started_at_epoch_ms".into(), Value::from(1_000_000)),
+            ("timeout_ms".into(), Value::from(60_000)),
+        ]);
+        let fresh = wait_plan(&wait_started, || Ok(1_000_000)).unwrap();
+        assert_eq!(fresh.deadline_epoch_ms, Some(1_060_000));
+        assert_eq!(fresh.remaining_ms, 60_000);
+        assert!(!fresh.resumed);
+        assert!(!fresh.deadline_elapsed);
+        assert!(fresh.emit_durable_metadata);
+
+        let mid = wait_plan(&wait_started, || Ok(1_025_000)).unwrap();
+        assert_eq!(mid.deadline_epoch_ms, Some(1_060_000));
+        assert_eq!(mid.remaining_ms, 35_000);
+        assert!(mid.resumed);
+        assert!(!mid.deadline_elapsed);
+
+        let expired = wait_plan(&wait_started, || Ok(1_090_000)).unwrap();
+        assert_eq!(expired.deadline_epoch_ms, Some(1_060_000));
+        assert_eq!(expired.remaining_ms, 0);
+        assert!(expired.resumed);
+        assert!(expired.deadline_elapsed);
+
+        // Overflow in started_at_epoch_ms + timeout_ms fails closed.
+        let overflow = Map::from_iter([
+            ("probe".into(), Value::String("file_exists".into())),
+            ("path".into(), Value::String(".".into())),
+            ("started_at_epoch_ms".into(), Value::from(i64::MAX)),
+            ("timeout_ms".into(), Value::from(10)),
+        ]);
+        assert!(wait_plan(&overflow, || Ok(0)).is_err());
+
+        // remaining_to_deadline remains exercised for legacy deadline_ms callers.
+        let legacy = Map::from_iter([("deadline_ms".into(), Value::from(5_000))]);
+        assert_eq!(
+            remaining_to_deadline(&legacy, || Ok(2_000)).unwrap(),
+            Some(3_000)
+        );
+        assert_eq!(
+            remaining_to_deadline(&Map::new(), || Ok(2_000)).unwrap(),
+            None
+        );
+    }
+    #[test]
+    fn durable_metadata_preserves_existing_fields_and_reports_elapsed_zero_when_past() {
+        let past_plan = plan_deadline_wait(1_000, 2_000, true);
+        let mut output = serde_json::json!({ "ready": false, "waited_ms": 0 });
+        attach_durable_metadata(&mut output, past_plan, 12, true);
+        assert_eq!(output["ready"], false);
+        assert_eq!(output["waited_ms"], 0);
+        assert_eq!(output["elapsed_ms"], 0);
+        assert_eq!(output["remaining_ms"], 0);
+        assert_eq!(output["deadline_epoch_ms"], 1_000);
+        assert_eq!(output["resumed"], true);
+
+        let active_plan = plan_deadline_wait(2_000, 1_500, true);
+        let mut ready_output = serde_json::json!({ "ready": true, "waited_ms": 120 });
+        attach_durable_metadata(&mut ready_output, active_plan, 120, false);
+        assert_eq!(ready_output["waited_ms"], 120);
+        assert_eq!(ready_output["elapsed_ms"], 120);
+        assert_eq!(ready_output["remaining_ms"], 380);
+        assert_eq!(ready_output["deadline_epoch_ms"], 2_000);
+        assert_eq!(ready_output["resumed"], true);
     }
     #[test]
     fn unsupported_probe_fails_closed() {

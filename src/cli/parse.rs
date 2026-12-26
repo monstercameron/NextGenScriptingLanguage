@@ -47,6 +47,7 @@ pub(crate) fn parse_args(arguments: &[String]) -> Result<Option<Args>> {
     let mut confirm = None;
     let mut confirm_report: Option<PathBuf> = None;
     let mut model_fixtures: Option<String> = None;
+    let mut model_fixtures_flag: Option<&str> = None;
     let mut model_budget: Option<String> = None;
     let mut policy_header = false;
     let mut single_instance = None;
@@ -226,14 +227,20 @@ pub(crate) fn parse_args(arguments: &[String]) -> Result<Option<Args>> {
                     "a budget such as calls=50,tokens=200000,seconds=120",
                 )?);
             }
-            "--model-fixtures" if matches!(command, "run" | "resume") => {
-                if model_fixtures.is_some() {
-                    bail!("--model-fixtures may be specified only once");
+            option @ ("--model-fixtures" | "--fixture-dir")
+                if matches!(command, "run" | "resume") =>
+            {
+                if let Some(previous) = model_fixtures_flag {
+                    if previous == option {
+                        bail!("{option} may be specified only once");
+                    }
+                    bail!("--model-fixtures and --fixture-dir cannot be combined");
                 }
+                model_fixtures_flag = Some(option);
                 model_fixtures = Some(take_option_value(
                     arguments,
                     &mut index,
-                    "--model-fixtures",
+                    option,
                     "a directory",
                 )?);
             }
@@ -262,7 +269,9 @@ pub(crate) fn parse_args(arguments: &[String]) -> Result<Option<Args>> {
                     .split_once('=')
                     .context("--input requires NAME=VALUE")?;
                 input_pairs.push((name.to_owned(), value.to_owned()));
-                inputs.entry(name.to_owned()).or_insert_with(|| value.to_owned());
+                inputs
+                    .entry(name.to_owned())
+                    .or_insert_with(|| value.to_owned());
             }
             "--answers" => {
                 let path = take_option_value(arguments, &mut index, "--answers", "FILE")?;

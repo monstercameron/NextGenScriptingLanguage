@@ -177,6 +177,12 @@ enum Decided {
     Score(f64),
 }
 
+const MODEL_FIXTURE_DIR_ENV: &str = "EXECUTE_MODEL_FIXTURE_DIR";
+const MODEL_RECORD_FIXTURES_ENV: &str = "EXECUTE_MODEL_RECORD_FIXTURES";
+
+/// Monotonic sequence suffix for temporary fixture files created during recording.
+static FIXTURE_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Debug)]
 struct Options {
     kind: Kind,
@@ -204,6 +210,7 @@ struct Options {
     api_key_env: Option<String>,
     fixture: Option<String>,
     fixture_dir: Option<String>,
+    record_fixtures: Option<String>,
     schema: Option<Value>,
 }
 
@@ -325,14 +332,66 @@ pub fn http_status_error(status: u16) -> anyhow::Error {
 ///
 /// Errors intentionally contain no request body, response body, endpoint, or
 /// credential material. The CLI renders only a static failure class.
+fn env_record_fixtures_enabled() -> Result<bool> {
+    let Some(raw) = std::env::var_os(MODEL_RECORD_FIXTURES_ENV) else {
+        return Ok(false);
+    };
+    let value = raw
+        .into_string()
+        .map_err(|_| failure(FailureClass::Configuration))?;
+    match value.as_str() {
+        "" | "0" | "false" => Ok(false),
+        "1" | "true" => Ok(true),
+        _ => Err(failure(FailureClass::Configuration)),
+    }
+}
+
+fn env_fixture_dir() -> Result<Option<String>> {
+    let Some(raw) = std::env::var_os(MODEL_FIXTURE_DIR_ENV) else {
+        return Ok(None);
+    };
+    let value = raw
+        .into_string()
+        .map_err(|_| failure(FailureClass::Fixture))?;
+    if value.is_empty() || value.contains('\0') {
+        return Err(failure(FailureClass::Fixture));
+    }
+    Ok(Some(value))
+}
+
+fn apply_env_fixture_options(options: &mut Options) -> Result<()> {
+    // Explicit per-call flags always win over run-level environment variables.
+    if options.fixture.is_some()
+        || options.fixture_dir.is_some()
+        || options.record_fixtures.is_some()
+    {
+        return Ok(());
+    }
+    let recording = env_record_fixtures_enabled()?;
+    let dir = env_fixture_dir()?;
+    match (recording, dir) {
+        (true, Some(dir)) => {
+            options.record_fixtures = Some(dir);
+            Ok(())
+        }
+        (true, None) => Err(failure(FailureClass::Configuration)),
+        (false, Some(dir)) => {
+            options.fixture_dir = Some(dir);
+            Ok(())
+        }
+        (false, None) => Ok(()),
+    }
+}
+
 pub fn run<R: Read, W: Write>(args: &[String], input: &mut R, output: &mut W) -> Result<()> {
-    let options = parse_args(args).map_err(|error| {
+    let mut options = parse_args(args).map_err(|error| {
         if error.downcast_ref::<ModelFailure>().is_some() {
             error
         } else {
             failure(FailureClass::Configuration)
         }
     })?;
+    apply_env_fixture_options(&mut options)?;
     let fixture_mode = options.fixture.is_some() || options.fixture_dir.is_some();
     enforce_offline_mode(
         std::env::var_os("EXECUTE_MODELS_OFFLINE").is_some(),
@@ -421,6 +480,11 @@ pub fn run<R: Read, W: Write>(args: &[String], input: &mut R, output: &mut W) ->
         })?;
     let bytes = encode_bounded(&normalized, options.max_bytes)
         .map_err(|_| failure(FailureClass::OutputLimit))?;
+    if let Some(dir) = options.record_fixtures.as_deref() {
+        let path = fixture_path_in_dir(dir, &semantic)
+            .map_err(|_| failure(FailureClass::Configuration))?;
+        write_fixture_atomic(dir, &path, &semantic, &provider_response, options.max_bytes)?;
+    }
     output
         .write_all(&bytes)
         .map_err(|_| failure(FailureClass::Io))?;
@@ -440,13 +504,16 @@ Options: --provider jev|openai|local --model NAME --question TEXT --instruction 
          --schema JSON --minimum 0..100 --max-tokens N --timeout-ms N\n\
          --max-bytes N --env-file PATH --endpoint URL\n\
          --api-key-env EXECUTE_MODEL_KEY_NAME\n\
-         --fixture PATH | --fixture-dir DIR\n\
+         --fixture PATH | --fixture-dir DIR | --record-fixtures DIR\n\
          --api responses|chat_completions|ollama --effort none|low|medium|high|xhigh|max\n\
          --temperature 0..2\n\
 Jev defaults to jev-latest. Local Jev decisions default to model local and\n\
 require --endpoint on loopback unless explicitly granted. OpenAI requires --model.\n\
 Fixture mode never reads\n\
-credentials or contacts a network service. OpenAI output is capped at 512\n\
+credentials or contacts a network service. --record-fixtures runs live calls\n\
+and writes validated <request-hash>.json fixtures into DIR.\n\
+Run-level replay/recording can also be set via EXECUTE_MODEL_FIXTURE_DIR and\n\
+EXECUTE_MODEL_RECORD_FIXTURES=1 (per-call --fixture always wins). OpenAI output is capped at 512\n\
 tokens unless --max-tokens overrides it. Values beginning with -- cannot be\n\
 used as labels or levels. Set EXECUTE_MODELS_OFFLINE to reject live requests.
 Set EXECUTE_MODEL_ALLOW_LOOPBACK to allow live loopback endpoints.\n\
@@ -495,6 +562,7 @@ fn parse_args(args: &[String]) -> Result<Options> {
         api_key_env: None,
         fixture: None,
         fixture_dir: None,
+        record_fixtures: None,
         schema: None,
     };
     let mut seen = BTreeSet::new();
@@ -588,6 +656,12 @@ fn parse_args(args: &[String]) -> Result<Options> {
                 }
                 options.fixture_dir = Some(value.clone());
             }
+            "--record-fixtures" => {
+                if value.is_empty() || value.contains('\0') {
+                    return Err(failure(FailureClass::Fixture));
+                }
+                options.record_fixtures = Some(value.clone());
+            }
             "--schema" => {
                 let schema = parse_unique_json(value.as_bytes())
                     .map_err(|_| failure(FailureClass::Schema))?;
@@ -598,8 +672,11 @@ fn parse_args(args: &[String]) -> Result<Options> {
         }
         index += 2;
     }
-    if seen.contains("--fixture") && seen.contains("--fixture-dir") {
-        bail!("fixture and fixture-dir are mutually exclusive");
+    let fixture_selectors = usize::from(seen.contains("--fixture"))
+        + usize::from(seen.contains("--fixture-dir"))
+        + usize::from(seen.contains("--record-fixtures"));
+    if fixture_selectors > 1 {
+        bail!("fixture, fixture-dir, and record-fixtures are mutually exclusive");
     }
     validate_options(&mut options, &seen)?;
     if let Some(values) = act_on_values {
@@ -1676,6 +1753,69 @@ fn read_fixture(path: &str, expected: &Value, limit: usize) -> Result<Value> {
         bail!("fixture response must be a JSON object");
     }
     Ok(response)
+}
+
+fn open_new_fixture_temp(path: &std::path::Path) -> Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options
+        .open(path)
+        .context("creating temporary fixture file")
+}
+
+fn write_fixture_atomic(
+    dir: &str,
+    target_path: &str,
+    expected_request: &Value,
+    response: &Value,
+    limit: usize,
+) -> Result<()> {
+    let dir_path = std::path::Path::new(dir);
+    std::fs::create_dir_all(dir_path).map_err(|_| failure(FailureClass::Io))?;
+    if !std::fs::metadata(dir_path)
+        .map_err(|_| failure(FailureClass::Io))?
+        .is_dir()
+    {
+        return Err(failure(FailureClass::Io));
+    }
+    let target = std::path::Path::new(target_path);
+    let stem = target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| failure(FailureClass::Configuration))?;
+    let payload = json!({
+        "expected_request": canonical_json(expected_request),
+        "response": response,
+    });
+    let cap = limit.saturating_mul(4).saturating_add(4096);
+    let bytes = encode_bounded(&payload, cap).map_err(|_| failure(FailureClass::OutputLimit))?;
+    let pid = std::process::id();
+    let seq = FIXTURE_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_path = dir_path.join(format!(".{stem}.{pid}.{seq}.tmp"));
+    let write_result = (|| -> Result<()> {
+        let mut file = open_new_fixture_temp(&temp_path)?;
+        file.write_all(&bytes)
+            .context("writing temporary fixture")?;
+        file.sync_all().context("syncing temporary fixture")?;
+        drop(file);
+        std::fs::rename(&temp_path, target).context("renaming temporary fixture into place")?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(failure(FailureClass::Io));
+    }
+    Ok(())
 }
 
 /// Canonical form of a semantic request: every object's keys sorted, so the

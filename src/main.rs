@@ -543,10 +543,173 @@ fn execute() -> Result<()> {
     startup_latency_hook();
     let raw_arguments = env::args_os().skip(1).collect::<Vec<_>>();
     let arguments = apply_child_environment_options(parse_os_arguments(raw_arguments)?)?;
-    if let Some(status) = daemon_forward(&arguments) {
-        std::process::exit(status);
+    let (arguments, record_fixtures_active) = apply_model_fixture_options(arguments)?;
+    if !record_fixtures_active {
+        if let Some(status) = daemon_forward(&arguments) {
+            std::process::exit(status);
+        }
     }
     execute_arguments(arguments)
+}
+
+fn is_non_run_subcommand(name: &str) -> bool {
+    matches!(
+        name,
+        "check"
+            | "explain"
+            | "inspect"
+            | "model"
+            | "run-parts"
+            | "show-run"
+            | "replay"
+            | "repl"
+            | "repair"
+            | "compile"
+            | "service"
+            | "live"
+            | "attach"
+            | "dap"
+            | "daemon"
+            | "applets"
+            | "modules"
+            | "lsp"
+            | "checkpoint"
+            | "shim"
+            | "grammar"
+            | "doctor"
+            | "fmt"
+            | "migrate"
+            | "env"
+            | "help"
+            | "__remote_resolve"
+    )
+}
+
+fn env_record_fixtures_enabled() -> Result<bool> {
+    let Some(raw) = env::var_os("EXECUTE_MODEL_RECORD_FIXTURES") else {
+        return Ok(false);
+    };
+    let value = raw
+        .into_string()
+        .map_err(|_| anyhow!("EXECUTE_MODEL_RECORD_FIXTURES must be valid UTF-8"))?;
+    match value.as_str() {
+        "" | "0" | "false" => Ok(false),
+        "1" | "true" => Ok(true),
+        _ => bail!("EXECUTE_MODEL_RECORD_FIXTURES must be 1, true, 0, or false"),
+    }
+}
+
+fn resolve_fixture_dir_for_test(dir: &str) -> Result<String> {
+    let path = Path::new(dir);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .context("reading current directory for fixture directory")?
+            .join(path)
+    };
+    let resolved = fs::canonicalize(&absolute).unwrap_or(absolute);
+    resolved
+        .into_os_string()
+        .into_string()
+        .map_err(|_| anyhow!("fixture directory path must be valid UTF-8"))
+}
+
+fn take_fixture_dir_value(arguments: &[String], index: &mut usize, option: &str) -> Result<String> {
+    *index += 1;
+    let value = arguments
+        .get(*index)
+        .ok_or_else(|| anyhow!("{option} requires a directory"))?;
+    if value.is_empty() || value.starts_with('-') {
+        bail!("{option} requires a directory");
+    }
+    if value.contains('\0') {
+        bail!("{option} must not contain NUL");
+    }
+    Ok(value.clone())
+}
+
+/// Handle run-level `--record-fixtures DIR` on `run`/`resume` and
+/// `--fixture-dir` / `--model-fixtures` / `--record-fixtures` on `test` before
+/// dispatch. Returns the possibly-filtered arguments and whether recording mode
+/// was explicitly enabled (so daemon forwarding is bypassed and the caller's
+/// environment and cwd are preserved).
+fn apply_model_fixture_options(arguments: Vec<String>) -> Result<(Vec<String>, bool)> {
+    let Some(first) = arguments.first().map(String::as_str) else {
+        return Ok((arguments, false));
+    };
+    if is_non_run_subcommand(first) {
+        return Ok((arguments, false));
+    }
+    let is_test = first == "test";
+    let boundary = arguments
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap_or(arguments.len());
+    let mut filtered = Vec::with_capacity(arguments.len());
+    let mut replay_flag: Option<&str> = None;
+    let mut replay_dir: Option<String> = None;
+    let mut record_dir: Option<String> = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        if index >= boundary {
+            filtered.extend(arguments[index..].iter().cloned());
+            break;
+        }
+        match arguments[index].as_str() {
+            "--record-fixtures" => {
+                if record_dir.is_some() {
+                    bail!("--record-fixtures may be specified only once");
+                }
+                if replay_flag.is_some() {
+                    bail!("--record-fixtures cannot be combined with --model-fixtures or --fixture-dir");
+                }
+                record_dir = Some(take_fixture_dir_value(
+                    &arguments,
+                    &mut index,
+                    "--record-fixtures",
+                )?);
+            }
+            option @ ("--model-fixtures" | "--fixture-dir") => {
+                if record_dir.is_some() {
+                    bail!("--record-fixtures cannot be combined with --model-fixtures or --fixture-dir");
+                }
+                if is_test {
+                    if let Some(previous) = replay_flag {
+                        if previous == option {
+                            bail!("{option} may be specified only once");
+                        }
+                        bail!("--model-fixtures and --fixture-dir cannot be combined");
+                    }
+                    replay_flag = Some(option);
+                    replay_dir = Some(take_fixture_dir_value(&arguments, &mut index, option)?);
+                } else {
+                    replay_flag = Some(option);
+                    filtered.push(arguments[index].clone());
+                }
+            }
+            _ => filtered.push(arguments[index].clone()),
+        }
+        index += 1;
+    }
+    if let Some(dir) = record_dir {
+        let resolved = if is_test {
+            resolve_fixture_dir_for_test(&dir)?
+        } else {
+            dir
+        };
+        env::set_var("EXECUTE_MODEL_FIXTURE_DIR", resolved);
+        env::set_var("EXECUTE_MODEL_RECORD_FIXTURES", "1");
+        env::remove_var("EXECUTE_MODEL_FIXTURES");
+        return Ok((filtered, true));
+    }
+    if let Some(dir) = replay_dir {
+        let resolved = resolve_fixture_dir_for_test(&dir)?;
+        env::set_var("EXECUTE_MODEL_FIXTURE_DIR", resolved);
+        env::remove_var("EXECUTE_MODEL_RECORD_FIXTURES");
+        env::remove_var("EXECUTE_MODEL_FIXTURES");
+    }
+    Ok((filtered, false))
 }
 
 /// Test-only startup floor for the #518 latency canary. When the `failpoints`
@@ -1423,9 +1586,11 @@ fn fmt_cli(arguments: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The run's model fixture directory: `--model-fixtures DIR`, or else the
-/// `EXECUTE_MODEL_FIXTURES` variable when the option is absent. Set before any step runs.
-/// Only `run` and `resume` read it; an empty value is an error.
+/// The run's model fixture directory: `--model-fixtures DIR` / `--fixture-dir DIR`,
+/// or else `EXECUTE_MODEL_FIXTURES`, or else `EXECUTE_MODEL_FIXTURE_DIR`. Set before
+/// any step runs. Only `run` and `resume` read it; an empty value is an error.
+/// When `EXECUTE_MODEL_RECORD_FIXTURES` is enabled without a CLI replay flag, model
+/// calls remain live and record into `EXECUTE_MODEL_FIXTURE_DIR`.
 fn apply_model_fixtures(
     command: &str,
     model_fixtures: Option<&str>,
@@ -1438,20 +1603,53 @@ fn apply_model_fixtures(
         if dir.is_empty() {
             bail!("--model-fixtures requires a directory");
         }
-        return flow::capabilities::set_run_model_fixture_dir(registry, Some(dir));
+        flow::capabilities::set_run_model_fixture_dir(registry, Some(dir))?;
+        env::set_var("EXECUTE_MODEL_FIXTURE_DIR", dir);
+        env::remove_var("EXECUTE_MODEL_RECORD_FIXTURES");
+        return Ok(());
     }
-    match env::var_os("EXECUTE_MODEL_FIXTURES") {
-        None => Ok(()),
-        Some(value) => {
-            let value = value
-                .into_string()
-                .map_err(|_| anyhow!("EXECUTE_MODEL_FIXTURES must be valid UTF-8"))?;
-            if value.is_empty() {
-                bail!("EXECUTE_MODEL_FIXTURES is set but empty; unset it or name a directory");
+    if env_record_fixtures_enabled()? {
+        match env::var_os("EXECUTE_MODEL_FIXTURE_DIR") {
+            None => bail!("EXECUTE_MODEL_RECORD_FIXTURES requires EXECUTE_MODEL_FIXTURE_DIR"),
+            Some(value) => {
+                let value = value
+                    .into_string()
+                    .map_err(|_| anyhow!("EXECUTE_MODEL_FIXTURE_DIR must be valid UTF-8"))?;
+                if value.is_empty() || value.contains('\0') {
+                    bail!(
+                        "EXECUTE_MODEL_FIXTURE_DIR is set but empty; unset it or name a directory"
+                    );
+                }
             }
-            flow::capabilities::set_run_model_fixture_dir(registry, Some(&value))
         }
+        // Recording calls live providers, so leave `run_model_fixture_dir` unset
+        // rather than marking the calls hermetic in `capabilities.rs`.
+        return Ok(());
     }
+    if let Some(value) = env::var_os("EXECUTE_MODEL_FIXTURES") {
+        let value = value
+            .into_string()
+            .map_err(|_| anyhow!("EXECUTE_MODEL_FIXTURES must be valid UTF-8"))?;
+        if value.is_empty() {
+            bail!("EXECUTE_MODEL_FIXTURES is set but empty; unset it or name a directory");
+        }
+        flow::capabilities::set_run_model_fixture_dir(registry, Some(&value))?;
+        env::set_var("EXECUTE_MODEL_FIXTURE_DIR", &value);
+        env::remove_var("EXECUTE_MODEL_RECORD_FIXTURES");
+        return Ok(());
+    }
+    if let Some(value) = env::var_os("EXECUTE_MODEL_FIXTURE_DIR") {
+        let value = value
+            .into_string()
+            .map_err(|_| anyhow!("EXECUTE_MODEL_FIXTURE_DIR must be valid UTF-8"))?;
+        if value.is_empty() {
+            bail!("EXECUTE_MODEL_FIXTURE_DIR is set but empty; unset it or name a directory");
+        }
+        flow::capabilities::set_run_model_fixture_dir(registry, Some(&value))?;
+        env::remove_var("EXECUTE_MODEL_RECORD_FIXTURES");
+        return Ok(());
+    }
+    Ok(())
 }
 
 /// The run's model budget: `--model-budget TEXT`, or else `EXECUTE_MODEL_BUDGET`. With
@@ -4523,7 +4721,7 @@ fn manifest_candidates(executable: &Path) -> Option<(PathBuf, PathBuf)> {
 
 pub(crate) fn usage() -> &'static str {
     "Usage: execute FILE_OR_FILE_URI [options] [-- ARG...]\n       execute <check|explain|inspect|run> FILE [options]\n       execute check --explain CODE\n       execute resume FILE (--checkpoint DIR | --from-record DIR) [options]\n       execute env PROGRAM --format bash\n       execute test | run-parts | show-run | replay | repl | repair | compile | checkpoint | help | attach | dap | daemon ...\n       execute applets <list|search|inspect|discover|match> [options]\n       execute modules <inspect|verify|lock> MANIFEST [options]\n       execute service generate <systemd|systemd-timer|launchd> FILE [options]\n       execute lsp [--stdio]\n       execute live <serve|read|create|update|delete|patch|control|send|event|wait|schema> ...\n       execute model <classify|judge|score|generate|extract> [options]\n       execute shim PROGRAM [--name NAME] [--out DIR] [--force]\n       execute grammar --format gbnf\n       execute doctor [--json]\n       execute fmt [--check] FILE\n       execute migrate scan [--home DIR] [--json]\n       execute --help, -h\n\nOptions (values are separate arguments):\n  --clear-env             Pass no ambient environment to native children\n  --env-allow NAMES       Pass only these child variables (comma-separated; repeatable)\n  --json                  Structured result for check or explain\n  --json=compact          One-line check result (check); several files print one line each\n  --stdin, -              Check program text from standard input (check; name it with --path NAME)\n  --path NAME             File name used for the standard input program in messages (check)\n  --fix                   Apply the machine fixes to the checked file, then report what remains (check)\n  --explain CODE          Explain a registered check diagnostic code\n  --resolve               Resolve quoted executables on PATH during check\n  --deny-warnings         Treat check warnings as errors\n  --explain-version 1|2   Select explain protocol (default 2); applies to reviews and confirmations\n  --input NAME=VALUE      Supply a declared program input (repeat for different names)\n  -- ARG...               Literal program arguments for declared positional inputs\n  --manifest-dir DIR      Applet manifest directory or legacy JSON file\n  --manifest-catalog FILE Packed manifest catalog (exclusive with --manifest-dir)\n  --execution-mode MODE   trusted or untrusted (default with policy)\n  --hardening MODE        Service generate hardening: derived, baseline or none\n  --filter NAME           Run only the test named NAME (test)\n  --capability-policy FILE Strict applet capability policy\n  --data-flow-policy FILE Origin and persistence grants\n  --cache-dir DIR         Cache directory (run/resume)\n  --checkpoint DIR        Durable checkpoint directory (run/resume)\n  --schedule-state FILE   Keep a triggered program's cron progress in FILE across restarts (run)\n  --retry-uncertain       Retry an invocation with an uncertain outcome
-  --now EPOCH             Pin the injectable clock time.now reads (run/resume; wins over EXECUTE_NOW)\n  --answers FILE          Test answers\n  --record FILE           Record a run\n  --from-record DIR       Replay a record's completed prefix (resume)\n  --what-if               Print plan and fingerprint without running\n  --confirm FINGERPRINT   Run only when the reviewed plan matches\n  --confirm-report FILE  Saved what-if report to diff when --confirm does not match (run)\n  --model-fixtures DIR    Replay model calls from DIR (run/resume; wins over EXECUTE_MODEL_FIXTURES)\n  --model-budget BUDGET   Limit model calls, e.g. calls=50,tokens=200000 (run/resume; wins over EXECUTE_MODEL_BUDGET)\n  --allow CATEGORY        Approve an effect category in explain --json review only; not a runtime capability grant\n  --policy-header         Include the capability policy header in explain output\n  --format FORMAT         Output format: github or json\n  --single-instance FILE  Prevent concurrent runs with a lock\n  --control               Enable the live control socket for a run\n  --break-at LINE         Pause at a source line\n  --agent-policy FILE     Require this agent policy on the --control endpoint\n  --allow-unauthenticated Allow unauthenticated mutating --control operations\n  --daemon                Forward run through daemon\n  --json-errors           Emit structured errors on stderr (before --)\n  --version, -V           Print version\n  --headless              Run a UI once and print JSON state\n  --once                  Run one calendar activation and exit\n  --init                  Supervise worker as PID 1 (Unix)\n  --trace                 Print execution details to stderr\n  --max-output-bytes N    Maximum captured output bytes\n  --max-loop-iterations N  Maximum iterations per loop (default 1000000)\n  --max-runs N            Maximum trigger runs or interactive UI jobs\n  --missed-ticks POLICY   Trigger backlog policy\n  --max-catch-up N        Bound catch-up runs to 1..64\n  --calendar-dedup MODE   Calendar fold policy\n  --command-timeout-ms N  Maximum native pipeline lifetime\n  --fs-timeout-ms N  Maximum filesystem open/read wait (run/resume)\n  --total-timeout-ms N    Maximum workflow lifetime (run/resume)\n  --drain-timeout-ms N    Interrupt drain budget for run (default 10000 ms; expiry cancels)\n  --kill-grace-ms N       Grace between polite signal and SIGKILL (run/resume)\n  --max-record-bytes N    Maximum listener/stream record size\n  --events MODE           Graph terminal events: document or jsonl (run/resume; default jsonl for graphs with persistent nodes, document otherwise)"
+  --now EPOCH             Pin the injectable clock time.now reads (run/resume; wins over EXECUTE_NOW)\n  --answers FILE          Test answers\n  --record FILE           Record a run\n  --from-record DIR       Replay a record's completed prefix (resume)\n  --what-if               Print plan and fingerprint without running\n  --confirm FINGERPRINT   Run only when the reviewed plan matches\n  --confirm-report FILE  Saved what-if report to diff when --confirm does not match (run)\n  --model-fixtures DIR    Replay model calls from DIR (run/resume/test; wins over EXECUTE_MODEL_FIXTURES / EXECUTE_MODEL_FIXTURE_DIR)\n  --fixture-dir DIR       Alias for --model-fixtures DIR (run/resume/test)\n  --record-fixtures DIR   Run live model calls and record fixtures into DIR (run/resume/test)\n  --model-budget BUDGET   Limit model calls, e.g. calls=50,tokens=200000 (run/resume; wins over EXECUTE_MODEL_BUDGET)\n  --allow CATEGORY        Approve an effect category in explain --json review only; not a runtime capability grant\n  --policy-header         Include the capability policy header in explain output\n  --format FORMAT         Output format: github or json\n  --single-instance FILE  Prevent concurrent runs with a lock\n  --control               Enable the live control socket for a run\n  --break-at LINE         Pause at a source line\n  --agent-policy FILE     Require this agent policy on the --control endpoint\n  --allow-unauthenticated Allow unauthenticated mutating --control operations\n  --daemon                Forward run through daemon\n  --json-errors           Emit structured errors on stderr (before --)\n  --version, -V           Print version\n  --headless              Run a UI once and print JSON state\n  --once                  Run one calendar activation and exit\n  --init                  Supervise worker as PID 1 (Unix)\n  --trace                 Print execution details to stderr\n  --max-output-bytes N    Maximum captured output bytes\n  --max-loop-iterations N  Maximum iterations per loop (default 1000000)\n  --max-runs N            Maximum trigger runs or interactive UI jobs\n  --missed-ticks POLICY   Trigger backlog policy\n  --max-catch-up N        Bound catch-up runs to 1..64\n  --calendar-dedup MODE   Calendar fold policy\n  --command-timeout-ms N  Maximum native pipeline lifetime\n  --fs-timeout-ms N  Maximum filesystem open/read wait (run/resume)\n  --total-timeout-ms N    Maximum workflow lifetime (run/resume)\n  --drain-timeout-ms N    Interrupt drain budget for run (default 10000 ms; expiry cancels)\n  --kill-grace-ms N       Grace between polite signal and SIGKILL (run/resume)\n  --max-record-bytes N    Maximum listener/stream record size\n  --events MODE           Graph terminal events: document or jsonl (run/resume; default jsonl for graphs with persistent nodes, document otherwise)"
 }
 
 fn write_json(value: &serde_json::Value) -> Result<()> {

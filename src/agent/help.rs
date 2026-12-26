@@ -5,7 +5,10 @@
 //! prints the `# omarchy:` command-metadata lines that the declarations can supply.
 //! A `# execute-description: TEXT` header in the leading comment block gives the
 //! program's purpose, shown above the usage line and in the `description` field.
-//! Each `# execute-example: TEXT` header adds one usage example to the `examples` field.
+//! Indented continuation lines (`#   TEXT` or `#\tTEXT`) immediately following it are
+//! joined with a single space. Each `# execute-example: TEXT` header adds one usage
+//! example to the `examples` field and the `Examples:` section of text help.
+//! Leading comments inside a `define a program named` body accept the same headers.
 
 use crate::ast::{InputDeclaration, InputSource, InputType, Program, Value as ProgramValue};
 use crate::terminal_text::{escape_controls, escape_terminal_field};
@@ -24,10 +27,22 @@ const DESCRIPTION_WORD: &str = "execute-description";
 /// The leading-comment header that gives one usage example. A program may repeat it.
 const EXAMPLE_HEADER: &str = "execute-example:";
 const EXAMPLE_WORD: &str = "execute-example";
+/// Recognized policy header word; never swallowed as a description continuation line.
+const POLICY_WORD: &str = "execute-policy";
+/// Omarchy metadata prefix; never swallowed as a description continuation line.
+const OMARCHY_PREFIX: &str = "omarchy:";
 /// The `--format` value that prints Omarchy command-metadata comment lines.
 const OMARCHY_METADATA: &str = "omarchy-metadata";
 /// Omarchy reads its metadata from the first 80 lines of a command file.
 const OMARCHY_WINDOW: usize = 80;
+
+/// Program-level `# execute-description:` and `# execute-example:` metadata parsed from a
+/// leading comment block (either the file itself or a `define a program named` body).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgramHeaders {
+    pub description: Option<String>,
+    pub examples: Vec<String>,
+}
 
 /// Run the `help` subcommand and return the process exit status.
 pub fn cli(arguments: &[String]) -> Result<i32> {
@@ -111,12 +126,31 @@ pub fn cli_with_access(
 }
 
 /// The `--json` object for one program: `describe` plus the leading-comment `description`
-/// and `examples` fields.
-fn help_object(program: &Program, program_path: &str, source: &str) -> Result<Value> {
+/// and `examples` fields, and any nested reusable-program headers under `programs`.
+pub fn describe_with_source(program: &Program, program_path: &str, source: &str) -> Result<Value> {
     let mut help = describe(program, program_path);
-    help["description"] = json!(header_description(source)?);
-    help["examples"] = json!(header_examples(source)?);
+    let headers = parse_headers(source)?;
+    help["description"] = json!(headers.description);
+    help["examples"] = json!(headers.examples);
+    let nested = nested_program_headers(source)?;
+    if !nested.is_empty() {
+        let mut programs = serde_json::Map::new();
+        for (name, entry) in nested {
+            programs.insert(
+                name,
+                json!({
+                    "description": entry.description,
+                    "examples": entry.examples,
+                }),
+            );
+        }
+        help["programs"] = Value::Object(programs);
+    }
     Ok(help)
+}
+
+fn help_object(program: &Program, program_path: &str, source: &str) -> Result<Value> {
+    describe_with_source(program, program_path, source)
 }
 
 /// The same text `execute help FILE` prints, for a script's own `--help`.
@@ -273,49 +307,297 @@ fn source_label(source: &InputSource, public: bool) -> String {
 /// The text of the program's `# execute-description:` header, or `None` when there is
 /// no header. It is an ordinary leading comment, so the grammar is unchanged. Fail
 /// closed like the policy header: a malformed, empty or repeated header is an error,
-/// and a header below the first non-comment line is not read.
+/// and a header below the first non-comment line is not read. Indented continuation
+/// lines (`#   TEXT` or `#\tTEXT`) immediately after the header are joined with a space.
 pub fn header_description(source: &str) -> Result<Option<String>> {
-    let headers = leading_headers(source, DESCRIPTION_HEADER, DESCRIPTION_WORD)?;
-    match headers.as_slice() {
-        [] => Ok(None),
-        [single] if single.is_empty() => {
-            bail!("`# {DESCRIPTION_HEADER}` needs text after the colon")
-        }
-        [single] => Ok(Some(single.clone())),
-        _ => bail!("more than one `# {DESCRIPTION_HEADER}` header in the leading comments"),
+    let (top_level, _) = split_source_sections(source);
+    let parsed = parse_header_block(&top_level);
+    if let Some(error) = parsed.description_error {
+        bail!("{error}");
     }
+    Ok(parsed.description.map(|(_, text)| text))
 }
 
 /// The texts of the program's `# execute-example:` headers, in source order. A program may
 /// have several. Same leading-comment rules as the description header; an empty one fails.
 pub fn header_examples(source: &str) -> Result<Vec<String>> {
-    let examples = leading_headers(source, EXAMPLE_HEADER, EXAMPLE_WORD)?;
-    if examples.iter().any(String::is_empty) {
-        bail!("`# {EXAMPLE_HEADER}` needs text after the colon");
+    let (top_level, _) = split_source_sections(source);
+    let parsed = parse_header_block(&top_level);
+    if let Some(error) = parsed.example_error {
+        bail!("{error}");
     }
-    Ok(examples)
+    Ok(parsed.examples.into_iter().map(|(_, text)| text).collect())
 }
 
-/// The trimmed texts of every `# HEADER text` line in the leading comment block. A line
-/// that names `WORD` but does not match `HEADER` is malformed and fails the read.
-fn leading_headers(source: &str, header: &str, word: &str) -> Result<Vec<String>> {
+/// Both `# execute-description:` and `# execute-example:` headers from the program's
+/// leading comment block, failing closed on malformed, empty, or repeated description
+/// headers and malformed or empty example headers.
+fn parse_headers(source: &str) -> Result<ProgramHeaders> {
+    let (top_level, _) = split_source_sections(source);
+    let parsed = parse_header_block(&top_level);
+    if let Some(error) = parsed.description_error.or(parsed.example_error) {
+        bail!("{error}");
+    }
+    Ok(ProgramHeaders {
+        description: parsed.description.map(|(_, text)| text),
+        examples: parsed.examples.into_iter().map(|(_, text)| text).collect(),
+    })
+}
+
+/// Extract `# execute-description:` and `# execute-example:` headers from the leading
+/// comment block of each top-level `define a program named` body that declares at least one.
+pub fn nested_program_headers(source: &str) -> Result<BTreeMap<String, ProgramHeaders>> {
+    let (_, reusable) = split_source_sections(source);
+    let mut programs = BTreeMap::new();
+    for (name, body) in reusable {
+        let parsed = parse_header_block(&body);
+        if let Some(error) = parsed.description_error.or(parsed.example_error) {
+            bail!("program `{name}`: {error}");
+        }
+        let description = parsed.description.map(|(_, text)| text);
+        let examples: Vec<String> = parsed.examples.into_iter().map(|(_, text)| text).collect();
+        if description.is_some() || !examples.is_empty() {
+            programs.insert(
+                name.to_owned(),
+                ProgramHeaders {
+                    description,
+                    examples,
+                },
+            );
+        }
+    }
+    Ok(programs)
+}
+
+/// Non-fatal validation messages for `# execute-description:` and `# execute-example:`
+/// headers across the top-level program and any `define a program named` bodies:
+/// malformed, empty, duplicate (including identical repeated examples), or misplaced
+/// headers placed after the first non-comment statement in their block.
+pub fn header_warnings(source: &str) -> Vec<String> {
+    let (top_level, reusable) = split_source_sections(source);
+    let mut entries = parse_header_block(&top_level).warnings;
+    for (name, body) in reusable {
+        for (line_number, message) in parse_header_block(&body).warnings {
+            entries.push((line_number, format!("program `{name}`: {message}")));
+        }
+    }
+    entries.sort_by_key(|(line_number, _)| *line_number);
+    entries
+        .into_iter()
+        .map(|(line_number, message)| format!("line {line_number}: {message}"))
+        .collect()
+}
+
+#[derive(Default)]
+struct ParsedHeaderBlock {
+    description: Option<(usize, String)>,
+    examples: Vec<(usize, String)>,
+    warnings: Vec<(usize, String)>,
+    description_error: Option<String>,
+    example_error: Option<String>,
+}
+
+/// Partition source lines (with 1-based line numbers) into top-level lines and each
+/// top-level `define a program named <name>` body, ignoring lines inside `"""` raw blocks.
+fn split_source_sections(source: &str) -> (Vec<(usize, &str)>, Vec<(&str, Vec<(usize, &str)>)>) {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let mut headers = Vec::new();
-    for line in source.lines() {
+    let mut top_level = Vec::new();
+    let mut reusable: Vec<(&str, Vec<(usize, &str)>)> = Vec::new();
+    let mut current: Option<(&str, Vec<(usize, &str)>)> = None;
+    let mut in_raw_block = false;
+
+    for (index, line) in source.lines().enumerate() {
+        let number = index + 1;
         let trimmed = line.trim();
+        let is_comment = trimmed.starts_with('#');
+        if in_raw_block {
+            if line.matches("\"\"\"").count() % 2 == 1 {
+                in_raw_block = false;
+            }
+            continue;
+        }
+        if !is_comment && line.matches("\"\"\"").count() % 2 == 1 {
+            in_raw_block = true;
+            // Record the opening line as non-comment code in the enclosing section.
+            let target = match &mut current {
+                Some((_, body)) => body,
+                None => &mut top_level,
+            };
+            target.push((number, line));
+            continue;
+        }
+
+        let unindented = !trimmed.is_empty() && !line.starts_with(' ') && !line.starts_with('\t');
+        if unindented {
+            if let Some(finished) = current.take() {
+                reusable.push(finished);
+            }
+            if let Some(name) = define_program_name(line) {
+                top_level.push((number, line));
+                current = Some((name, Vec::new()));
+                continue;
+            }
+        }
+
+        if let Some((_, body)) = &mut current {
+            body.push((number, line));
+        } else {
+            top_level.push((number, line));
+        }
+    }
+    if let Some(finished) = current.take() {
+        reusable.push(finished);
+    }
+    (top_level, reusable)
+}
+
+fn define_program_name(line: &str) -> Option<&str> {
+    let parts: Vec<&str> = line.split_ascii_whitespace().collect();
+    if parts.len() == 5
+        && parts[0] == "define"
+        && parts[1] == "a"
+        && parts[2] == "program"
+        && parts[3] == "named"
+    {
+        Some(parts[4])
+    } else {
+        None
+    }
+}
+
+fn parse_header_block(lines: &[(usize, &str)]) -> ParsedHeaderBlock {
+    let mut parsed = ParsedHeaderBlock::default();
+    let mut seen_code = false;
+    let mut in_description = false;
+
+    for &(number, raw_line) in lines {
+        let trimmed = raw_line.trim();
         if trimmed.is_empty() {
+            in_description = false;
             continue;
         }
         if !trimmed.starts_with('#') {
-            break;
+            seen_code = true;
+            in_description = false;
+            continue;
         }
-        if let Some(rest) = header_rest(trimmed, header) {
-            headers.push(rest.trim().to_owned());
-        } else if trimmed.contains(word) {
-            bail!("malformed `# {header}` header: {trimmed}");
+
+        if let Some(rest) = header_rest(trimmed, DESCRIPTION_HEADER) {
+            in_description = false;
+            if seen_code {
+                parsed.warnings.push((
+                    number,
+                    format!(
+                        "`# {DESCRIPTION_HEADER}` header must appear in the leading comment block"
+                    ),
+                ));
+                continue;
+            }
+            let text = rest.trim();
+            if text.is_empty() {
+                let message = format!("`# {DESCRIPTION_HEADER}` needs text after the colon");
+                parsed.warnings.push((number, message.clone()));
+                parsed.description_error.get_or_insert(message);
+            } else if let Some((first_line, _)) = &parsed.description {
+                let message = format!(
+                    "more than one `# {DESCRIPTION_HEADER}` header in the leading comments"
+                );
+                parsed.warnings.push((
+                    number,
+                    format!(
+                        "duplicate `# {DESCRIPTION_HEADER}` header (first seen on line {first_line})"
+                    ),
+                ));
+                parsed.description_error.get_or_insert(message);
+            } else {
+                parsed.description = Some((number, text.to_owned()));
+                in_description = true;
+            }
+        } else if trimmed.contains(DESCRIPTION_WORD) {
+            in_description = false;
+            if seen_code {
+                parsed.warnings.push((
+                    number,
+                    format!(
+                        "`# {DESCRIPTION_HEADER}` header must appear in the leading comment block"
+                    ),
+                ));
+            } else {
+                let message = format!("malformed `# {DESCRIPTION_HEADER}` header: {trimmed}");
+                parsed.warnings.push((number, message.clone()));
+                parsed.description_error.get_or_insert(message);
+            }
+        } else if let Some(rest) = header_rest(trimmed, EXAMPLE_HEADER) {
+            in_description = false;
+            if seen_code {
+                parsed.warnings.push((
+                    number,
+                    format!("`# {EXAMPLE_HEADER}` header must appear in the leading comment block"),
+                ));
+                continue;
+            }
+            let text = rest.trim();
+            if text.is_empty() {
+                let message = format!("`# {EXAMPLE_HEADER}` needs text after the colon");
+                parsed.warnings.push((number, message.clone()));
+                parsed.example_error.get_or_insert(message);
+            } else {
+                if let Some((first_line, _)) = parsed
+                    .examples
+                    .iter()
+                    .find(|(_, existing)| existing == text)
+                {
+                    parsed.warnings.push((
+                        number,
+                        format!(
+                            "duplicate `# {EXAMPLE_HEADER}` header (first seen on line {first_line})"
+                        ),
+                    ));
+                }
+                parsed.examples.push((number, text.to_owned()));
+            }
+        } else if trimmed.contains(EXAMPLE_WORD) {
+            in_description = false;
+            if seen_code {
+                parsed.warnings.push((
+                    number,
+                    format!("`# {EXAMPLE_HEADER}` header must appear in the leading comment block"),
+                ));
+            } else {
+                let message = format!("malformed `# {EXAMPLE_HEADER}` header: {trimmed}");
+                parsed.warnings.push((number, message.clone()));
+                parsed.example_error.get_or_insert(message);
+            }
+        } else if in_description {
+            if let Some(continuation) = description_continuation(trimmed) {
+                if let Some((_, description)) = &mut parsed.description {
+                    description.push(' ');
+                    description.push_str(continuation);
+                }
+            } else {
+                in_description = false;
+            }
         }
     }
-    Ok(headers)
+
+    parsed
+}
+
+fn description_continuation(comment: &str) -> Option<&str> {
+    let after_hashes = comment.strip_prefix('#')?.trim_start_matches('#');
+    let body = after_hashes
+        .strip_prefix("  ")
+        .or_else(|| after_hashes.strip_prefix('\t'))?;
+    let trimmed = body.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(DESCRIPTION_WORD)
+        || trimmed.contains(EXAMPLE_WORD)
+        || trimmed.contains(POLICY_WORD)
+        || trimmed.starts_with(OMARCHY_PREFIX)
+    {
+        return None;
+    }
+    Some(trimmed)
 }
 
 fn header_rest<'a>(comment: &'a str, header: &str) -> Option<&'a str> {
@@ -350,41 +632,72 @@ fn render_text(description: &Value) -> String {
         .unwrap_or_default();
     if inputs.is_empty() {
         text.push_str("\nInputs: none\n");
-        return text;
-    }
-    let (options, arguments): (Vec<&Value>, Vec<&Value>) = inputs
-        .iter()
-        .partition(|input| input["spelling"].is_string());
-    if !options.is_empty() {
-        text.push_str("\nOptions:\n");
-        for option in options {
-            let spelling = escape_terminal_field(option["spelling"].as_str().unwrap_or(""));
-            text.push_str(&format!(
-                "  {spelling:<30}  {}  {}",
-                option["type"].as_str().unwrap_or(""),
-                requirement(option)
-            ));
-            if let Some(env) = option["env"].as_str() {
-                text.push_str(&format!("  [env: {}]", escape_terminal_field(env)));
+    } else {
+        let (options, arguments): (Vec<&Value>, Vec<&Value>) = inputs
+            .iter()
+            .partition(|input| input["spelling"].is_string());
+        if !options.is_empty() {
+            text.push_str("\nOptions:\n");
+            for option in options {
+                let spelling = escape_terminal_field(option["spelling"].as_str().unwrap_or(""));
+                text.push_str(&format!(
+                    "  {spelling:<30}  {}  {}",
+                    option["type"].as_str().unwrap_or(""),
+                    requirement(option)
+                ));
+                if let Some(env) = option["env"].as_str() {
+                    text.push_str(&format!("  [env: {}]", escape_terminal_field(env)));
+                }
+                push_description(&mut text, option);
             }
-            push_description(&mut text, option);
+            text.push_str("  -h, --help                      show this help\n");
         }
-        text.push_str("  -h, --help                      show this help\n");
-    }
-    if !arguments.is_empty() {
-        text.push_str("\nInputs:\n");
-        for input in arguments {
-            let name = escape_terminal_field(input["name"].as_str().unwrap_or(""));
-            text.push_str(&format!(
-                "  {}  {}  {}",
-                name,
-                input["type"].as_str().unwrap_or(""),
-                requirement(input)
-            ));
-            if let Some(source) = input["source"].as_str() {
-                text.push_str(&format!("  (from {})", escape_terminal_field(source)));
+        if !arguments.is_empty() {
+            text.push_str("\nInputs:\n");
+            for input in arguments {
+                let name = escape_terminal_field(input["name"].as_str().unwrap_or(""));
+                text.push_str(&format!(
+                    "  {}  {}  {}",
+                    name,
+                    input["type"].as_str().unwrap_or(""),
+                    requirement(input)
+                ));
+                if let Some(source) = input["source"].as_str() {
+                    text.push_str(&format!("  (from {})", escape_terminal_field(source)));
+                }
+                push_description(&mut text, input);
             }
-            push_description(&mut text, input);
+        }
+    }
+    if let Some(examples) = description["examples"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+    {
+        text.push_str("\nExamples:\n");
+        for example in examples {
+            if let Some(line) = example.as_str() {
+                text.push_str(&format!("  {}\n", escape_terminal_field(line)));
+            }
+        }
+    }
+    if let Some(programs) = description["programs"]
+        .as_object()
+        .filter(|items| !items.is_empty())
+    {
+        text.push_str("\nPrograms:\n");
+        for (name, meta) in programs {
+            text.push_str(&format!("  {}", escape_terminal_field(name)));
+            if let Some(desc) = meta["description"].as_str() {
+                text.push_str(&format!("  {}", escape_terminal_field(desc)));
+            }
+            text.push('\n');
+            if let Some(examples) = meta["examples"].as_array() {
+                for example in examples {
+                    if let Some(line) = example.as_str() {
+                        text.push_str(&format!("    example: {}\n", escape_terminal_field(line)));
+                    }
+                }
+            }
         }
     }
     escape_controls(&text)
@@ -707,5 +1020,70 @@ mod tests {
             "{rendered:?}"
         );
         assert!(rendered.contains("Inputs: none"));
+    }
+
+    #[test]
+    fn text_help_renders_examples_and_reusable_program_headers_safely() {
+        let description = json!({
+            "description": "Manage themes",
+            "usage": "execute theme.program [--input NAME=VALUE ...] [-- OPTIONS]",
+            "inputs": [],
+            "examples": [
+                "execute theme.program --input mode=dark",
+                "execute theme.program --input mode=light\u{001b}\nInjected"
+            ],
+            "programs": {
+                "apply": {
+                    "description": "Apply a selected theme",
+                    "examples": ["run program apply with mode \"dark\""]
+                }
+            }
+        });
+        let rendered = render_text(&description);
+        assert!(rendered.contains("\nExamples:\n  execute theme.program --input mode=dark\n"));
+        assert!(!rendered.contains('\u{001b}'));
+        assert!(rendered.contains(r"mode=light\u{1b}\u{a}Injected"));
+        assert!(rendered.contains(
+            "\nPrograms:\n  apply  Apply a selected theme\n    example: run program apply with mode \"dark\"\n"
+        ));
+    }
+
+    #[test]
+    fn warnings_format_top_level_and_nested_issues_without_raw_block_false_positives() {
+        let source = concat!(
+            "# execute-description: first\n",
+            "# execute-description: second\n",
+            "# execute-example: execute tool.program --input x=1\n",
+            "# execute-example: execute tool.program --input x=1\n",
+            "use value \"\"\"\n",
+            "# execute-description: inside raw string is literal\n",
+            "\"\"\"\n",
+            "define a program named helper\n",
+            "  # execute-description missing colon\n",
+            "  run \"true\"\n",
+            "# execute-description: after code\n",
+        );
+        let warnings = super::header_warnings(source);
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(warnings[0].starts_with("line 2:"));
+        assert!(warnings[1].starts_with("line 4:"));
+        assert!(warnings[2].starts_with("line 9:") && warnings[2].contains("program `helper`"));
+        assert!(
+            warnings[3].starts_with("line 11:") && warnings[3].contains("leading comment block")
+        );
+    }
+
+    #[test]
+    fn multiline_description_joins_indented_continuations_only() {
+        let source = "# execute-description: Switch the desktop theme\n\
+                      #   and reload the compositor.\n\
+                      #\tSupports light and dark.\n\
+                      # Purpose: separate comment stops continuation\n\
+                      #   not joined\n\
+                      accept theme_name as text\n";
+        assert_eq!(
+            super::header_description(source).unwrap().as_deref(),
+            Some("Switch the desktop theme and reload the compositor. Supports light and dark.")
+        );
     }
 }

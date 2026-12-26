@@ -77,6 +77,34 @@ A leading comment block may hold one policy header, `# execute-policy: allow
 CATEGORY...`. It is an ordinary comment, so it is not part of the grammar. See the
 language reference for the categories.
 
+The same leading comment block may document the program's purpose and usage
+examples with `# execute-description:` and `# execute-example:`. Neither header
+adds statement grammar.
+
+- `# execute-description: TEXT` may appear once per leading comment block. Lines
+  immediately after it that begin with `#` followed by at least two spaces or a
+  tab (`#   TEXT` or `#\tTEXT`) continue the description and are joined with a
+  single space. Continuation stops at a blank line, an unindented comment,
+  another directive header, or code.
+- `# execute-example: TEXT` may repeat to list multiple usage examples in source
+  order.
+- Leading comment blocks immediately inside a `define a program named NAME` body
+  accept the same two headers.
+- Both headers require non-empty text after the colon. A malformed, empty, or
+  repeated `# execute-description:` header, or a malformed or empty
+  `# execute-example:` header, fails `execute help` and is reported by
+  `flow::agent::help::header_warnings`, which also warns on identical repeated
+  examples and headers placed after the first non-comment line.
+
+```program
+# execute-description: Switch the desktop theme
+#   and reload the compositor.
+# execute-example: execute theme.program --input theme_name=dark
+# execute-example: execute theme.program --input theme_name=light
+accept theme_name as text
+run "printf" with arguments ["%s\n", theme_name]
+```
+
 ## Logical lines, continuation, and raw text
 
 Statements may continue across physical lines while brackets remain open. The

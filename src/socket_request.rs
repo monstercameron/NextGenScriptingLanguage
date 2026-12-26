@@ -587,7 +587,7 @@ fn connect_unix_with_timeout(
     if rc < 0 {
         let err = io::Error::last_os_error();
         #[allow(unreachable_patterns)]
-    match err.raw_os_error() {
+        match err.raw_os_error() {
             Some(libc::EINPROGRESS) | Some(libc::EAGAIN) | Some(libc::EINTR) => {
                 let deadline = Instant::now() + timeout;
                 loop {

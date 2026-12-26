@@ -1232,15 +1232,10 @@ impl ParameterSchema {
                 | Value::Null,
             ) => {}
             (ParameterType::String, Value::String(text)) => {
-                if self
-                    .enum_values
-                    .as_ref()
-                    .is_some_and(|choices| !choices.contains(text))
-                {
-                    bail!(
-                        "{path} must be one of {:?}",
-                        self.enum_values.as_ref().unwrap()
-                    );
+                if let Some(choices) = &self.enum_values {
+                    if !choices.contains(text) {
+                        bail!("{path} must be one of {choices:?}");
+                    }
                 }
             }
             (ParameterType::Path, Value::String(text))
@@ -1274,16 +1269,20 @@ impl ParameterSchema {
                 }
             }
             (ParameterType::List, Value::List(items)) => {
-                if self.min_items.is_some_and(|minimum| items.len() < minimum) {
-                    bail!(
-                        "{path} requires at least {} item(s)",
-                        self.min_items.unwrap()
-                    );
+                if let Some(minimum) = self.min_items {
+                    if items.len() < minimum {
+                        bail!("{path} requires at least {minimum} item(s)");
+                    }
                 }
-                if self.max_items.is_some_and(|maximum| items.len() > maximum) {
-                    bail!("{path} allows at most {} item(s)", self.max_items.unwrap());
+                if let Some(maximum) = self.max_items {
+                    if items.len() > maximum {
+                        bail!("{path} allows at most {maximum} item(s)");
+                    }
                 }
-                let schema = self.items.as_deref().expect("list schema validated");
+                let schema = self
+                    .items
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("{path}: list schema is missing items"))?;
                 for (index, value) in items.iter().enumerate() {
                     schema.validate_value(
                         value,
@@ -2132,8 +2131,10 @@ impl Registry {
             }
         }
         if bundled_count > 0 {
-            let index = bundled_index.expect("bundled_count > 0 requires bundled index");
-            let root = canonical_dir.expect("overlay loading requires canonical directory");
+            let index =
+                bundled_index.ok_or_else(|| anyhow!("bundled overlay requires a bundled index"))?;
+            let root = canonical_dir
+                .ok_or_else(|| anyhow!("bundled overlay requires a canonical directory"))?;
             data.manifests = Arc::new(Manifests::Overlay {
                 index,
                 root,
@@ -3667,7 +3668,7 @@ impl Manifest {
             legacy
                 .parameters
                 .get_mut("arguments")
-                .expect("direct argv schema")
+                .ok_or_else(|| anyhow!("direct argv schema is missing arguments parameter"))?
                 .item_type = Some(ParameterType::String);
             Ok(serde_json::to_vec(&legacy)?)
         } else {
@@ -3874,9 +3875,11 @@ impl Manifest {
                     if let Value::Reference(reference) = item {
                         let kind = bindings.get(reference).copied().unwrap_or(InputType::Text);
                         if !list_item_accepts_reference(spec.item_type, kind) {
+                            let item_type = spec.item_type.ok_or_else(|| {
+                                anyhow!("list parameter {name:?} is missing an item type")
+                            })?;
                             bail!(
-                                "parameter {name:?} requires {} list items, but reference {reference:?} contains {kind}",
-                                spec.item_type.expect("list parameter has an item type")
+                                "parameter {name:?} requires {item_type} list items, but reference {reference:?} contains {kind}"
                             );
                         }
                     }
@@ -4505,12 +4508,16 @@ fn validate_value(
         validate_record_parameter(
             name,
             values,
-            spec.fields.as_ref().unwrap_or(&empty_fields),
-            spec.additional_properties.as_deref(),
-            spec.min_properties,
-            spec.max_properties,
-            allow_reference_items,
-            bindings,
+            RecordConstraints {
+                fields: spec.fields.as_ref().unwrap_or(&empty_fields),
+                additional_properties: spec.additional_properties.as_deref(),
+                min_properties: spec.min_properties,
+                max_properties: spec.max_properties,
+            },
+            ValidationContext {
+                allow_references: allow_reference_items,
+                bindings,
+            },
         )?;
     }
     if let Some(schema) = &spec.schema {
@@ -4524,7 +4531,9 @@ fn validate_value(
             .with_context(|| format!("validating parameter {name:?} schema"))?;
     }
     if let (ParameterType::List, Value::List(items)) = (spec.kind, value) {
-        let item_type = spec.item_type.expect("list schema validated");
+        let item_type = spec
+            .item_type
+            .ok_or_else(|| anyhow!("list parameter {name:?} is missing an item type"))?;
         if allow_reference_items && item_type == ParameterType::Json {
             validate_json_references(value, bindings)
                 .with_context(|| format!("validating JSON list parameter {name:?}"))?;
@@ -4713,55 +4722,52 @@ fn is_plain_number(text: &str) -> bool {
     digits(integer) && parts.next().is_none_or(digits)
 }
 
+#[derive(Clone, Copy)]
+struct RecordConstraints<'a> {
+    fields: &'a BTreeMap<String, ParameterFieldSpec>,
+    additional_properties: Option<&'a ParameterFieldSpec>,
+    min_properties: Option<usize>,
+    max_properties: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct ValidationContext<'a> {
+    allow_references: bool,
+    bindings: &'a BTreeMap<String, InputType>,
+}
+
 // Keep the recursive map policy and reference context explicit at each level.
-#[allow(clippy::too_many_arguments)]
 fn validate_record_parameter(
     name: &str,
     values: &BTreeMap<String, Value>,
-    fields: &BTreeMap<String, ParameterFieldSpec>,
-    additional_properties: Option<&ParameterFieldSpec>,
-    min_properties: Option<usize>,
-    max_properties: Option<usize>,
-    allow_references: bool,
-    bindings: &BTreeMap<String, InputType>,
+    constraints: RecordConstraints<'_>,
+    context: ValidationContext<'_>,
 ) -> Result<()> {
-    if min_properties.is_some_and(|minimum| values.len() < minimum) {
-        bail!(
-            "parameter {name:?} needs at least {} properties",
-            min_properties.unwrap()
-        );
+    if let Some(minimum) = constraints.min_properties {
+        if values.len() < minimum {
+            bail!("parameter {name:?} needs at least {minimum} properties");
+        }
     }
-    if max_properties.is_some_and(|maximum| values.len() > maximum) {
-        bail!(
-            "parameter {name:?} allows at most {} properties",
-            max_properties.unwrap()
-        );
+    if let Some(maximum) = constraints.max_properties {
+        if values.len() > maximum {
+            bail!("parameter {name:?} allows at most {maximum} properties");
+        }
     }
-    for (field_name, field) in fields {
+    for (field_name, field) in constraints.fields {
         match values.get(field_name) {
             None if field.required => {
                 bail!("parameter {name:?} is missing required field {field_name:?}")
             }
             None => {}
-            Some(value) => validate_parameter_field(
-                &format!("{name}.{field_name}"),
-                value,
-                field,
-                allow_references,
-                bindings,
-            )?,
+            Some(value) => {
+                validate_parameter_field(&format!("{name}.{field_name}"), value, field, context)?
+            }
         }
     }
     for (field_name, value) in values {
-        if !fields.contains_key(field_name) {
-            if let Some(field) = additional_properties {
-                validate_parameter_field(
-                    &format!("{name}.{field_name}"),
-                    value,
-                    field,
-                    allow_references,
-                    bindings,
-                )?;
+        if !constraints.fields.contains_key(field_name) {
+            if let Some(field) = constraints.additional_properties {
+                validate_parameter_field(&format!("{name}.{field_name}"), value, field, context)?;
                 continue;
             }
             bail!("parameter {name:?} has undeclared field {field_name:?}");
@@ -4774,12 +4780,15 @@ fn validate_parameter_field(
     name: &str,
     value: &Value,
     field: &ParameterFieldSpec,
-    allow_references: bool,
-    bindings: &BTreeMap<String, InputType>,
+    context: ValidationContext<'_>,
 ) -> Result<()> {
     if let Value::Reference(reference) = value {
-        if allow_references {
-            let kind = bindings.get(reference).copied().unwrap_or(InputType::Text);
+        if context.allow_references {
+            let kind = context
+                .bindings
+                .get(reference)
+                .copied()
+                .unwrap_or(InputType::Text);
             if !parameter_accepts_reference(field.kind, None, kind) {
                 bail!(
                     "record field {name:?} expects {}, but reference {reference:?} contains {kind}",
@@ -4839,9 +4848,11 @@ fn validate_parameter_field(
             bail!("field {name:?} must be nonempty");
         }
     }
-    if field.kind == ParameterType::Json && allow_references && contains_parameter_reference(value)
+    if field.kind == ParameterType::Json
+        && context.allow_references
+        && contains_parameter_reference(value)
     {
-        validate_json_references(value, bindings)
+        validate_json_references(value, context.bindings)
             .with_context(|| format!("validating JSON field {name:?}"))?;
     }
     if field.kind == ParameterType::Record {
@@ -4852,12 +4863,13 @@ fn validate_parameter_field(
         validate_record_parameter(
             name,
             values,
-            field.fields.as_ref().unwrap_or(&empty_fields),
-            field.additional_properties.as_deref(),
-            field.min_properties,
-            field.max_properties,
-            allow_references,
-            bindings,
+            RecordConstraints {
+                fields: field.fields.as_ref().unwrap_or(&empty_fields),
+                additional_properties: field.additional_properties.as_deref(),
+                min_properties: field.min_properties,
+                max_properties: field.max_properties,
+            },
+            context,
         )?;
     }
     Ok(())
@@ -5689,15 +5701,7 @@ fn parse_manifest(raw: &str) -> Result<Manifest> {
         {
             bail!("parameter {name:?}: object constraints only apply to record parameters");
         }
-        validate_parameter_fields(
-            spec.kind,
-            spec.fields.as_ref(),
-            spec.additional_properties.as_deref(),
-            spec.min_properties,
-            spec.max_properties,
-            spec.nonempty,
-            name,
-        )?;
+        validate_parameter_fields(name, FieldConstraints::from_spec(spec))?;
         if let Some(schema) = &spec.schema {
             if spec.kind != ParameterType::Json {
                 bail!("parameter {name:?}: schema is only supported on json parameters");
@@ -5989,34 +5993,77 @@ fn validate_builtin(manifest: &Manifest) -> Result<()> {
     }
 }
 
-fn validate_parameter_fields(
+#[derive(Clone, Copy)]
+struct FieldConstraints<'a> {
     kind: ParameterType,
-    fields: Option<&BTreeMap<String, ParameterFieldSpec>>,
-    additional_properties: Option<&ParameterFieldSpec>,
+    fields: Option<&'a BTreeMap<String, ParameterFieldSpec>>,
+    additional_properties: Option<&'a ParameterFieldSpec>,
     min_properties: Option<usize>,
     max_properties: Option<usize>,
     nonempty: bool,
-    name: &str,
-) -> Result<()> {
-    if nonempty && kind != ParameterType::String {
+}
+
+impl<'a> FieldConstraints<'a> {
+    fn from_spec(spec: &'a ParameterSpec) -> Self {
+        Self {
+            kind: spec.kind,
+            fields: spec.fields.as_ref(),
+            additional_properties: spec.additional_properties.as_deref(),
+            min_properties: spec.min_properties,
+            max_properties: spec.max_properties,
+            nonempty: spec.nonempty,
+        }
+    }
+
+    fn from_field(field: &'a ParameterFieldSpec) -> Self {
+        Self {
+            kind: field.kind,
+            fields: field.fields.as_ref(),
+            additional_properties: field.additional_properties.as_deref(),
+            min_properties: field.min_properties,
+            max_properties: field.max_properties,
+            nonempty: field.nonempty,
+        }
+    }
+
+    fn of_kind(kind: ParameterType) -> Self {
+        Self {
+            kind,
+            fields: None,
+            additional_properties: None,
+            min_properties: None,
+            max_properties: None,
+            nonempty: false,
+        }
+    }
+}
+
+fn validate_parameter_fields(name: &str, constraints: FieldConstraints<'_>) -> Result<()> {
+    if constraints.nonempty && constraints.kind != ParameterType::String {
         bail!("parameter {name:?}: nonempty only applies to strings");
     }
-    if min_properties
-        .zip(max_properties)
+    if constraints
+        .min_properties
+        .zip(constraints.max_properties)
         .is_some_and(|(min, max)| min > max)
     {
         bail!("parameter {name:?}: min_properties cannot exceed max_properties");
     }
-    if additional_properties.is_some_and(|field| field.required) {
+    if constraints
+        .additional_properties
+        .is_some_and(|field| field.required)
+    {
         bail!("parameter {name:?}: additional_properties cannot be required");
     }
-    match (kind, fields) {
+    match (constraints.kind, constraints.fields) {
         // A declared empty record is a valid zero-field value, such as a
         // button's clicked signal. `None` still means the schema is missing.
         (ParameterType::Record, Some(fields)) => {
-            if additional_properties.is_none()
-                && (min_properties.is_some_and(|minimum| minimum > fields.len())
-                    || max_properties.is_some_and(|maximum| {
+            if constraints.additional_properties.is_none()
+                && (constraints
+                    .min_properties
+                    .is_some_and(|minimum| minimum > fields.len())
+                    || constraints.max_properties.is_some_and(|maximum| {
                         maximum < fields.values().filter(|field| field.required).count()
                     }))
             {
@@ -6035,16 +6082,11 @@ fn validate_parameter_fields(
                     );
                 }
                 validate_parameter_fields(
-                    field.kind,
-                    field.fields.as_ref(),
-                    field.additional_properties.as_deref(),
-                    field.min_properties,
-                    field.max_properties,
-                    field.nonempty,
                     &format!("{name}.{field_name}"),
+                    FieldConstraints::from_field(field),
                 )?;
             }
-            if let Some(field) = additional_properties {
+            if let Some(field) = constraints.additional_properties {
                 if field.kind == ParameterType::List {
                     bail!(
                         "additional property in parameter {name:?} has unsupported type {}",
@@ -6052,19 +6094,16 @@ fn validate_parameter_fields(
                     );
                 }
                 validate_parameter_fields(
-                    field.kind,
-                    field.fields.as_ref(),
-                    field.additional_properties.as_deref(),
-                    field.min_properties,
-                    field.max_properties,
-                    field.nonempty,
                     &format!("{name} additional property"),
+                    FieldConstraints::from_field(field),
                 )?;
             }
             Ok(())
         }
-        (ParameterType::Record, None) if additional_properties.is_some() => {
-            let field = additional_properties.expect("checked above");
+        (ParameterType::Record, None) => {
+            let Some(field) = constraints.additional_properties else {
+                bail!("record parameter {name:?} requires fields");
+            };
             if field.kind == ParameterType::List {
                 bail!(
                     "additional property in parameter {name:?} has unsupported type {}",
@@ -6072,25 +6111,17 @@ fn validate_parameter_fields(
                 );
             }
             validate_parameter_fields(
-                field.kind,
-                field.fields.as_ref(),
-                field.additional_properties.as_deref(),
-                field.min_properties,
-                field.max_properties,
-                field.nonempty,
                 &format!("{name} additional property"),
+                FieldConstraints::from_field(field),
             )
-        }
-        (ParameterType::Record, None) => {
-            bail!("record parameter {name:?} requires fields")
         }
         (_, Some(_)) => {
             bail!("fields only apply to record parameter {name:?}")
         }
         (_, None)
-            if additional_properties.is_some()
-                || min_properties.is_some()
-                || max_properties.is_some() =>
+            if constraints.additional_properties.is_some()
+                || constraints.min_properties.is_some()
+                || constraints.max_properties.is_some() =>
         {
             bail!("object constraints only apply to record parameter {name:?}")
         }
@@ -6343,23 +6374,15 @@ fn validate_port_value_with_references(
             Ok(())
         }
         (OutputType::Record, Value::Record(fields)) => {
-            if schema
-                .min_properties
-                .is_some_and(|minimum| fields.len() < minimum)
-            {
-                bail!(
-                    "object must contain at least {} properties",
-                    schema.min_properties.unwrap()
-                );
+            if let Some(minimum) = schema.min_properties {
+                if fields.len() < minimum {
+                    bail!("object must contain at least {minimum} properties");
+                }
             }
-            if schema
-                .max_properties
-                .is_some_and(|maximum| fields.len() > maximum)
-            {
-                bail!(
-                    "object must contain at most {} properties",
-                    schema.max_properties.unwrap()
-                );
+            if let Some(maximum) = schema.max_properties {
+                if fields.len() > maximum {
+                    bail!("object must contain at most {maximum} properties");
+                }
             }
             for name in &schema.required {
                 if !fields.contains_key(name) {
@@ -6478,8 +6501,10 @@ fn contains_parameter_reference(value: &Value) -> bool {
 
 fn parameter_value_schema(spec: &ParameterSpec) -> Result<ValueSchema> {
     if spec.kind == ParameterType::List {
-        let item_type = spec.item_type.expect("list parameter validated");
-        let item = parameter_field_value_schema(item_type, None, None, None, None, false)?;
+        let item_type = spec
+            .item_type
+            .ok_or_else(|| anyhow!("list parameter is missing an item type"))?;
+        let item = parameter_field_value_schema(FieldConstraints::of_kind(item_type))?;
         return Ok(ValueSchema {
             min_items: spec.min_items,
             scalar_only: false,
@@ -6498,14 +6523,7 @@ fn parameter_value_schema(spec: &ParameterSpec) -> Result<ValueSchema> {
             pattern: None,
         });
     }
-    let mut schema = parameter_field_value_schema(
-        spec.kind,
-        spec.fields.as_ref(),
-        spec.additional_properties.as_deref(),
-        spec.min_properties,
-        spec.max_properties,
-        spec.nonempty,
-    )?;
+    let mut schema = parameter_field_value_schema(FieldConstraints::from_spec(spec))?;
     schema.enum_values = spec.enum_values.clone();
     schema.pattern = spec.pattern;
     Ok(schema)
@@ -6543,16 +6561,9 @@ fn parameter_input_kind(spec: &ParameterSpec) -> Result<InputType> {
     })
 }
 
-fn parameter_field_value_schema(
-    kind: ParameterType,
-    fields: Option<&BTreeMap<String, ParameterFieldSpec>>,
-    additional_properties: Option<&ParameterFieldSpec>,
-    min_properties: Option<usize>,
-    max_properties: Option<usize>,
-    nonempty: bool,
-) -> Result<ValueSchema> {
-    let scalar_only = kind == ParameterType::Scalar;
-    let kind = match kind {
+fn parameter_field_value_schema(constraints: FieldConstraints<'_>) -> Result<ValueSchema> {
+    let scalar_only = constraints.kind == ParameterType::Scalar;
+    let kind = match constraints.kind {
         ParameterType::String => OutputType::Text,
         ParameterType::Path => OutputType::Path,
         ParameterType::Integer => OutputType::Integer,
@@ -6568,43 +6579,29 @@ fn parameter_field_value_schema(
     let mut required = Vec::new();
     if kind == OutputType::Record {
         let empty_fields = BTreeMap::new();
-        for (name, field) in fields.unwrap_or(&empty_fields) {
+        for (name, field) in constraints.fields.unwrap_or(&empty_fields) {
             value_fields.insert(
                 name.clone(),
-                parameter_field_value_schema(
-                    field.kind,
-                    field.fields.as_ref(),
-                    field.additional_properties.as_deref(),
-                    field.min_properties,
-                    field.max_properties,
-                    field.nonempty,
-                )?,
+                parameter_field_value_schema(FieldConstraints::from_field(field))?,
             );
             if field.required {
                 required.push(name.clone());
             }
         }
     }
-    let additional_properties = additional_properties
+    let additional_properties = constraints
+        .additional_properties
         .map(|field| {
-            parameter_field_value_schema(
-                field.kind,
-                field.fields.as_ref(),
-                field.additional_properties.as_deref(),
-                field.min_properties,
-                field.max_properties,
-                field.nonempty,
-            )
-            .map(Box::new)
+            parameter_field_value_schema(FieldConstraints::from_field(field)).map(Box::new)
         })
         .transpose()?;
     Ok(ValueSchema {
         min_items: None,
         scalar_only,
         additional_properties,
-        min_properties,
-        max_properties,
-        nonempty,
+        min_properties: constraints.min_properties,
+        max_properties: constraints.max_properties,
+        nonempty: constraints.nonempty,
         kind,
         nullable: false,
         items: None,
@@ -7207,15 +7204,9 @@ mod tests {
 
     #[test]
     fn unsigned_integer_parameter_schema_keeps_its_full_platform_domain() {
-        let schema = parameter_field_value_schema(
-            ParameterType::UnsignedInteger,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .unwrap();
+        let schema =
+            parameter_field_value_schema(FieldConstraints::of_kind(ParameterType::UnsignedInteger))
+                .unwrap();
         assert_eq!(schema.kind, OutputType::Usize);
         assert!(schema_accepts_reference(&schema, InputType::Integer));
         assert!(schema_accepts_reference(

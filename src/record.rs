@@ -122,7 +122,7 @@ pub struct RunSummary {
 /// from, the program's positional arguments, the approval set and the
 /// reviewed fingerprint. The CLI collects it; [`Recorder::start`] stores it
 /// on the record beside the policy digests.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct RecordProvenance<'a> {
     /// Where the capability policy was loaded from, if any.
     pub capability_policy_path: Option<&'a Path>,
@@ -582,15 +582,39 @@ fn canonical_json(value: &Json) -> Vec<u8> {
     out
 }
 
+fn write_json_string(out: &mut Vec<u8>, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(b'"');
+    for byte in text.bytes() {
+        match byte {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b @ 0x00..=0x1f => out.extend_from_slice(&[
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX[(b >> 4) as usize],
+                HEX[(b & 0x0f) as usize],
+            ]),
+            b => out.push(b),
+        }
+    }
+    out.push(b'"');
+}
+
 fn write_canonical_json(value: &Json, out: &mut Vec<u8>) {
     match value {
         Json::Null => out.extend_from_slice(b"null"),
         Json::Bool(true) => out.extend_from_slice(b"true"),
         Json::Bool(false) => out.extend_from_slice(b"false"),
         Json::Number(number) => out.extend_from_slice(number.to_string().as_bytes()),
-        Json::String(text) => {
-            out.extend_from_slice(&serde_json::to_vec(text).expect("a string serializes"))
-        }
+        Json::String(text) => write_json_string(out, text),
         Json::Array(items) => {
             out.push(b'[');
             for (index, item) in items.iter().enumerate() {
@@ -609,7 +633,7 @@ fn write_canonical_json(value: &Json, out: &mut Vec<u8>) {
                 if index > 0 {
                     out.push(b',');
                 }
-                out.extend_from_slice(&serde_json::to_vec(key).expect("a key serializes"));
+                write_json_string(out, key);
                 out.push(b':');
                 write_canonical_json(&fields[*key], out);
             }
@@ -755,29 +779,38 @@ fn seal_binding<'a>(run: &'a Json, record_id: &'a str) -> Option<SealBinding<'a>
 /// produced the allow/deny log without recording what it contains, but they
 /// still confirm a guessed policy. Absence still tells a reviewer that no
 /// confinement applied.
+/// Whether a policy was configured for a run, carrying its version and
+/// canonical content digest when available.
+enum PolicyIdentity {
+    Absent,
+    Configured(Option<(u64, String)>),
+}
+
 fn policy_context_json(registry: &Registry) -> Json {
-    let capability = policy_identity_json(
-        crate::capabilities::capability_policy_active(registry),
-        registry
-            .host_state::<Option<crate::capabilities::CapabilityPolicy>>()
-            .as_ref()
-            .as_ref()
-            .map(|policy| (u64::from(policy.version), policy.canonical_digest())),
-    );
+    let capability = if crate::capabilities::capability_policy_active(registry) {
+        PolicyIdentity::Configured(
+            registry
+                .host_state::<Option<crate::capabilities::CapabilityPolicy>>()
+                .as_ref()
+                .as_ref()
+                .map(|policy| (u64::from(policy.version), policy.canonical_digest())),
+        )
+    } else {
+        PolicyIdentity::Absent
+    };
     let data_flow_policy = registry.host_state::<security::DataFlowPolicy>();
-    let data_flow = policy_identity_json(
-        data_flow_policy.is_active(),
-        data_flow_policy.is_active().then(|| {
-            (
-                u64::from(crate::security::DATA_FLOW_POLICY_VERSION),
-                data_flow_policy.canonical_digest(),
-            )
-        }),
-    );
+    let data_flow = if data_flow_policy.is_active() {
+        PolicyIdentity::Configured(Some((
+            u64::from(crate::security::DATA_FLOW_POLICY_VERSION),
+            data_flow_policy.canonical_digest(),
+        )))
+    } else {
+        PolicyIdentity::Absent
+    };
     json!({
         "execution_mode": crate::capabilities::execution_mode(registry).as_str(),
-        "capability_policy": capability,
-        "data_flow_policy": data_flow,
+        "capability_policy": policy_identity_json(capability),
+        "data_flow_policy": policy_identity_json(data_flow),
     })
 }
 
@@ -786,26 +819,20 @@ fn policy_context_json(registry: &Registry) -> Json {
 /// here is public by construction (version, argument list, directory,
 /// policy file paths, approval names, fingerprint), so it names the run's
 /// context without recording policy contents or secrets.
-fn invocation_json(
-    capability_policy_path: Option<&Path>,
-    data_flow_policy_path: Option<&Path>,
-    program_arguments: &[String],
-    allow: &[String],
-    what_if_fingerprint: Option<&str>,
-    pinned_cwd: &str,
-) -> Json {
+fn invocation_json(provenance: RecordProvenance<'_>, pinned_cwd: &str) -> Json {
     let path_json = |path: Option<&Path>| match path {
         Some(path) => Json::String(path.to_string_lossy().into_owned()),
         None => Json::Null,
     };
     json!({
         "execute_version": env!("CARGO_PKG_VERSION"),
-        "argv": program_arguments,
+        "argv": provenance.program_arguments,
         "cwd": pinned_cwd,
-        "capability_policy_path": path_json(capability_policy_path),
-        "data_flow_policy_path": path_json(data_flow_policy_path),
-        "allow": allow,
-        "what_if_fingerprint": what_if_fingerprint
+        "capability_policy_path": path_json(provenance.capability_policy_path),
+        "data_flow_policy_path": path_json(provenance.data_flow_policy_path),
+        "allow": provenance.allow,
+        "what_if_fingerprint": provenance
+            .what_if_fingerprint
             .map(|fingerprint| Json::String(fingerprint.to_owned()))
             .unwrap_or(Json::Null),
     })
@@ -814,19 +841,19 @@ fn invocation_json(
 /// One policy's recorded identity: whether it was active, and the version and
 /// content digest when it was. An absent policy carries nulls, so a reviewer
 /// can distinguish "no policy" from "identity missing".
-fn policy_identity_json(configured: bool, identity: Option<(u64, String)>) -> Json {
-    match (configured, identity) {
-        (true, Some((version, sha256))) => json!({
+fn policy_identity_json(identity: PolicyIdentity) -> Json {
+    match identity {
+        PolicyIdentity::Configured(Some((version, sha256))) => json!({
             "status": "configured",
             "version": version,
             "sha256": sha256,
         }),
-        (true, None) => json!({
+        PolicyIdentity::Configured(None) => json!({
             "status": "configured",
             "version": Json::Null,
             "sha256": Json::Null,
         }),
-        (false, _) => json!({
+        PolicyIdentity::Absent => json!({
             "status": "absent",
             "version": Json::Null,
             "sha256": Json::Null,
@@ -1310,11 +1337,13 @@ impl Recorder {
         // the on-disk copy mid-run cannot move it.
         let program_sha256 = sha256_hex(&program_source);
         let invocation = invocation_json(
-            start.capability_policy_path,
-            start.data_flow_policy_path,
-            start.program_arguments,
-            start.allow,
-            start.what_if_fingerprint,
+            RecordProvenance {
+                capability_policy_path: start.capability_policy_path,
+                data_flow_policy_path: start.data_flow_policy_path,
+                program_arguments: start.program_arguments,
+                allow: start.allow,
+                what_if_fingerprint: start.what_if_fingerprint,
+            },
             &provenance_cwd,
         );
         // The identity is random per record: uniqueness (not secrecy) is what
@@ -2309,10 +2338,7 @@ impl StoredRecord {
             }
         };
         let mut blobs = Vec::new();
-        for name in self.sealed_blob_names() {
-            let descriptor = self
-                .sealed_blob_descriptor(&name)
-                .expect("a collected blob name has its descriptor");
+        for (name, descriptor) in self.sealed_blob_descriptors() {
             match self.blob(&descriptor) {
                 Ok(bytes) => blobs.push((name, bytes)),
                 Err(error) => {
@@ -2340,13 +2366,13 @@ impl StoredRecord {
         }
     }
 
-    /// Names of the blobs the record seal binds: every blob the trace steps
-    /// and the run document reference, in name order. Withheld and truncated
-    /// outputs keep no blob and are skipped. An unreferenced file is inert —
-    /// nothing reads it — so only referenced blobs are bound.
-    fn sealed_blob_names(&self) -> Vec<String> {
-        let mut names = BTreeSet::new();
-        let mut descriptors = Vec::new();
+    /// Blobs the record seal binds, mapped from name (`blobs/<sha256>`) to the
+    /// first stored descriptor referencing that blob, in name order. Withheld
+    /// and truncated outputs keep no blob and are skipped. An unreferenced file
+    /// is inert — nothing reads it — so only referenced blobs are bound.
+    fn sealed_blob_descriptors(&self) -> BTreeMap<String, Json> {
+        let mut blobs = BTreeMap::new();
+        let mut descriptors = Vec::with_capacity(self.steps.len() * 2 + 2);
         for step in &self.steps {
             descriptors.push(&step.stdout);
             descriptors.push(&step.stderr);
@@ -2355,26 +2381,12 @@ impl StoredRecord {
         descriptors.push(&self.run["terminal"]);
         for descriptor in descriptors {
             if let Some(name) = descriptor.get("blob").and_then(Json::as_str) {
-                names.insert(name.to_owned());
+                blobs
+                    .entry(name.to_owned())
+                    .or_insert_with(|| descriptor.clone());
             }
         }
-        names.into_iter().collect()
-    }
-
-    /// The stored descriptor for a blob name collected by
-    /// `sealed_blob_names`, for the hash-checked read in `record_integrity`.
-    fn sealed_blob_descriptor(&self, name: &str) -> Option<Json> {
-        let mut descriptors = Vec::new();
-        for step in &self.steps {
-            descriptors.push(&step.stdout);
-            descriptors.push(&step.stderr);
-        }
-        descriptors.push(&self.run["result"]["output"]);
-        descriptors.push(&self.run["terminal"]);
-        descriptors
-            .into_iter()
-            .find(|descriptor| descriptor.get("blob").and_then(Json::as_str) == Some(name))
-            .cloned()
+        blobs
     }
 
     /// Read a stored blob and check its hash. A missing or truncated blob is an error.
@@ -2390,11 +2402,14 @@ impl StoredRecord {
         let expected = description["sha256"].as_str().unwrap_or_default();
         // The name comes from record JSON, which may have been edited. Only the writer's
         // own `blobs/<sha256>` names are read, so no path can leave the record.
-        if !valid_blob_name(name) {
+        #[cfg(unix)]
+        let Some(blob_name) = validated_blob_digest(name) else {
+            bail!("recorded blob name {name:?} is not a blob of this record");
+        };
+        #[cfg(not(unix))]
+        if validated_blob_digest(name).is_none() {
             bail!("recorded blob name {name:?} is not a blob of this record");
         }
-        #[cfg(unix)]
-        let blob_name = name.strip_prefix("blobs/").expect("validated blob name");
         #[cfg(unix)]
         let blobs_handle = self
             .blobs_handle
@@ -2488,16 +2503,21 @@ fn bounded_blob_descriptor(value: &Json, field: &str, line_number: usize) -> Res
     Ok(value.clone())
 }
 
-/// Whether a stored blob name is exactly the writer's `blobs/<64 lowercase hex>` form.
-fn valid_blob_name(name: &str) -> bool {
+/// Extract the 64-character lowercase hex digest from a `blobs/<sha256>` name.
+fn validated_blob_digest(name: &str) -> Option<&str> {
     name.strip_prefix(BLOB_DIR)
         .and_then(|rest| rest.strip_prefix('/'))
-        .is_some_and(|digest| {
+        .filter(|digest| {
             digest.len() == 64
                 && digest
                     .bytes()
                     .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         })
+}
+
+/// Whether a stored blob name is exactly the writer's `blobs/<64 lowercase hex>` form.
+fn valid_blob_name(name: &str) -> bool {
+    validated_blob_digest(name).is_some()
 }
 
 /// Read a record file without following a link in its final component, and require a
@@ -3414,6 +3434,7 @@ fn bounded_model_id(model: &str) -> bool {
 
 /// The request parameters of one model call, read from its resolved argument
 /// vector. Only the fields the decision event is checked against are kept.
+#[derive(Default)]
 struct ModelCallArguments {
     model: String,
     labels: Vec<String>,
@@ -3427,12 +3448,7 @@ struct ModelCallArguments {
 /// which labels and levels cannot begin with. `None` when a value is missing or
 /// the minimum is not a percentage.
 fn model_call_arguments(call: &[String]) -> Option<ModelCallArguments> {
-    let mut parsed = ModelCallArguments {
-        model: String::new(),
-        labels: Vec::new(),
-        levels: Vec::new(),
-        minimum: 0,
-    };
+    let mut parsed = ModelCallArguments::default();
     let mut index = 0;
     while let Some(token) = call.get(index) {
         index += 1;
@@ -3542,40 +3558,42 @@ fn model_decision_for_step(
     }
     let result: Json = serde_json::from_slice(stdout).ok()?;
     let arguments = model_call_arguments(call)?;
-    match applet.as_str() {
-        "jev.classify" | "jev.judge" | "jev.score" => {
-            let kind = match applet.as_str() {
-                "jev.classify" => "classify",
-                "jev.judge" => "judge",
-                "jev.score" => "score",
-                _ => unreachable!(),
-            };
-            let request = ModelDecisionRequest {
+    enum ModelCallKind {
+        Classify(&'static str),
+        Generate(&'static str, &'static str),
+    }
+    let call_kind = match applet.as_str() {
+        "jev.classify" => ModelCallKind::Classify("classify"),
+        "jev.judge" => ModelCallKind::Classify("judge"),
+        "jev.score" => ModelCallKind::Classify("score"),
+        "jev.ask" => ModelCallKind::Generate("jev", "ask"),
+        "llm.ask" => ModelCallKind::Generate("openai", "generate"),
+        "llm.extract" => ModelCallKind::Generate("openai", "extract"),
+        _ => return None,
+    };
+    match call_kind {
+        ModelCallKind::Classify(kind) => model_decision_event(
+            &result,
+            &ModelDecisionRequest {
                 kind,
                 model: &arguments.model,
                 labels: &arguments.labels,
                 levels: &arguments.levels,
                 minimum: arguments.minimum,
-            };
-            model_decision_event(&result, &request)
-        }
-        "jev.ask" | "llm.ask" | "llm.extract" => {
-            let (provider, kind) = match applet.as_str() {
-                "jev.ask" => ("jev", "ask"),
-                "llm.ask" => ("openai", "generate"),
-                "llm.extract" => ("openai", "extract"),
-                _ => unreachable!(),
-            };
-            let request = ModelDecisionRequest {
+            },
+        ),
+        ModelCallKind::Generate(provider, kind) => generation_model_decision_event(
+            applet,
+            provider,
+            &result,
+            &ModelDecisionRequest {
                 kind,
                 model: &arguments.model,
                 labels: &[],
                 levels: &[],
                 minimum: 0,
-            };
-            generation_model_decision_event(applet, provider, &result, &request)
-        }
-        _ => None,
+            },
+        ),
     }
 }
 

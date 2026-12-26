@@ -510,7 +510,7 @@ fn a_changed_completed_node_is_refused_before_any_effect() {
 }
 
 #[test]
-fn persistent_sources_are_refused_under_checkpoints() {
+fn persistent_timer_sources_checkpoint_without_completion_record() {
     let fixture = fixture();
     let registry = Registry::load(&fixture.manifests).unwrap();
     let source = "graph ticking\n\
@@ -518,23 +518,51 @@ fn persistent_sources_are_refused_under_checkpoints() {
         \x20 run ctrl.count with text \"x\" as counted\n\
         end graph\n";
     let store = Arc::new(MemoryGraphStore::default());
-    let refused = graph::run_checkpointed(
-        plan(source, &registry),
-        &registry,
-        &options(&fixture.root),
-        Arc::new(AtomicBool::new(false)),
-        store.clone(),
-        false,
-    );
-    let message = format!("{:#}", refused.unwrap_err());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let plan = plan(source, &registry);
+        let registry = registry.clone();
+        let options = options(&fixture.root);
+        let cancelled = Arc::clone(&cancelled);
+        let store = Arc::clone(&store);
+        thread::spawn(move || {
+            graph::run_checkpointed(plan, &registry, &options, cancelled, store, false)
+        })
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if store
+            .load()
+            .unwrap()
+            .persistent
+            .get("ticker")
+            .is_some_and(|cp| cp.last_sequence >= 1)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timer never recorded a persistent checkpoint"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = worker.join().unwrap();
+
+    let state = store.load().unwrap();
+    let ticker = state
+        .persistent
+        .get("ticker")
+        .expect("ticker persistent checkpoint missing");
+    assert_eq!(ticker.kind, graph::PersistentNodeKind::Timer);
+    assert!(ticker.last_sequence >= 1, "{ticker:?}");
+    assert!(ticker.events_processed >= 1, "{ticker:?}");
+    assert!(ticker.last_tick_ms.is_some(), "{ticker:?}");
+    assert!(ticker.next_due_ms.is_some(), "{ticker:?}");
     assert!(
-        message.contains("\"ticker\"") && message.contains("timer"),
-        "{message}"
-    );
-    assert_eq!(
-        log_lines(&fixture.count_log),
-        0,
-        "a refused graph ran a node"
+        !state.completed.iter().any(|node| node.node == "ticker"),
+        "persistent timer must not be recorded as a completed finite node"
     );
 }
 

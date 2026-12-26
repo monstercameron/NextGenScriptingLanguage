@@ -1,6 +1,6 @@
 //! Bounded event transport and structured graph execution.
 
-use super::checkpoint::{Checkpointing, GraphCheckpointStore};
+use super::checkpoint::{Checkpointing, GraphCheckpointStore, PersistentNodeCheckpoint};
 use super::plan::{
     validate_payload, BufferPolicy, GraphNode, GraphNodeKind, GraphPlan, PortRef, PortSchema,
     PortValue,
@@ -524,11 +524,31 @@ pub struct NodeIo {
     max_message_bytes: usize,
     /// Outputs held back while a checkpointed node runs; see `begin_recording`.
     recording: Option<HeldOutputs>,
+    /// Bounded per-event/per-tick checkpoint state for persistent nodes (#546).
+    persistent_checkpoint: Option<PersistentCheckpointHandle>,
     /// Called once, just before the node first invokes an applet.
     effects_started: Option<EffectsHook>,
     /// Notified by every input queue of this node on push and close, and on
     /// cancellation. A receive over several inputs blocks here.
     input_signal: Arc<ScopeSignal>,
+}
+
+/// Active bounded checkpoint state attached to a persistent graph node (#546).
+struct PersistentCheckpointHandle {
+    state: PersistentNodeCheckpoint,
+    store: Arc<dyn GraphCheckpointStore>,
+    local_sequence: u64,
+    resume_sequence: u64,
+    resume_cursor: Option<String>,
+    explicit_commits: bool,
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 /// Runs just before a node's first applet invocation, so a checkpoint can mark the
@@ -541,6 +561,7 @@ pub(crate) struct RecordedEmit {
     pub port: String,
     pub payload: PortValue,
     pub sensitivity: SensitivitySet,
+    pub remote: Option<RemoteEventMetadata>,
 }
 
 /// Bytes reserved in a node's completed record for its node id, fingerprint and
@@ -584,6 +605,8 @@ struct HeldOutputShape<'a> {
     port: &'a str,
     payload: &'a PortValue,
     sensitivity: &'a SensitivitySet,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote: Option<&'a RemoteEventMetadata>,
 }
 
 /// The executor for a plan with renderer nodes. Only the desktop feature has the
@@ -919,6 +942,7 @@ impl NodeIo {
 
     /// Deliver an output exactly as a checkpointed node recorded it. Its sensitivity
     /// is restored from the record instead of recomputed from this replay's inputs.
+    #[allow(dead_code)]
     pub(crate) fn emit_recorded(
         &mut self,
         port: &str,
@@ -926,6 +950,110 @@ impl NodeIo {
         sensitivity: SensitivitySet,
     ) -> Result<PortEmitReport> {
         self.emit_with_remote_metadata(port, payload, None, Some(sensitivity))
+    }
+
+    /// Deliver a recorded output including any optional remote event metadata (#546).
+    pub(crate) fn emit_recorded_with_remote(
+        &mut self,
+        port: &str,
+        payload: PortValue,
+        sensitivity: SensitivitySet,
+        remote: Option<RemoteEventMetadata>,
+    ) -> Result<PortEmitReport> {
+        self.emit_with_remote_metadata(port, payload, remote, Some(sensitivity))
+    }
+
+    /// Attach bounded per-event/per-tick durable checkpoint state to a persistent
+    /// node so outputs emit immediately in O(1) memory instead of buffering (#546).
+    pub(crate) fn begin_persistent_checkpoint(
+        &mut self,
+        state: PersistentNodeCheckpoint,
+        store: Arc<dyn GraphCheckpointStore>,
+    ) {
+        let resume_sequence = state.last_sequence;
+        let resume_cursor = state.last_cursor.clone();
+        self.persistent_checkpoint = Some(PersistentCheckpointHandle {
+            state,
+            store,
+            local_sequence: resume_sequence,
+            resume_sequence,
+            resume_cursor,
+            explicit_commits: false,
+        });
+    }
+
+    /// Detach persistent checkpoint state when a node finishes or stops.
+    pub(crate) fn finish_persistent_checkpoint(&mut self) {
+        self.persistent_checkpoint = None;
+    }
+
+    /// Mark that the node executor drives persistent commit calls explicitly
+    /// (preventing duplicate automatic commits inside `emit_with_remote_metadata`).
+    pub(crate) fn use_explicit_persistent_commits(&mut self) {
+        if let Some(handle) = self.persistent_checkpoint.as_mut() {
+            handle.explicit_commits = true;
+        }
+    }
+
+    pub(crate) fn has_persistent_checkpoint(&self) -> bool {
+        self.persistent_checkpoint.is_some()
+    }
+
+    pub(crate) fn persistent_resume_state(&self) -> Option<&PersistentNodeCheckpoint> {
+        self.persistent_checkpoint
+            .as_ref()
+            .map(|handle| &handle.state)
+    }
+
+    pub(crate) fn should_skip_persistent_sequence(&self, sequence: u64) -> bool {
+        self.persistent_checkpoint.as_ref().is_some_and(|handle| {
+            handle.resume_sequence > 0 && sequence > 0 && sequence <= handle.resume_sequence
+        })
+    }
+
+    pub(crate) fn should_skip_persistent_cursor(&self, cursor: &str) -> bool {
+        self.persistent_checkpoint
+            .as_ref()
+            .is_some_and(|handle| handle.resume_cursor.as_deref() == Some(cursor))
+    }
+
+    pub(crate) fn next_local_persistent_sequence(&mut self) -> u64 {
+        let Some(handle) = self.persistent_checkpoint.as_mut() else {
+            return 0;
+        };
+        handle.local_sequence = handle.local_sequence.saturating_add(1);
+        handle.local_sequence
+    }
+
+    pub(crate) fn commit_persistent_event(
+        &mut self,
+        sequence: u64,
+        cursor: Option<String>,
+    ) -> Result<()> {
+        let Some(handle) = self.persistent_checkpoint.as_mut() else {
+            return Ok(());
+        };
+        handle.state.record_event(sequence, cursor);
+        if sequence > handle.local_sequence {
+            handle.local_sequence = sequence;
+        }
+        handle.store.record_persistent(handle.state.clone())
+    }
+
+    pub(crate) fn commit_persistent_tick(
+        &mut self,
+        sequence: u64,
+        tick_ms: u64,
+        next_due_ms: u64,
+    ) -> Result<()> {
+        let Some(handle) = self.persistent_checkpoint.as_mut() else {
+            return Ok(());
+        };
+        handle.state.record_tick(sequence, tick_ms, next_due_ms);
+        if sequence > handle.local_sequence {
+            handle.local_sequence = sequence;
+        }
+        handle.store.record_persistent(handle.state.clone())
     }
 
     /// Discard this node's input edges: it will never consume them, so their
@@ -1028,12 +1156,6 @@ impl NodeIo {
         });
         // A held-back output takes no sequence number until it is delivered.
         if let Some(held) = self.recording.as_mut() {
-            if remote.is_some() {
-                bail!(
-                    "remote events from node {:?} cannot be checkpointed",
-                    self.node
-                );
-            }
             // Charge this output's encoded size, plus the array separator, before it is
             // held. The check fails at the output that would overflow the record limit.
             let mut budget = RecordBudget {
@@ -1043,6 +1165,7 @@ impl NodeIo {
                 port,
                 payload: &payload,
                 sensitivity: &sensitivity,
+                remote: remote.as_ref(),
             };
             let charged = std::io::Write::write(&mut budget, b",")
                 .ok()
@@ -1058,8 +1181,27 @@ impl NodeIo {
                 port: port.to_owned(),
                 payload,
                 sensitivity,
+                remote,
             });
             return Ok(PortEmitReport::default());
+        }
+        // Persistent nodes commit bounded per-event checkpoint state durably
+        // before releasing the event downstream, keeping memory O(1) (#546).
+        if let Some(handle) = self.persistent_checkpoint.as_mut() {
+            if !handle.explicit_commits {
+                if remote
+                    .as_ref()
+                    .and_then(|metadata| metadata.cursor.as_deref())
+                    .is_some_and(|cursor| handle.resume_cursor.as_deref() == Some(cursor))
+                {
+                    return Ok(PortEmitReport::default());
+                }
+                handle.local_sequence = handle.local_sequence.saturating_add(1);
+                let seq = handle.local_sequence;
+                let cursor = remote.as_ref().and_then(|metadata| metadata.cursor.clone());
+                handle.state.record_event(seq, cursor);
+                handle.store.record_persistent(handle.state.clone())?;
+            }
         }
         let sequence = next_sequence(&self.next_sequence)?;
         let envelope = EventEnvelope {
@@ -1765,6 +1907,7 @@ impl GraphSession {
                 input_sensitivity: initial_input_sensitivity(node),
                 max_message_bytes: options.max_message_bytes,
                 recording: None,
+                persistent_checkpoint: None,
                 effects_started: None,
                 input_signal,
             };
@@ -2583,6 +2726,7 @@ mod payload_size_tests {
             input_sensitivity: None,
             max_message_bytes,
             recording: None,
+            persistent_checkpoint: None,
             effects_started: None,
             input_signal: Arc::new(ScopeSignal::default()),
         };
@@ -2802,6 +2946,7 @@ impl RuntimeGraphExecutor {
         let mut emitted = BTreeMap::<String, usize>::new();
         let mut received = 0usize;
         let mut activation = ActivationCache::default();
+        io.use_explicit_persistent_commits();
         loop {
             let Some(event) = io.recv_any()? else {
                 break;
@@ -2810,6 +2955,15 @@ impl RuntimeGraphExecutor {
                 bail!("graph input message has no destination port");
             };
             if !streams.contains(&input) {
+                continue;
+            }
+            let event_cursor = event.remote.as_ref().and_then(|r| r.cursor.clone());
+            if io.has_persistent_checkpoint()
+                && event_cursor
+                    .as_deref()
+                    .is_some_and(|cursor| io.should_skip_persistent_cursor(cursor))
+            {
+                received = received.saturating_add(1);
                 continue;
             }
             let schema = node.inputs.get(&input).expect("stream input declared");
@@ -2836,6 +2990,10 @@ impl RuntimeGraphExecutor {
                 &context.metrics,
             )?;
             emit_applet_result_counted(node, &result, io, &mut emitted, &self.registry)?;
+            if io.has_persistent_checkpoint() {
+                let seq = io.next_local_persistent_sequence();
+                io.commit_persistent_event(seq, event_cursor)?;
+            }
         }
         if received == 0 && streams.iter().any(|name| node.inputs[name].required) {
             bail!(
@@ -2942,6 +3100,7 @@ impl RuntimeGraphExecutor {
         let cancelled = io.cancellation_flag();
         let cancel_wake = io.token.cancellation_wake();
         let deadline = context.deadline;
+        io.use_explicit_persistent_commits();
         crate::runtime::run_program_module_service(
             &loaded,
             &service_registry,
@@ -2991,6 +3150,10 @@ impl RuntimeGraphExecutor {
                         .into());
                     }
                 };
+                if io.has_persistent_checkpoint() {
+                    let seq = io.next_local_persistent_sequence();
+                    io.commit_persistent_event(seq, None)?;
+                }
                 if let Err(error) = io.emit(&event_port, payload) {
                     if run_cancelled.load(Ordering::Acquire)
                         && run_deadline.is_none_or(|deadline| Instant::now() < deadline)
@@ -3231,6 +3394,8 @@ impl RuntimeGraphExecutor {
         let metrics = Arc::clone(&context.metrics);
         let process_observer: runtime::ProcessObserver =
             Arc::new(move |count| metrics.add_processes(count));
+        io.use_explicit_persistent_commits();
+        let mut record_sequence: u64 = 0;
         runtime::run_stream_with_context_and_process_observer(
             &stream,
             &self.registry,
@@ -3245,6 +3410,10 @@ impl RuntimeGraphExecutor {
                 if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     bail!("graph execution deadline exceeded");
                 }
+                record_sequence = record_sequence.saturating_add(1);
+                if io.should_skip_persistent_sequence(record_sequence) {
+                    return Ok(());
+                }
                 let payload = if raw_listener_records {
                     PortValue::Bytes(record.to_vec())
                 } else {
@@ -3256,6 +3425,9 @@ impl RuntimeGraphExecutor {
                         None => PortValue::Bytes(record.to_vec()),
                     }
                 };
+                if io.has_persistent_checkpoint() {
+                    io.commit_persistent_event(record_sequence, None)?;
+                }
                 io.emit(sink_port, payload)?;
                 Ok(())
             },
@@ -3281,6 +3453,7 @@ impl RuntimeGraphExecutor {
             bail!("stdin listener {:?} has no event port {binding:?}", node.id);
         }
         let cancelled = io.cancellation_flag();
+        io.use_explicit_persistent_commits();
         loop {
             if context
                 .deadline
@@ -3301,6 +3474,10 @@ impl RuntimeGraphExecutor {
                 }
             };
             let Some(record) = record else { return Ok(()) };
+            if io.has_persistent_checkpoint() {
+                let seq = io.next_local_persistent_sequence();
+                io.commit_persistent_event(seq, None)?;
+            }
             io.emit(binding, PortValue::Bytes(record))?;
         }
     }
@@ -3506,6 +3683,7 @@ impl RuntimeGraphExecutor {
         drop(sender);
 
         let mut finished = 0usize;
+        io.use_explicit_persistent_commits();
         while finished < port_count {
             if context
                 .deadline
@@ -3519,6 +3697,18 @@ impl RuntimeGraphExecutor {
             }
             match receiver.recv(&io.token, context.deadline)? {
                 RemoteListenerRecv::Message(RemoteListenerMessage::Event { port, event }) => {
+                    if io.has_persistent_checkpoint()
+                        && event
+                            .cursor
+                            .as_deref()
+                            .is_some_and(|cursor| io.should_skip_persistent_cursor(cursor))
+                    {
+                        continue;
+                    }
+                    if io.has_persistent_checkpoint() {
+                        let seq = io.next_local_persistent_sequence();
+                        io.commit_persistent_event(seq, event.cursor.clone())?;
+                    }
                     let payload = PortValue::Value(crate::structured::from_json(event.data));
                     io.emit_remote_event(
                         &port,
@@ -3861,10 +4051,33 @@ impl GraphExecutor for RuntimeGraphExecutor {
             }
             GraphNodeKind::Timer { interval_ms } => {
                 let delay = Duration::from_millis(*interval_ms);
-                let mut due = Instant::now()
-                    .checked_add(delay)
-                    .ok_or_else(|| anyhow!("timer interval exceeds monotonic clock range"))?;
-                let mut tick: i64 = 0;
+                io.use_explicit_persistent_commits();
+                let (mut tick, mut due) = if let Some(resume) = io.persistent_resume_state() {
+                    let tick = i64::try_from(resume.last_sequence)
+                        .map_err(|_| anyhow!("timer tick counter exceeds i64 range"))?;
+                    let due = match resume.next_due_ms {
+                        Some(saved_due_ms) => {
+                            let now_ms = unix_now_ms();
+                            if saved_due_ms <= now_ms {
+                                Instant::now()
+                            } else {
+                                let remaining = Duration::from_millis(saved_due_ms - now_ms);
+                                Instant::now().checked_add(remaining).ok_or_else(|| {
+                                    anyhow!("timer deadline exceeds monotonic clock range")
+                                })?
+                            }
+                        }
+                        None => Instant::now().checked_add(delay).ok_or_else(|| {
+                            anyhow!("timer interval exceeds monotonic clock range")
+                        })?,
+                    };
+                    (tick, due)
+                } else {
+                    let due = Instant::now()
+                        .checked_add(delay)
+                        .ok_or_else(|| anyhow!("timer interval exceeds monotonic clock range"))?;
+                    (0i64, due)
+                };
                 loop {
                     // The epoch is read before the checks, so a cancellation after
                     // this point makes the wait below return at once.
@@ -3884,8 +4097,14 @@ impl GraphExecutor for RuntimeGraphExecutor {
                         .events
                         .keys()
                         .next()
-                        .ok_or_else(|| anyhow!("timer node has no event port"))?;
-                    io.emit(port, PortValue::Value(Value::Integer(tick)))?;
+                        .ok_or_else(|| anyhow!("timer node has no event port"))?
+                        .clone();
+                    if io.has_persistent_checkpoint() {
+                        let tick_ms = unix_now_ms();
+                        let next_due_ms = tick_ms.saturating_add(*interval_ms);
+                        io.commit_persistent_tick(tick as u64, tick_ms, next_due_ms)?;
+                    }
+                    io.emit(&port, PortValue::Value(Value::Integer(tick)))?;
                     let now = Instant::now();
                     while due <= now {
                         due = due.checked_add(delay).ok_or_else(|| {
@@ -4710,6 +4929,7 @@ mod input_cursor_tests {
             input_sensitivity: None,
             max_message_bytes: 1024,
             recording: None,
+            persistent_checkpoint: None,
             effects_started: None,
             input_signal: Arc::new(ScopeSignal::default()),
         }
@@ -5458,6 +5678,7 @@ mod emit_fanout_tests {
             input_sensitivity: Some(SensitivitySet::from_label(Sensitivity::Internal)),
             max_message_bytes,
             recording: None,
+            persistent_checkpoint: None,
             effects_started: None,
             input_signal: Arc::new(ScopeSignal::default()),
         };

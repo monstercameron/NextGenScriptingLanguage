@@ -12,10 +12,14 @@ use super::{
 };
 #[cfg(not(unix))]
 use super::{real_directory, sync_directory};
-use crate::graph::{CompletedNode, GraphCheckpointState, GraphCheckpointStore, InterruptedNode};
+use crate::graph::{
+    CompletedNode, GraphCheckpointState, GraphCheckpointStore, InterruptedNode,
+    PersistentNodeCheckpoint, MAX_PERSISTENT_CURSOR_BYTES,
+};
 use crate::security::SensitivitySet;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
@@ -49,6 +53,8 @@ struct GraphJournalDisk {
     completed_count: usize,
     completed_chain: String,
     in_flight: Vec<InterruptedNode>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    persistent: BTreeMap<String, PersistentNodeCheckpoint>,
 }
 
 struct GraphState {
@@ -59,6 +65,8 @@ struct GraphState {
     /// Bytes of `graph.jsonl` covered by the chain.
     bytes: u64,
     in_flight: Vec<InterruptedNode>,
+    /// Bounded O(1)-per-node checkpoint state for persistent nodes (#546).
+    persistent: BTreeMap<String, PersistentNodeCheckpoint>,
 }
 
 /// Collects serialized JSON up to `limit` bytes, aborting at the first write
@@ -198,6 +206,7 @@ pub(crate) fn open_graph_journal(
                 chain: log.chain,
                 bytes: log.bytes,
                 in_flight: disk.in_flight,
+                persistent: disk.persistent,
             }),
             _lock: lock,
         });
@@ -221,6 +230,7 @@ pub(crate) fn open_graph_journal(
             chain: chain_start(),
             bytes: 0,
             in_flight: Vec::new(),
+            persistent: BTreeMap::new(),
         }),
         _lock: lock,
     };
@@ -230,7 +240,7 @@ pub(crate) fn open_graph_journal(
             &journal.directory,
             #[cfg(unix)]
             &journal.directory_handle,
-            &journal.disk(&state, state.in_flight.clone()),
+            &journal.disk(&state, state.in_flight.clone(), state.persistent.clone()),
         )?;
     }
     Ok(journal)
@@ -255,7 +265,12 @@ impl GraphJournal {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn disk(&self, state: &GraphState, in_flight: Vec<InterruptedNode>) -> GraphJournalDisk {
+    fn disk(
+        &self,
+        state: &GraphState,
+        in_flight: Vec<InterruptedNode>,
+        persistent: BTreeMap<String, PersistentNodeCheckpoint>,
+    ) -> GraphJournalDisk {
         GraphJournalDisk {
             version: JOURNAL_VERSION,
             kind: GRAPH_KIND.to_owned(),
@@ -263,6 +278,7 @@ impl GraphJournal {
             completed_count: state.completed.len(),
             completed_chain: state.chain.clone(),
             in_flight,
+            persistent,
         }
     }
 }
@@ -273,6 +289,7 @@ impl GraphCheckpointStore for GraphJournal {
         Ok(GraphCheckpointState {
             completed: state.completed.clone(),
             interrupted: state.in_flight.clone(),
+            persistent: state.persistent.clone(),
         })
     }
 
@@ -295,7 +312,7 @@ impl GraphCheckpointStore for GraphJournal {
             &self.directory,
             #[cfg(unix)]
             &self.directory_handle,
-            &self.disk(&state, in_flight.clone()),
+            &self.disk(&state, in_flight.clone(), state.persistent.clone()),
         )?;
         state.in_flight = in_flight;
         Ok(())
@@ -349,6 +366,7 @@ impl GraphCheckpointStore for GraphJournal {
             completed_count: state.completed.len() + 1,
             completed_chain: chain.clone(),
             in_flight: in_flight.clone(),
+            persistent: state.persistent.clone(),
         };
         write_disk(
             &self.directory,
@@ -360,6 +378,28 @@ impl GraphCheckpointStore for GraphJournal {
         state.chain = chain;
         state.bytes = bytes;
         state.in_flight = in_flight;
+        Ok(())
+    }
+
+    fn record_persistent(&self, checkpoint: PersistentNodeCheckpoint) -> Result<()> {
+        if let Some(cursor) = checkpoint.last_cursor.as_deref() {
+            if cursor.len() > MAX_PERSISTENT_CURSOR_BYTES {
+                bail!(
+                    "persistent checkpoint cursor for node {:?} exceeds {MAX_PERSISTENT_CURSOR_BYTES} bytes",
+                    checkpoint.node_id
+                );
+            }
+        }
+        let mut state = self.locked();
+        let mut persistent = state.persistent.clone();
+        persistent.insert(checkpoint.node_id.clone(), checkpoint);
+        write_disk(
+            &self.directory,
+            #[cfg(unix)]
+            &self.directory_handle,
+            &self.disk(&state, state.in_flight.clone(), persistent.clone()),
+        )?;
+        state.persistent = persistent;
         Ok(())
     }
 }
@@ -620,6 +660,7 @@ mod lane_v3_tests {
             completed_count: 0,
             completed_chain: chain_start(),
             in_flight: Vec::new(),
+            persistent: BTreeMap::new(),
         };
         #[cfg(unix)]
         let pinned = super::super::open_pinned_directory(directory.path()).unwrap();
@@ -654,6 +695,7 @@ mod lane_v3_tests {
                     "x".repeat(MAX_RECORD_BYTES + 1),
                 )),
                 sensitivity: SensitivitySet::empty(),
+                remote: None,
             }],
         };
         let error = journal

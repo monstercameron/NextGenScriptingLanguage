@@ -212,6 +212,28 @@ pub struct GraphNode {
     pub line: Option<usize>,
 }
 
+impl GraphNodeKind {
+    /// The persistent checkpoint kind for long-lived nodes, or `None` for finite nodes (#546).
+    pub(super) fn persistent_checkpoint_kind(
+        &self,
+    ) -> Option<super::checkpoint::PersistentNodeKind> {
+        match self {
+            GraphNodeKind::Timer { .. } => Some(super::checkpoint::PersistentNodeKind::Timer),
+            GraphNodeKind::Listener { .. } => Some(super::checkpoint::PersistentNodeKind::Listener),
+            GraphNodeKind::NativeStream { .. } => {
+                Some(super::checkpoint::PersistentNodeKind::NativeStream)
+            }
+            GraphNodeKind::ProgramService { .. } => {
+                Some(super::checkpoint::PersistentNodeKind::ProgramService)
+            }
+            GraphNodeKind::Renderer { .. } => Some(super::checkpoint::PersistentNodeKind::Renderer),
+            GraphNodeKind::Applet { .. }
+            | GraphNodeKind::AppletResultEvent { .. }
+            | GraphNodeKind::Zip => None,
+        }
+    }
+}
+
 impl GraphNode {
     pub fn applet(
         id: impl Into<String>,
@@ -1444,16 +1466,18 @@ impl GraphPlan {
         issues
     }
 
-    /// Why this graph cannot be checkpointed, if it cannot. Phase 1 covers finite
-    /// applet graphs whose nodes have at most one stream input each. A program
-    /// module node must be preloaded with a complete checkpoint identity.
+    /// Why this graph cannot be checkpointed, if it cannot. Finite applet nodes
+    /// hold outputs until completion; persistent nodes (timer, listener, native
+    /// stream, program service, renderer, and remote event sources) commit
+    /// bounded per-event/per-tick state in O(1) memory (#546). A program module
+    /// node must be preloaded with a complete checkpoint identity.
     pub fn checkpoint_refusal(
         &self,
         registry: &Registry,
         modules: &crate::modules::ProgramModuleSession,
     ) -> Result<()> {
         for node in &self.nodes {
-            if let Some(call) = node.invocation() {
+            for call in node.invocations() {
                 let manifest = registry.resolve_call(call)?;
                 if manifest.execution_backend() == crate::contracts::AppletBackend::ProgramModule {
                     if modules.get_for_manifest(registry, manifest).is_none() {
@@ -1472,18 +1496,9 @@ impl GraphPlan {
                     })?;
                 }
             }
-            let source = match &node.kind {
-                GraphNodeKind::Applet { .. } | GraphNodeKind::AppletResultEvent { .. } => None,
-                GraphNodeKind::ProgramService { .. } => Some("a persistent program service"),
-                GraphNodeKind::Timer { .. } => Some("a timer"),
-                GraphNodeKind::Listener { .. } => Some("a listener"),
-                GraphNodeKind::NativeStream { .. } => Some("a native stream"),
-                GraphNodeKind::Renderer { .. } => Some("a renderer"),
-                GraphNodeKind::Zip => Some("a zip combinator"),
-            };
-            if let Some(source) = source {
+            if matches!(&node.kind, GraphNodeKind::Zip) {
                 bail!(
-                    "graph node {:?} is {source}; checkpointed graphs support only finite applet nodes",
+                    "graph node {:?} is a zip combinator; checkpointed graphs do not support zip nodes",
                     node.id
                 );
             }

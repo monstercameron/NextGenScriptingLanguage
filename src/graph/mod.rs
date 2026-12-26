@@ -12,7 +12,9 @@ mod transport;
 pub use crate::contracts::{OutputType, PortDelivery, ValueSchema};
 pub use checkpoint::{
     checkpoint_identity, checkpoint_identity_for, open_checkpoint_directory, CompletedNode,
-    GraphCheckpointState, GraphCheckpointStore, InterruptedNode, MemoryGraphStore, RecordedOutput,
+    GraphCheckpointState, GraphCheckpointStore, InterruptedNode, MemoryGraphStore,
+    PersistentNodeCheckpoint, PersistentNodeKind, RecordedOutput, MAX_PERSISTENT_CURSOR_BYTES,
+    MAX_PERSISTENT_WINDOW,
 };
 pub use plan::{
     BufferPolicy, EdgeSpec, GraphDiagnostic, GraphNode, GraphNodeKind, GraphPlan, PortDirection,

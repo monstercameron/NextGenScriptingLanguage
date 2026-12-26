@@ -7,22 +7,149 @@
 //! once the v5 `graph` mode lands; [`MemoryGraphStore`] implements it for tests.
 
 use super::plan::{GraphNode, GraphPlan, PortValue};
-use super::transport::{EventEnvelope, GraphContext, GraphExecutor, NodeIo, RecordedEmit};
+use super::transport::{
+    EventEnvelope, GraphContext, GraphExecutor, NodeIo, RecordedEmit, RemoteEventMetadata,
+};
+use crate::contracts::{AppletBackend, PortDelivery};
 use crate::manifest::Registry;
 use crate::security::SensitivitySet;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// What a store holds: completed nodes in completion order, and nodes that started
-/// and did not complete.
+/// Maximum number of recent committed sequence numbers retained per persistent
+/// node checkpoint so memory and serialized size remain O(1) regardless of total
+/// event count (#546).
+pub const MAX_PERSISTENT_WINDOW: usize = 64;
+
+/// Maximum serialized byte length allowed for a persistent node's durable cursor
+/// in the on-disk graph journal (#546).
+pub const MAX_PERSISTENT_CURSOR_BYTES: usize = 4096;
+
+/// Runtime kind recorded for a persistent graph node checkpoint (#546).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistentNodeKind {
+    Timer,
+    Listener,
+    NativeStream,
+    ProgramService,
+    Renderer,
+    RemoteEvent,
+}
+
+/// Bounded-memory durable checkpoint state for one persistent graph node (#546).
+///
+/// Stores only scalar progress fields plus a capped rolling window of recent
+/// committed sequence numbers so memory and serialized size stay O(1).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistentNodeCheckpoint {
+    pub node_id: String,
+    pub kind: PersistentNodeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    pub last_sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tick_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_due_ms: Option<u64>,
+    pub events_processed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub recent_sequences: VecDeque<u64>,
+}
+
+impl std::fmt::Debug for PersistentNodeCheckpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PersistentNodeCheckpoint")
+            .field("node_id", &self.node_id)
+            .field("kind", &self.kind)
+            .field("fingerprint", &self.fingerprint)
+            .field("last_sequence", &self.last_sequence)
+            .field("last_tick_ms", &self.last_tick_ms)
+            .field("next_due_ms", &self.next_due_ms)
+            .field("events_processed", &self.events_processed)
+            .field(
+                "last_cursor",
+                &self.last_cursor.as_ref().map(|_| "<redacted>"),
+            )
+            .field("recent_sequences", &self.recent_sequences)
+            .finish()
+    }
+}
+
+impl PersistentNodeCheckpoint {
+    pub fn new(node_id: impl Into<String>, kind: PersistentNodeKind) -> Self {
+        Self {
+            node_id: node_id.into(),
+            kind,
+            fingerprint: None,
+            last_sequence: 0,
+            last_tick_ms: None,
+            next_due_ms: None,
+            events_processed: 0,
+            last_cursor: None,
+            recent_sequences: VecDeque::new(),
+        }
+    }
+
+    pub fn with_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.fingerprint = Some(fingerprint.into());
+        self
+    }
+
+    /// Record a committed event sequence and optional cursor while keeping the
+    /// rolling sequence window capped at [`MAX_PERSISTENT_WINDOW`].
+    pub fn record_event(&mut self, sequence: u64, cursor: Option<String>) {
+        if sequence > self.last_sequence {
+            self.last_sequence = sequence;
+        }
+        self.events_processed = self.events_processed.saturating_add(1);
+        if cursor.is_some() {
+            self.last_cursor = cursor;
+        }
+        if !self.recent_sequences.contains(&sequence) {
+            self.recent_sequences.push_back(sequence);
+            while self.recent_sequences.len() > MAX_PERSISTENT_WINDOW {
+                self.recent_sequences.pop_front();
+            }
+        }
+    }
+
+    /// Record a committed timer tick and its next durable wall-clock deadline.
+    pub fn record_tick(&mut self, sequence: u64, tick_ms: u64, next_due_ms: u64) {
+        self.record_event(sequence, None);
+        self.last_tick_ms = Some(tick_ms);
+        self.next_due_ms = Some(next_due_ms);
+    }
+
+    /// Whether `sequence` has already been durably committed by this node.
+    pub fn has_committed_sequence(&self, sequence: u64) -> bool {
+        if sequence == 0 {
+            return false;
+        }
+        (self.events_processed > 0 && sequence <= self.last_sequence)
+            || self.recent_sequences.contains(&sequence)
+    }
+
+    /// Whether `cursor` matches the most recently committed durable cursor.
+    pub fn has_committed_cursor(&self, cursor: &str) -> bool {
+        self.last_cursor.as_deref() == Some(cursor)
+    }
+}
+
+/// What a store holds: completed nodes in completion order, nodes that started
+/// and did not complete, and bounded persistent-node checkpoints (#546).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GraphCheckpointState {
     pub completed: Vec<CompletedNode>,
     pub interrupted: Vec<InterruptedNode>,
+    pub persistent: BTreeMap<String, PersistentNodeCheckpoint>,
 }
 
 /// The largest encoded completion record a graph journal accepts for one node. The
@@ -54,9 +181,11 @@ pub struct RecordedOutput {
     pub port: String,
     pub payload: PortValue,
     pub sensitivity: SensitivitySet,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteEventMetadata>,
 }
 
-/// Durable storage for finite graph nodes.
+/// Durable storage for finite and persistent graph nodes.
 pub trait GraphCheckpointStore: Send + Sync {
     /// Everything recorded so far, including nodes left in flight by an earlier run.
     fn load(&self) -> Result<GraphCheckpointState>;
@@ -64,14 +193,21 @@ pub trait GraphCheckpointStore: Send + Sync {
     fn begin(&self, node: &str, fingerprint: &str, retry_safe: bool) -> Result<()>;
     /// Record a node's completion before any of its outputs are delivered.
     fn complete(&self, record: CompletedNode) -> Result<()>;
+    /// Overwrite the bounded checkpoint state for a persistent node (#546).
+    /// Default implementation is a no-op so finite-only custom stores remain compatible.
+    fn record_persistent(&self, _checkpoint: PersistentNodeCheckpoint) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// An in-memory store, for tests. It keeps the same contract as the journal: a node
-/// is interrupted from `begin` until `complete`.
+/// is interrupted from `begin` until `complete`, while persistent-node checkpoints
+/// overwrite in place in O(1) space per node (#546).
 #[derive(Default)]
 pub struct MemoryGraphStore {
     completed: Mutex<Vec<CompletedNode>>,
     in_flight: Mutex<BTreeMap<String, InterruptedNode>>,
+    persistent: Mutex<BTreeMap<String, PersistentNodeCheckpoint>>,
 }
 
 impl GraphCheckpointStore for MemoryGraphStore {
@@ -79,6 +215,7 @@ impl GraphCheckpointStore for MemoryGraphStore {
         Ok(GraphCheckpointState {
             completed: lock(&self.completed).clone(),
             interrupted: lock(&self.in_flight).values().cloned().collect(),
+            persistent: lock(&self.persistent).clone(),
         })
     }
 
@@ -99,6 +236,19 @@ impl GraphCheckpointStore for MemoryGraphStore {
         lock(&self.completed).push(record);
         Ok(())
     }
+
+    fn record_persistent(&self, checkpoint: PersistentNodeCheckpoint) -> Result<()> {
+        if let Some(cursor) = checkpoint.last_cursor.as_deref() {
+            if cursor.len() > MAX_PERSISTENT_CURSOR_BYTES {
+                bail!(
+                    "persistent checkpoint cursor for node {:?} exceeds {MAX_PERSISTENT_CURSOR_BYTES} bytes",
+                    checkpoint.node_id
+                );
+            }
+        }
+        lock(&self.persistent).insert(checkpoint.node_id.clone(), checkpoint);
+        Ok(())
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -107,19 +257,64 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// A validated checkpoint for one run: the store, the current fingerprints, and the
-/// completed records the run may replay.
+/// A validated checkpoint for one run: the store, the current fingerprints, the
+/// completed finite records the run may replay, and persistent-node checkpoints (#546).
 pub(crate) struct Checkpointing {
     store: Arc<dyn GraphCheckpointStore>,
     fingerprints: BTreeMap<String, String>,
     retry_safe: BTreeMap<String, bool>,
     completed: BTreeMap<String, CompletedNode>,
+    persistent: BTreeMap<String, PersistentNodeCheckpoint>,
+    persistent_kinds: BTreeMap<String, PersistentNodeKind>,
 }
 
 impl Checkpointing {
     pub(crate) fn store(&self) -> Arc<dyn GraphCheckpointStore> {
         Arc::clone(&self.store)
     }
+}
+
+fn persistent_kinds_for_plan(
+    plan: &GraphPlan,
+    registry: &Registry,
+) -> Result<BTreeMap<String, PersistentNodeKind>> {
+    let mut kinds = BTreeMap::new();
+    let mut queue = VecDeque::new();
+    for node in plan.nodes() {
+        let Some(mut kind) = node.kind.persistent_checkpoint_kind() else {
+            continue;
+        };
+        if kind == PersistentNodeKind::Listener {
+            if let Some(call) = node.invocation() {
+                if registry.resolve_call(call)?.execution_backend() == AppletBackend::Remote {
+                    kind = PersistentNodeKind::RemoteEvent;
+                }
+            }
+        }
+        kinds.insert(node.id.clone(), kind);
+        queue.push_back(node.id.clone());
+    }
+    // Downstream streaming applet stages driven by persistent sources also commit
+    // per-event in O(1) memory instead of buffering into `HeldOutputs` forever (#546).
+    while let Some(source_id) = queue.pop_front() {
+        for edge in plan.edges() {
+            if edge.from.node != source_id || kinds.contains_key(&edge.to.node) {
+                continue;
+            }
+            let Some(target) = plan.nodes().iter().find(|n| n.id == edge.to.node) else {
+                continue;
+            };
+            let has_stream_input = target
+                .inputs
+                .get(&edge.to.port)
+                .is_some_and(|port| port.delivery != PortDelivery::Single);
+            if has_stream_input {
+                kinds.insert(target.id.clone(), PersistentNodeKind::NativeStream);
+                queue.push_back(target.id.clone());
+            }
+        }
+    }
+    Ok(kinds)
 }
 
 /// Check that this graph can be checkpointed, and that the store's records still
@@ -136,6 +331,7 @@ pub(crate) fn prepare(
     let sensitivity_floor = super::transport::graph_module_sensitivity_floor(plan, registry, cwd)?;
     crate::runtime::authorize_checkpoint_persistence(registry, &sensitivity_floor)?;
     let fingerprints = plan.checkpoint_fingerprints(registry, cwd, modules.fingerprints())?;
+    let persistent_kinds = persistent_kinds_for_plan(plan, registry)?;
     let state = store.load()?;
     let mut completed = BTreeMap::new();
     for record in state.completed {
@@ -152,6 +348,24 @@ pub(crate) fn prepare(
             );
         }
         completed.insert(record.node.clone(), record);
+    }
+    let mut persistent = BTreeMap::new();
+    for (node_id, record) in state.persistent {
+        let Some(fingerprint) = fingerprints.get(&node_id) else {
+            bail!(
+                "the checkpoint records persistent node {:?}, which this graph does not have",
+                node_id
+            );
+        };
+        if let Some(saved_fp) = record.fingerprint.as_deref() {
+            if saved_fp != fingerprint.as_str() {
+                bail!(
+                    "node {:?} changed since the checkpoint was written; start a fresh run",
+                    node_id
+                );
+            }
+        }
+        persistent.insert(node_id, record);
     }
     if !retry_uncertain {
         if let Some(node) = state.interrupted.iter().find(|node| !node.retry_safe) {
@@ -170,11 +384,15 @@ pub(crate) fn prepare(
         fingerprints,
         retry_safe,
         completed,
+        persistent,
+        persistent_kinds,
     })
 }
 
-/// Wraps the graph's executor. A recorded node replays its outputs; any other node
-/// runs with its outputs held back, records them, and then delivers them.
+/// Wraps the graph's executor. A completed finite node replays its outputs; a
+/// persistent node (or persistent-driven streaming stage) commits per event/tick
+/// in O(1) memory and emits immediately; any other finite node holds its outputs
+/// until completion.
 pub(crate) struct CheckpointedExecutor {
     inner: Arc<dyn GraphExecutor>,
     checkpointing: Checkpointing,
@@ -192,16 +410,35 @@ impl CheckpointedExecutor {
 impl GraphExecutor for CheckpointedExecutor {
     fn execute(&self, node: &GraphNode, io: &mut NodeIo, context: &GraphContext) -> Result<()> {
         let state = &self.checkpointing;
+        if let Some(&kind) = state.persistent_kinds.get(&node.id) {
+            let fingerprint = state
+                .fingerprints
+                .get(&node.id)
+                .ok_or_else(|| anyhow!("node {:?} has no checkpoint fingerprint", node.id))?;
+            let mut initial = state
+                .persistent
+                .get(&node.id)
+                .cloned()
+                .unwrap_or_else(|| PersistentNodeCheckpoint::new(node.id.clone(), kind));
+            if initial.fingerprint.is_none() {
+                initial.fingerprint = Some(fingerprint.clone());
+            }
+            io.begin_persistent_checkpoint(initial, Arc::clone(&state.store));
+            let result = self.inner.execute(node, io, context);
+            io.finish_persistent_checkpoint();
+            return result;
+        }
         if let Some(record) = state.completed.get(&node.id) {
             // This node replays instead of consuming its inputs, so detach
             // them first: an upstream replay must not block on a full
             // lossless edge that nobody will drain (#818).
             io.detach_inputs();
             for output in &record.outputs {
-                io.emit_recorded(
+                io.emit_recorded_with_remote(
                     &output.port,
                     output.payload.clone(),
                     output.sensitivity.clone(),
+                    output.remote.clone(),
                 )?;
             }
             return Ok(());
@@ -232,6 +469,7 @@ impl GraphExecutor for CheckpointedExecutor {
                 port: emit.port.clone(),
                 payload: emit.payload.clone(),
                 sensitivity: emit.sensitivity.clone(),
+                remote: emit.remote.clone(),
             })
             .collect();
         state.store.complete(CompletedNode {
@@ -240,7 +478,7 @@ impl GraphExecutor for CheckpointedExecutor {
             outputs,
         })?;
         for emit in held {
-            io.emit_recorded(&emit.port, emit.payload, emit.sensitivity)?;
+            io.emit_recorded_with_remote(&emit.port, emit.payload, emit.sensitivity, emit.remote)?;
         }
         Ok(())
     }

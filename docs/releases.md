@@ -13,7 +13,7 @@ Omarchy compatibility. See [Windows semantics](windows.md) and the
 | Debian / Ubuntu | `execute_VERSION_amd64.deb` / `arm64.deb` | `/usr/bin` binaries and `/usr/share/execute/manifests`; from the next release, also bash, zsh and fish completions, a man page, the editor grammar and docs. |
 | Fedora / RHEL family | `execute-VERSION-1.x86_64.rpm` / `aarch64.rpm` | Same layout; payload validated on Ubuntu, with Fedora installation validation in CI. |
 | Windows x64 / ARM64 | `execute-VERSION-windows-x64.zip` / `windows-arm64.zip` | Real `.exe` binaries with a static CRT, without a separate VC++ redistributable. Extract the complete directory; add its `bin` directory to PATH. Not Authenticode signed. |
-| Flatpak x64 / ARM64 | `execute-VERSION-linux-x64.flatpak` / `linux-arm64.flatpak` | CLI sandbox, Freedesktop 25.08. Home files and network are permitted. Host tools and desktop services are not automatically accessible. |
+| Flatpak x64 / ARM64 (sandboxed playground only) | `execute-VERSION-linux-x64.flatpak` / `linux-arm64.flatpak` | Deprecated for host scripting; isolated Freedesktop 25.08 CLI sandbox (`--share=network`, `--filesystem=home`). Host tools (`hyprctl`, `systemctl`, `pacman`, `apt`) are unreachable. See [Flatpak sandbox boundary](../packaging/flatpak/README.md). |
 
 Every archive contains `execute-VERSION/bin/execute`, `execute-model` and
 `execute-applet` (with `.exe` on Windows). Keep all three binaries together in
@@ -95,10 +95,38 @@ and `stable` for normal releases. Bundles do not configure an automatic update
 repository. This pipeline publishes downloads to GitHub, not to Flathub or a
 public apt/yum repository.
 
-The Flatpak application runs applets inside its sandbox. Use the native archive,
-DEB or RPM for arbitrary host commands, package managers and Omarchy/Hyprland
-integration. There is no hidden `flatpak-spawn --host` escape. Platform applets
-such as `gh`, `jq` and `ps` still need to exist where the runtime invokes them.
+### Flatpak sandbox boundary (native-applet-only playground)
+
+Flatpak is **scoped to isolated, native-applet-only playground use** and is
+**deprecated as a primary installation channel** — it cannot run Omarchy or
+Ubuntu host scripts. The bundle built by `tools/flatpak.py` grants only
+`--share=network` and `--filesystem=home` inside the Freedesktop 25.08
+runtime:
+
+- **Unreachable inside the sandbox:** host binaries and system services such as
+  `hyprctl`, `systemctl`, `pacman`, `apt`, `apt-get`, `dpkg`, `dnf`, `rpm`, and
+  host D-Bus/compositor sockets. There is no hidden `flatpak-spawn --host`
+  escape (and `src/privilege.rs` classifies `flatpak-spawn`, `host-spawn`,
+  `dbus-send`, `gdbus`, and `busctl` as denied escape/D-Bus wrappers).
+- **Works inside the sandbox:** the `execute` CLI (`check`, `explain`,
+  `--what-if`, and self-contained `run`), the bundled `execute-applet` helper
+  and in-process typed applets (`path.*`, `text.*`, `json.*`, `csv.*`),
+  home-directory file workflows, and bundled `execute-model` (via
+  `--share=network` or offline fixtures). Platform applets such as `gh`, `jq`
+  and `ps` still need to exist where the runtime invokes them.
+- **Recommended for host scripting:** use AUR (`packaging/aur/`), APT / DEB
+  (`execute_VERSION_*.deb`), RPM (`execute-VERSION-1.*.rpm`), or the static
+  Linux musl tarball (`execute-VERSION-linux-*.tar.gz`).
+- **Current release status:** `.github/workflows/packages.yml` pins the
+  Freedesktop 25.08 runtime/SDK to immutable OSTree commits and runs the
+  Flatpak jobs with `continue-on-error: true`. `.github/workflows/release.yml`
+  and `tools/release.py` still include both `.flatpak` bundles in the
+  twelve-package release asset set today (not published to Flathub, no update
+  repository, no GPG key). Dropping `.flatpak` from the release asset set is
+  not part of this documentation scoping change.
+
+See [packaging/flatpak/README.md](../packaging/flatpak/README.md) for full
+details.
 
 GitHub build provenance is recorded for release artifacts (including
 `v0.9.0-rc.4`); it is stored by GitHub, not as a release asset file:
@@ -236,8 +264,11 @@ published tags. A manually dispatched release must select an existing tag.
 
 The release workflow runs the reusable native checks, builds six native targets,
 executes extracted packages, installs DEBs, verifies RPM installation, runs both
-Flatpak sandboxes, and checks the exact twelve-package asset set. Only then does
-it generate `SHA256SUMS`, attest the artifacts and create a draft release.
+non-blocking Flatpak sandboxes (`continue-on-error: true`, pinned Freedesktop
+25.08 OSTree commits), and checks the exact twelve-package asset set (which
+currently still includes both `.flatpak` bundles via `tools/release.py`). Only
+then does it generate `SHA256SUMS`, attest the artifacts and create a draft
+release.
 After signing, `tools/release.py verify-publication-assets dist` must find the
 documented artifacts (`SHA256SUMS`, `SHA256SUMS.sigstore.json` and
 `execute-<version>.cdx.json`) in the publication set, or publication stops.

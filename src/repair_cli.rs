@@ -11,12 +11,18 @@ use std::path::{Path, PathBuf};
 const USAGE: &str =
     "usage: execute repair CHECKPOINT (--op '<operation>' [--op '<operation>' ...] | --ops FILE) [--dry-run] [--json] [--manifest-dir DIR]\n\
     usage: execute repair --from-record DIR --program FILE (--op '<operation>' [--op '<operation>' ...] | --ops FILE) [--dry-run] [--json] [--manifest-dir DIR]\n\
-    usage: execute repair CHECKPOINT --suggest [--manifest-dir DIR]\n\
+    usage: execute repair CHECKPOINT --suggest [--format text|json] [--advisory-fixture FILE] [--manifest-dir DIR]\n\
     operations: set-parameter LINE NAME VALUE | replace-command LINE STATEMENT | \
     insert-before LINE STATEMENT | remove LINE | add-retry LINE N | \
     remove-block LINE | wrap-try LINE [catch [BINDING] STATEMENTS] | \
     add-otherwise LINE STATEMENTS | keep-status LINE NAME | insert-block-before LINE TEXT \
     (LINE is a physical line, or a step id or label such as fetch; repeated --op values or --ops FILE apply in order and the result is checked once)";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuggestFormat {
+    Text,
+    Json,
+}
 
 pub fn repair(arguments: &[String]) -> Result<()> {
     let mut directory = None;
@@ -28,6 +34,8 @@ pub fn repair(arguments: &[String]) -> Result<()> {
     let mut dry_run = false;
     let mut json_output = false;
     let mut suggest = false;
+    let mut suggest_format: Option<SuggestFormat> = None;
+    let mut advisory_fixture: Option<PathBuf> = None;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -80,6 +88,27 @@ pub fn repair(arguments: &[String]) -> Result<()> {
             "--dry-run" => dry_run = true,
             "--json" => json_output = true,
             "--suggest" => suggest = true,
+            "--format" => {
+                index += 1;
+                let value = arguments
+                    .get(index)
+                    .context("--format requires text or json")?;
+                suggest_format = Some(match value.as_str() {
+                    "text" => SuggestFormat::Text,
+                    "json" => SuggestFormat::Json,
+                    other => bail!("unknown --format value {other:?}; expected text or json"),
+                });
+            }
+            "--advisory-fixture" => {
+                index += 1;
+                if advisory_fixture.is_some() {
+                    bail!("--advisory-fixture may be given only once; {USAGE}");
+                }
+                advisory_fixture =
+                    Some(PathBuf::from(arguments.get(index).context(
+                        "--advisory-fixture requires a JSON fixture file",
+                    )?));
+            }
             option if option.starts_with("--") => {
                 bail!("unknown repair option {option:?}; {USAGE}")
             }
@@ -108,7 +137,18 @@ pub fn repair(arguments: &[String]) -> Result<()> {
             None,
         )?;
         let directory = directory.with_context(|| USAGE.to_owned())?;
-        return suggest_repair(&directory, &registry);
+        return suggest_repair(
+            &directory,
+            suggest_format.unwrap_or(SuggestFormat::Text),
+            advisory_fixture.as_deref(),
+            &registry,
+        );
+    }
+    if suggest_format.is_some() {
+        bail!("--format applies only to repair --suggest; {USAGE}");
+    }
+    if advisory_fixture.is_some() {
+        bail!("--advisory-fixture applies only to repair --suggest; {USAGE}");
     }
     if !operation_texts.is_empty() && ops_file.is_some() {
         bail!("--ops cannot be combined with --op; {USAGE}");
@@ -366,34 +406,56 @@ fn finish_repair(
     Ok(())
 }
 
-/// `repair --suggest`: print the strategy chosen for a failed checkpoint and, for a
-/// retry, dry-run the operation against the program and print the command that applies
-/// it. A model is never called and nothing is written.
-fn suggest_repair(directory: &Path, registry: &flow::manifest::Registry) -> Result<()> {
-    let suggestion = repair::suggest_for_checkpoint(directory)?;
+/// `repair --suggest`: emit a read-only strategy report (`execute.repair.suggest/1`)
+/// as concise human-readable text or structured JSON. Never mutates the checkpoint
+/// or program; when a retry-safe transient exit (75) is recommended in text mode,
+/// also previews the `add-retry` diff read-only.
+fn suggest_repair(
+    directory: &Path,
+    format: SuggestFormat,
+    advisory_fixture: Option<&Path>,
+    registry: &flow::manifest::Registry,
+) -> Result<()> {
+    let advisory = match advisory_fixture {
+        Some(path) => Some(repair::load_advisory_fixture(path)?),
+        None => None,
+    };
+    let report = repair::suggest_report_for_checkpoint(directory, advisory.as_ref())?;
     let mut out = io::stdout().lock();
-    writeln!(out, "strategy: {}", suggestion.strategy.label())?;
-    writeln!(out, "reason: {}", suggestion.reason)?;
-    if let Some(text) = &suggestion.operation_text {
-        let (program_path, completed_steps) = repair::repairable_program(directory)?;
-        let source = fs::read_to_string(&program_path)
-            .with_context(|| format!("reading {}", program_path.display()))?;
-        let operation = Operation::parse(text)?;
-        let plan = plan_repair(
-            &source,
-            &program_path,
-            completed_steps,
-            &[operation],
-            registry,
-        )?;
-        write!(out, "{}", plan.diff)?;
-        writeln!(
-            out,
-            "command: execute repair {} --op '{text}'",
-            directory.display()
-        )?;
+    match format {
+        SuggestFormat::Json => {
+            writeln!(out, "{}", repair::render_suggest_json(&report)?)?;
+        }
+        SuggestFormat::Text => {
+            if report.strategy == repair::RepairStrategy::ResolveRetry
+                && !report.redacted_evidence.uncertain
+                && report.redacted_evidence.retry_safe == Some(true)
+                && report.redacted_evidence.exit_code == Some(repair::TEMPORARY_FAILURE_EXIT)
+            {
+                if let Some(line) = report.redacted_evidence.in_flight_line {
+                    if let Ok((program_path, completed_steps)) =
+                        repair::repairable_program(directory)
+                    {
+                        if let Ok(source) = fs::read_to_string(&program_path) {
+                            let op_text = format!("add-retry {line} 1");
+                            if let Ok(operation) = Operation::parse(&op_text) {
+                                if let Ok(plan) = plan_repair(
+                                    &source,
+                                    &program_path,
+                                    completed_steps,
+                                    &[operation],
+                                    registry,
+                                ) {
+                                    write!(out, "{}", plan.diff)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            write!(out, "{}", repair::render_suggest_text(&report))?;
+        }
     }
-    writeln!(out, "nothing was written")?;
     Ok(())
 }
 

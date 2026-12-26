@@ -15,7 +15,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const PROTOCOL: &str = "execute.repair/1";
@@ -2002,6 +2002,775 @@ pub fn suggest_for_checkpoint(checkpoint: &Path) -> Result<Suggestion> {
         reason,
         operation_text: None,
     })
+}
+
+/// Protocol identifier emitted by `execute repair --suggest --format json`.
+pub const SUGGEST_PROTOCOL: &str = "execute.repair.suggest/1";
+/// Maximum stderr/failure tail length surfaced in redacted suggestion evidence (2 KiB).
+pub const SUGGEST_STDERR_TAIL_BYTES: usize = 2048;
+/// Minimum advisory confidence (0..=100) accepted without falling back.
+pub const SUGGEST_MIN_CONFIDENCE: u8 = 80;
+/// Maximum journal file size read by `--suggest`.
+const MAX_SUGGEST_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum offline advisory fixture file size read by `--suggest`.
+const MAX_ADVISORY_BYTES: u64 = 64 * 1024;
+/// Maximum rationale length surfaced from an advisory fixture.
+const MAX_RATIONALE_BYTES: usize = 2048;
+/// Maximum rejected strategy label length echoed in warnings.
+const MAX_REJECTED_LABEL_BYTES: usize = 64;
+
+/// The closed set of checkpoint-level repair strategies emitted by
+/// `execute repair --suggest` (`execute.repair.suggest/1`).
+///
+/// Suggestions never invent arbitrary commands: each variant maps mechanically
+/// to at most one fixed CLI template, or `None` when no single command applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairStrategy {
+    /// Resume with `--retry-uncertain` (never emitted automatically for an
+    /// uncertain non-retry-safe effect; advisory fixtures must supply an
+    /// explicit safety rationale).
+    RetryUncertain,
+    /// Resolve an uncertain in-flight node as already committed.
+    ResolveCommitted,
+    /// Retry a retry-safe transient failure (via `add-retry`) or resolve an
+    /// uncertain in-flight node for retry.
+    ResolveRetry,
+    /// Discard this checkpoint attempt and start a fresh run.
+    RestartFresh,
+    /// Stop and inspect checkpoint state before taking mutating action.
+    ManualInspection,
+}
+
+/// Every checkpoint repair strategy in closed-set order.
+pub const REPAIR_STRATEGIES: [RepairStrategy; 5] = [
+    RepairStrategy::RetryUncertain,
+    RepairStrategy::ResolveCommitted,
+    RepairStrategy::ResolveRetry,
+    RepairStrategy::RestartFresh,
+    RepairStrategy::ManualInspection,
+];
+
+impl RepairStrategy {
+    /// Canonical `snake_case` strategy name emitted in JSON and text output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RetryUncertain => "retry_uncertain",
+            Self::ResolveCommitted => "resolve_committed",
+            Self::ResolveRetry => "resolve_retry",
+            Self::RestartFresh => "restart_fresh",
+            Self::ManualInspection => "manual_inspection",
+        }
+    }
+
+    /// Parse a strategy label strictly against the closed set.
+    /// Any value outside [`REPAIR_STRATEGIES`] is rejected as invalid output.
+    pub fn parse_closed(raw: &str) -> Result<Self> {
+        REPAIR_STRATEGIES
+            .iter()
+            .copied()
+            .find(|strategy| strategy.as_str() == raw)
+            .ok_or_else(|| {
+                anyhow!(
+                    "invalid repair strategy; expected one of retry_uncertain, resolve_committed, resolve_retry, restart_fresh, manual_inspection"
+                )
+            })
+    }
+}
+
+/// Provenance of a [`SuggestReport`] decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestSource {
+    /// Chosen purely by deterministic rules over redacted checkpoint evidence.
+    Deterministic,
+    /// Chosen by a validated offline advisory fixture.
+    AdvisoryFixture,
+    /// An advisory fixture was rejected (out-of-set, low confidence, or unsafe);
+    /// fell back to a safe strategy.
+    DeterministicFallback,
+}
+
+impl SuggestSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deterministic => "deterministic",
+            Self::AdvisoryFixture => "advisory_fixture",
+            Self::DeterministicFallback => "deterministic_fallback",
+        }
+    }
+}
+
+/// Redacted view of a prior `checkpoint resolve` record from `resolutions.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriorResolutionEvidence {
+    pub node: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element: Option<usize>,
+    pub decision: String,
+    pub reason: String,
+    pub actor: String,
+    pub at: u64,
+}
+
+/// Deterministic, redacted checkpoint evidence surfaced by `--suggest` and
+/// passed to optional offline advisory fixtures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactedEvidence {
+    pub status: String,
+    pub checkpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_path: Option<String>,
+    pub completed_steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight_step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_safe: Option<bool>,
+    pub uncertain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_resolutions: Vec<PriorResolutionEvidence>,
+    pub redaction_count: usize,
+}
+
+/// Untrusted offline advisory fixture input. The tool validates `strategy`
+/// against [`RepairStrategy::parse_closed`], enforces [`SUGGEST_MIN_CONFIDENCE`],
+/// requires explicit safety rationale for `retry_uncertain` on uncertain effects,
+/// and never executes or echoes arbitrary commands from fixture data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvisorySuggestion {
+    pub strategy: String,
+    pub confidence: u8,
+    #[serde(default)]
+    pub rationale: String,
+    /// Must be `true` alongside a non-empty `rationale` before an advisory may
+    /// propose `retry_uncertain` when an uncertain non-retry-safe effect exists.
+    #[serde(default)]
+    pub explicit_safety_rationale: bool,
+}
+
+/// Structured machine and human report emitted by `execute repair --suggest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestReport {
+    pub protocol: String,
+    pub strategy: RepairStrategy,
+    pub confidence: u8,
+    pub source: SuggestSource,
+    pub rationale: String,
+    pub next_command: Option<String>,
+    pub redacted_evidence: RedactedEvidence,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Load an offline advisory suggestion JSON fixture read-only, refusing symlinks
+/// and oversized files.
+pub fn load_advisory_fixture(path: &Path) -> Result<AdvisorySuggestion> {
+    let value = read_bounded_regular_json(path, "repair advisory fixture", MAX_ADVISORY_BYTES)?;
+    serde_json::from_value(value)
+        .with_context(|| format!("invalid repair advisory fixture at {}", path.display()))
+}
+
+/// Read checkpoint state strictly read-only (never takes a write lock and never
+/// creates or modifies any file), verify the journal checksum, load any prior
+/// resolutions, and redact sensitive text via [`crate::redact::redact_text`].
+pub fn extract_redacted_evidence(checkpoint: &Path) -> Result<RedactedEvidence> {
+    let state = crate::runtime::read_repair_state(checkpoint)?;
+    let journal = read_bounded_regular_json(
+        &checkpoint.join("journal.json"),
+        "checkpoint journal",
+        MAX_SUGGEST_JOURNAL_BYTES,
+    )?;
+    let data = journal
+        .get("data")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| anyhow!("checkpoint journal has no data object"))?;
+
+    let in_flight = data.get("in_flight").filter(|value| !value.is_null());
+    let raw_step_id = in_flight
+        .and_then(|node| node.get("step_id"))
+        .and_then(serde_json::Value::as_str);
+    let in_flight_line = state.failed_step.map(|step| step.line).or_else(|| {
+        in_flight
+            .and_then(|node| node.get("line"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|line| usize::try_from(line).ok())
+    });
+    let retry_safe = state.failed_step.map(|step| step.retry_safe).or_else(|| {
+        in_flight
+            .and_then(|node| node.get("retry_safe"))
+            .and_then(serde_json::Value::as_bool)
+    });
+    let exit_code = state
+        .failed_step
+        .and_then(|step| step.exit_code)
+        .or_else(|| {
+            data.get("failure_exit_code")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|code| i32::try_from(code).ok())
+        });
+
+    let mut redaction_count = 0usize;
+    let in_flight_step_id = raw_step_id.map(|raw| {
+        let (redacted, count) = redact_string(raw);
+        redaction_count = redaction_count.saturating_add(count);
+        redacted
+    });
+    let failure_message = data
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .map(|raw| {
+            let (redacted, count) = redact_tail(raw, SUGGEST_STDERR_TAIL_BYTES);
+            redaction_count = redaction_count.saturating_add(count);
+            redacted
+        });
+
+    let max_output_bytes = crate::runtime::RunOptions::new(PathBuf::new()).max_output_bytes;
+    let raw_resolutions =
+        crate::runtime::checkpoint::resolutions::read_resolutions(checkpoint, max_output_bytes)?;
+    let prior_resolutions = raw_resolutions
+        .into_iter()
+        .map(|record| {
+            let (node, node_count) = redact_string(&record.node);
+            let (reason, reason_count) = redact_tail(&record.reason, MAX_RATIONALE_BYTES);
+            let (actor, actor_count) = redact_string(&record.actor);
+            redaction_count = redaction_count
+                .saturating_add(node_count)
+                .saturating_add(reason_count)
+                .saturating_add(actor_count);
+            PriorResolutionEvidence {
+                node,
+                element: record.element,
+                decision: record.decision.as_str().to_owned(),
+                reason,
+                actor,
+                at: record.at,
+            }
+        })
+        .collect();
+
+    let program_path = {
+        let raw = state.program_path.display().to_string();
+        if raw.is_empty() {
+            None
+        } else {
+            Some(raw)
+        }
+    };
+    let uncertain = in_flight_line.is_some() && retry_safe == Some(false);
+
+    Ok(RedactedEvidence {
+        status: state.status.to_owned(),
+        checkpoint: checkpoint.display().to_string(),
+        program_path,
+        completed_steps: state.completed_steps,
+        in_flight_step_id,
+        in_flight_line,
+        retry_safe,
+        uncertain,
+        exit_code,
+        failure_message,
+        prior_resolutions,
+        redaction_count,
+    })
+}
+
+/// Choose a repair strategy from already-extracted [`RedactedEvidence`] and an
+/// optional offline [`AdvisorySuggestion`]. Enforces the closed strategy set,
+/// confidence threshold, and uncertain-effect safety invariant.
+pub fn suggest_report_from_evidence(
+    evidence: RedactedEvidence,
+    advisory: Option<&AdvisorySuggestion>,
+) -> SuggestReport {
+    let (det_strategy, det_confidence, det_rationale) = select_deterministic_strategy(&evidence);
+    let mut warnings = Vec::new();
+
+    let Some(advisory) = advisory else {
+        let next_command = next_command_for(det_strategy, &evidence);
+        return SuggestReport {
+            protocol: SUGGEST_PROTOCOL.to_owned(),
+            strategy: det_strategy,
+            confidence: det_confidence,
+            source: SuggestSource::Deterministic,
+            rationale: det_rationale,
+            next_command,
+            redacted_evidence: evidence,
+            warnings,
+        };
+    };
+
+    let (sanitized_rationale, _) = redact_tail(&advisory.rationale, MAX_RATIONALE_BYTES);
+    let parsed = match RepairStrategy::parse_closed(&advisory.strategy) {
+        Ok(strategy) => strategy,
+        Err(_) => {
+            let (safe_label, _) =
+                redact_string(utf8_truncate(&advisory.strategy, MAX_REJECTED_LABEL_BYTES));
+            let safe_label = crate::terminal_text::escape_controls(&safe_label);
+            warnings.push(format!(
+                "rejected out-of-set advisory strategy {safe_label:?}; fell back to manual_inspection"
+            ));
+            let next_command = next_command_for(RepairStrategy::ManualInspection, &evidence);
+            return SuggestReport {
+                protocol: SUGGEST_PROTOCOL.to_owned(),
+                strategy: RepairStrategy::ManualInspection,
+                confidence: 0,
+                source: SuggestSource::DeterministicFallback,
+                rationale: "advisory suggestion named a strategy outside the closed set; falling back to manual_inspection".to_owned(),
+                next_command,
+                redacted_evidence: evidence,
+                warnings,
+            };
+        }
+    };
+
+    if advisory.confidence < SUGGEST_MIN_CONFIDENCE {
+        warnings.push(format!(
+            "rejected low-confidence advisory strategy {} ({} < {SUGGEST_MIN_CONFIDENCE}); fell back to manual_inspection",
+            parsed.as_str(),
+            advisory.confidence
+        ));
+        let next_command = next_command_for(RepairStrategy::ManualInspection, &evidence);
+        return SuggestReport {
+            protocol: SUGGEST_PROTOCOL.to_owned(),
+            strategy: RepairStrategy::ManualInspection,
+            confidence: advisory.confidence,
+            source: SuggestSource::DeterministicFallback,
+            rationale: format!(
+                "advisory confidence ({}) is below the minimum threshold ({SUGGEST_MIN_CONFIDENCE}); falling back to manual_inspection",
+                advisory.confidence
+            ),
+            next_command,
+            redacted_evidence: evidence,
+            warnings,
+        };
+    }
+
+    if parsed == RepairStrategy::RetryUncertain
+        && evidence.uncertain
+        && (!advisory.explicit_safety_rationale || sanitized_rationale.trim().is_empty())
+    {
+        warnings.push(
+            "blocked unsafe advisory retry_uncertain for uncertain non-retry-safe effect without explicit safety rationale; fell back to manual_inspection".to_owned(),
+        );
+        let next_command = next_command_for(RepairStrategy::ManualInspection, &evidence);
+        return SuggestReport {
+            protocol: SUGGEST_PROTOCOL.to_owned(),
+            strategy: RepairStrategy::ManualInspection,
+            confidence: advisory.confidence,
+            source: SuggestSource::DeterministicFallback,
+            rationale: "refused retry_uncertain because an uncertain non-retry-safe effect exists and no explicit safety rationale was provided; inspect before retrying".to_owned(),
+            next_command,
+            redacted_evidence: evidence,
+            warnings,
+        };
+    }
+
+    if parsed == RepairStrategy::ResolveCommitted
+        && (!evidence.uncertain || evidence.in_flight_step_id.is_none())
+    {
+        warnings.push(
+            "rejected advisory resolve_committed because no uncertain in-flight node with a step id is available; fell back to manual_inspection".to_owned(),
+        );
+        let next_command = next_command_for(RepairStrategy::ManualInspection, &evidence);
+        return SuggestReport {
+            protocol: SUGGEST_PROTOCOL.to_owned(),
+            strategy: RepairStrategy::ManualInspection,
+            confidence: advisory.confidence,
+            source: SuggestSource::DeterministicFallback,
+            rationale: "resolve_committed applies only to an uncertain in-flight node with a step id; falling back to manual_inspection".to_owned(),
+            next_command,
+            redacted_evidence: evidence,
+            warnings,
+        };
+    }
+
+    if parsed == RepairStrategy::ResolveRetry
+        && evidence.in_flight_step_id.is_none()
+        && !(evidence.in_flight_line.is_some()
+            && evidence.retry_safe == Some(true)
+            && evidence.exit_code == Some(TEMPORARY_FAILURE_EXIT))
+    {
+        warnings.push(
+            "rejected advisory resolve_retry because no resolvable in-flight step or retry-safe transient failure exists; fell back to manual_inspection".to_owned(),
+        );
+        let next_command = next_command_for(RepairStrategy::ManualInspection, &evidence);
+        return SuggestReport {
+            protocol: SUGGEST_PROTOCOL.to_owned(),
+            strategy: RepairStrategy::ManualInspection,
+            confidence: advisory.confidence,
+            source: SuggestSource::DeterministicFallback,
+            rationale: "resolve_retry requires either an uncertain in-flight step id or a retry-safe temporary failure; falling back to manual_inspection".to_owned(),
+            next_command,
+            redacted_evidence: evidence,
+            warnings,
+        };
+    }
+
+    let rationale = if sanitized_rationale.trim().is_empty() {
+        det_rationale
+    } else {
+        sanitized_rationale
+    };
+    let next_command = next_command_for(parsed, &evidence);
+    SuggestReport {
+        protocol: SUGGEST_PROTOCOL.to_owned(),
+        strategy: parsed,
+        confidence: advisory.confidence,
+        source: SuggestSource::AdvisoryFixture,
+        rationale,
+        next_command,
+        redacted_evidence: evidence,
+        warnings,
+    }
+}
+
+/// Produce a strictly read-only [`SuggestReport`] for a checkpoint directory,
+/// optionally refined by an offline [`AdvisorySuggestion`] fixture.
+pub fn suggest_report_for_checkpoint(
+    checkpoint: &Path,
+    advisory: Option<&AdvisorySuggestion>,
+) -> Result<SuggestReport> {
+    let evidence = extract_redacted_evidence(checkpoint)?;
+    Ok(suggest_report_from_evidence(evidence, advisory))
+}
+
+/// Render a [`SuggestReport`] as pretty-printed JSON (`execute.repair.suggest/1`).
+pub fn render_suggest_json(report: &SuggestReport) -> Result<String> {
+    serde_json::to_string_pretty(report).context("serializing repair suggestion report")
+}
+
+/// Render a [`SuggestReport`] as concise human-readable text.
+pub fn render_suggest_text(report: &SuggestReport) -> String {
+    let mut out = String::new();
+    let esc = crate::terminal_text::escape_controls;
+    out.push_str(&format!("strategy: {}\n", report.strategy.as_str()));
+    out.push_str(&format!("confidence: {}\n", report.confidence));
+    out.push_str(&format!("source: {}\n", report.source.as_str()));
+    out.push_str(&format!("rationale: {}\n", esc(&report.rationale)));
+    if let Some(command) = &report.next_command {
+        out.push_str(&format!("next_command: {}\n", esc(command)));
+    }
+    let ev = &report.redacted_evidence;
+    out.push_str(&format!(
+        "evidence: status={} completed_steps={} uncertain={}",
+        esc(&ev.status),
+        ev.completed_steps,
+        ev.uncertain
+    ));
+    if let Some(line) = ev.in_flight_line {
+        out.push_str(&format!(" line={line}"));
+    }
+    if let Some(step_id) = &ev.in_flight_step_id {
+        out.push_str(&format!(" step_id={}", esc(step_id)));
+    }
+    if let Some(retry_safe) = ev.retry_safe {
+        out.push_str(&format!(" retry_safe={retry_safe}"));
+    }
+    if let Some(code) = ev.exit_code {
+        out.push_str(&format!(" exit_code={code}"));
+    }
+    if !ev.prior_resolutions.is_empty() {
+        out.push_str(&format!(
+            " prior_resolutions={}",
+            ev.prior_resolutions.len()
+        ));
+    }
+    if ev.redaction_count > 0 {
+        out.push_str(&format!(" redactions={}", ev.redaction_count));
+    }
+    out.push('\n');
+    if let Some(failure) = &ev.failure_message {
+        out.push_str(&format!("failure: {}\n", esc(failure)));
+    }
+    for warning in &report.warnings {
+        out.push_str(&format!("warning: {}\n", esc(warning)));
+    }
+    out.push_str("nothing was written\n");
+    out
+}
+
+fn select_deterministic_strategy(evidence: &RedactedEvidence) -> (RepairStrategy, u8, String) {
+    match evidence.status.as_str() {
+        "running" => (
+            RepairStrategy::ManualInspection,
+            90,
+            "checkpoint is currently running; inspect active processes before taking recovery action".to_owned(),
+        ),
+        "completed" => (
+            RepairStrategy::ManualInspection,
+            95,
+            "checkpoint already completed; inspect its outputs or start a new run rather than repairing it".to_owned(),
+        ),
+        "idle" => (
+            RepairStrategy::RestartFresh,
+            85,
+            "checkpoint is idle with no recorded failure or in-flight step; start a fresh run".to_owned(),
+        ),
+        _ => {
+            if evidence.uncertain {
+                let matching_resolution =
+                    evidence.in_flight_step_id.as_deref().and_then(|step_id| {
+                        evidence
+                            .prior_resolutions
+                            .iter()
+                            .rev()
+                            .find(|res| res.node == step_id && res.element.is_none())
+                    });
+                if let Some(resolution) = matching_resolution {
+                    return (
+                        RepairStrategy::ManualInspection,
+                        85,
+                        format!(
+                            "a prior {} resolution already covers the uncertain in-flight step; inspect checkpoint status before resuming",
+                            resolution.decision
+                        ),
+                    );
+                }
+                let location = evidence
+                    .in_flight_line
+                    .map(|line| format!(" at line {line}"))
+                    .unwrap_or_default();
+                return (
+                    RepairStrategy::ManualInspection,
+                    90,
+                    format!(
+                        "in-flight step{location} is not retry-safe and its outcome is uncertain; verify whether the side effect committed before choosing resolve_committed, resolve_retry, or retry_uncertain"
+                    ),
+                );
+            }
+            if let Some(line) = evidence.in_flight_line {
+                if evidence.retry_safe == Some(true)
+                    && evidence.exit_code == Some(TEMPORARY_FAILURE_EXIT)
+                {
+                    return (
+                        RepairStrategy::ResolveRetry,
+                        90,
+                        format!(
+                            "the step at line {line} exited with status {TEMPORARY_FAILURE_EXIT} and is retry-safe; add a bounded retry"
+                        ),
+                    );
+                }
+                if evidence.retry_safe == Some(true) && evidence.status == "interrupted" {
+                    return (
+                        RepairStrategy::ResolveRetry,
+                        85,
+                        format!(
+                            "the step at line {line} was interrupted and is retry-safe; retry safely after inspecting status"
+                        ),
+                    );
+                }
+                if evidence.retry_safe == Some(true) {
+                    return (
+                        RepairStrategy::ManualInspection,
+                        80,
+                        format!(
+                            "the step at line {line} is retry-safe but did not fail with a temporary exit status ({TEMPORARY_FAILURE_EXIT}); inspect the failure before retrying"
+                        ),
+                    );
+                }
+                return (
+                    RepairStrategy::ManualInspection,
+                    85,
+                    format!(
+                        "the step at line {line} has unknown retry safety; inspect before retrying"
+                    ),
+                );
+            }
+            if evidence.completed_steps == 0 {
+                (
+                    RepairStrategy::RestartFresh,
+                    80,
+                    "no steps completed and no step was in flight when the checkpoint stopped; start a fresh run".to_owned(),
+                )
+            } else {
+                (
+                    RepairStrategy::ManualInspection,
+                    80,
+                    format!(
+                        "no step was in flight after {} completed step(s); inspect the redacted failure message before resuming or restarting",
+                        evidence.completed_steps
+                    ),
+                )
+            }
+        }
+    }
+}
+
+fn next_command_for(strategy: RepairStrategy, evidence: &RedactedEvidence) -> Option<String> {
+    match strategy {
+        RepairStrategy::RetryUncertain => evidence.program_path.as_deref().map(|program| {
+            format!(
+                "execute resume {} --checkpoint {} --retry-uncertain",
+                shell_quote(program),
+                shell_quote(&evidence.checkpoint)
+            )
+        }),
+        RepairStrategy::ResolveCommitted => {
+            if evidence.uncertain {
+                evidence.in_flight_step_id.as_deref().map(|step_id| {
+                    format!(
+                        "execute checkpoint resolve {} --node {} --as committed --reason 'verified committed'",
+                        shell_quote(&evidence.checkpoint),
+                        shell_quote(step_id)
+                    )
+                })
+            } else {
+                None
+            }
+        }
+        RepairStrategy::ResolveRetry => {
+            if evidence.uncertain {
+                evidence.in_flight_step_id.as_deref().map(|step_id| {
+                    format!(
+                        "execute checkpoint resolve {} --node {} --as retry --reason 'verified safe to retry'",
+                        shell_quote(&evidence.checkpoint),
+                        shell_quote(step_id)
+                    )
+                })
+            } else if evidence.retry_safe == Some(true)
+                && evidence.exit_code == Some(TEMPORARY_FAILURE_EXIT)
+            {
+                evidence.in_flight_line.map(|line| {
+                    format!(
+                        "execute repair {} --op 'add-retry {line} 1'",
+                        shell_quote(&evidence.checkpoint)
+                    )
+                })
+            } else if evidence.retry_safe == Some(true) && evidence.status == "interrupted" {
+                evidence.program_path.as_deref().map(|program| {
+                    format!(
+                        "execute resume {} --checkpoint {}",
+                        shell_quote(program),
+                        shell_quote(&evidence.checkpoint)
+                    )
+                })
+            } else {
+                None
+            }
+        }
+        RepairStrategy::RestartFresh => evidence
+            .program_path
+            .as_deref()
+            .map(|program| format!("execute run {}", shell_quote(program))),
+        RepairStrategy::ManualInspection => Some(format!(
+            "execute checkpoint status {} --json",
+            shell_quote(&evidence.checkpoint)
+        )),
+    }
+}
+
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn redact_string(text: &str) -> (String, usize) {
+    match crate::redact::redact_text(text, &[]) {
+        Ok(redacted) => (redacted.text, redacted.counts.total()),
+        Err(_) => ("<redacted-unavailable>".to_owned(), 1),
+    }
+}
+
+fn redact_tail(text: &str, max_bytes: usize) -> (String, usize) {
+    let (redacted, count) = redact_string(text);
+    (utf8_tail(&redacted, max_bytes).to_owned(), count)
+}
+
+fn utf8_truncate(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn utf8_tail(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    if let Some(open) = text[..start].rfind('<') {
+        if !text[open..start].contains('>') {
+            if let Some(rel_close) = text[start..].find('>') {
+                if rel_close < 32 {
+                    let after = start + rel_close + 1;
+                    if after <= text.len() {
+                        start = after;
+                    }
+                }
+            }
+        }
+    }
+    &text[start..]
+}
+
+fn read_bounded_regular_json(
+    path: &Path,
+    label: &str,
+    max_bytes: u64,
+) -> Result<serde_json::Value> {
+    let metadata =
+        fs::symlink_metadata(path).with_context(|| format!("no {label} at {}", path.display()))?;
+    if is_link_or_reparse(&metadata) {
+        bail!(
+            "refusing to read a {label} through a symbolic link or reparse point: {}",
+            path.display()
+        );
+    }
+    if !metadata.is_file() {
+        bail!("{label} is not a regular file: {}", path.display());
+    }
+    if metadata.len() > max_bytes {
+        bail!("{label} is too large");
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("reading {label} {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("reading {label} {}", path.display()))?;
+    if is_link_or_reparse(&metadata) {
+        bail!(
+            "refusing to read a {label} through a symbolic link or reparse point: {}",
+            path.display()
+        );
+    }
+    if !metadata.is_file() {
+        bail!("{label} is not a regular file: {}", path.display());
+    }
+    if metadata.len() > max_bytes {
+        bail!("{label} is too large");
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > max_bytes {
+        bail!("{label} is too large");
+    }
+    serde_json::from_slice(&bytes).with_context(|| format!("{label} is malformed or corrupt"))
 }
 
 #[cfg(test)]
